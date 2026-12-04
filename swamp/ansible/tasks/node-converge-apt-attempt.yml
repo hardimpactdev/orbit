@@ -1,0 +1,58 @@
+---
+# One attempt of node-converge-apt-run.yml. The seconds an attempt may run are the seconds left before `apt_run_deadline`, less the
+# grace systemd gets to stop the unit, counted again at each attempt.
+# Every task below inherits the block's condition and reads it again, so the attempt ends the moment an earlier one succeeded or a
+# task here stopped the retries.
+- name: Attempt unless an earlier attempt finished or stopped the retries
+  when: not (apt_run_done or apt_run_stopped)
+  block:
+    - name: Count the seconds left for this attempt
+      ansible.builtin.set_fact:
+        apt_left: "{{ ((apt_run_deadline | float) - now().timestamp() - (apt_stop_grace_seconds | int)) | int }}"
+    # A retry waits `apt_delay` first, so it needs the delay and a useful call inside what is left; otherwise the earlier failure stands.
+    - name: Stop retrying when a retry and its delay no longer fit
+      when: (apt_attempt | int) > 1 and (apt_left | int) - (apt_delay | int) < (apt_min_call_seconds | int)
+      ansible.builtin.set_fact:
+        apt_run_stopped: true
+    - name: Wait before the retry
+      when: (apt_attempt | int) > 1 and not apt_run_stopped
+      ansible.builtin.pause:
+        seconds: "{{ apt_delay | int }}"
+    - name: Count the seconds left after the wait
+      when: (apt_attempt | int) > 1 and not apt_run_stopped
+      ansible.builtin.set_fact:
+        apt_left: "{{ ((apt_run_deadline | float) - now().timestamp() - (apt_stop_grace_seconds | int)) | int }}"
+    - name: Require time for the first attempt
+      when: (apt_attempt | int) == 1
+      ansible.builtin.assert:
+        that: (apt_left | int) >= (apt_min_call_seconds | int)
+        fail_msg: >-
+          {{ apt_run_name }} has no time left: {{ apt_left }} s before its deadline, {{ apt_min_call_seconds }} s needed.
+        quiet: true
+    # An unit an earlier run left behind (its controller was cut) would hold the dpkg lock and the unit name: end it first.
+    - name: End a unit that an earlier run left behind
+      ansible.builtin.command: { argv: [systemctl, stop, "{{ apt_unit }}.service"] }
+      changed_when: false
+      failed_when: false
+    - name: Run the apt command in its own unit
+      vars:
+        apt_run_setenv: >-
+          {%- set out = [] -%}
+          {%- for key, value in apt_environment.items() -%}
+          {%- set _ = out.append('--setenv=' ~ key ~ '=' ~ value) -%}
+          {%- endfor -%}
+          {{ out }}
+      ansible.builtin.command:
+        argv: >-
+          {{ ['systemd-run', '--quiet', '--wait', '--collect', '--pipe', '--unit', apt_unit,
+          '--property=RuntimeMaxSec=' ~ (apt_left | int), '--property=TimeoutStopSec=' ~ (apt_stop_grace_seconds | int)]
+          + apt_run_setenv + ['--'] + apt_run_argv }}
+      register: apt_run_result
+      failed_when: false
+      changed_when: (apt_run_result.rc | default(1)) == 0 and (apt_run_changed | default(false))
+    - name: Record the attempt
+      ansible.builtin.set_fact:
+        apt_run_done: "{{ apt_run_result.rc == 0 }}"
+        apt_run_rc: "{{ apt_run_result.rc }}"
+        apt_run_stdout: "{{ apt_run_result.stdout | default('') }}"
+        apt_run_stderr: "{{ apt_run_result.stderr | default('') }}"

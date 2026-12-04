@@ -279,39 +279,139 @@ Deno.test("failure before input preparation still publishes a failed terminal an
 
 const apt = { node_id: 7, user: "orbit", tool: { manager: "apt", package: "tree", version_constraint: "^2.2", protected: [], owned: true } };
 const aptFacts = { version: { rc: 0, stdout: "apt 3.1.16 (amd64)" }, query: { rc: 0, stdout: "tree\tinstall ok installed\t2.2.1-1\n" } };
-Deno.test("Node snapshot packages use direct HTTPS configuration, bounded retries and exact pins without removals", () => {
+Deno.test("Node snapshot packages use direct HTTPS configuration, units bounded by the phase budget and exact pins without removals", () => {
     // Retain the live package policy formerly covered beside the retired VM role.
     // deno-lint-ignore no-explicit-any
     const read = (name: string) => parse(Deno.readTextFileSync(new URL(`../ansible/${name}`, import.meta.url))) as Record<string, any>[];
+    // deno-lint-ignore no-explicit-any
+    const flatten = (tasks: Record<string, any>[]): Record<string, any>[] => tasks.flatMap((task) => [task, ...flatten(task.block ?? []), ...flatten(task.rescue ?? []), ...flatten(task.always ?? [])]);
     const target = read("operation-node-converge.yml").find((play) => play.hosts === "target")!;
-    assertEquals([target.vars.apt_retries, target.vars.apt_delay], [4, 30]);
+    const workflow = parse(Deno.readTextFileSync(new URL("../workflows/workflow-operation-node-converge-direct.yaml", import.meta.url))) as {
+        jobs: { name: string; steps: { task: { inputs: { run?: string } } }[] }[];
+    };
+    const softwareTimeout = Number(workflow.jobs.find((job) => job.name === "software")!.steps[0].task.inputs.run!.match(/\btimeout\s+(\d+)\b/)![1]);
+    const vars = target.vars;
+    assertEquals(
+        [vars.software_phase_seconds, vars.apt_phase_reserve_seconds, vars.apt_install_reserve_seconds, vars.apt_stop_grace_seconds, vars.apt_min_call_seconds,
+            vars.apt_retries, vars.apt_delay, vars.apt_unit],
+        [softwareTimeout, 100, 240, 15, 30, 2, 30, "orbit-converge-apt"],
+    );
+    assertEquals("apt_call_seconds" in vars, false, "no wall-clock cap shorter than the phase: a call that progresses gets the time left");
+    // Ansible's `retries` counts the retries after the first attempt: 2 means 3 attempts, not 4. A runner attempt starts only when its
+    // delay and the shortest useful call still fit before the deadline, and its unit may run for the seconds left, less the stop grace,
+    // so the attempts and their delays end by the deadline whatever each does. Simulate the worst cases of that rule.
+    const attempts = vars.apt_retries + 1;
+    assertEquals(attempts, 3);
+    const usable = vars.software_phase_seconds - vars.apt_phase_reserve_seconds;
+    const retrieval = usable - vars.apt_install_reserve_seconds;
+    const timeline = (start: number, deadline: number, failsAfter: number | null) => {
+        let now = start, ran = 0;
+        const budgets: number[] = [];
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+            let left = deadline - now - vars.apt_stop_grace_seconds;
+            if (attempt > 1) {
+                if (left - vars.apt_delay < vars.apt_min_call_seconds) break;
+                now += vars.apt_delay;
+                left = deadline - now - vars.apt_stop_grace_seconds;
+            } else if (left < vars.apt_min_call_seconds) throw new Error("no time for the first attempt");
+            budgets.push(left);
+            ran++;
+            // The command fails after `failsAfter` seconds, or runs into its limit and systemd ends the unit at `left` plus the grace.
+            now += failsAfter === null || failsAfter >= left ? left + vars.apt_stop_grace_seconds : failsAfter;
+        }
+        return { ran, budgets, end: now };
+    };
+    for (const [start, deadline] of [[0, retrieval], [0, usable], [120, retrieval], [300, usable], [retrieval - 100, retrieval]]) {
+        for (const failsAfter of [null, 0, 5, 30, 100, 400]) {
+            const { ran, budgets, end } = timeline(start, deadline, failsAfter);
+            assertEquals(ran >= 1 && ran <= attempts, true, `attempts ${ran}`);
+            assertEquals(budgets.every((left) => left >= vars.apt_min_call_seconds), true, JSON.stringify(budgets));
+            assertEquals(end <= deadline, true, `start ${start} deadline ${deadline} fails after ${failsAfter}: ends at ${end}`);
+        }
+    }
+    // A fast failure retries within the budget: three attempts of a 100-second stall and the delays between them fit the retrieval time.
+    assertEquals(timeline(0, retrieval, 100).ran, 3);
+    // A run that makes progress is not cut at a fixed 200 seconds: its unit may run for the whole retrieval time.
+    assertEquals(timeline(0, retrieval, null).budgets[0], retrieval - vars.apt_stop_grace_seconds);
+    assertEquals(timeline(0, retrieval, null).budgets[0] > 200, true);
     assertEquals(target.module_defaults["ansible.builtin.apt"].lock_timeout, 300);
-    assertEquals(target.vars.apt_index_environment, "{{ apt_environment }}");
+    assertEquals("apt_index_environment" in vars, false);
+    const software = read("tasks/node-converge-software.yml");
+    assertEquals(software[0].name, "Record the software phase apt deadlines");
+    assertEquals(Object.keys(software[0]["ansible.builtin.set_fact"]), ["apt_phase_deadline", "apt_fetch_deadline"]);
     const config = read("tasks/node-converge-apt-config.yml");
     const sources = config.find((task) => task.name === "Point apt at the Ubuntu snapshot")!["ansible.builtin.copy"].content;
     assertEquals(sources.includes("URIs: https://snapshot.ubuntu.com/ubuntu/{{ recipe.ubuntu.snapshot }}/"), true);
     const direct = config.find((task) => task.name === "Write the apt configuration")!["ansible.builtin.copy"].content;
     assertEquals(direct.includes("Proxy"), false);
+    // A stalled fetch fails on apt's idle timeouts, not on a wall-clock cap.
+    for (const option of ['Acquire::http::Timeout "30";', 'Acquire::https::Timeout "30";']) assertEquals(direct.includes(option), true, option);
+    // No second, cached source set: the apt configuration of the phase is this one direct file pair.
+    assertEquals(config.filter((task) => "ansible.builtin.copy" in task).map((task) => task["ansible.builtin.copy"].dest.split("/").pop()), ["ubuntu.sources", "apt.conf"]);
     const packages = read("tasks/node-converge-apt.yml");
-    const operations = [...config, ...packages, ...packages.flatMap((task) => task.block ?? [])];
-    const installs = operations.filter((task) => "ansible.builtin.apt" in task || String(task["ansible.builtin.command"]?.argv).includes("apt-get"));
-    assertEquals(installs.map((task) => task.name).sort(), ["Install the Ubuntu packages", "Install the packages that come as files", "Read the package indexes"]);
+    const topNames = packages.map((task) => task.name);
+    assertEquals(topNames.indexOf("Inspect dpkg for an interrupted package transaction") < topNames.indexOf("Recover an interrupted dpkg transaction"), true);
+    assertEquals(topNames.indexOf("Recover an interrupted dpkg transaction") < topNames.indexOf("Read installed packages"), true);
+    const budget = read("tasks/node-converge-apt-budget.yml");
+    const run = read("tasks/node-converge-apt-run.yml");
+    const attempt = read("tasks/node-converge-apt-attempt.yml");
+    const operations = [...flatten(config), ...flatten(packages), ...flatten(budget), ...flatten(run), ...flatten(attempt)];
     for (const task of operations) {
         assertEquals("ansible.builtin.shell" in task || "ansible.builtin.raw" in task, false, task.name);
     }
-    for (const task of installs) {
-        const index = task.name === "Read the package indexes";
-        assertEquals(task.environment, index ? "{{ apt_index_environment }}" : "{{ apt_environment }}");
-        if (index) {
-            assertEquals(task["ansible.builtin.apt"], { update_cache: true, update_cache_retries: 12, update_cache_retry_max_delay: 30 });
-        } else {
-            assertEquals([task.retries, task.delay, task.until], ["{{ apt_retries }}", "{{ apt_delay }}", `${task.register} is succeeded`]);
+    // The only apt module call is the index read, an async job that runs no dpkg. Every other command that takes the dpkg lock runs through
+    // the runner, in a unit of its own that systemd ends whole, and no task names apt-get or dpkg for itself.
+    const modules = operations.filter((task) => "ansible.builtin.apt" in task);
+    assertEquals(modules.map((task) => task.name), ["Read the package indexes"]);
+    assertEquals(modules[0]["ansible.builtin.apt"], { update_cache: true, update_cache_retries: 12, update_cache_retry_max_delay: 30 });
+    assertEquals([modules[0].async, modules[0].poll, modules[0].environment], ["{{ apt_call_budget | int }}", "{{ apt_poll_seconds | int }}", "{{ apt_environment }}"]);
+    // The read-only dpkg queries (`dpkg --audit`, `--get-selections`) run inside a python3 argv and take no lock.
+    const direct_commands = operations.filter((task) => {
+        const argv = task["ansible.builtin.command"]?.argv;
+        return Array.isArray(argv) ? ["apt-get", "dpkg"].includes(argv[0]) : /^\{\{ \[\s*'(apt-get|dpkg)'/.test(String(argv));
+    });
+    assertEquals(direct_commands.map((task) => task.name), [], "a command that holds the dpkg lock without the runner");
+    const runners = flatten(packages).concat(flatten(config)).filter((task) => task["ansible.builtin.include_tasks"] === "node-converge-apt-run.yml");
+    // deno-lint-ignore no-explicit-any
+    const byName = (name: string) => runners.find((task: any) => task.name === name)!.vars as Record<string, any>;
+    assertEquals(runners.map((task) => task.name).sort(), [
+        "Download missing dependencies for broken packages",
+        "Download the Ubuntu packages",
+        "Download the dependencies of the file packages",
+        "Finish interrupted package configuration",
+        "Finish package configuration after broken-package repair",
+        "Install missing dependencies for broken packages",
+        "Install the Ubuntu packages",
+        "Install the packages that come as files",
+    ]);
+    for (const task of runners) {
+        const call = task.vars;
+        const argv = String(call.apt_run_argv);
+        const retrieval = argv.includes("--download-only");
+        // Retrieval ends early enough for the install to follow; the install and dpkg calls end at the phase's usable deadline.
+        assertEquals(call.apt_run_deadline, retrieval ? "{{ apt_fetch_deadline }}" : "{{ apt_phase_deadline }}", task.name);
+        assertEquals(call.apt_run_attempts, retrieval ? "{{ (apt_retries | int) + 1 }}" : undefined, task.name);
+        if (!retrieval && argv.includes("apt-get")) {
+            for (const flag of ["--no-download", "--no-install-recommends", "--no-remove", "--allow-downgrades", "--allow-change-held-packages", "Dpkg::Options::=--force-confdef", "Dpkg::Options::=--force-confold"]) {
+                assertEquals(argv.includes(flag), true, `${task.name}: ${flag}`);
+            }
+        }
+        if (retrieval) {
+            for (const flag of ["--download-only", "--no-install-recommends", "--no-remove", "--allow-downgrades", "--allow-change-held-packages"]) {
+                assertEquals(argv.includes(flag), true, `${task.name}: ${flag}`);
+            }
         }
     }
-    const ubuntu = installs.find((task) => task.name === "Install the Ubuntu packages")!["ansible.builtin.apt"];
-    assertEquals([ubuntu.install_recommends, ubuntu.fail_on_autoremove, ubuntu.allow_downgrade], [false, true, true]);
-    const deb = installs.find((task) => task.name === "Install the packages that come as files")!["ansible.builtin.command"].argv;
-    for (const flag of ["--no-install-recommends", "--no-remove", "--allow-downgrades"]) assertEquals(deb.includes(flag), true, flag);
+    assertEquals(byName("Finish interrupted package configuration").apt_run_allow_failure, true);
+    // The runner's unit: waited for, collected, bounded on the Node by the seconds left, and stopped whole at its bound.
+    const unit = flatten(attempt).find((task) => task.name === "Run the apt command in its own unit")!;
+    const argv = String(unit["ansible.builtin.command"].argv);
+    for (const part of ["systemd-run", "--wait", "--collect", "--pipe", "--unit", "apt_unit", "RuntimeMaxSec=", "(apt_left | int)", "TimeoutStopSec=", "apt_stop_grace_seconds", "apt_run_setenv"]) {
+        assertEquals(argv.includes(part), true, part);
+    }
+    assertEquals(String(unit.vars.apt_run_setenv).includes("--setenv="), true);
+    assertEquals(flatten(attempt).some((task) => task.name === "End a unit that an earlier run left behind"), true);
+    assertEquals("async" in unit, false);
 });
 
 Deno.test("matching Tool inventory is a read-only no-op", () => {
