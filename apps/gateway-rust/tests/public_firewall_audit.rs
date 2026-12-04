@@ -50,7 +50,6 @@ impl Gateway {
         let child = Command::new(executable)
             .arg("serve")
             .env_clear()
-            .env("SPIKE_ANALYTICS_DISABLE_GATEWAY", dir.path())
             .env("DB_DATABASE", database)
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
