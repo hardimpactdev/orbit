@@ -99,8 +99,7 @@ async fn admit(
     };
     let target = &prelude.target;
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed =
-        target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await?;
+    let routed = target.platform == "linux" && engine::routed(target.id, Kind::Remove.name()).await;
     let _writer = WRITER.lock().await;
     let mut tx = firewall::admission_transaction().await?;
     let rows = tx

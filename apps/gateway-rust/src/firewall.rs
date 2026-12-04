@@ -692,7 +692,7 @@ pub async fn store_rule(
     let keyed = prelude.keyed.as_ref();
     let action = kind.action();
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
+    let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await;
     let _writer = WRITER.lock().await;
     let mut tx = admission_transaction().await?;
     if node.platform != "linux" {

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use laravel::db::sqlx::{self, Connection as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixDatagram, UnixStream};
+use tokio::net::{UnixDatagram, UnixListener, UnixStream};
 
 const REQUEST_ID: &str = "11111111-2222-4333-8444-555555555555";
 const ALLOW: &str = "/api/v1/nodes/1/firewall-rules/allow";
@@ -27,6 +27,10 @@ impl Gateway {
     }
 
     async fn start_with_projector(projector: bool) -> Self {
+        Self::start_configured(projector, "").await
+    }
+
+    async fn start_configured(projector: bool, engine_kinds: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         let database = dir.path().join("gateway.sqlite");
@@ -68,6 +72,11 @@ impl Gateway {
             .env("SPIKE_NATIVE_DB", dir.path().join("native.sqlite"))
             .env("ORBIT_RUST_LISTEN_SOCKET", dir.path().join("gateway.sock"))
             .env("ORBIT_RUST_ENGINE_SOCKET", dir.path().join("evidence.sock"))
+            .env("ORBIT_ENGINE_KINDS", engine_kinds)
+            .env(
+                "ORBIT_SWAMP_SSH_PUBLIC_KEY",
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh",
+            )
             .stdout(Stdio::null())
             .stderr(File::create(dir.path().join("gateway.stderr")).unwrap());
         if projector {
@@ -517,6 +526,110 @@ async fn firewall_activity_stages_both_snapshots_for_php_without_direct_broadcas
         ]
     );
     assert!(gateway.notices().await.is_empty());
+}
+
+#[tokio::test]
+async fn firewall_capability_lookup_timeout_admits_swamp_work() {
+    assert_firewall_capability_failure_admits_swamp(true).await;
+}
+
+#[tokio::test]
+async fn firewall_capability_lookup_disconnect_admits_swamp_work() {
+    assert_firewall_capability_failure_admits_swamp(false).await;
+}
+
+async fn assert_firewall_capability_failure_admits_swamp(timeout: bool) {
+    let mut gateway = Gateway::start_configured(false, "firewall.allow").await;
+    sqlx::raw_sql(
+        "DROP TABLE operations;
+         CREATE TABLE operations (id INTEGER PRIMARY KEY, operation_version INTEGER, kind TEXT, target_type TEXT,
+             target_id INTEGER, node_id INTEGER, lock_key TEXT, input TEXT, state TEXT, result TEXT, status TEXT,
+             sequence INTEGER, attempts INTEGER, triggered_by TEXT, request_id TEXT, idempotency_key TEXT,
+             idempotency_fingerprint TEXT, created_at TEXT, updated_at TEXT, cancel_requested_at TEXT,
+             started_at TEXT, finished_at TEXT, current_step TEXT, failed_step TEXT, error_code TEXT);
+         DROP TABLE firewall_rules;
+         CREATE TABLE firewall_rules (id INTEGER PRIMARY KEY, node_id INTEGER, action TEXT, source TEXT,
+             protocol TEXT, port TEXT, status TEXT, label TEXT, created_at TEXT, updated_at TEXT);
+         ALTER TABLE nodes ADD COLUMN public_ssh_host TEXT;
+         ALTER TABLE nodes ADD COLUMN wireguard_public_key TEXT;
+         ALTER TABLE nodes ADD COLUMN lan_ip TEXT;
+         ALTER TABLE nodes ADD COLUMN cluster_id INTEGER;
+         ALTER TABLE nodes ADD COLUMN instance_bridge TEXT;
+         ALTER TABLE nodes ADD COLUMN settings TEXT;
+         ALTER TABLE nodes ADD COLUMN ssh_host_fingerprint TEXT;
+         ALTER TABLE nodes ADD COLUMN user TEXT NOT NULL DEFAULT 'orbit';
+         ALTER TABLE nodes ADD COLUMN ssh_host_key_type TEXT NOT NULL DEFAULT 'ssh-ed25519';
+         ALTER TABLE nodes ADD COLUMN ssh_host_key TEXT NOT NULL DEFAULT 'fixture';
+         CREATE TABLE node_roles (id INTEGER PRIMARY KEY, node_id INTEGER, role TEXT, status TEXT, cluster_id INTEGER, failed_step TEXT);
+         INSERT INTO node_roles (node_id, role, status) VALUES (1, 'gateway', 'active'), (1, 'swamp', 'active');
+         CREATE TABLE settings (scope_type TEXT, scope_id INTEGER, key TEXT, value TEXT, is_secret INTEGER);
+         CREATE TABLE instance_runtimes (instance_id INTEGER, node_id INTEGER, incus_project TEXT);
+         CREATE TABLE node_facts (node_id INTEGER, kind TEXT, data TEXT);
+         CREATE TABLE instances (id INTEGER PRIMARY KEY, project_id INTEGER, node_id INTEGER, name TEXT, status TEXT,
+             production_user TEXT, production_home TEXT, selected_php_version TEXT, production_php_service TEXT,
+             production_php_pool TEXT, production_php_socket TEXT, root TEXT);
+         CREATE TABLE projects (id INTEGER PRIMARY KEY, root TEXT);
+         CREATE TABLE routes (publication TEXT, status TEXT, domain TEXT, cluster_id INTEGER);
+         CREATE TABLE rust_firewall_starts (operation_id INTEGER);",
+    )
+    .execute(&mut gateway.db)
+    .await
+    .unwrap();
+
+    // The public listener looks up NATS capabilities through its private worker.
+    // Accept the real RPC, then close it or leave it pending through the client deadline.
+    let worker = UnixListener::bind(gateway.dir.path().join("evidence.sock")).unwrap();
+    let (observed, report) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let (mut stream, _) = worker.accept().await.unwrap();
+        let mut bytes = vec![];
+        while !bytes.ends_with(br#"{"kind":"node_report","node":1}"#) {
+            assert_ne!(stream.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        assert!(bytes.starts_with(b"POST /engine/bus HTTP/1.1\r\n"));
+        observed.send(()).unwrap();
+        if timeout {
+            std::future::pending::<()>().await;
+        }
+    });
+    let input = br#"{"port":"8443","protocol":"tcp","source":"192.0.2.1"}"#;
+    let mut request = gateway.request(ALLOW, "127.0.0.1", input.len()).await;
+    request.write_all(input).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        request.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    report.await.unwrap();
+    worker.abort();
+    assert!(response.starts_with("HTTP/1.1 202 "), "{response}");
+
+    let (kind, workflow, target): (String, String, String) = sqlx::query_as(
+        "SELECT kind, json_extract(state, '$.swamp_start.workflow'), json_extract(input, '$.firewall.ssh.target.host')
+         FROM operations JOIN rust_firewall_starts ON operations.id = rust_firewall_starts.operation_id",
+    )
+    .fetch_one(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(kind, "firewall.allow");
+    assert_eq!(workflow, "operation-firewall-direct");
+    assert_eq!(target, "127.0.0.1");
+    let activity: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, json_extract(notice, '$.status') FROM rust_firewall_notices WHERE type LIKE 'activity.%' ORDER BY id",
+    )
+    .fetch_all(&mut gateway.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        activity,
+        [
+            ("activity.created".into(), "running".into()),
+            ("activity.updated".into(), "succeeded".into())
+        ],
+    );
 }
 
 #[tokio::test]
