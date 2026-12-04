@@ -64,11 +64,14 @@ jobs:
       - uses: ./.github/actions/php
         with:
           coverage: none
-      - name: Cache Gateway analysis dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Only restore: the Gateway test cache job on main saves this vendor entry (gateway-test-dependencies). A pull
+      # request or merge queue run cannot share what it saves, and a slow 66 MB save once ran past this job's limit
+      # and cancelled it with every check passed (run 47421790027). Composer install below repairs any difference.
+      - name: Restore Gateway analysis dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/gateway/vendor
-          key: php-analysis-${{ runner.os }}-8.5-${{ hashFiles('apps/gateway/composer.lock', 'packages/php-sdk/composer.json') }}
+          key: gateway-tests-dev-${{ runner.os }}-8.5-${{ hashFiles('apps/gateway/composer.json', 'apps/gateway/composer.lock', 'packages/php-sdk/composer.json', 'packages/php-sdk/composer.lock') }}
       - name: Install Gateway analysis dependencies
         run: |
           cp apps/gateway/.env.example apps/gateway/.env

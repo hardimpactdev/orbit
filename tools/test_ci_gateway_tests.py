@@ -65,6 +65,24 @@ class GatewayTestsPolicyTest(unittest.TestCase):
         self.assertNotIn('github.ref', ACTION)
         self.assertNotIn('gateway-test-caches', SOURCE.split('\n  required:\n', 1)[1])
 
+    def test_static_analysis_only_restores_the_vendor_entry_that_main_saves(self):
+        import yaml
+        # A pull request or merge queue run cannot share what it saves, and a slow save after passing checks ran past
+        # the job's limit and cancelled it (run 47421790027). So the job restores main's Gateway vendor entry and saves nothing.
+        workflow = yaml.safe_load(SOURCE)['jobs']
+        steps = workflow['gateway-static']['steps']
+        caches = [step for step in steps if 'actions/cache' in step.get('uses', '')]
+        self.assertEqual(1, len(caches))
+        self.assertTrue(caches[0]['uses'].startswith('actions/cache/restore@'))
+        self.assertNotIn('restore-keys', caches[0]['with'])
+        action = yaml.safe_load((ROOT / '.github/actions/gateway-test-dependencies/action.yml').read_text())['runs']['steps']
+        saved = next(step['with'] for step in action if step.get('with', {}).get('path') == 'apps/gateway/vendor')
+        self.assertEqual(saved, caches[0]['with'])
+        self.assertEqual(1, sum(step.get('uses') == './.github/actions/gateway-test-dependencies' for step in workflow['gateway-test-caches']['steps']))
+        install = next(index for index, step in enumerate(steps) if 'composer install --working-dir=apps/gateway' in step.get('run', ''))
+        self.assertLess(steps.index(caches[0]), install)
+        self.assertEqual(2, workflow['gateway-static']['timeout-minutes'])
+
     def test_dev_dependencies_have_separate_input_keyed_caches_and_always_install(self):
         for project in ('gateway', 'cli'):
             with self.subTest(project=project):
