@@ -78,11 +78,31 @@
           "verdict": "passed",
           "verified_at": "2026-12-02T21:00:06Z",
           "workflow_path": "apps/gateway-rust/swamp/database_user/create/signed.yaml"
+        },
+        {
+          "case_id": "database-user-create-missing-identity",
+          "evidence_path": "apps/gateway-rust/swamp/database_user/create/evidence/ssh-admission.json",
+          "notes": "Public PHP and Rust returned the same 503 for a missing worker SSH identity. Each call recorded one failed Activity, zero Operations and zero execution intents.",
+          "php_vs_rust_parity": true,
+          "run_id": "546f18fb-abff-459b-9817-c5a87f6be81a",
+          "verdict": "passed",
+          "verified_at": "2026-12-04T01:58:48.473Z",
+          "workflow_path": "apps/gateway-rust/swamp/database_user/create/admission-pass-through.yaml"
+        },
+        {
+          "case_id": "database-user-create-missing-host-key",
+          "evidence_path": "apps/gateway-rust/swamp/database_user/create/evidence/ssh-admission.json",
+          "notes": "Public PHP and Rust returned the same 503 for a missing required Node host key. Each call recorded one failed Activity, zero Operations and zero execution intents.",
+          "php_vs_rust_parity": true,
+          "run_id": "d69ccd34-8218-43eb-a995-82fcc1aa1c2c",
+          "verdict": "passed",
+          "verified_at": "2026-12-04T01:58:54.844Z",
+          "workflow_path": "apps/gateway-rust/swamp/database_user/create/admission-pass-through.yaml"
         }
       ]
     }
   },
   "owner_instance": "mig-database",
   "schema_version": 1,
-  "updated_at": "2026-12-02T21:00:06Z"
+  "updated_at": "2026-12-04T01:59:05.615Z"
 }

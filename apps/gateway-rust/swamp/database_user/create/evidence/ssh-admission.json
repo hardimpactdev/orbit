@@ -1,0 +1,181 @@
+{
+  "missing-identity": {
+    "run_id": "546f18fb-abff-459b-9817-c5a87f6be81a",
+    "verified_at": "2026-12-04T01:58:48.473Z",
+    "observed": {
+      "scenario": "missing-identity",
+      "database:user:create": {
+        "php": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        },
+        "rust": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        }
+      },
+      "database:create": {
+        "php": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        },
+        "rust": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        }
+      },
+      "database:query": {
+        "php": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        },
+        "rust": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_identity_unavailable",
+              "message": "Configure the swamp worker SSH public key before starting native SSH work.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        }
+      },
+      "verified": true
+    },
+    "fixture_leftovers": 0
+  },
+  "missing-host-key": {
+    "run_id": "d69ccd34-8218-43eb-a995-82fcc1aa1c2c",
+    "verified_at": "2026-12-04T01:58:54.844Z",
+    "observed": {
+      "scenario": "missing-host-key",
+      "database:user:create": {
+        "php": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_target_unavailable",
+              "message": "Official SSH requires the stored target address, user and host key.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        },
+        "rust": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_target_unavailable",
+              "message": "Official SSH requires the stored target address, user and host key.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        }
+      },
+      "database:create": {
+        "php": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_target_unavailable",
+              "message": "Official SSH requires the stored target address, user and host key.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        },
+        "rust": {
+          "http": 503,
+          "body": {
+            "error": {
+              "code": "swamp.ssh_target_unavailable",
+              "message": "Official SSH requires the stored target address, user and host key.",
+              "details": {}
+            }
+          },
+          "failed_activities": 1,
+          "operations": 0,
+          "intents": 0
+        }
+      },
+      "verified": true
+    },
+    "fixture_leftovers": 0
+  },
+  "admission": {
+    "run_id": "4de5dab4-e8f4-4315-8be8-594216380091",
+    "verified_at": "2026-12-04T01:59:05.615Z",
+    "observed": {
+      "verified": true,
+      "http": 202,
+      "mcp": 200,
+      "replay": true,
+      "denied_peers": 3,
+      "validation": 422,
+      "admitted": 2,
+      "sealed": true,
+      "rust_down": 503,
+      "php_switchback_replay": true,
+      "server_close_http": 202,
+      "server_destroy_http": 202,
+      "database_update_http": 202,
+      "database_update_mcp_replay": true
+    },
+    "fixture_leftovers": 0
+  }
+}
