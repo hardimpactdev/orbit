@@ -17,12 +17,51 @@
 	}
 }
 
+# Caddy refuses a declared overflow before PHP starts. On a streaming overflow
+# FrankenPHP writes a plain 413 while reading the bounded stream.
+(gateway_oversized) {
+	route {
+		request_body {
+			set "{http.vars.empty}"
+		}
+		request_header -Content-Type
+		root * {$GATEWAY_APP_ROOT:/home/orbit/orbit/apps/gateway}/public
+		rewrite * /index.php
+		php {
+			env REMOTE_ADDR {client_ip}
+			env HTTPS on
+			env ORBIT_BODY_TOO_LARGE 1
+		}
+	}
+}
+
 (gateway_worker) {
+	# Laravel eagerly decodes JSON during Octane capture. Defer that decode
+	# until the Gateway has streamed an unknown-length body through Caddy's cap.
+	@streamed_json {
+		header !Content-Length
+		header_regexp Content-Type (?i)(/|\+)json
+	}
+	vars @streamed_json streamed_json_type {http.request.header.Content-Type}
+	request_header @streamed_json Content-Type application/octet-stream
+	request_body {
+		max_size 64MiB
+	}
+	intercept {
+		@overflow {
+			status 413
+			header !X-Orbit-Request-Id
+		}
+		handle_response @overflow {
+			import gateway_oversized
+		}
+	}
 	root * {$GATEWAY_APP_ROOT:/home/orbit/orbit/apps/gateway}/public
 	php_server {
 		# The host Caddy overwrites X-Forwarded-For and terminates TLS.
 		env REMOTE_ADDR {client_ip}
 		env HTTPS on
+		env ORBIT_STREAMED_JSON_TYPE {http.vars.streamed_json_type}
 		worker {
 			name {args[0]}
 			file {$GATEWAY_APP_ROOT:/home/orbit/orbit/apps/gateway}/vendor/laravel/octane/bin/frankenphp-worker.php
@@ -37,6 +76,10 @@
 
 http://:{$GATEWAY_PORT:8080} {
 	bind {$GATEWAY_BIND_ADDRESS}
+
+	handle_errors 413 {
+		import gateway_oversized
+	}
 
 	@fast path /up /api/v1/gateway/status /api/v1/runtime-activations/*
 	handle @fast {

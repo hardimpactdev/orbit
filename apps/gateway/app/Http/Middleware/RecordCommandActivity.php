@@ -194,19 +194,44 @@ final readonly class RecordCommandActivity
     /** @param array<string,list<string>> $details */
     public function refuseBody(Request $request, string $code, string $message, array $details, int $status): Response
     {
-        $startedAt = microtime(true);
         $request->attributes->set('orbit.error_code', $code);
         $response = ApiErrorResponse::make($request, $code, $message, $details, $status);
         $route = $request->route();
         if ($route instanceof Route && ! in_array(self::class, $route->excludedMiddleware(), true)) {
-            $activity = $this->start($request, includeInput: false);
-            $this->persist($activity, $request, ['status' => 'failed', 'error_code' => $code, 'duration_ms' => $this->duration($startedAt)]);
+            $this->recordBodyRefusal($request, $code, requireActivePeer: false);
         }
 
         return $response;
     }
 
-    private function start(Request $request, bool $includeInput = true): Activity
+    private function start(Request $request): Activity
+    {
+        $attributes = [...$this->attributes($request), 'status' => 'running'];
+
+        // A read is written once, when it ends, and only if it fails or is the sampled one.
+        if ($this->isRead($request)) {
+            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
+        }
+
+        return Activity::query()->create($attributes);
+    }
+
+    public function recordOversized(Request $request): void
+    {
+        $this->recordBodyRefusal($request, 'http.413', requireActivePeer: true);
+    }
+
+    private function recordBodyRefusal(Request $request, string $code, bool $requireActivePeer): void
+    {
+        $startedAt = microtime(true);
+        $attributes = $this->attributes($request, includeInput: false);
+        if (! $requireActivePeer || $attributes['caller_node_id'] !== null) {
+            Activity::query()->create([...$attributes, 'status' => 'failed', 'error_code' => $code, 'duration_ms' => $this->duration($startedAt)]);
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function attributes(Request $request, bool $includeInput = true): array
     {
         $requestId = $request->attributes->get('orbit.request_id');
         $route = $request->route();
@@ -218,7 +243,7 @@ final readonly class RecordCommandActivity
 
         $toolCommand = str_starts_with((string) $command, 'tool:');
 
-        $attributes = [
+        return [
             'log_name' => 'commands',
             'description' => is_string($command) ? $command : 'unknown',
             'event' => 'command',
@@ -230,15 +255,7 @@ final readonly class RecordCommandActivity
             'command' => is_string($command) ? $command : 'unknown',
             'caller_node_id' => $this->callerNodeId($callerIp),
             'caller_ip' => $callerIp,
-            'status' => 'running',
         ];
-
-        // A read is written once, when it ends, and only if it fails or is the sampled one.
-        if ($this->isRead($request)) {
-            return new Activity([...$attributes, 'created_at' => Carbon::now()]);
-        }
-
-        return Activity::query()->create($attributes);
     }
 
     private function isRead(Request $request): bool
