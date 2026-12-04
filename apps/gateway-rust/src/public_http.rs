@@ -74,28 +74,69 @@ pub struct PublicInput {
 }
 
 impl PublicInput {
-    pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Self {
-        let media = headers
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let body = if media.contains("/json") || media.contains("+json") {
-            serde_json::from_slice(&bytes).unwrap_or_default()
-        } else if media.split(';').next() == Some("application/x-www-form-urlencoded") {
-            crate::read_audit::query_values(std::str::from_utf8(&bytes).ok()).unwrap_or_default()
-        } else {
-            Value::Null
-        };
-        let mut fields = body.as_object().cloned().unwrap_or_default();
-        if let Ok(Value::Object(query)) = crate::read_audit::query_values(uri.query()) {
+    pub fn from_http(headers: &HeaderMap, uri: &Uri, bytes: Bytes) -> Result<Self, Answer> {
+        let mut fields = parse_body(headers, &bytes)?;
+        if let Value::Object(query) =
+            crate::read_audit::query_values(uri.query()).map_err(|reason| {
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "validation.failed",
+                    "The request data is invalid.",
+                    json!({"query":[reason]}),
+                )
+            })?
+        {
             for (name, value) in query {
                 fields.entry(name).or_insert(value);
             }
         }
         let mut fields = Value::Object(fields);
         clean(&mut fields);
-        Self { bytes, fields }
+        Ok(Self { bytes, fields })
+    }
+}
+
+/// Parse the formats the public Gateway can forward losslessly. PHP may consume
+/// multipart bytes before forwarding, so even an empty multipart body is refused.
+pub(crate) fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result<Map<String, Value>, Answer> {
+    let invalid = |message: &str| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+            json!({"body": [message]}),
+        )
+    };
+    let mut types = headers.get_all("content-type").iter();
+    let media = types
+        .next()
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| invalid("The request content type is invalid."))?
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if types.next().is_some() || media.starts_with("multipart/") {
+        return Err(invalid("The request content type is unsupported."));
+    }
+    if bytes.is_empty() {
+        return Ok(Map::new());
+    }
+    let body = if media.contains("/json") || media.contains("+json") {
+        decode_unique_json(bytes).map_err(invalid)?
+    } else if media == "application/x-www-form-urlencoded" {
+        let form = std::str::from_utf8(bytes).map_err(|_| invalid("The form body is invalid."))?;
+        crate::read_audit::query_values(Some(form)).map_err(|reason| invalid(&reason))?
+    } else {
+        return Err(invalid("The request content type is unsupported."));
+    };
+    match body {
+        Value::Object(fields) => Ok(fields),
+        Value::Array(values) if values.is_empty() => Ok(Map::new()),
+        _ => Err(invalid("The request body must be a valid JSON object.")),
     }
 }
 
@@ -124,6 +165,10 @@ fn clean(value: &mut Value) {
 
 /// PHP fingerprints duplicate top-level keys as invalid JSON, including escaped copies of a key.
 pub fn unique_json(content: &[u8]) -> Option<Value> {
+    decode_unique_json(content).ok()
+}
+
+fn decode_unique_json(content: &[u8]) -> Result<Value, &'static str> {
     use serde::de::{Deserializer, MapAccess, Visitor};
     use serde_json::Map;
 
@@ -147,12 +192,16 @@ pub fn unique_json(content: &[u8]) -> Option<Value> {
         }
     }
 
-    let value: Value = serde_json::from_slice(content).ok()?;
+    let value: Value = serde_json::from_slice(content)
+        .map_err(|_| "The request body must be a valid JSON object.")?;
     if value.is_object() {
         let mut decoder = serde_json::Deserializer::from_slice(content);
-        decoder.deserialize_map(Fields).ok().map(Value::Object)
+        decoder
+            .deserialize_map(Fields)
+            .map(Value::Object)
+            .map_err(|_| "The request body contains duplicate top-level keys.")
     } else {
-        Some(value)
+        Ok(value)
     }
 }
 
@@ -182,13 +231,8 @@ pub fn strict_body(
             json!({"body": [message]}),
         )
     };
-    if !matches!(serde_json::from_slice::<Value>(bytes), Ok(Value::Object(_))) {
+    let Value::Object(fields) = decode_unique_json(bytes).map_err(invalid)? else {
         return Err(invalid("The request body must be a valid JSON object."));
-    }
-    let Some(Value::Object(fields)) = unique_json(bytes) else {
-        return Err(invalid(
-            "The request body contains duplicate top-level keys.",
-        ));
     };
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(invalid(
@@ -376,6 +420,15 @@ pub async fn stage_native_start(
     Ok(())
 }
 
+pub fn payload_too_large() -> Answer {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "gateway.unhandled",
+        "The gateway could not complete the request.",
+        json!([]),
+    )
+}
+
 pub fn validation_error(field: &str, message: &str) -> Answer {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -488,6 +541,53 @@ impl CommandAudit {
         self.properties["input"] = audit_input(fields);
     }
 
+    pub async fn refuse_extraction(
+        self,
+        id: &str,
+        rejection: laravel::axum::extract::rejection::BytesRejection,
+    ) -> laravel::axum::response::Response {
+        use laravel::axum::response::IntoResponse;
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return self.refuse_input(id, payload_too_large()).await;
+        }
+        let mut response = rejection.into_response();
+        if let Err(error) = self
+            .finish(None, response.status().as_u16(), &Value::Null)
+            .await
+        {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        if let Ok(value) = id.parse() {
+            response.headers_mut().insert("x-orbit-request-id", value);
+        }
+        response
+    }
+
+    pub async fn refuse_input(
+        self,
+        id: &str,
+        (status, body, _): Answer,
+    ) -> laravel::axum::response::Response {
+        if let Err(error) = self.finish(None, status.as_u16(), &body).await {
+            tracing::error!(%error, "Activity completion failed");
+        }
+        crate::activity_http::respond(status, id, body)
+    }
+
+    pub async fn refuse_unparsed(
+        command: &str,
+        id: &str,
+        peer: SocketAddr,
+        method: &Method,
+        uri: &Uri,
+        answer: Answer,
+    ) -> laravel::axum::response::Response {
+        match Self::start_for(command, id, peer, method, uri, &json!({})).await {
+            Ok(audit) => audit.refuse_input(id, answer).await,
+            Err(error) => crate::activity_http::gateway_response(command, id, Err(error)),
+        }
+    }
+
     pub async fn finish(self, node: Option<i64>, status: u16, body: &Value) -> laravel::Result<()> {
         self.finish_subject(node.map(|id| ("App\\Models\\Node", id, node)), status, body)
             .await
@@ -539,6 +639,36 @@ mod tests {
             super::operation_fingerprint(Some((7, "websocket:app:rotate")), r#"{"websocket_app":"demo"}"#, b"{}"),
             hex::encode(sha2::Sha256::digest(br#"{"caller_node_id":7,"command":"websocket:app:rotate","target":{"websocket_app":"demo"},"input":"{}"}"#)),
         );
+    }
+
+    #[test]
+    fn public_body_accepts_laravel_json_types() {
+        let mut headers = HeaderMap::new();
+        for media in ["text/json; charset=utf-8", "application/problem+json"] {
+            headers.insert("content-type", media.parse().unwrap());
+            assert_eq!(parse_body(&headers, br#"{"port":22}"#).unwrap()["port"], 22);
+        }
+    }
+
+    #[test]
+    fn public_body_reports_php_json_errors() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        for (input, message) in [
+            ("{", "The request body must be a valid JSON object."),
+            ("42", "The request body must be a valid JSON object."),
+            (
+                r#"{"a":1,"\u0061":2}"#,
+                "The request body contains duplicate top-level keys.",
+            ),
+            (
+                r#"{"a":1,"a":2,"#,
+                "The request body must be a valid JSON object.",
+            ),
+        ] {
+            let (_, body, _) = parse_body(&headers, input.as_bytes()).unwrap_err();
+            assert_eq!(body["error"]["details"]["body"][0], message);
+        }
     }
 
     #[test]

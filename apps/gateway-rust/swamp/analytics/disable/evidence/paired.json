@@ -1,7 +1,7 @@
 {
-  "candidate_sha256": "2fd03b1bdb674890db2d09e5101b2e4d2521e2869d1143ba6f582eeb56081da8",
+  "candidate_sha256": "46e1e6d0f996920c171a52d983e8346936ee77d48ce7b3d621d2e9b8765b168c",
   "case_id": "analytics-disable-paired",
-  "completed_at": "2026-12-02T15:50:52.453Z",
+  "completed_at": "2026-12-04T00:54:44.947Z",
   "expected": {
     "admission": 202,
     "enabled": false,
@@ -42,7 +42,7 @@
   },
   "jobs": [
     {
-      "duration": 15069,
+      "duration": 13972,
       "name": "paired",
       "status": "succeeded",
       "steps": [
@@ -57,7 +57,7 @@
       ]
     },
     {
-      "duration": 2427,
+      "duration": 268,
       "name": "cleanup",
       "status": "succeeded",
       "steps": [
@@ -77,7 +77,7 @@
     "php": {
       "admission": 202,
       "enabled": false,
-      "gateway_exercise_ms": 1228,
+      "gateway_exercise_ms": 1234,
       "native_run_absent": true,
       "notices": [
         [
@@ -116,7 +116,7 @@
     "rust": {
       "admission": 202,
       "enabled": false,
-      "gateway_exercise_ms": 2339,
+      "gateway_exercise_ms": 883,
       "native_run_absent": true,
       "notices": [
         [
@@ -155,6 +155,6 @@
   },
   "outer_fixture_removed": true,
   "php_vs_rust_parity": true,
-  "run_id": "738f3096-abde-44e6-81e4-39245e315454",
+  "run_id": "3e365129-07b7-4eda-b501-4d13136f87e3",
   "verdict": "passed"
 }

@@ -90,11 +90,17 @@ pub(super) async fn dispatch(
     let id = activity_http::request_id(&headers);
     let response_id = id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
         let command = match method {
             Method::PUT => "vault:setup",
             Method::DELETE => "vault:destroy",
             _ => "vault:sync",
+        };
+        let input = match PublicInput::from_http(&headers, &uri, body) {
+            Ok(input) => input,
+            Err(answer) => {
+                return CommandAudit::refuse_unparsed(command, &id, peer, &method, &uri, answer)
+                    .await;
+            }
         };
         let audit =
             match CommandAudit::start_for(command, &id, peer, &method, &uri, &input.fields).await {

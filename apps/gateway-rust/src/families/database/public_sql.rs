@@ -5,7 +5,7 @@ use laravel::{
         body::Bytes,
         extract::{ConnectInfo, FromRequest, Path, Request as HttpRequest},
         http::{HeaderMap, StatusCode},
-        response::{IntoResponse, Response},
+        response::Response,
     },
     db::AnyTransaction,
     routing::Routing,
@@ -108,20 +108,13 @@ async fn dispatch(peer: SocketAddr, slug: String, request: HttpRequest, import: 
         let uri = request.uri().clone();
         let bytes = match Bytes::from_request(request, &()).await {
             Ok(bytes) => bytes,
-            Err(error) => {
-                let response = error.into_response();
-                if audit
-                    .finish(None, response.status().as_u16(), &Value::Null)
-                    .await
-                    .is_err()
-                {
-                    tracing::error!("Database SQL Activity completion failed");
-                }
-                return response;
-            }
+            Err(error) => return audit.refuse_extraction(&id, error).await,
+        };
+        let input = match PublicInput::from_http(&headers, &uri, bytes.clone()) {
+            Ok(input) => input,
+            Err(answer) => return audit.refuse_input(&id, answer).await,
         };
         if import {
-            let input = PublicInput::from_http(&headers, &uri, bytes.clone());
             audit.record_input(&input.fields);
         }
         let (status, body, _) = match prepare(peer, slug, &headers, &bytes, &id, import).await {

@@ -115,6 +115,9 @@ pub(super) async fn create(
     bytes: Bytes,
 ) -> Response {
     let request_id = request_id(&headers);
+    if let Err((status, body, _)) = crate::public_http::parse_body(&headers, &bytes) {
+        return respond(status, &request_id, body);
+    }
     // Launch submission deliberately excludes command Activity, including refusals.
     let answer = match prepare(peer, &headers, &bytes, &request_id).await {
         Ok(answer) => answer,

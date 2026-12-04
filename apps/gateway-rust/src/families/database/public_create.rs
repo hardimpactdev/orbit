@@ -62,7 +62,20 @@ pub(super) async fn dispatch(
     let id = activity_http::request_id(&headers);
     let response_id = id.clone();
     laravel::task::spawn(async move {
-        let input = PublicInput::from_http(&headers, &uri, body);
+        let input = match PublicInput::from_http(&headers, &uri, body) {
+            Ok(input) => input,
+            Err(answer) => {
+                return CommandAudit::refuse_unparsed(
+                    COMMAND,
+                    &id,
+                    peer,
+                    &laravel::axum::http::Method::POST,
+                    &uri,
+                    answer,
+                )
+                .await;
+            }
+        };
         let audit = match CommandAudit::start(COMMAND, &id, peer, &uri, &input.fields).await {
             Ok(audit) => audit,
             Err(error) => return activity_http::gateway_response(COMMAND, &id, Err(error)),

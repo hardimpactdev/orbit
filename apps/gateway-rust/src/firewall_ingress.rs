@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use laravel::Application;
 use laravel::axum::{
     self,
-    extract::{ConnectInfo, Request, connect_info::Connected},
+    extract::{ConnectInfo, Request, State, connect_info::Connected},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -74,14 +74,40 @@ impl Connected<axum::serve::IncomingStream<'_, UnixListener>> for UnixPeer {
     }
 }
 
-fn trusted_peer_uid() -> io::Result<u32> {
-    match std::env::var("ORBIT_RUST_PHP_UID") {
-        Ok(value) => value
-            .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid ORBIT_RUST_PHP_UID")),
-        Err(std::env::VarError::NotPresent) => Ok(crate::unix_descriptor::owner()),
+fn configured_uid(variable: &str) -> io::Result<Option<u32>> {
+    match std::env::var(variable) {
+        Ok(value) => value.parse().map(Some).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {variable}"))
+        }),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     }
+}
+
+fn listener_rpc(request: &Request) -> bool {
+    use axum::http::Method;
+    match *request.method() {
+        Method::GET => request.uri().path() == "/engine/local-plans",
+        Method::POST => matches!(
+            request.uri().path(),
+            "/engine/bus" | "/engine/analytics-disable" | crate::credential_admission::PATH
+        ),
+        _ => false,
+    }
+}
+
+fn allow_php_socket(path: &Path, uid: u32) -> io::Result<()> {
+    for (file, access) in [(path, "rw"), (path.parent().unwrap(), "x")] {
+        if !std::process::Command::new("/usr/bin/setfacl")
+            .args(["-m", &format!("u:{uid}:{access}"), "--"])
+            .arg(file)
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("could not grant PHP access to its socket"));
+        }
+    }
+    Ok(())
 }
 
 fn notify_ready() -> io::Result<()> {
@@ -106,10 +132,21 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
         .build()
         .and_then(|rt| {
             rt.block_on(async {
-                let trusted_uid = trusted_peer_uid()?;
+                let trusted_uid = configured_uid("ORBIT_RUST_PHP_UID")?.unwrap_or_else(crate::unix_descriptor::owner);
+                let listener_uid = if forward_peer { None } else { configured_uid("ORBIT_RUST_LISTENER_UID")? };
                 let app = app?;
                 app.boot().await.map_err(io::Error::other)?;
                 let (listener, _lock) = bind_private(path)?;
+                if forward_peer && trusted_uid != crate::unix_descriptor::owner() {
+                    allow_php_socket(path, trusted_uid)?;
+                }
+                // SQLite removes its WAL and SHM on last close. Keep the listener's bind mounts
+                // attached to the live files for the lifetime of the managed worker.
+                let _store = if listener_uid.is_some() {
+                    Some(app.scope(async || {
+                        crate::activity_http::gateway_db()?.typed::<laravel::db::sqlx::Sqlite>()?.acquire().await
+                    }).await.map_err(io::Error::other)?)
+                } else { None };
                 let recovery = if forward_peer {
                     None
                 } else {
@@ -142,15 +179,18 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;
                 }
-                let mut router = app.into_router();
+                let mut router = app.clone().into_router();
                 if forward_peer {
-                    router = router.layer(middleware::from_fn(original_peer));
+                    router = router
+                        .layer(middleware::from_fn_with_state(app, public_body_limit))
+                        .layer(middleware::from_fn(original_peer));
                 }
                 let router = router.layer(middleware::from_fn(
                     move |ConnectInfo(peer): ConnectInfo<UnixPeer>,
                           request: Request,
                           next: Next| async move {
-                        if peer.0 != Some(trusted_uid) {
+                        if peer.0 != Some(trusted_uid)
+                            && !(listener_uid.is_some() && peer.0 == listener_uid && listener_rpc(&request)) {
                             return Err(StatusCode::FORBIDDEN);
                         }
                         Ok(next.run(request).await)
@@ -178,6 +218,60 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
             ExitCode::FAILURE
         }
     }
+}
+
+/// The relay supplies its FPM pool's post_max_size after checking the original request.
+async fn public_body_limit(
+    State(app): State<Application>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let limit = request
+        .headers_mut()
+        .remove("x-orbit-ingress-body-limit")
+        .map(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(Some(64 * 1024 * 1024))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    request
+        .extensions_mut()
+        .insert(laravel::http::middleware::LimitBody::bytes(limit));
+    request
+        .extensions_mut()
+        .insert(laravel::http::middleware::LimitUploads::bytes(limit));
+
+    let command = request.headers_mut().remove("x-orbit-ingress-command");
+    let id = crate::activity_http::request_id(request.headers());
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let declared_size = request
+        .headers()
+        .get("content-length")
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+    if declared_size.is_none_or(|size| size <= limit) {
+        let response = next.run(request).await;
+        // A handler that has already finished its Activity returns its correlated response.
+        if response.status() != StatusCode::PAYLOAD_TOO_LARGE
+            || response.headers().contains_key("x-orbit-request-id")
+        {
+            return Ok(response);
+        }
+    }
+
+    let answer = crate::public_http::payload_too_large();
+    let Some(command) = command else {
+        return Ok(crate::activity_http::respond(answer.0, &id, answer.1));
+    };
+    let command = command.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(app
+        .scope(async || {
+            crate::public_http::CommandAudit::refuse_unparsed(
+                command, &id, peer, &method, &uri, answer,
+            )
+            .await
+        })
+        .await)
 }
 
 /// Only the Unix listener can set this extension. PHP audits the request and fingerprints
