@@ -88,7 +88,7 @@ When a task for container hosts changes persistent fixture state, regenerate sav
 
 ### The proof run job
 
-When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). See [The proof CI](/reference/feature-flow#the-proof-ci).
+When `ORBIT_PROOF_ENABLED=true`, `proof-eligibility` and `proof-run` (plus `proof-outside.yml` for forks and `ci-proof-manual.yml` for manual runs) execute `bin/ci-proof-run` against the PR head (`timeout-minutes: 275`, `WAIT=270m`). Same-repository PRs pass the merge base of the target and head. The planner and Gateway use the head’s rules for that diff, keep each earlier PR commit’s own selection for paths still changed, and select every cases file at the 300-file comparison limit. See [The proof CI](/reference/feature-flow#the-proof-ci).
 
 ## Local checks and gates
 

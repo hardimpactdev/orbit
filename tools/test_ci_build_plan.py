@@ -510,6 +510,96 @@ class RegistryFastSelectionTest(unittest.TestCase):
         expected = plan.select(['swamp/ansible/tasks/example.yml'])
         self.assertEqual(self.run_plan(), expected)
 
+    def test_proof_uses_head_rules_and_counts_only_pr_files_towards_the_compare_limit(self):
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        (proof / 'demo').mkdir(parents=True)
+        for command in ('run', 'extra'):
+            (proof / 'demo' / f'{command}.cases.yaml').write_text(fixture['after'].replace('demo:run', f'demo:{command}'))
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        rules = proof / 'selection.txt'
+        rules.write_text('** skip\n')
+        docs = self.root / 'docs'
+        docs.mkdir()
+        (docs / 'old.md').write_text('rename this file\n')
+        self.commit(self.initial)
+        self.git('branch', 'target')
+        self.git('checkout', '-qb', 'topic')
+        code = self.root / 'apps/gateway/demo/run.py'
+        code.parent.mkdir(parents=True)
+        code.write_text('pass\n')
+        self.commit(self.initial)
+        rules.write_text('** skip\napps/gateway/demo/** demo:run\n')
+        self.commit(self.initial)
+        self.git('checkout', '-q', 'target')
+        for index in range(300):
+            (docs / f'target-{index}.md').touch()
+        target = self.commit(self.initial)
+        self.git('checkout', '-q', 'topic')
+        self.git('merge', '-q', '--no-edit', 'target')
+
+        def selected():
+            args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
+            result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=60))
+            self.assertTrue(result['proof_run'])
+            return {entry['command'] for entry in result['proof_cases'] if entry['only'] is None or entry['only']}
+
+        self.assertEqual(selected(), {'demo:run'})
+        (docs / 'old.md').rename(docs / 'new.md')
+        for index in range(296):
+            (docs / f'topic-{index}.md').touch()
+        self.commit(self.initial)  # 299 changed files, including one rename with two paths.
+        self.assertEqual(selected(), {'demo:run'})
+        (docs / 'at-cap.md').touch()
+        self.commit(self.initial)
+        self.assertEqual(selected(), {'demo:run', 'demo:extra'})
+
+    def mid_pr_rule_edit(self, before, after, revert=False):
+        """Commit 1 changes mapped code; commit 2 changes only selection.txt; a target sync merges in between."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        (proof / 'demo').mkdir(parents=True)
+        (proof / 'demo/run.cases.yaml').write_text(fixture['after'])
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        rules = proof / 'selection.txt'
+        rules.write_text(before)
+        self.commit(self.initial)
+        self.git('branch', 'target')
+        self.git('checkout', '-qb', 'topic')
+        code = self.root / 'apps/gateway/demo/run.py'
+        code.parent.mkdir(parents=True)
+        code.write_text('pass\n')
+        self.commit(self.initial)
+        self.git('checkout', '-q', 'target')
+        (self.root / 'docs').mkdir()
+        (self.root / 'docs/target.md').touch()
+        target = self.commit(self.initial)
+        self.git('checkout', '-q', 'topic')
+        self.git('merge', '-q', '--no-edit', 'target')
+        rules.write_text(after)
+        self.commit(self.initial)
+        if revert:
+            code.unlink()
+            self.commit(self.initial)
+        args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
+        return json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=60))
+
+    def test_proof_keeps_an_earlier_mapping_that_a_later_commit_changes_to_skip(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_adds_a_mapping_that_a_later_commit_gives_earlier_code(self):
+        result = self.mid_pr_rule_edit('** skip\n', '** skip\napps/gateway/demo/** demo:run\n')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_drops_an_earlier_mapping_for_code_the_head_no_longer_changes(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n', revert=True)
+        self.assertFalse(result['proof_run'])
+
     def test_merge_base_excludes_main_only_fast_check_and_shared_rule_edits(self):
         self.git('checkout', '-qb', 'topic')
         topic = self.commit(self.initial.replace('cost = 40', 'cost = 45'))

@@ -27,7 +27,7 @@ class RunProofCommand extends GatewayCommand implements GatedExtensionCommand
     #[\Override]
     protected $signature = 'proof:run
         {commit? : Full 40 or 64 character lowercase commit SHA}
-        {--base= : Exclusive ancestor SHA; union each intervening commit selection on the tested tree}
+        {--base= : Select the changes from this ancestor SHA using the tested commit’s rules}
         {--all : Run every case, not only the cases that the commit selects}
         {--report-only : Yield capacity to task and proof work}
         {--idempotency-key= : Reuse a key to retry this operation start}

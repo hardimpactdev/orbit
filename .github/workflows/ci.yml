@@ -650,6 +650,7 @@ jobs:
       gateway_release: ${{ steps.plan.outputs.gateway_release }}
       swamp_base_ref: ${{ steps.plan.outputs.swamp_base_ref }}
       proof_run: ${{ steps.plan.outputs.proof_run }}
+      proof_base: ${{ steps.plan.outputs.proof_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -703,6 +704,8 @@ jobs:
           args=()
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             args+=(--pull-request)
+            # The proof range starts where the planner's does: the merge base, which the Gateway requires to be an ancestor of the head.
+            echo "proof_base=$(git merge-base "$BASE" "$HEAD")" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             # The group's parent is the group ahead of it, or main. The baseline is the newest verified commit below it.
             args+=(--merge-group)
@@ -897,7 +900,7 @@ jobs:
       cancel-in-progress: true
     steps:
       # Only same-repository code supplies these scripts. The outside workflow uses its trusted base.
-      # Pass the head SHA and an idempotency key; Orbit chooses the cases.
+      # Pass the PR head, the planner's merge base and an idempotency key. Orbit chooses the cases.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -910,6 +913,7 @@ jobs:
         id: report
         env:
           PROOF_SHA: ${{ github.event.pull_request.head.sha }}
+          PROOF_BASE: ${{ needs.changes.outputs.proof_base }}
           GH_TOKEN: ${{ github.token }}
           PROOF_CHECK_ELIGIBILITY: 'true'
           PROOF_RECEIPT: ${{ runner.temp }}/proof-receipt.json

@@ -191,11 +191,14 @@ def main():
                 receipt['result'] = None
     if base is not None:
         receipt['base'] = base
-        try:
-            result = find_result(json.loads(output)) if allowed else None
-        except ValueError:
-            result = None
-        if outcome != 'passed' or not result or result.get('commit') != sha or result.get('outcome') != 'passed':
+        pull_request = os.environ.get('GITHUB_EVENT_NAME') == 'pull_request'
+        if outcome == 'passed':
+            # report() accepted the result and all selected cases. A PR can legitimately select no cases.
+            result = find_result(json.loads(output))
+            if result.get('commit') != sha or (not pull_request and result.get('outcome') != 'passed'):
+                outcome = receipt['outcome'] = 'failed'
+                lines.append('The range proof did not return the required result for this head.')
+        elif not pull_request:
             outcome = receipt['outcome'] = 'failed'
             lines.append('The selected carried changes need a passing range proof with cases on this head.')
     text = '\n'.join([f"## Proof run of `{sha[:12]}`: {outcome}", '', 'Proof base refresh does not yet reconverge nested Node OS state; the snapshot can retain enrollment-era policy.', '', *lines, ''])

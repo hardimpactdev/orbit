@@ -254,6 +254,16 @@ JSON
                 self.assertIn(f'proof:run {SHA} --json --idempotency-key ci-proof.7.2 --base {base}', done.stderr)
                 self.assertEqual(self.receipt['base'], base)
 
+    def test_pr_range_accepts_nothing_to_prove_only_for_its_head(self):
+        base = 'b' * 40
+        for commit, expected in ((SHA, 0), (base, 1)):
+            with self.subTest(commit=commit):
+                result = {'outcome': 'nothing_to_prove', 'commit': commit, 'cases': [], 'selected_commands': []}
+                done, _ = self.run_script("cat <<'JSON'\n" + json.dumps({'result': result}) + "\nJSON\n",
+                                          {'PROOF_BASE': base, 'GITHUB_EVENT_NAME': 'pull_request'})
+                self.assertEqual(expected, done.returncode, done.stderr)
+                self.assertEqual(self.receipt['base'], base)
+
     def test_a_failed_case_fails_the_job(self):
         done, _ = self.run_script('cat <<\'JSON\'\n' + document('failed') + '\nJSON\n')
         self.assertNotEqual(0, done.returncode)
