@@ -136,13 +136,15 @@ pub(super) async fn capture(
     {
         secondary.push(previous);
     }
-    let transition_requires_projection = tx.query(
-        "select id from node_roles where role='router' and cluster_id=? and node_id=?
-            and ((status='removing' and failed_step is null) or (status in ('provisioning','failed') and failed_step is not null)) limit 1",
-    ).bind(stored.cluster_id).bind(node).scalar::<i64>().await?;
-    if transition_requires_projection.is_some() {
-        return Err(invalid("caddy.route_catalog_unavailable"));
-    }
+    secondary.extend(
+        super::catalog_router::secondary(tx, stored.cluster_id)
+            .await?
+            .into_iter()
+            .map(|role| TrackingRouter {
+                node: role.node,
+                ingress_upstream: role.upstream,
+            }),
+    );
     let router = router.and_then(Address::router);
     let mut sites = TrackingRoute {
         id: stored.id,

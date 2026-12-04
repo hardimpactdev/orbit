@@ -1233,7 +1233,7 @@ fn cache_get(dir: &str, key: &str, now: f64) -> Option<Value> {
 }
 
 /// SHA-1 (FIPS 180-4), for the FileStore's path only.
-fn sha1(message: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(message: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
