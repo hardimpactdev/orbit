@@ -38,6 +38,7 @@ use App\Domain\Projects\ProjectSourceReader;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketAppEnvProjection;
+use App\Domain\WireGuard\Ipv4Subnet;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
@@ -401,6 +402,22 @@ describe('a clone of the container default', function (): void {
                 'seed_commit' => $commit,
                 'inner_volume' => 'proof-seed-inner',
             ]);
+
+        // The seed holds Beast's bridge address; the copy gets the image files that name it for Sabre's own bridge before its first start,
+        // or apt (which `sudo` gives no proxy environment), the firewall and the units would use Beast's address.
+        $gateway = Ipv4Subnet::from(ValidatedData::string($sabre->refresh()->instance_bridge))->usableRange()[0];
+        $beastGateway = Ipv4Subnet::from(ValidatedData::string($beast->refresh()->instance_bridge))->usableRange()[0];
+        $boot = array_column(ValidatedData::object($container['clone'])['boot_files'], 'content', 'path');
+        expect($gateway)->not->toBe($beastGateway)
+            ->and($boot['/etc/apt/apt.conf.d/90orbit-egress'])->toContain("Acquire::http::Proxy \"http://{$gateway}:3128\";\n")
+            ->and($boot['/etc/systemd/system.conf.d/90-orbit-runtime.conf'])->toContain(" HTTP_PROXY=http://{$gateway}:3128 ")
+            ->and($boot['/etc/profile.d/90-orbit-runtime.sh'])->toContain(" HTTP_PROXY=http://{$gateway}:3128 ")
+            ->and($boot['/etc/nftables.conf'])->toBe(InstanceImage::firewall($gateway, true))
+            ->and(implode('', $boot))->not->toContain($beastGateway.':3128');
+
+        // A copy on its default's own Node keeps the seed's files: they already name that Node's bridge.
+        $local = containerIntentOf(containerCreate($project, $beast->refresh(), 'local-copy'));
+        expect(array_column(ValidatedData::object($local['clone'])['boot_files'], 'path'))->not->toContain('/etc/apt/apt.conf.d/90orbit-egress', '/etc/nftables.conf');
 
         // A CI-only Node (no app-dev role) still refuses standalone clones even with a current ProofSeed.
         $ciOnly = Node::withoutEvents(fn (): Node => Node::query()->create([

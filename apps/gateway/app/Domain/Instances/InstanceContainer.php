@@ -593,7 +593,10 @@ final readonly class InstanceContainer
             // The container phase writes these before a copy's first start, so its first boot, T3 included, reads them: the files every
             // container needs, which a seed taken before them lacks. A container that a migrate builds from the image has the files already.
             // The machine-info file is one of them: T3's first start reads its label from it (InstanceMachineName).
-            ...($source === null ? [] : ['boot_files' => [...self::bootFiles($this->folders()), InstanceMachineName::bootFile($instance)]]),
+            // A copy on another Node than its default's comes from that Node's proof seed, which holds the default Node's bridge address:
+            // it gets the image files that name it for its own Node, or apt and the firewall would use the other Node's address.
+            ...($source === null ? [] : ['boot_files' => [...self::bootFiles($this->folders()), InstanceMachineName::bootFile($instance),
+                ...($source->node_id === $node->id ? [] : InstanceImage::nodeFiles($gateway, $runtime->incus_project === InstancePlacement::NestedProject))]]),
             // `before_start`: the files T3 and its providers read at its start. The container phase writes them before the copy's first start, with the
             // model environment, and the file T3's unit waits for last; the agent part finds them in place.
             'files' => [
