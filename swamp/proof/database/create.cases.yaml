@@ -1,0 +1,493 @@
+# The cases of database:create. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the managed server really holds (the
+# owner, its databases and grants, read with the server's admin login), the owner's own password login with the credential the
+# Gateway stored, the connection record (read over the API) and the Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# The fixture servers proof-pgsql and proof-mysql on app-dev come from the base preparation (swamp/proof/runner/fleet.py
+# `database_fixture`), made through POST /api/v1/database-servers. They still ride database_server.create's Swamp workflow until that
+# operation migrates. Creates on one server hold its fence, so the cases run one at a time.
+command: database:create
+chart: database/create
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:redis-create": "Valkey creates have no executor action yet (valkey.acl_user.create is the next PR): today every Valkey create is the 409 database.executor_unavailable refusal that valkey-is-refused proves."
+  "case:register-external": "Registering an external connection records a row and does no Node work; database:create's executor path is the managed create. The registration's 201 and its 422 rule order are covered by the Rust public_create tests."
+  "case:write-outcome-unknown": "Need fault injection between the server's commit and the executor's receipt to prove a resumed create with the same attempt answers the owner and databases it made."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: pgsql-create
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: A managed PostgreSQL create runs on the executor, makes a SCRAM owner and its database with PUBLIC revoked, and the owner logs in with its stored password.
+    setup:
+      - api: {method: GET, path: "nodes/${app-dev.id}", save: {data.wireguard_ip: dev_ip}, expect: {status: 200}}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-pg, server: proof-pgsql}
+          save: {data.id: op, data.input.connection_id: connection}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_server}
+              - {path: data.input.driver, equals: pgsql}
+              - {path: data.input.owner, equals: dbc_pg}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: kind, equals: database.create}
+              - {path: error_code, equals: null}
+              - {path: result.backend, equals: active}
+    expect:
+      - database_facts:
+          slug: dbc-pg
+          expect:
+            - {path: recorded, equals: true}
+            - {path: driver, equals: pgsql}
+            - {path: database, equals: dbc_pg}
+            - {path: username, equals: dbc_pg}
+            - {path: host, equals: "${dev_ip}"}
+            - {path: port, equals: 5432}
+            - {path: "users[0].privileges", equals: 'DATA WRITE ON "dbc_pg"'}
+            - {path: owner.login, equals: true}
+            - {path: owner.scram, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: databases.dbc_pg.owner, equals: dbc_pg}
+            - {path: databases.dbc_pg.public_connect, equals: false}
+            - {path: databases.dbc_pg.public_schema_create, equals: false}
+            - {path: databases.dbc_pg.owner_schema_create, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: login.user, equals: dbc_pg}
+            - {path: login.database, equals: dbc_pg}
+            - {path: login.wrong_password_refused, equals: true}
+      - api:
+          method: GET
+          path: database-connections/dbc-pg
+          expect:
+            status: 200
+            json:
+              - {path: data.server, equals: proof-pgsql}
+              - {path: data.driver, equals: pgsql}
+              - {path: data.has_password, equals: true}
+              - {path: data.password, absent: true}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: database.created, where: [{path: data.id, equals: "${connection}"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "database:create"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: mysql-create
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: A managed MySQL create runs on the executor, makes an unlocked owner with a full grant on its database only, and the owner logs in with its stored password.
+    setup:
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-my, server: proof-mysql}
+          save: {data.id: op, data.input.connection_id: connection}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+              - {path: data.input.driver, equals: mysql}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.backend, equals: active}
+    expect:
+      - database_facts:
+          slug: dbc-my
+          expect:
+            - {path: driver, equals: mysql}
+            - {path: database, equals: dbc_my}
+            - {path: username, equals: dbc_my}
+            - {path: port, equals: 3306}
+            - {path: "users[0].privileges", equals: "ALL PRIVILEGES ON `dbc_my`.*"}
+            - {path: owner.login, equals: true}
+            - {path: owner.credential, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: owner.other_hosts, equals: 0}
+            - {path: databases.dbc_my.exists, equals: true}
+            - {path: "grants[0]", equals: "GRANT USAGE ON *.* TO `dbc_my`@`%`"}
+            - {path: "grants[1]", equals: "GRANT ALL PRIVILEGES ON `dbc\\_my`.* TO `dbc_my`@`%`"}
+            - {path: "grants[2]", absent: true}
+            - {path: login.ok, equals: true}
+            - {path: login.user, equals: dbc_my@%}
+            - {path: login.database, equals: dbc_my}
+            - {path: login.wrong_password_refused, equals: true}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: database.created, where: [{path: data.id, equals: "${connection}"}]}
+
+  - id: mcp-create
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: The MCP tool database-create starts the same executor create and answers the Operation to poll.
+    act:
+      - mcp:
+          tool: database-create
+          arguments: {slug: dbc-mcp, server: proof-pgsql}
+          is_error: false
+          expect:
+            json:
+              - {path: operation.kind, equals: database.create}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.backend, equals: active}
+    expect:
+      - database_facts:
+          slug: dbc-mcp
+          expect:
+            - {path: databases.dbc_mcp.owner, equals: dbc_mcp}
+            - {path: login.ok, equals: true}
+            - {path: login.wrong_password_refused, equals: true}
+
+  - id: pgsql-locale
+    batch: database
+    covers: [managed, succeeded]
+    summary: A PostgreSQL create with locale C.UTF-8 makes a UTF8 database on the builtin locale provider.
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-locale, server: proof-pgsql, locale: C.UTF-8}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - database_facts:
+          slug: dbc-locale
+          expect:
+            - {path: databases.dbc_locale.encoding, equals: UTF8}
+            - {path: databases.dbc_locale.provider, equals: b}
+            - {path: databases.dbc_locale.locale, equals: C.UTF-8}
+            - {path: login.ok, equals: true}
+
+  - id: mysql-instance-attach
+    batch: database
+    covers: [managed, succeeded]
+    summary: A MySQL create for an Instance makes the database and its test pool, grants the test prefix, and attaches the connection as DB.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - api: {method: GET, path: "nodes/${app-dev.id}", save: {data.wireguard_ip: dev_ip}, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-attach, server: proof-mysql, instance_id: "${instance}", test_processes: 2}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - database_facts:
+          slug: dbc-attach
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: databases.dbc_attach.exists, equals: true}
+            - {path: databases.dbc_attach_test.exists, equals: true}
+            - {path: databases.dbc_attach_test_test_1.exists, equals: true}
+            - {path: databases.dbc_attach_test_test_2.exists, equals: true}
+            - {path: databases.dbc_attach.owner_granted, equals: true}
+            - {path: databases.dbc_attach_test_test_2.owner_granted, equals: true}
+            - {path: login.ok, equals: true}
+      - api:
+          method: GET
+          path: database-connections/dbc-attach
+          expect:
+            status: 200
+            json:
+              - {path: data.owner_instance_id, equals: "${instance}"}
+              - {path: data.test_database, equals: dbc_attach_test}
+              - {path: data.test_processes, equals: 2}
+      - database_facts:
+          slug: dbc-attach
+          expect:
+            - {path: "attachment.targets[0].instance_id", equals: "${instance}"}
+            - {path: "attachment.targets[0].prefix", equals: DB}
+            - {path: "attachment.targets[0].network", equals: wireguard}
+            - {path: attachment.env.DB_CONNECTION, equals: mysql}
+            - {path: attachment.env.DB_HOST, equals: "${dev_ip}"}
+            - {path: attachment.env.DB_PORT, equals: "3306"}
+            - {path: attachment.env.DB_DATABASE, equals: dbc_attach}
+            - {path: attachment.env.DB_USERNAME, equals: webtest_default}
+            - {path: attachment.env.DB_PASSWORD.matches, equals: true}
+
+  - id: instance-second-database
+    batch: database
+    covers: [managed, succeeded]
+    summary: A second database for the same Instance on the same server adopts the Instance's recorded owner; both databases keep working with its one password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-inst-one, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-inst-two, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: true}, {path: data.input.owner, equals: webtest_default}]
+            operation: [{path: status, equals: succeeded}, {path: error_code, equals: null}]
+    expect:
+      - database_facts:
+          slug: dbc-inst-two
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: owner.login, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: databases.dbc_inst_two.owner_granted, equals: true}
+            - {path: databases.dbc_inst_two_test_test_1.owner_granted, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: login.wrong_password_refused, equals: true}
+      - database_facts:
+          slug: dbc-inst-one
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: login.ok, equals: true}
+
+  - id: legacy-owner-repair
+    batch: database
+    covers: [managed, succeeded]
+    summary: A repair of an Instance's PostgreSQL connection whose owner an earlier Orbit made without a creation attempt adopts that owner, creates the missing test pool and keeps its password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant:
+          legacy: {server: proof-pgsql, slug: dbc-legacy, instance_id: "${instance}", database: dbc_legacy, test_database: dbc_legacy_test, test_processes: 2, username: legacy_owner}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-legacy, server: proof-pgsql, instance_id: "${instance}", test_processes: 2}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: true}, {path: data.input.owner, equals: legacy_owner}]
+            operation: [{path: status, equals: succeeded}, {path: error_code, equals: null}]
+    expect:
+      - database_facts:
+          slug: dbc-legacy
+          expect:
+            - {path: username, equals: legacy_owner}
+            - {path: owner.login, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: databases.dbc_legacy.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy.public_connect, equals: false}
+            - {path: databases.dbc_legacy_test.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_1.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_2.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_2.owner_schema_create, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: login.wrong_password_refused, equals: true}
+
+  - id: mysql-foreign-under-test-prefix
+    batch: database
+    covers: [failed]
+    summary: A MySQL database under the planned test prefix that the create did not plan fails it with database.name_conflict, because the prefix grant would cover it; Orbit creates nothing.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant: {server: proof-mysql, database: dbc_pfx_test_extra}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-pfx, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]
+    expect:
+      - database_facts:
+          server: proof-mysql
+          names: [dbc_pfx, dbc_pfx_test, dbc_pfx_test_extra]
+          expect:
+            - {path: names.dbc_pfx.database, equals: false}
+            - {path: names.dbc_pfx_test.database, equals: false}
+            - {path: names.dbc_pfx_test_extra.database, equals: true}
+
+  - id: foreign-name-fails
+    batch: database
+    covers: [failed]
+    summary: A database of the planned name that someone else owns fails the create with database.name_conflict; Orbit makes no owner and leaves the database alone.
+    setup:
+      - database_plant: {server: proof-pgsql, database: dbc_taken}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-taken, server: proof-pgsql}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.name_conflict}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_taken]
+          expect:
+            - {path: names.dbc_taken.database, equals: true}
+            - {path: names.dbc_taken.owner, equals: false}
+
+  - id: reserved-user-refused
+    batch: database
+    covers: [refused]
+    summary: A MySQL create whose owner would be root is 422 database.user_reserved; nothing is recorded and no Operation starts.
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: root, server: proof-mysql}
+          expect: {status: 422, code: database.user_reserved, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/root, expect: {status: 404}}
+
+  - id: server-inactive-refused
+    batch: database
+    covers: [refused]
+    summary: A create on a server that is not active is 409 database.server_inactive; nothing is recorded and no Operation starts.
+    setup:
+      - database_plant: {record: {slug: proof-inactive, driver: pgsql, status: provisioning}}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-inactive, server: proof-inactive}
+          expect: {status: 409, code: database.server_inactive, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbc-inactive, expect: {status: 404}}
+
+  - id: executor-unavailable-refused
+    batch: database
+    covers: [refused]
+    summary: A Node whose executor reports no database create actions answers 409 database.executor_unavailable; nothing is recorded, no Operation starts and the server holds no new name.
+    setup:
+      - executor_families: {on: app-dev, without: [host]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-noexec, server: proof-pgsql}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbc-noexec, expect: {status: 404}}
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_noexec]
+          expect:
+            - {path: names.dbc_noexec.database, equals: false}
+            - {path: names.dbc_noexec.owner, equals: false}
+
+  - id: recipient-missing-refused
+    batch: database
+    covers: [refused]
+    summary: A Node with no recorded executor database recipient (no converge enrolled its key) answers 409 database.executor_unavailable; nothing is recorded, no Operation starts and the server holds no new name.
+    setup:
+      - database_recipient_clear: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-nokey, server: proof-pgsql}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbc-nokey, expect: {status: 404}}
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_nokey]
+          expect:
+            - {path: names.dbc_nokey.database, equals: false}
+            - {path: names.dbc_nokey.owner, equals: false}
+
+  - id: valkey-is-refused
+    batch: database
+    covers: [refused]
+    summary: A Valkey create is 409 database.executor_unavailable until Valkey has a create action; nothing is recorded and no Operation starts.
+    setup:
+      - database_plant: {record: {slug: proof-valkey, driver: redis, status: active}}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-valkey, server: proof-valkey, patterns: ["dbc-valkey:*"], allow: ["@read"]}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbc-valkey, expect: {status: 404}}
+
+  - id: slug-conflict-refused
+    batch: database
+    covers: [refused]
+    summary: A slug that names an existing connection is 409 database.slug_conflict; the recorded connection keeps its server and no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-slug, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-slug, server: proof-mysql}
+          expect: {status: 409, code: database.slug_conflict, request: none}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/dbc-slug
+          expect: {status: 200, json: [{path: data.server, equals: proof-pgsql}, {path: data.driver, equals: pgsql}]}
+
+  - id: foreign-owner-not-adopted
+    batch: database-foreign-owner
+    covers: [failed, refused]
+    summary: >-
+      A failed create leaves a reservation that names someone else's role. A second database for the same Instance does not
+      adopt it (409 database.name_conflict, nothing recorded), a retry of the failed create fails again, and the role keeps its
+      own password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant: {role: {server: proof-pgsql, name: webtest_default}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-a, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-b, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 409, code: database.name_conflict, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-a, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: false}]
+            operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          role_login: webtest_default
+          expect:
+            - {path: role_login.ok, equals: true}
+            - {path: role_login.user, equals: webtest_default}
+            - {path: role_login.wrong_password_refused, equals: true}
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_foreign_a, dbc_foreign_b]
+          expect:
+            - {path: names.dbc_foreign_a.database, equals: false}
+            - {path: names.dbc_foreign_b.database, equals: false}
+      - api: {method: GET, path: database-connections/dbc-foreign-b, expect: {status: 404}}

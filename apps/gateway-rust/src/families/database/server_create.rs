@@ -15,7 +15,7 @@ use laravel::{
     db::AnyTransaction,
     routing::Routing,
 };
-use orbit_executor_core::{action::Action, seal};
+use orbit_executor_core::action::Action;
 use orbit_nats::machine::{NodeCapabilities, Outcome};
 use sha2::{Digest, Sha256};
 
@@ -105,7 +105,7 @@ pub(super) async fn admit(
             return Ok(reject(StatusCode::CONFLICT, "database.server_port_in_use", &format!(
                 "Process [{}] on Node [{}] already publishes port {}.", process.name, node.name, input.port)));
         }
-        if recipient(input.node_id).is_none() || !executor_ready(input.node_id).await {
+        if super::credentials::recipient_in(&mut tx, input.node_id).await?.is_none() || !executor_ready(input.node_id).await {
             tx.rollback().await?;
             drop(writer);
             return Ok(blocked(input.node_id, &ACTIONS, "fresh private Valkey provisioning").await);
@@ -683,12 +683,6 @@ fn intent_invalid() -> laravel::Error {
     laravel::abort_with(500, "database.server_intent_invalid")
 }
 
-fn recipient(node: i64) -> Option<String> {
-    std::env::var(format!("SPIKE_DATABASE_RECIPIENT_{node}"))
-        .ok()
-        .filter(|key| seal::contributory(key))
-}
-
 async fn executor_ready(node: i64) -> bool {
     tokio::time::timeout(Duration::from_secs(2), engine::node_report(node))
         .await
@@ -706,7 +700,9 @@ async fn executor_ready(node: i64) -> bool {
 pub(super) async fn order_secret(intent: &Value) -> laravel::Result<Option<(String, Value)>> {
     let node = intent["node_id"].as_i64().ok_or_else(intent_invalid)?;
     let server = intent["server_id"].as_i64().ok_or_else(intent_invalid)?;
-    let recipient = recipient(node).ok_or_else(intent_invalid)?;
+    let recipient = super::credentials::recipient(node)
+        .await?
+        .ok_or_else(intent_invalid)?;
     let ciphertext = gateway_db()?
         .query("select root_password from database_servers where id=? and node_id=? and driver='redis' and default_open=0 and status='provisioning'")
         .bind(server).bind(node).scalar::<String>().await?.ok_or_else(intent_invalid)?;

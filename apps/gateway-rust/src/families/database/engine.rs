@@ -378,7 +378,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
             bus::change(
                 &mut tx,
                 id,
-                false,
+                run.op.kind == super::create::worker::KIND,
                 "status='running',started_at=coalesce(started_at,?),current_step=?,state=?",
                 vec![json!(bus::now()), json!(run.spec.name), run.state.clone()],
             )
@@ -493,7 +493,9 @@ async fn finish(
         |step| json!({"failed_step":step,"stderr_recorded":false}),
     );
     let lock = (run.state["engine"]["hold_resource"] == true).then_some(run.fence.as_str());
-    bus::change(tx, id, false,
+    // A database create broadcasts its status on private-orbit too, as PHP does for the endpoint.
+    let fleet = run.op.kind == super::create::worker::KIND;
+    bus::change(tx, id, fleet,
         "status=?,finished_at=?,lock_key=?,current_step=null,failed_step=?,error_code=?,result=?,state=?",
         vec![json!(status),json!(bus::now()),json!(lock),json!(failed),json!(code),result,run.state.clone()]).await
 }
@@ -603,23 +605,20 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         };
         let proof = match outcome {
             orbit_nats::machine::Outcome::Failed { code, .. } => {
-                let ambiguous = code == "postgres.write_outcome_unknown"
-                    || code == orbit_executor_core::executor::RUN_INTERRUPTED;
+                let ambiguous = matches!(
+                    code.as_str(),
+                    "postgres.write_outcome_unknown" | "database.write_outcome_unknown"
+                ) || code == orbit_executor_core::executor::RUN_INTERRUPTED;
                 if ambiguous && begin_create_recovery(&mut tx, id, def, &run).await? {
                     tx.commit().await?;
                     drop(_writer);
                     return advance(def, id, false).await;
                 }
-                let unmarked_conflict = def.kind == super::create::worker::KIND
-                    && run.spec.action == Action::PostgresRoleCreate
-                    && run.intent["create_attempt"].is_null()
-                    && code == "postgres.name_conflict";
                 if (matches!(
                     def.kind,
                     super::user_create::KIND | super::create::worker::KIND
                 ) && ambiguous)
                     || is_create_recovery(&run)
-                    || unmarked_conflict
                 {
                     run.state["engine"]["hold_resource"] = json!(true);
                 }
@@ -641,10 +640,10 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
                 // Retry the same journal identity when the attempt cannot establish fresh execution.
                 return Ok(());
             }
-            if matches!(
-                def.kind,
-                super::user_create::KIND | super::create::worker::KIND
-            ) && run.spec.action == Action::PostgresRoleCreate
+            if (def.kind == super::user_create::KIND
+                && run.spec.action == Action::PostgresRoleCreate)
+                || (def.kind == super::create::worker::KIND
+                    && run.spec.action == Action::DatabaseOwnerCreate)
             {
                 run.state["engine"]["hold_resource"] = json!(true);
             }
@@ -653,13 +652,8 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             return tx.commit().await;
         };
         if proof["name_taken"] == true
-            && (def.kind == super::user_create::KIND && name == super::user_create::ROLE_ABSENCE
-                || def.kind == super::create::worker::KIND
-                    && matches!(
-                        name.as_str(),
-                        super::create::worker::ROLE_ABSENCE
-                            | super::create::worker::DATABASE_ABSENCE
-                    ))
+            && def.kind == super::user_create::KIND
+            && name == super::user_create::ROLE_ABSENCE
         {
             fail_run(
                 &mut tx,

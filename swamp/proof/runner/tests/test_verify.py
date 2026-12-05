@@ -277,6 +277,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'database_fixture', return_value=None), \
                 patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=lambda argv, why, **kwargs: calls.append(argv)), \
                 patch.object(fleet_module, 'discover', side_effect=lambda: calls.append('discover') or FakeFleet()):
@@ -300,6 +301,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'database_fixture', return_value=None), \
                 patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.subprocess, 'run') as run, patch.object(fleet_module, 'discover'):
             run.return_value.returncode = 0
@@ -335,6 +337,7 @@ class FleetPreparationTest(unittest.TestCase):
         with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
                 patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module, 'database_fixture', return_value=None), \
                 patch.object(fleet_module, 'bus_preflight', return_value={'engine': True, 'url': 'nats://10.45.0.1:4222'}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=[None, None, fleet_module.FleetError('observer checksum refused')]), \
                 patch.object(fleet_module, 'discover') as discover:

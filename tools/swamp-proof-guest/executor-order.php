@@ -95,7 +95,8 @@ function proofInstall(string $secretPath, array $input): array
             $delivery->artifacts(), $keys, $delivery->version());
         $guard = NodeBusAccess::guard(in_array(RoleName::Gateway, $roles, true) ? $node->user : null);
         $nodes[(string) $role] = [...$intent, 'unit' => NodeExecutorInput::unit($guard !== null),
-            'bus_url' => NodeBusAccess::url(), 'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
+            'bus_url' => NodeBusAccess::url(), 'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath,
+            'database_recipient' => $node->executor_database_recipient];
     }
 
     return ['nodes' => $nodes, 'bus' => proofBus()];

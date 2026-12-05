@@ -30,6 +30,37 @@
     - name: Ensure the executor directories
       ansible.builtin.file: { path: "{{ item }}", state: directory, owner: root, group: root, mode: "0755" }
       loop: [/usr/local/libexec, /etc/orbit/executor]
+    # The executor's database recipient key (docs/reference/executor.md#the-database-recipient-key): an X25519 key pair made here once,
+    # the private half as its 32 raw bytes in base64, root 0600. It never leaves the Node and is in no argument: it moves through pipes
+    # only. A key that does not decode to 32 bytes is made again. The task prints whether it made the key, and the public half, which a
+    # converge reports for the Gateway to record on the Node. The PKCS#8 prefix lets openssl derive the public half from the raw bytes.
+    - name: Ensure the executor's database recipient key
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          umask 077
+          key=/etc/orbit/executor/database.key
+          made=0
+          if [ ! -f "$key" ] || [ "$(base64 -d "$key" 2>/dev/null | wc -c)" != 32 ]; then
+            openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 -w0 > "$key.next"
+            mv -f "$key.next" "$key"
+            made=1
+          fi
+          chown root:root "$key"
+          chmod 0600 "$key"
+          public=$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d "$key"; } \
+            | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0)
+          printf '%s %s\n' "$made" "$public"
+      register: executor_database_key
+      changed_when: executor_database_key.stdout.split()[0] == '1'
+    - name: Require the database recipient's public key
+      ansible.builtin.assert:
+        that: executor_database_key.stdout.split() | length == 2 and executor_database_key.stdout.split()[1] is match('^[A-Za-z0-9+/]{43}=$')
+        quiet: true
+    - name: Remember the database recipient's public key
+      ansible.builtin.set_fact:
+        executor_database_recipient: "{{ executor_database_key.stdout.split()[1] }}"
     - name: Reconcile the pinned executor binary
       ansible.builtin.import_tasks: node-converge-replace.yml
       vars:

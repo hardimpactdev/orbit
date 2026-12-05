@@ -1,14 +1,40 @@
+use laravel::db::AnyTransaction;
 use orbit_executor_core::seal;
 use orbit_nats::machine::OrderPayload;
 use serde_json::{Value, json};
 
-pub(in crate::families) fn recipient(node: i64) -> Option<String> {
-    let keys: Value =
-        serde_json::from_str(&std::env::var("ORBIT_DATABASE_RECIPIENTS").ok()?).ok()?;
-    keys.get(node.to_string())?
-        .as_str()
-        .filter(|key| seal::contributory(key))
-        .map(str::to_owned)
+/// The public half of a Node's executor database recipient key, which the Node's converge made there and the Gateway recorded on the
+/// Node (docs/reference/executor.md#the-database-recipient-key).
+const RECIPIENT: &str = "select executor_database_recipient from nodes where id=?";
+
+fn usable(key: Option<String>) -> Option<String> {
+    key.filter(|key| seal::contributory(key))
+}
+
+/// The Node's recorded recipient key, or none when no converge has reported one: its database orders cannot be sealed.
+pub(in crate::families) async fn recipient(node: i64) -> laravel::Result<Option<String>> {
+    Ok(usable(
+        crate::activity_http::gateway_db()?
+            .query(RECIPIENT)
+            .bind(node)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    ))
+}
+
+/// [`recipient`], read in an admission's transaction.
+pub(in crate::families) async fn recipient_in(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+) -> laravel::Result<Option<String>> {
+    Ok(usable(
+        tx.query(RECIPIENT)
+            .bind(node)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    ))
 }
 
 pub(in crate::families) struct Credential {

@@ -158,6 +158,7 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
 
             $phases = $result['phases'];
             $rolesPassed = is_array($phases) && NodeConvergeResult::passed($phases[3]);
+            $result = self::recordDatabaseRecipient(ValidatedData::integer($operation->node_id), $result);
             self::recordCiRunner($operation, $intent, $rolesPassed);
             if ($result['outcome'] === 'succeeded') {
                 // A network intent always names the hub; the network play writes it as a host of its own.
@@ -193,6 +194,28 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
 
             return app(DirectOperation::class)->project($locked, $data, $result);
         });
+    }
+
+    /**
+     * The agent phase made or read the executor's database recipient key on the Node and reported its public half: the Gateway records
+     * it on the Node, where the database family reads it to seal order secrets (docs/reference/executor.md#the-database-recipient-key).
+     * The Node holds the private half, so its report is the truth: a changed key replaces the record. The key stays out of the public
+     * Operation result.
+     *
+     * @param  array<string,mixed>  $result
+     * @return array<string,mixed>
+     */
+    private static function recordDatabaseRecipient(int $nodeId, array $result): array
+    {
+        $recipient = $result['executor_database_recipient'] ?? null;
+        unset($result['executor_database_recipient']);
+        if (is_string($recipient)) {
+            Node::query()->whereKey($nodeId)->where(static fn ($query) => $query->whereNull('executor_database_recipient')
+                ->orWhere('executor_database_recipient', '!=', $recipient))
+                ->update(['executor_database_recipient' => $recipient]);
+        }
+
+        return $result;
     }
 
     /**

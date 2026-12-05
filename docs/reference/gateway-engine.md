@@ -98,7 +98,7 @@ Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore
 
 A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
 
-Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. Set `ORBIT_DATABASE_RECIPIENTS` to enroll the database executor's public key. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
+Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. The worker seals to the Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
 
 | Step code | Meaning |
 | --- | --- |
@@ -125,11 +125,13 @@ Include `database_server` in `ORBIT_RUST_FAMILIES` to route Database Server crea
 
 The selected handler reserves the Server and Process and holds the Process fence until the signed receipts settle. The worker provisions the dedicated local volume and ACL, starts the configured container, and checks its exact run for health, NOAUTH on a fresh socket and authenticated PONG. The Gateway marks both records active after these receipts. [Configured Docker containers and dedicated volumes](/reference/executor#configured-docker-containers-and-dedicated-volumes)
 
-## Managed PostgreSQL creation in the development spike
+## Managed database creation
 
-The PHP admission route selects the private Rust listener for a request containing only a connection slug and the configured PostgreSQL server slug. The worker holds the server fence, inspects the active Docker run, checks that the owner and database names are free, and creates both on the verified cluster. It seals credentials to the Node executor, applies the database and schema ACLs, and verifies a fresh owner login before activating the connection.
+The `database` entry in `ORBIT_RUST_FAMILIES` routes `POST /api/v1/database-connections` to the Rust handler. A managed create on a MySQL or PostgreSQL server runs on the engine with no Swamp path. Admission requires the server's running Docker Process, the Node's recorded [database recipient key](/reference/executor#the-database-recipient-key) and a current executor report of the create actions and their attempt features. Otherwise it answers `409 database.executor_unavailable` before it records anything. A Valkey create gets the same refusal until Valkey has a create action.
 
-A definitive failure releases the server fence. An uncertain mutation keeps the fence and can resume under the same Operation using the admitted attempt and verified PostgreSQL identities. Recovery keeps the fence if the worker cannot establish that the resources belong to the attempt.
+The worker holds the server fence and inspects the exact Docker run. It then runs `database.owner.read`, `database.owner.create`, `database.schema.create` and `database.login.read`, sealing each credential to the Node. The connection becomes active, and an Instance create is attached under `DB`, only after the owner's password login passes. [Managed database creation](/reference/executor#managed-database-creation)
+
+A definitive failure releases the server fence. An uncertain write keeps the fence and resumes under the same Operation with the admitted attempt, which tags the owner the executor made. A rerun of a failed create within 24 hours reuses that attempt.
 
 ## Managed PostgreSQL removal in the development spike
 
@@ -137,7 +139,7 @@ The `database` entry in `ORBIT_RUST_FAMILIES` selects the private database handl
 
 Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
 
-Set `ORBIT_DATABASE_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The worker reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
+The worker seals to the server Node's recorded [database recipient key](/reference/executor#the-database-recipient-key), which the Node's converge enrolls. It reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
 
 ## SQL query and database import
 

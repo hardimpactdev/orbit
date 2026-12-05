@@ -25,7 +25,29 @@ async function reports(folder: string, failure?: string) {
     await Deno.writeTextFile(`${folder}/tools-result.json`, "[]");
     await Deno.writeTextFile(`${folder}/repositories-result.json`, "[]");
     await Deno.writeTextFile(`${folder}/roles-result.json`, JSON.stringify({ browser_trust: [], t3_restart_deferred: [] }));
+    await Deno.writeTextFile(`${folder}/agent-result.json`, JSON.stringify({ executor_database_recipient: null }));
 }
+
+Deno.test("converge reports the executor's database recipient from a passed agent phase, and only a public key", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        await reports(folder);
+        const key = "A".repeat(43) + "=";
+        await Deno.writeTextFile(`${folder}/agent-result.json`, JSON.stringify({ executor_database_recipient: key }));
+        assertEquals((await convergeResult(folder)).executor_database_recipient, key);
+        // No executor on the Node: the phase reports null, which the Gateway ignores.
+        await Deno.writeTextFile(`${folder}/agent-result.json`, JSON.stringify({ executor_database_recipient: null }));
+        assertEquals((await convergeResult(folder)).executor_database_recipient, null);
+        // Anything else is a failed agent phase, never a recorded key.
+        await Deno.writeTextFile(`${folder}/agent-result.json`, JSON.stringify({ executor_database_recipient: "not a key" }));
+        const refused = await convergeResult(folder);
+        assertEquals([refused.failed_phase, refused.executor_database_recipient], ["agent", undefined]);
+        // A failed agent phase reports no key.
+        await reports(folder, "agent");
+        await Deno.writeTextFile(`${folder}/agent-result.json`, JSON.stringify({ executor_database_recipient: key }));
+        assertEquals((await convergeResult(folder)).executor_database_recipient, undefined);
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
 
 Deno.test("converge reports each container without Chromium's trust store and why, and only those fixed reasons", async () => {
     const folder = await Deno.makeTempDir();

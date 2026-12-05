@@ -4,7 +4,7 @@ use std::{
 };
 
 use laravel::db::AnyTransaction;
-use orbit_executor_core::{action::Action, seal};
+use orbit_executor_core::action::Action;
 use orbit_nats::machine::{NodeCapabilities, Outcome};
 use serde_json::{Value, json};
 
@@ -136,7 +136,7 @@ pub(super) async fn admit(
                 .bind(&fence).bind(format!("process:{process_id}")).bind(server.id).scalar::<i64>().await?.is_some() {
                 return Ok(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
             }
-            if recipient(server.node_id).is_none() || !executor_ready(server.node_id).await {
+            if super::credentials::recipient_in(&mut tx, server.node_id).await?.is_none() || !executor_ready(server.node_id).await {
                 tx.rollback().await?;
                 drop(writer);
                 return Ok(blocked(server.node_id, &ACTIONS,
@@ -239,12 +239,6 @@ fn password(ciphertext: &str) -> laravel::Result<String> {
         .ok_or_else(|| laravel::abort_with(503, "database.credentials_unavailable"))
 }
 
-fn recipient(node: i64) -> Option<String> {
-    std::env::var(format!("SPIKE_DATABASE_RECIPIENT_{node}"))
-        .ok()
-        .filter(|key| seal::contributory(key))
-}
-
 pub(super) async fn order_secret(
     action: Action,
     intent: &Value,
@@ -254,7 +248,9 @@ pub(super) async fn order_secret(
     }
     let node = intent["node_id"].as_i64().ok_or_else(intent_invalid)?;
     let server = intent["server_id"].as_i64().ok_or_else(intent_invalid)?;
-    let recipient = recipient(node).ok_or_else(intent_invalid)?;
+    let recipient = super::credentials::recipient(node)
+        .await?
+        .ok_or_else(intent_invalid)?;
     let ciphertext = gateway_db()?
         .query("select root_password from database_servers where id=? and node_id=? and default_open=1")
         .bind(server).bind(node).scalar::<String>().await?.ok_or_else(intent_invalid)?;

@@ -118,11 +118,11 @@ orbit database:create dlf-leden --server=beast-mysql --instance=60
 
 Orbit derives the database name from the slug by replacing hyphens with underscores. When needed, it shortens the name with an 8-character hash suffix to fit MySQL grant limits (64 characters for databases, 32 for users) or PostgreSQL's 63-character identifier limit (50 characters for primary names with test pools). Orbit generates the owner password automatically.
 
-Each Instance shares one owner user per server (`<project>_<instance>`), scoped strictly to databases that Instance owns and their test databases. Databases created without `--instance` get their own user named after the database. Orbit refuses existing databases or users owned by someone else with `database.name_conflict` (409), and on MySQL also refuses any name starting with another database's test prefix.
+Each Instance shares one owner user per server (`<project>_<instance>`), scoped strictly to databases that Instance owns and their test databases. Databases created without `--instance` get their own user named after the database. Orbit shares, and on a repair adopts, only an owner it made or accepted: one whose connection's last create succeeded, or one an earlier Orbit recorded before creates ran on the executor. A reservation whose create failed is never a source of the shared owner. Orbit refuses existing databases or users owned by someone else with `database.name_conflict` (409), and on MySQL also refuses any name starting with another database's test prefix.
 
-The optional Rust creation path covers a standalone PostgreSQL connection on the selected server and uses the server’s inherited locale. Creation verifies the fresh owner login and serializes conflicting changes on that server. A definitive failure releases the server fence. A failed Rust create that identifies a foreign name prevents removal of that connection and leaves other connections on the server usable.
+A managed create on MySQL or PostgreSQL runs on the server Node's executor, with no Swamp path. The Gateway holds the server fence while it runs. The executor checks that the names are free, creates the owner locked, installs its credential and opens it, then creates and restricts the databases. The connection counts as active only after the owner logs in with its own password over TCP and the server refuses a wrong one. [Managed database creation](/reference/gateway-engine#managed-database-creation)
 
-An ambiguous write resumes under the same admitted creation attempt and keeps the fence until the executor confirms the exact effect. Attempts without a recorded creation identity and those that remain ambiguous after recovery retain the fence for inspection. [Managed PostgreSQL creation](/reference/gateway-engine#managed-postgresql-creation-in-the-development-spike)
+The Node must be able to run the create: the server's Docker Process is running, the Node's database recipient is enrolled and its executor reports the create actions. Otherwise Orbit answers `database.executor_unavailable` (409) before it records anything. A definitive failure releases the server fence. An ambiguous write resumes under the same creation attempt and keeps the fence until the executor confirms the effect.
 
 Passing `--instance` on MySQL or PostgreSQL also creates `<name>_test` and a parallel test pool `<name>_test_test_1..N` (`--test-processes=N`, default 8, range 1–32), attaches the connection under `DB`, and records the Instance as owner. The pool count is fixed at creation; see [Test databases](/reference/database-connections#test-databases). To have the database ready before Instance setup runs, pass `--database-server` to [`instance:create`](/domains/applications#database-on-a-server) instead.
 
@@ -154,11 +154,13 @@ Repeat the original `database:create` command for an Instance-owned PostgreSQL c
 orbit database:create app-dev --server=beast-pg --instance=606 --test-processes=4
 ```
 
-Orbit checks `<name>_test` and each recorded worker database, creates only missing members with the recorded locale and owner, and reapplies managed ownership and `public` schema grants across all recorded members. The primary database, existing member data, credentials, and attachments stay untouched. If a pool name is owned by another role or the managed role is missing, Orbit refuses with `database.name_conflict` (409) before changing anything. Stop running tests before repairing, and check your [connection budget](/reference/database-connections#test-databases) before restarting them.
+Orbit repeats the create and adopts the recorded owner, also one an earlier Orbit made without a creation attempt. It checks `<name>_test` and each recorded worker database, creates only missing members with the recorded locale and owner, and reapplies managed ownership and `public` schema grants across all recorded members. The primary database, existing member data, credentials, and attachments stay untouched. If a pool name is owned by another role, the Operation fails with `database.name_conflict` before it changes anything. A missing managed owner is created again under the same attempt. Stop running tests before repairing, and check your [connection budget](/reference/database-connections#test-databases) before restarting them.
 
 ## Create an ACL user on a Valkey server
 
 On a `redis` server, `database:create --server` creates a Valkey ACL user named after the slug and records a `redis` connection for it.
+
+Valkey has no executor create action yet. Until it has one, a create on a `redis` server answers `database.executor_unavailable` (409) and records nothing.
 
 ```bash
 orbit database:create gateway-queue --server=services-valkey --database=1 \
@@ -212,7 +214,9 @@ The user receives `LOGIN REPLICATION`, database `CONNECT`, `public` schema `USAG
 
 ## How Orbit runs admin commands
 
-Admin batches run via `docker exec -i` inside the server container, reading the admin password from the first line of standard input followed by the statements. Passwords never appear in command arguments, host environment variables, Docker exec metadata, or files on disk. Connection [reads](/reference/database-connections#inspect-a-registered-connection) and [writes](/reference/database-connections#direct-sql-writes) run the same way as the connection's own user.
+`database:create` logs in with sqlx at the server's published endpoint, through the executor actions in [Managed database creation](/reference/executor#managed-database-creation). The admin password reaches the executor sealed to the Node's database recipient.
+
+Other admin batches run via `docker exec -i` inside the server container, reading the admin password from the first line of standard input followed by the statements. Passwords never appear in command arguments, host environment variables, Docker exec metadata, or files on disk. Connection [reads](/reference/database-connections#inspect-a-registered-connection) and [writes](/reference/database-connections#direct-sql-writes) run the same way as the connection's own user.
 
 ## Load a dump
 

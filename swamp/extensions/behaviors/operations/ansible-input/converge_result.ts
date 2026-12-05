@@ -17,6 +17,8 @@ const BrowserTrust = z.array(z.object({
     reason: z.string().regex(/^(no agent home|not running|version mismatch: (not installed|unreadable|[0-9A-Za-z.+:~-]{1,64}) != [0-9A-Za-z.+:~-]{1,64}|path refused: \/home\/agent(\/[A-Za-z0-9._-]{1,64}){0,3} is (file|directory|symlink|other|unknown)|store failed: (timeout|exit [0-9]{1,3}|[A-Za-z]{1,40}))$/),
 }).strict()).max(1000);
 const DeferredRestarts = z.array(z.string().regex(/^[a-z0-9-]{1,63}\/[A-Za-z0-9-]{1,63}$/)).max(1000);
+// The public half of the executor's database recipient key, which the agent phase made or read on the Node (docs/reference/executor.md#the-database-recipient-key).
+const Recipient = z.string().regex(/^[A-Za-z0-9+/]{43}=$/).nullable();
 export const Result = z.object({
     phases: z.array(z.object({ name: z.enum(phases), status: z.enum(["succeeded", "failed", "skipped", "unchanged"]), changed: z.number().int().nonnegative(), elapsed_seconds: z.number().finite().nonnegative() }).strict()).length(7),
     changed: z.number().int().nonnegative(), elapsed_seconds: z.number().finite().nonnegative(), cleanup_complete: z.boolean(),
@@ -27,6 +29,8 @@ export const Result = z.object({
         .refine((repository) => (repository.status === "failed") === (repository.error_code !== null))).max(1000),
     browser_trust: BrowserTrust,
     t3_restart_deferred: DeferredRestarts,
+    // Only from an agent phase that ran and passed; the Gateway records it on the Node.
+    executor_database_recipient: Recipient.optional(),
     failure: Failure.optional(),
     failed_phase: z.enum(phases).optional(), error_code: z.literal("operation.native_failed").optional(),
     // Each skippable phase's digest; the Gateway records them on the Node after a succeeded converge.
@@ -134,6 +138,7 @@ export async function convergeResult(folder: string) {
     let repositories: z.infer<typeof Result>["repositories"] = [];
     let browserTrust: z.infer<typeof BrowserTrust> = [];
     let deferredRestarts: z.infer<typeof DeferredRestarts> = [];
+    let recipient: z.infer<typeof Recipient> | undefined;
     let failed: typeof phases[number] | undefined;
     let failure: z.infer<typeof Failure> | undefined;
     // Written by the input preparation; without it no phase is unchanged and no digest is recorded.
@@ -165,6 +170,10 @@ export async function convergeResult(folder: string) {
                         Object.values(report.stats).every((stat) => stat.failures === 0 && stat.unreachable === 0)
                     ? "succeeded" : "failed";
                 if (status === "failed") failure = fatalFailure(report);
+                if (name === "agent" && status === "succeeded") {
+                    recipient = z.object({ executor_database_recipient: Recipient }).strict()
+                        .parse(JSON.parse(await Deno.readTextFile(`${folder}/agent-result.json`))).executor_database_recipient;
+                }
                 if (name === "roles") {
                     const receipt = z.object({ browser_trust: BrowserTrust, t3_restart_deferred: DeferredRestarts }).strict()
                         .parse(JSON.parse(await Deno.readTextFile(`${folder}/roles-result.json`)));
@@ -183,6 +192,7 @@ export async function convergeResult(folder: string) {
         elapsed_seconds: summaries.reduce((sum, phase) => sum + phase.elapsed_seconds, 0), tools, repositories, browser_trust: browserTrust, t3_restart_deferred: deferredRestarts, cleanup_complete: false,
         digests: plan?.digests ?? {},
         ...(plan?.moving ? { digests_moving: plan.moving } : {}),
+        ...(recipient !== undefined ? { executor_database_recipient: recipient } : {}),
         ...(failure ? { failure } : {}),
         ...(failed ? { failed_phase: failed, error_code: "operation.native_failed" } : {}) });
 }
