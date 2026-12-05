@@ -611,6 +611,8 @@ Proof batches reset a nested-fleet copy back to its clean `base` snapshot via `p
 
 The stop, the restore of `base`, the clear of the stale network pid files and the recovery after a failure are one shared callable, `swamp/ansible/instance_fleet_reset.py`. The Ansible reset (`instance-fleet-reset.yml`) calls it on the copy's Node through `incus exec` into the copy. The standalone proof job calls the whole reset inside the copy ([The proof job](/reference/verification-cases#the-proof-job)).
 
+The callable stops the running nested containers in one call, then restores `base` on all three at once, one Incus call each. Each restore takes about 5 to 11 seconds on the inner volume, so the restore takes as long as the slowest one, about 9 seconds instead of about 26. Every restore runs to its end, even when another fails. A failure names each container that did not restore, in the fixed order gateway, app-dev, app-prod, and then starts the containers that ran before. The restore's result times the stop, each restore and the pid-file clear (`secs`).
+
 ### Refresh after a release
 
 After a verified Gateway release settles `fleet: current`, `php artisan gateway:refresh-nested-fleets` refreshes nested-fleet defaults and retakes their seeds across three merged Ansible container steps (`Start the container` running `start` and `probe` in 180 s, `Prepare the container` running `php`, `fleet_start`, `seed`, and `fetch` in 920 s, and `Finish the container` in 4,500 s).

@@ -13,12 +13,41 @@ A verification case proves one command behavior on the nested test fleet ([stage
 
 ## Trust boundary and preparation
 
-The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands. `runner.py job` prepares it once for each batch, after the batch's reset:
+The proof copy is the trust boundary: candidate code runs inside its disposable, credential-free, egress-restricted nested fleet. Every `runner.py batch`, `runner.py case`, and `runner.py setup` prepares the fleet before running cases, with no preparation caching between commands. `runner.py job` prepares it once for each batch, after the batch's reset, and skips the steps below when the reset restored a [proof-ready base](#the-proof-ready-base) for this checkout:
+
+- Reads the machine bus that the nested Gateway gives an executor install, before it changes anything. A Gateway that runs the engine but gives no bus URL fails the setup at once: `the nested Gateway runs the engine but gives no machine bus URL for the executor install`. Its executors could take no engine order, so the cases would otherwise wait out their budgets. The executor install checks every planned Node's bus URL again.
 
 - Reads `apps/gateway/resources/agent/frozen-manifest.json` from the candidate checkout and installs the pinned observer with checksum verification on all three nested Nodes (`proof-gateway.yml`, `proof-observers.yml`).
 - Installs the pinned executor on every nested Node with the same tasks used by Node converge. Every managed Linux Node enables the firewall family, including a Node with no role. Setup verifies the installed and running executor against the pinned digest.
 - Restarts observers, discards stale receipts, and waits up to 18 checks (every 5 seconds) for the nested Gateway to record matching versions, digests, and fresh host facts.
 - Enforces a 330-second hard preparation deadline (`timeout 330`) and a separate 120-second setup budget; failures stop cases as `infrastructure`.
+- Times each phase: `bus_preflight`, `delivery`, `gateway_play`, `horizon_restart`, `controller`, `collections`, `observers_play`, `discover`, `executor_plan`, `executors_play` and `executors_verify`. `runner.py setup` prints them in a `{"batch", "prepare": {"phases"}}` line, and the job keeps them in each batch's `prepare`.
+
+### The proof-ready base
+
+The whole preparation takes about 40 seconds a batch, mostly its three Ansible plays. A copy's `base` can hold it already. `runner.py prepare-base` makes the running fleet proof-ready:
+
+1. It prepares the agent delivery of the checkout, as `runner.py build` does.
+2. It runs the whole preparation above.
+3. It writes a stamp on each nested guest, at `/var/lib/orbit-proof/setup-stamp.json`.
+4. It verifies the stamps as the job will. A stamp that does not verify fails the command with exit 1.
+
+It prints one JSON line with `prepare_base` (`ok` or `failed`), the agent, the `inputs` digest and the phase times. Run it on the fleet whose snapshot becomes `base`, as the last change before that snapshot. The Orbit migration base refresh runs it before it retakes the nested `base`. `runner.py prepare-base --check` changes nothing: it verifies the running fleet's stamps for the checkout, as the job would, and exits 0 when they hold (`current`), 4 when not (`stale`) and 1 when it cannot read them.
+
+A stamp records two digests:
+
+- **The inputs:** the checkout's setup files (`SETUP_INPUTS` in `fleet.py`: the proof plays, `swamp/ansible/tasks`, the collections pin, `executor-order.php`, `setup_state.py` and `fleet.py`), the agent delivery as the Nodes get it, the executor install that the nested Gateway plans, and the Swamp grants that the checkout renders.
+- **The guest's state:** each setup file on the guest (path, mode, owner and content), and the program each of `orbit-agent.service` and `orbit-executor.service` runs. On the nested Gateway this adds its collections, grants, `.env` and executor proof key. `tools/swamp-proof-guest/setup_state.py` reads it on the guest and hashes everything there. No file content leaves the guest.
+
+After each reset, the job's setup computes the inputs again and reads each guest's state again. It skips the plays only when all of these hold:
+
+- Every guest has a stamp of this schema.
+- Each stamp's inputs equal the inputs computed now.
+- Each stamp's state equals the guest's state now.
+- The Gateway's delivery manifest names this delivery.
+- The nested Gateway has the reports of the pinned observers.
+
+Then it does only the batch's own work. It writes the checkout's `REVISION` when HEAD moved and restarts the Gateway's application services, as `proof-gateway-release.yml` does. Then it discovers the fleet. Anything else runs the whole preparation. The stamp is never trusted alone, so a stale or forged stamp cannot pass. The job's `prepare` names the outcome: `base: used`, or `base: miss: <why>` with the times of both attempts. Only `runner.py job` uses the stamps, right after its reset. `batch`, `case` and `setup` always run the whole preparation.
 
 ## Outer machine and nested Nodes
 
@@ -165,10 +194,10 @@ It never orchestrates through the orbit CLI or a Gateway Operation: no `proof.ru
 
 The job does these steps:
 
-1. **Build.** It prepares the agent delivery of the checkout once (`runner.py build`).
+1. **Build.** It prepares the agent delivery of the checkout once (`runner.py build`). The delivery is cached by commit in the runner user's home. A copy taken from a base where `prepare-base` ran already holds the delivery of the base's agent source commit, and the cargo build folder of the checkout. That copy builds nothing for that commit, and builds a changed agent source incrementally.
 2. **Plan.** It finds the cases file whose `command:` is the command, first `swamp/proof/<family>/<rest>.cases.yaml` (`node:role:add` is `node/role-add.cases.yaml`), and plans its batches as `runner.py plan` does. Cases that wait for a reason of the file's `waits` map do not run. The verdict lists them under `waiting`.
-3. **Reset.** Before each batch it resets the fleet to its snapshot with Incus, through the shared fleet-reset callable `swamp/ansible/instance_fleet_reset.py`. The reset puts the Club key in place, stops the running nested containers in one call, restores the snapshot on each, clears their stale network pid files, starts them together, waits for the state mounts, migrates the nested Gateway forward and waits for readiness (Doctor healthy, three agents online, the operator known). A failure after the stop starts the containers that ran again. The Ansible reset of a copy (`instance-fleet-reset.yml`) calls the same file for its stop, restore and recovery. It runs on the copy's Node, so it reads the file and `instance_fleet_runtime.py` on the controller and runs them with `python3 -I -c`. Swamp code does not poll, so the job's waits for the mounts and readiness live in `tools/swamp-proof-guest/fleet_reset.py`.
-4. **Set up and run.** It prepares the fleet, records the fingerprint, runs the batch's setup steps and runs the cases, several at a time.
+3. **Reset.** Before each batch it resets the fleet to its snapshot with Incus, through the shared fleet-reset callable `swamp/ansible/instance_fleet_reset.py`. The reset puts the Club key in place, stops the running nested containers in one call, restores the snapshot on all three at once, clears their stale network pid files, starts them together, waits for the state mounts, migrates the nested Gateway forward and waits for readiness (Doctor healthy, three agents online, the operator known). It reads Doctor every second. Its result times each step, with the stop, each restore and the pid-file clear in `restore_split`. A failure after the stop starts the containers that ran again. The Ansible reset of a copy (`instance-fleet-reset.yml`) calls the same file for its stop, restore and recovery. It runs on the copy's Node, so it reads the file and `instance_fleet_runtime.py` on the controller and runs them with `python3 -I -c`. Swamp code does not poll, so the job's waits for the mounts and readiness live in `tools/swamp-proof-guest/fleet_reset.py`.
+4. **Set up and run.** It prepares the fleet, or verifies a [proof-ready base](#the-proof-ready-base), records the fingerprint, runs the batch's setup steps and runs the cases, several at a time.
 5. **Verdict.** It writes one verdict JSON and prints one summary line.
 
 A failed reset or setup leaves the cases of that batch `unrun` with cause `infrastructure` and the reason, and the next batch still runs. A failed build leaves every case `unrun`.
@@ -196,7 +225,7 @@ The verdict JSON holds:
 | `agent` | the agent delivery the Nodes ran |
 | `snapshot`, `incus_project`, `evidence` | the settings of the run |
 | `started_at`, `ended_at`, `secs` | the times, with `build` and `total` seconds |
-| `batches` | each batch with its reset result, fingerprint and `reset`, `setup` and `cases` seconds |
+| `batches` | each batch with its reset result, fingerprint, `prepare` (the setup's phase times and how the proof-ready base was used), and `reset`, `setup` and `cases` seconds |
 | `cases` | each case's verdict line, with its `batch` and `evidence` folder |
 | `waiting` | the cases that wait, with their reason |
 | `scope` | `partial` (`true` when `--batch` chose some batches), the `batches` that ran, the `batch_filter`, and `planned_cases` and `selected_cases`: the full plan's count and the count chosen |

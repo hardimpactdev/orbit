@@ -10,6 +10,7 @@ use App\Infrastructure\Executor\ExecutorResultWait;
 use App\Infrastructure\Executor\ExecutorWaitResult;
 use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Engine\NodeReadBus;
+use App\Infrastructure\Engine\GatewayBus;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
 use App\Infrastructure\AgentCommands\AgentDelivery;
@@ -29,7 +30,8 @@ use Illuminate\Contracts\Console\Kernel;
 // `executor.proof` Operation on the Node (docs/reference/executor.md#the-proof-operation): this script is the only caller of
 // ExecutorProofOperation. No key is ever committed, printed or leaves this Gateway. `install` plans the executor install of the batch
 // setup (docs/cli/proof/proof.mdx#the-agent-under-test): for each Node, what this Gateway's converge would install from its delivery,
-// keyed by the proof key's public half, which `key` pins in the Gateway when a case signs orders. `capabilities` waits until the
+// keyed by the proof key's public half, which `key` pins in the Gateway when a case signs orders, with the machine bus it gives (`bus`
+// alone returns only that, for the setup's preflight). `capabilities` waits until the
 // Gateway reads a report of a Node with or without one action, as firewall admission reads it.
 
 /** An action no executor knows: no row of the order table (docs/reference/executor.md), so `unknown_action` can never run. */
@@ -96,7 +98,20 @@ function proofInstall(string $secretPath, array $input): array
             'bus_url' => NodeBusAccess::url(), 'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
     }
 
-    return ['nodes' => $nodes];
+    return ['nodes' => $nodes, 'bus' => proofBus()];
+}
+
+/**
+ * The machine bus as this Gateway gives it to an executor install: `engine` is whether the Gateway runs the engine (it holds the
+ * engine key, GatewayBus::enabled), `url` the bus URL its converge writes to each Node (NodeBusAccess::url). A Gateway that runs the
+ * engine but gives no URL has no Gateway Node with a WireGuard address: its executors could take no engine order, so the batch setup
+ * refuses it before it installs anything.
+ *
+ * @return array{engine: bool, url: string|null}
+ */
+function proofBus(): array
+{
+    return ['engine' => GatewayBus::enabled(), 'url' => NodeBusAccess::url()];
 }
 
 function envLine(string $env, string $name, string $value): string
@@ -352,6 +367,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
     $result = match ($input['mode'] ?? null) {
         'key' => proofKey($secretPath, base_path('.env')),
         'install' => proofInstall($secretPath, $input),
+        'bus' => proofBus(),
         'order' => proofOrder($secretPath, $input),
         'publish' => proofPublish($secretPath, $input),
         'round_trip' => proofRoundTrip($input),

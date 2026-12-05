@@ -3526,6 +3526,8 @@ Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway 
 
 Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
 
+Its answer also names the bus: `engine` (whether the Gateway holds the engine key) and `url` (the bus URL each Node gets). The `bus` mode returns only that. The batch setup reads it first and fails when the engine runs without a URL, because the executors would then take no engine order.
+
 ## Rust sleep and discard
 
 Signed `sleep` saves every non-`max` `memory.swap.max` limit in the container cgroup subtree and freezes via the Incus local API. It scans readable present and swapped pages (excluding kernel guard markers with bit 58) and atomically fsyncs the restore plan under `/var/lib/orbit/executor/power`. It then reclaims memory (waiting up to 2 seconds under the 32 MiB residual policy) and writes the asleep marker last.

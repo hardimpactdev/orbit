@@ -31,6 +31,7 @@ class JobTest(unittest.TestCase):
         self.fleet = FakeFleet()
         self.verdicts = {}   # case id -> the verdict `run_case` gives; passed when absent
         self.reset_error = {}   # batch -> the ResetError message of its reset
+        self.prepare_modes = []   # the mode of each fleet preparation
         self.batch = None
 
     def reset(self, host, snapshot, **options):
@@ -41,8 +42,9 @@ class JobTest(unittest.TestCase):
             raise runner.fleet_reset.ResetError(self.reset_error[self.batch])
         return {**RESET, 'snapshot': snapshot}
 
-    def prepare(self):
+    def prepare(self, mode='full'):
         self.events.append(('prepare',))
+        self.prepare_modes.append(mode)
         return self.fleet
 
     def run_case(self, case, fleet, loaded, root, negative=False, discovery=0):
@@ -95,6 +97,9 @@ class JobTest(unittest.TestCase):
                                               'failed': 0, 'unrun': 0})
         self.assertEqual([batch['batch'] for batch in verdict['batches']], [batch['batch'] for batch in plan])
         self.assertEqual(line['ok'], True)
+        # Each preparation follows its batch's reset, so it may verify a proof-ready base; the verdict keeps how it ran.
+        self.assertEqual(self.prepare_modes, ['base'] * len(plan))
+        self.assertEqual({str(batch['prepare']) for batch in verdict['batches']}, {str(self.fleet.setup)})
 
     def test_the_verdict_names_the_orbit_commit_the_agent_timings_and_each_case_with_its_batch_and_evidence(self):
         _, _, verdict = self.job()
@@ -146,7 +151,7 @@ class JobTest(unittest.TestCase):
 
     def test_a_failed_setup_leaves_the_batch_unrun(self):
         self.fleet = None
-        def broken():
+        def broken(mode='full'):
             self.events.append(('prepare',))
             raise fleet_module.FleetError('cannot prepare the proof fleet: exit 1, nested node missing: app-prod')
         with patch.object(self, 'prepare', side_effect=broken):

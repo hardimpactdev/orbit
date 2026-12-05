@@ -1,4 +1,5 @@
 """The nested fleet as the runner sees it: shell on a Node and the real `orbit` CLI. Tests replace this class."""
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -167,20 +168,24 @@ def candidate_delivery(build=False):
     return manifest, folder, source
 
 
+def guest_manifest(manifest):
+    """The delivery as the nested Nodes see it: its Linux artifacts where `place_delivery` pushes them. The nested Gateway reads `path`
+    (AgentDelivery::localFile) and a converge downloads `url` on its Node: both are the pushed file."""
+    artifacts = {key: {**artifact, 'path': f'{GUEST_DELIVERY}/{artifact["path"]}', 'url': f'file://{GUEST_DELIVERY}/{artifact["path"]}'}
+                 for key, artifact in manifest['artifacts'].items() if key.endswith('linux-x86_64')}
+    return {**manifest, 'artifacts': artifacts}
+
+
 def place_delivery(manifest, folder, guests):
     """Give the nested Nodes the delivery: its Linux artifacts are pushed to each Node, where its URL names them, and the nested
     Gateway's delivery manifest names them. Returns the manifest that the observers install, and whether the Gateway's manifest changed
     (its long-running workers then read it again)."""
-    artifacts = {}
     for key, artifact in manifest['artifacts'].items():
-        if not key.endswith('linux-x86_64'):
-            continue
-        for guest in guests:
-            Fleet.must(['incus', 'file', 'push', '--create-dirs', '--mode', '0644', str(folder / artifact['path']),
-                        f'{guest}{GUEST_DELIVERY}/{artifact["path"]}'], f'cannot give {guest} the agent delivery')
-        # The nested Gateway reads `path` (AgentDelivery::localFile) and a converge downloads `url` on its Node: both are the pushed file.
-        artifacts[key] = {**artifact, 'path': f'{GUEST_DELIVERY}/{artifact["path"]}', 'url': f'file://{GUEST_DELIVERY}/{artifact["path"]}'}
-    manifest = {**manifest, 'artifacts': artifacts}
+        if key.endswith('linux-x86_64'):
+            for guest in guests:
+                Fleet.must(['incus', 'file', 'push', '--create-dirs', '--mode', '0644', str(folder / artifact['path']),
+                            f'{guest}{GUEST_DELIVERY}/{artifact["path"]}'], f'cannot give {guest} the agent delivery')
+    manifest = guest_manifest(manifest)
     body = json.dumps(manifest, indent=2) + '\n'
     if AGENT_DELIVERY.is_file() and AGENT_DELIVERY.read_text() == body:
         return manifest, False
@@ -191,20 +196,35 @@ def place_delivery(manifest, folder, guests):
     return manifest, True
 
 
-def executor_intents(node_ids):
-    """The executor install of each Node as the nested Gateway's converge plans it (NodeExecutorInput): its keys plus the proof key's
-    public half, and the machine bus, so engine orders reach the Node."""
+def executor_order(request, what):
+    """One call of tools/swamp-proof-guest/executor-order.php in the nested Gateway, as its managed user: its JSON answer."""
     command = ['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'runuser', '-u', 'orbit', '--', 'env', 'HOME=' + NODE_HOME,
                'ORBIT_HOME=' + NODE_HOME + '/.orbit', 'php', NODE_CHECKOUT + '/tools/swamp-proof-guest/executor-order.php']
     try:
-        done = subprocess.run(command, input=json.dumps({'mode': 'install', 'nodes': node_ids}), capture_output=True, text=True, timeout=60)
-        intents = json.loads(done.stdout)['nodes']
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+        done = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise FleetError(f'{what}: {type(error).__name__}') from error
+
+
+def executor_intents(node_ids):
+    """The executor install of each Node as the nested Gateway's converge plans it (NodeExecutorInput): its keys plus the proof key's
+    public half, and the machine bus, so engine orders reach the Node. A Gateway that runs the engine must give every Node the bus URL
+    (C3, `check_bus`)."""
+    planned = executor_order({'mode': 'install', 'nodes': node_ids}, 'cannot plan the executor install on the nested Gateway')
+    try:
+        intents, bus = planned['nodes'], planned['bus']
+    except (KeyError, TypeError) as error:
         raise FleetError(f'cannot plan the executor install on the nested Gateway: {type(error).__name__}') from error
+    check_bus(bus)
+    if bus['engine']:
+        for role, intent in intents.items():
+            if intent is not None and not intent.get('bus_url'):
+                raise FleetError(f'{role}: the nested Gateway runs the engine but planned the executor without a machine bus URL')
     return intents
 
 
-def install_executors(fleet, manifest, controller, collections):
+def install_executors(fleet, manifest, controller, collections, phases=None):
     """Install and configure the delivery's executor on every nested Node, with the converge's own tasks
     (`tasks/node-executor.yml`), then verify that the file on disk and the running process are that executor. `{role: sha256}`."""
     want = manifest['artifacts'][EXECUTOR_KEY]['sha256']
@@ -215,9 +235,13 @@ def install_executors(fleet, manifest, controller, collections):
             raise FleetError(f'{host}: the planned executor is not the delivery: {intent.get("skip") or intent.get("plan_error") or intent.get("sha256")}')
     if not planned:
         raise FleetError('no nested Node runs an executor family')
+    if phases:
+        phases.lap('executor_plan')
     Fleet.must(['env', 'ANSIBLE_CONFIG=' + str(CHECKOUT / 'swamp/ansible/ansible.cfg'), 'ANSIBLE_COLLECTIONS_PATH=' + str(collections),
                 str(controller / 'ansible-playbook'), '-i', ','.join(planned) + ',', '-e', json.dumps({'proof_executor_intents': planned}),
                 str(CHECKOUT / 'swamp/ansible/proof-executors.yml')], 'cannot install the delivery executor on the proof fleet', timeout=240)
+    if phases:
+        phases.lap('executors_play')
     digests = {}
     for host in planned:
         role = host[len(GUEST_PREFIX):]
@@ -228,6 +252,8 @@ def install_executors(fleet, manifest, controller, collections):
         if found != [want, want]:
             raise FleetError(f'{host}: the installed and running executor are not the delivery: {found} != {want}')
         digests[role] = want
+    if phases:
+        phases.lap('executors_verify')
     return digests
 # The outer machine is the machine this runner runs on and that holds the nested containers. Its facts come from this
 # process alone: the user that runs it. Nothing here asks which kind of machine it is.
@@ -260,6 +286,7 @@ class Fleet:
         self.nodes = nodes
         self.agent = None   # the agent delivery the prepared Nodes run: {commit, version, source, executor_sha256}
         self.executor = None   # its executor on the outer machine, which fixtures install on a Node: {file, sha256}
+        self.setup = None   # how the batch setup ran: {phases: {name: seconds}, ...}
         self._checkout_shift = None
 
     def sh(self, node, command, timeout=60, stdin_text=None):
@@ -562,9 +589,43 @@ def proof_controller():
     return controller, shape['collections_path'](tools)
 
 
+class Phases:
+    """The seconds of each phase of the batch setup, in the order they ran (`phases` of the setup's line and the verdict)."""
+
+    def __init__(self):
+        self.secs = {}
+        self.at = time.monotonic()
+
+    def lap(self, name):
+        now = time.monotonic()
+        self.secs[name] = round(self.secs.get(name, 0) + now - self.at, 2)
+        self.at = now
+
+
+def bus_preflight():
+    """C3: the machine bus the nested Gateway gives an executor install, read before the setup changes anything. A Gateway that runs the
+    engine but gives no bus URL would install executors that never take an engine order: the batch's orders would wait out their
+    budget. That is a setup failure that says why, never a slow case failure."""
+    bus = executor_order({'mode': 'bus'}, 'cannot read the machine bus of the nested Gateway')
+    check_bus(bus)
+    return bus
+
+
+def check_bus(bus):
+    if not isinstance(bus, dict) or not isinstance(bus.get('engine'), bool):
+        raise FleetError(f'cannot read the machine bus of the nested Gateway: {bus!r:.120}')
+    if bus['engine'] and not bus.get('url'):
+        raise FleetError('the nested Gateway runs the engine but gives no machine bus URL for the executor install (no Gateway Node with a '
+                         'WireGuard address): its executors could take no engine order')
+
+
 def prepare_observers():
+    phases = Phases()
     built, folder, source = candidate_delivery()
+    bus_preflight()
+    phases.lap('bus_preflight')
     candidate, changed = place_delivery(built, folder, [GUEST_PREFIX + role for role in ROLES])
+    phases.lap('delivery')
     # The guest's prerequisites are restored from base, but the checkout owns the callbacks, vault key patterns and proof release. Prepare through that
     # checkout's Ansible play before the discovery runs (`discover` reads Incus and the nested Gateway's database). A failed reload must stop
     # the proof, including on a later retry whose grant files already match the checkout.
@@ -573,36 +634,234 @@ def prepare_observers():
                 '/opt/orbit/ansible/venv/bin/ansible-playbook', '-i', 'localhost,', '-e', '@/opt/orbit/bootstrap/control.yml',
                 NODE_CHECKOUT + '/swamp/ansible/proof-gateway.yml'],
                'cannot prepare the nested Gateway prerequisites from the tested checkout', timeout=190)
+    phases.lap('gateway_play')
     if changed:
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', 'orbit-gateway-horizon.service'],
                    'cannot make the nested Gateway read the candidate agent delivery')
+        phases.lap('horizon_restart')
     controller, collections = proof_controller()
+    phases.lap('controller')
     Fleet.must([str(controller / 'ansible-galaxy'), 'collection', 'install', '-r', str(CHECKOUT / 'swamp/ansible/requirements.yml'),
                 '-p', str(collections)], 'cannot prepare the proof controller collections')
+    phases.lap('collections')
     Fleet.must(['env', 'ANSIBLE_CONFIG=' + str(CHECKOUT / 'swamp/ansible/ansible.cfg'),
                 'ANSIBLE_COLLECTIONS_PATH=' + str(collections),
                 str(controller / 'ansible-playbook'), '-i', ','.join(GUEST_PREFIX + role for role in ROLES) + ',',
                 '-e', json.dumps({'proof_observer_release': candidate}),
                 str(CHECKOUT / 'swamp/ansible/proof-observers.yml')],
                'cannot prepare the candidate observers on the proof fleet', timeout=280)
+    phases.lap('observers_play')
     fleet = discover()
+    phases.lap('discover')
     # Before any case: the delivery's executor, installed and configured as a converge does, and verified on disk and running.
-    install_executors(fleet, candidate, controller, collections)
+    install_executors(fleet, candidate, controller, collections, phases)
+    executor = built['artifacts'][EXECUTOR_KEY]
+    fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': source, 'executor_sha256': executor['sha256']}
+    fleet.executor = {'file': str(folder / executor['path']), 'sha256': executor['sha256']}
+    fleet.setup = {'phases': phases.secs}
+    return fleet
+
+
+# The proof-ready base (docs/reference/verification-cases.mdx#the-proof-ready-base). `runner.py prepare-base` runs the whole batch setup
+# once on the fleet that becomes the copy's `base` and stamps each nested guest with what it set up from and what it left. After a
+# reset to that `base`, the job's batch setup verifies the stamps and skips the setup's Ansible plays when every one holds; any
+# difference runs the whole setup, as before. The stamp is never trusted for what it says alone: the inputs are computed again from
+# the checkout and the nested Gateway, and each guest's files and running programs are read again and must equal what the stamp
+# recorded.
+SETUP_STAMP = '/var/lib/orbit-proof/setup-stamp.json'
+SETUP_SCHEMA = 1
+# The checkout files that decide what the setup does; a file or folder that is missing counts as such.
+SETUP_INPUTS = ('swamp/ansible/ansible.cfg', 'swamp/ansible/requirements.yml', 'swamp/ansible/proof-gateway.yml',
+                'swamp/ansible/proof-observers.yml', 'swamp/ansible/proof-observer-facts.php', 'swamp/ansible/proof-executors.yml',
+                'swamp/ansible/tasks', 'tools/swamp-proof-guest/executor-order.php', 'tools/swamp-proof-guest/setup_state.py',
+                'swamp/proof/runner/fleet.py')
+# What the setup leaves on each guest, and on the nested Gateway, is listed in the guest program that reads it
+# (tools/swamp-proof-guest/setup_state.py `GUEST` and `GATEWAY`).
+SETUP_STATE = CHECKOUT / 'tools/swamp-proof-guest/setup_state.py'
+GATEWAY_SERVICES = ('orbit-gateway-horizon.service', 'orbit-gateway-schedule.service')
+
+
+class BaseMiss(Exception):
+    """The base is not proof-ready for this checkout; the message says why, and the whole setup runs."""
+
+
+def files_digest(paths=SETUP_INPUTS, root=None):
+    """The SHA-256 of the checkout's setup inputs: each file's path and content, folders walked in path order."""
+    root = Path(root or CHECKOUT)
+    digest = hashlib.sha256()
+    for name in paths:
+        top = root / name
+        files = sorted(path for path in top.rglob('*') if path.is_file()) if top.is_dir() else [top]
+        for path in files:
+            body = file_sha256(path) if path.is_file() else 'absent'
+            digest.update(f'{path.relative_to(root)}\0{body}\n'.encode())
+    return digest.hexdigest()
+
+
+def rendered_grants():
+    """The SHA-256 of the Swamp grants the checkout renders for the nested Gateway (`orbit:bootstrap-control-plan`, as
+    tasks/gateway-swamp-grants.yml renders them). Only the digest leaves this function."""
+    done = Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--cwd', NODE_HOME, '--env', 'HOME=' + NODE_HOME, '--', 'runuser', '-u', 'orbit', '--',
+                       'php', NODE_CHECKOUT + '/apps/gateway/artisan', 'orbit:bootstrap-control-plan', '--checkout=' + NODE_CHECKOUT + '/swamp'],
+                      'cannot render the Swamp grants of the checkout')
+    try:
+        grants = json.loads(done.stdout)['grants']
+    except (ValueError, KeyError, TypeError) as error:
+        raise FleetError(f'cannot render the Swamp grants of the checkout: {type(error).__name__}') from error
+    return hashlib.sha256(json.dumps(grants, sort_keys=True).encode()).hexdigest()
+
+
+def setup_inputs(fleet, candidate):
+    """What the setup of this checkout sets up from, as one SHA-256: the checkout's setup files, the delivery the Nodes get, the executor
+    intents the nested Gateway plans now (keys and bus included) and the grants the checkout renders."""
+    intents = executor_intents({role: node['node_id'] for role, node in fleet.nodes.items()})
+    inputs = {'schema': SETUP_SCHEMA, 'files': files_digest(), 'delivery': candidate, 'intents': intents, 'grants': rendered_grants()}
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def guest_state(guest):
+    """`{stamp, state}` of one nested guest (tools/swamp-proof-guest/setup_state.py, run there from its source)."""
+    gateway = ['--gateway'] if guest == GUEST_PREFIX + 'gateway' else []
+    done = Fleet.must(['incus', 'exec', guest, '--', 'python3', '-I', '-c', SETUP_STATE.read_text(), '--stamp', SETUP_STAMP, *gateway],
+                      f'{guest}: cannot read its setup state', timeout=60)
+    try:
+        found = json.loads(done.stdout.strip().splitlines()[-1])
+        return {'stamp': found['stamp'], 'state': found['state']}
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        raise FleetError(f'{guest}: cannot read its setup state: {type(error).__name__}') from error
+
+
+def each_guest(work):
+    """`work(guest)` on the three nested guests at once; `{guest: result}`, the first error raised."""
+    guests = [GUEST_PREFIX + role for role in ROLES]
+    with concurrent.futures.ThreadPoolExecutor(len(guests)) as pool:
+        return dict(zip(guests, pool.map(work, guests)))
+
+
+def write_stamps(inputs, agent):
+    """Stamp each guest with the inputs and the state it holds now: the end of `prepare-base`, before `base` is retaken."""
+    states = each_guest(guest_state)
+    for guest, found in states.items():
+        stamp = {'schema': SETUP_SCHEMA, 'inputs': inputs, 'state': found['state'], 'agent': agent}
+        folder = SETUP_STAMP.rsplit('/', 1)[0]
+        script = f'set -e; mkdir -p {folder}; cat > {SETUP_STAMP}.next; chmod 0644 {SETUP_STAMP}.next; mv -f {SETUP_STAMP}.next {SETUP_STAMP}'
+        try:
+            done = subprocess.run(['incus', 'exec', guest, '--', 'sh', '-c', script], input=json.dumps(stamp) + '\n', capture_output=True,
+                                  text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise FleetError(f'{guest}: cannot write its setup stamp: {type(error).__name__}') from error
+        if done.returncode != 0:
+            raise FleetError(f'{guest}: cannot write its setup stamp: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    return {guest: found['state'] for guest, found in states.items()}
+
+
+def observers_ready(candidate):
+    """The nested Gateway has the reports of the pinned observers (proof-observer-facts.php `ready`, one read)."""
+    tag = f"{candidate['version']}+{candidate['artifacts']['linux-x86_64']['sha256'][:16]}"
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'timeout', '10', 'php', NODE_CHECKOUT + '/swamp/ansible/proof-observer-facts.php',
+                           'ready', tag], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    return done.returncode == 0
+
+
+def sync_revision():
+    """The tested revision the proof Gateway names (tasks/proof-gateway-release.yml): the checkout's HEAD in its REVISION file. A
+    change restarts the Gateway's application services, as that play's handler does. True when it changed."""
+    head = Fleet.must(['git', '-C', str(CHECKOUT), 'rev-parse', 'HEAD'], 'cannot read the tested revision').stdout.strip()
+    revision = CHECKOUT / 'REVISION'
+    if revision.is_file() and revision.read_text() == head + '\n':
+        return False
+    path = NODE_CHECKOUT + '/REVISION'
+    Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c',
+                f'set -e; printf "%s\\n" "$1" > {path}.next; chown orbit:orbit {path}.next; chmod 0644 {path}.next; mv -f {path}.next {path}',
+                'revision', head], 'cannot record the tested revision')
+    Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *GATEWAY_SERVICES],
+               'cannot restart the proof Gateway application services')
+    return True
+
+
+def verify_base(phases, batch=True):
+    """The setup on a proof-ready base: every stamp holds for this checkout and this fleet, so only the batch's own work runs. Raises
+    `BaseMiss` with the first difference; the caller then runs the whole setup. `batch` False only checks: no batch work runs."""
+    built, folder, source = candidate_delivery()
+    bus_preflight()
+    candidate = guest_manifest(built)
+    if not AGENT_DELIVERY.is_file() or AGENT_DELIVERY.read_text() != json.dumps(candidate, indent=2) + '\n':
+        raise BaseMiss('the nested Gateway delivery is not this agent delivery')
+    phases.lap('delivery')
+    fleet = discover()
+    phases.lap('discover')
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        inputs = pool.submit(setup_inputs, fleet, candidate)
+        ready = pool.submit(observers_ready, candidate)
+        states = each_guest(guest_state)
+        inputs, ready = inputs.result(), ready.result()
+    phases.lap('stamps')
+    for guest, found in states.items():
+        stamp = found['stamp']
+        if not stamp or stamp.get('schema') != SETUP_SCHEMA:
+            raise BaseMiss(f'{guest} has no setup stamp')
+        if stamp.get('inputs') != inputs:
+            raise BaseMiss(f'{guest} was set up from other inputs')
+        if stamp.get('state') != found['state']:
+            raise BaseMiss(f'{guest} changed after its setup')
+    if not ready:
+        raise BaseMiss('the nested Gateway has no report of the pinned observers')
+    if batch and sync_revision():
+        phases.lap('revision')
     executor = built['artifacts'][EXECUTOR_KEY]
     fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': source, 'executor_sha256': executor['sha256']}
     fleet.executor = {'file': str(folder / executor['path']), 'sha256': executor['sha256']}
     return fleet
 
 
-def prepare():
+def prepare_fleet(mode='full'):
+    """The batch setup in this process. `full` always runs the whole setup; `base` (the job, right after a reset) first verifies a
+    proof-ready base and runs the whole setup only when it does not hold; `stamp` (`runner.py prepare-base`) runs the whole setup,
+    stamps each guest, then verifies the stamps as `base` would; `check` (`runner.py prepare-base --check`) only verifies the stamps,
+    changes nothing, and raises `BaseMiss` when one does not hold."""
+    if mode == 'check':
+        phases = Phases()
+        fleet = verify_base(phases, batch=False)
+        fleet.setup = {'phases': phases.secs, 'base': 'current'}
+        return fleet
+    if mode == 'base':
+        phases = Phases()
+        try:
+            fleet = verify_base(phases)
+            fleet.setup = {'phases': phases.secs, 'base': 'used'}
+            return fleet
+        except BaseMiss as miss:
+            fleet = prepare_observers()
+            fleet.setup = {'phases': {**{f'base_{name}': secs for name, secs in phases.secs.items()}, **fleet.setup['phases']},
+                           'base': f'miss: {miss}'}
+            return fleet
+    fleet = prepare_observers()
+    if mode == 'stamp':
+        phases = Phases()
+        candidate = guest_manifest(candidate_delivery()[0])
+        inputs = setup_inputs(fleet, candidate)
+        write_stamps(inputs, fleet.agent)
+        phases.lap('stamp')
+        try:
+            verify_base(phases)
+        except BaseMiss as miss:
+            raise FleetError(f'the stamped base does not verify: {miss}') from miss
+        fleet.setup['phases'].update(phases.secs)
+        fleet.setup['base'] = 'stamped'
+        fleet.setup['inputs'] = inputs
+    return fleet
+
+
+def prepare(mode='full'):
     # One subprocess gives controller bootstrap, downloads and report readiness a single hard deadline.
-    done = Fleet.must(['timeout', '330', sys.executable, str(Path(__file__).resolve())],
+    done = Fleet.must(['timeout', '330', sys.executable, str(Path(__file__).resolve()), *(['--' + mode] if mode != 'full' else [])],
                       'cannot prepare the proof fleet', timeout=340)
     try:
         prepared = json.loads(done.stdout)
         fleet = Fleet(prepared['nodes'])
         fleet.agent = prepared['agent']
         fleet.executor = prepared['executor']
+        fleet.setup = prepared.get('setup')
         return fleet
     except (ValueError, TypeError, KeyError) as error:
         # Stray text comes before the fleet's line, so the start of the output names it.
@@ -620,8 +879,11 @@ def evidence_root(env=os.environ):
 
 if __name__ == '__main__':
     try:
-        prepared = prepare_observers()
-        print(json.dumps({'nodes': prepared.nodes, 'agent': prepared.agent, 'executor': prepared.executor}))
+        prepared = prepare_fleet(sys.argv[1][2:] if len(sys.argv) > 1 and sys.argv[1] in ('--base', '--stamp', '--check') else 'full')
+        print(json.dumps({'nodes': prepared.nodes, 'agent': prepared.agent, 'executor': prepared.executor, 'setup': prepared.setup}))
+    except BaseMiss as miss:
+        print(f'stale: {miss}', file=sys.stderr)
+        sys.exit(4)
     except Exception as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

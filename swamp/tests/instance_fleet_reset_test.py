@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import unittest.mock
@@ -25,9 +26,12 @@ class RestoreTest(unittest.TestCase):
         result = reset_module.restore(copy.host())
         stops = copy.incus('stop')
         self.assertEqual([call[call.index('stop'):] for call in stops], [['stop', '--force', *GUESTS]])
-        self.assertEqual([call[-2:] for call in copy.incus('snapshot')], [[name, 'base'] for name in GUESTS])
+        self.assertEqual(sorted(call[-2:] for call in copy.incus('snapshot')), sorted([name, 'base'] for name in GUESTS))
         self.assertEqual(copy.incus('start'), [])   # the caller starts the fleet: the job at once, the Ansible reset after its rules check
+        secs = result.pop('secs')
         self.assertEqual(result, {'running': GUESTS, 'restored': GUESTS, 'pids_removed': [f'{name}/orbitinst0' for name in GUESTS]})
+        self.assertEqual(set(secs), {'stop', 'restore', 'restore_each', 'pids'})
+        self.assertEqual(list(secs['restore_each']), GUESTS)   # one time a container, in the order of the names
         # The pid files are cleared as root in the copy, the inner Incus is called as the user.
         clear = next(call for call in copy.calls if 'python3' in call)
         self.assertEqual(clear[:4], ['timeout', '60', 'sudo', '-n'])
@@ -43,6 +47,29 @@ class RestoreTest(unittest.TestCase):
         copy = FakeCopy(running=[])
         self.assertEqual(reset_module.restore(copy.host())['running'], [])
         self.assertEqual(copy.incus('stop'), [])
+
+    def test_the_restores_run_at_once(self):
+        copy = FakeCopy()
+        together = threading.Barrier(len(GUESTS), timeout=5)
+        original = copy.run
+
+        def restore_waits_for_the_others(argv, **kwargs):
+            if 'snapshot' in argv and 'restore' in argv:
+                together.wait()   # breaks, and fails the restore, unless the three restores are in flight together
+            return original(argv, **kwargs)
+        copy.run = restore_waits_for_the_others
+        self.assertEqual(reset_module.restore(copy.host())['restored'], GUESTS)
+        self.assertFalse(together.broken)
+
+    def test_every_restore_runs_to_its_end_and_the_error_names_each_failed_container_in_name_order(self):
+        copy = FakeCopy()
+        copy.fail['restore:nested-app-prod'] = 'Error: prod busy'
+        copy.fail['restore:nested-gateway'] = 'Error: gateway busy'
+        with self.assertRaises(reset_module.ResetError) as raised:
+            reset_module.restore(copy.host())
+        self.assertEqual(str(raised.exception), 'nested-gateway, nested-app-prod did not restore base: Error: gateway busy; Error: prod busy')
+        self.assertEqual(len(copy.incus('snapshot')), 3)   # the failure of one never cancels another
+        self.assertTrue(all(state == 'RUNNING' for state in copy.state.values()))
 
     def test_a_restore_that_fails_after_the_stop_starts_the_ones_that_ran_and_names_the_first_reason(self):
         copy = FakeCopy(running=['nested-gateway', 'nested-app-dev'])
@@ -186,6 +213,7 @@ class ProgramTest(unittest.TestCase):
         copy.prefix = prefix
         code, line = self.program(['restore', '--outer-json', json.dumps(prefix), '--snapshot', 'base', '--', *GUESTS], copy)
         self.assertEqual(code, 0)
+        self.assertEqual(set(line.pop('secs')), {'stop', 'restore', 'restore_each', 'pids'})
         self.assertEqual(line, {'running': ['nested-gateway'], 'restored': GUESTS,
                                 'pids_removed': [f'{name}/orbitinst0' for name in GUESTS]})
         for call in copy.calls:
@@ -267,7 +295,9 @@ class ProgramTest(unittest.TestCase):
                                    '--runtime-source', 'RUNTIME SOURCE', '--outer-json', json.dumps(prefix), '--snapshot', 'base', '--',
                                    *GUESTS], check=False, capture_output=True, text=True, cwd=work, env={'PATH': os.environ.get('PATH', '')}, timeout=60)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]),
+            printed = json.loads(done.stdout.strip().splitlines()[-1])
+            self.assertEqual(list(printed.pop('secs')['restore_each']), GUESTS)
+            self.assertEqual(printed,
                              {'running': ['nested-gateway', 'nested-app-dev'], 'restored': GUESTS,
                               'pids_removed': [f'{name}/orbitinst0' for name in GUESTS]})
             calls = [json.loads(line) for line in log.read_text().splitlines()]
