@@ -1361,6 +1361,29 @@ def event_matches(frame, wanted):
     return not check_json({'data': frame.get('data'), 'channel': frame.get('channel')}, wanted.get('where') or [])
 
 
+# The guest-side wait of `events`: exit 0 once every wanted entry matches a kept event (the event name and each `where` path's
+# `equals`). Only a wait; `events` checks the same entries with `event_matches` after it.
+EVENT_MATCH = r"""
+import json, sys
+try:
+    frames = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+except (OSError, ValueError):
+    sys.exit(1)
+def value(document, path):
+    for part in path.split('.'):
+        if not isinstance(document, dict) or part not in document:
+            return None, False
+        document = document[part]
+    return document, True
+def matches(frame, item):
+    if frame.get('event') != item['event']:
+        return False
+    document = {'data': frame.get('data'), 'channel': frame.get('channel')}
+    return all(value(document, rule['path']) == (rule['equals'], True) for rule in item.get('where') or [] if 'equals' in rule)
+sys.exit(0 if all(any(matches(frame, item) for frame in frames) for item in json.loads(sys.argv[2])) else 1)
+"""
+
+
 def events(run, args):
     """The events `events_listen` kept: each `has` entry must match at least one event (its name, and `where` on `data`), within `seconds`;
     each `none` entry must match none. Matching the case's own ids keeps cases that run at the same time apart."""
@@ -1369,18 +1392,13 @@ def events(run, args):
         raise Infra('events needs events_listen in the setup')
     seconds = int(args.get('seconds', EVENT_SECONDS))
     wanted = args['has']
-    names = ' '.join(shlex.quote(item['event']) for item in wanted)
-    # Wait on the Node until every wanted event name was seen once, then read again until every wanted entry matches or the
-    # time is up: a name can arrive before the matching event (a running update before the terminal one).
-    script = f'for e in {names}; do until grep -q "\\"event\\":\\"$e\\"" {capture} 2>/dev/null; do sleep 0.5; done; done'
-    started = time.monotonic()
-    run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)}', timeout=seconds + 10)
-    while True:
-        text = run.fleet.sh('gateway', f'cat {capture}').stdout
-        frames = [json_line(line) for line in text.splitlines() if line.strip()]
-        if all(any(event_matches(frame, item) for frame in frames) for item in wanted) or time.monotonic() - started >= seconds:
-            break
-        time.sleep(0.5)
+    # Wait on the Node until every wanted entry matches (its name and its `where` values), not only its name: a name can arrive
+    # before the matching event, such as a running update before the terminal one. The final check below decides.
+    script = 'until python3 -I -c "$1" "$2" "$3"; do sleep 0.5; done'
+    run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)} sh {shlex.quote(EVENT_MATCH)} {capture} '
+                 + shlex.quote(json.dumps(wanted)), timeout=seconds + 10)
+    text = run.fleet.sh('gateway', f'cat {capture}').stdout
+    frames = [json_line(line) for line in text.splitlines() if line.strip()]
     run.evidence_text(f'events-{run.calls}.jsonl', text)
     failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
     failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []

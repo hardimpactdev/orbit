@@ -1200,17 +1200,38 @@ The login read first offers a wrong password and requires the server to refuse i
 `database.dump.load.start` (at most once, sealed to the database recipient) takes `driver`, `run` (as above, with the owner as `run.user`), `database`, `path`, `file_account` (the Node's SSH user, as the Node record names it) and `load`, 32 lowercase hex digits that name the load. Its box's `secret` is the owner's `password`. In order, it:
 
 1. checks the path rule again: absolute, `.sql` or `.sql.gz`, only letters, digits, `.`, `_`, `-` and `/`, no `.` or `..` part;
-2. opens the file on a thread with the SSH user's uid and gid and no supplementary groups: `openat2` with no symbolic link anywhere in the path and a non-blocking open (a named pipe never holds it). The open file must be a regular file that this user owns. An account with uid 0 is refused;
+2. opens the file on a thread with the SSH user's uid and gid and no supplementary groups. `openat2` refuses a symbolic link anywhere in the path. The open does not block, so a named pipe never holds it. The open file must be a regular file that this user owns. An account with uid 0 is refused;
 3. attaches to the exact run and logs in as the owner over TCP at the published port: PostgreSQL with SCRAM, MySQL over TLS;
-4. proves the database is the recorded one: the session's user and database are the owner and the recorded database. On PostgreSQL the database's owner (`datdba`) is that role, which has no superuser, create database, create role, replication or row-security bypass right and is a member of no role (so no `SET ROLE` reaches `pg_execute_server_program` or `pg_read_server_files`). On MySQL it is `owner@%` with no active role, no granted role and no global privilege but `USAGE`. sqlx never offers MySQL's `LOCAL INFILE`;
+4. proves the database is the recorded one: the session's user and database are the owner and the recorded database (see the identity rules below);
 5. counts the tables: PostgreSQL relations of kinds `r`, `p`, `v`, `m` and `f` outside `information_schema` and `pg_*`, MySQL tables and views with `TABLE_SCHEMA` the recorded name. More than 0 refuses.
+
+The identity rules of step 4:
+
+- On PostgreSQL the database's owner (`datdba`) is that role.
+- The role has no superuser, create database, create role, replication or row-security bypass right.
+- The role is a member of no role, so no `SET ROLE` reaches `pg_execute_server_program` or `pg_read_server_files`.
+- On MySQL the session is `owner@%`, with no active role and no granted role.
+- The MySQL owner has no global privilege but `USAGE`. sqlx never offers MySQL's `LOCAL INFILE`.
 
 A refusal in steps 2 to 5 answers at once with `outcome` `file_refused`, `login_failed` or `not_empty`, `database_state: unchanged` and, for `not_empty`, `tables`. Otherwise the start answers `{"state": "loading"}` and the load goes on on its own thread.
 
 The load streams the file (gunzipped for `.sql.gz`) through a statement splitter that follows the client's own rules (`apps/agent/crates/host/src/sql_dump.rs`):
 
-- **PostgreSQL** runs inside one transaction. `COPY … FROM stdin` data goes through sqlx's copy-in as bytes. Only the header `\restrict <key>` and its matching `\unrestrict <key>` (pg_dump 17.6 and later) are dropped. Any other psql meta-command, transaction control, a `COPY` that is not from `stdin`, and a client encoding other than UTF-8 stop the load. Before the commit it checks the database OID, the postmaster start and the run again.
-- **MySQL** runs each statement as the client would send it. The client's `DELIMITER` line is followed, and `/*!…*/` reaches the server. The splitter reads `@@SESSION.sql_mode` at the start and after every statement that names `sql_mode`, so `NO_BACKSLASH_ESCAPES` decides how literals end. A statement above `max_allowed_packet`, a client command (`\…`, `system`, `source` and the rest), and a `USE` of another database stop the load. A `_binary '…'` literal whose bytes are not UTF-8 is sent as `_binary X'…'`, the same bytes. Any other text that is not UTF-8 stops the load.
+PostgreSQL:
+
+- The whole load runs inside one transaction.
+- `COPY … FROM stdin` data goes through sqlx's copy-in as bytes.
+- Only the header `\restrict <key>` and its matching `\unrestrict <key>` (pg_dump 17.6 and later) are dropped.
+- Any other psql meta-command stops the load. So do transaction control, a `COPY` that is not from `stdin`, and a client encoding other than UTF-8.
+- Before the commit it checks the database OID, the postmaster start and the run again.
+
+MySQL:
+
+- Each statement runs as the client would send it. `/*!…*/` reaches the server.
+- The client's `DELIMITER` line is followed.
+- The splitter reads `@@SESSION.sql_mode` at the start and after every statement that names `sql_mode`. So `NO_BACKSLASH_ESCAPES` decides how literals end.
+- A statement above `max_allowed_packet` stops the load. So do a client command (`\…`, `system`, `source` and the rest) and a `USE` of another database.
+- A `_binary '…'` literal whose bytes are not UTF-8 is sent as `_binary X'…'`, the same bytes. Any other text that is not UTF-8 stops the load.
 
 The load has a hard limit of 3600 seconds from the start, its rollback and recount included, so it always ends with a result. On a failure PostgreSQL rolls back. Then the load counts the tables again: `database_state` is `empty` with none, `partial` with some (MySQL commits as it goes), or `unknown` without a count. The result keeps the server's error as code and line only: `ERROR 1146 (42S02) at line 3` for MySQL, `ERROR 42P01 at line 3` for PostgreSQL, or the splitter's reason, such as `meta command at line 2`. It never carries a message, a name or data.
 

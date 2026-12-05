@@ -137,7 +137,9 @@ A definitive failure releases the server fence. An uncertain write keeps the fen
 
 The `database_import` entry in `ORBIT_RUST_FAMILIES` routes `POST /api/v1/database-connections/{slug}/import` to Rust, where it runs on the engine with no Swamp path, for MySQL and PostgreSQL. Admission requires the server's running Docker Process, the Node's recorded database recipient key and a current executor report of `docker.container.read`, `database.dump.load.start` and `database.dump.load.read`. Otherwise it answers `409 database.executor_unavailable` before it records anything.
 
-The worker holds the server fence. It inspects the exact Docker run, then sends `database.dump.load.start` with the owner's password sealed to the Node. The start opens the dump, logs in and checks the database, and answers at once. The load runs on its own, so a long load never holds the executor's target lock. The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
+The worker holds the server fence. It inspects the exact Docker run, then sends `database.dump.load.start` with the owner's password sealed to the Node. The start opens the dump, logs in and checks the database, and answers at once. The load runs on its own, so a long load never holds the executor's target lock.
+
+The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
 
 ## Managed PostgreSQL removal in the development spike
 
