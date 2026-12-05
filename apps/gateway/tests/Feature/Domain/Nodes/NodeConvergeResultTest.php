@@ -376,6 +376,36 @@ it('records the phase digests after a succeeded converge and none after a failed
     'failed' => ['network', null],
 ]);
 
+it('records the executor database recipient a passed agent phase reports, keeps it out of the Operation result, and replaces a changed one', function (): void {
+    $first = str_repeat('A', 43).'=';
+    $second = str_repeat('B', 43).'=';
+    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'failed',
+        'result' => [...converge_receipt('roles'), 'executor_database_recipient' => $first]]);
+
+    expect($this->node->refresh()->executor_database_recipient)->toBe($first)
+        ->and($this->operation->refresh()->result)->not->toHaveKey('executor_database_recipient');
+
+    $this->operation->forceFill(['status' => 'running', 'result' => null])->save();
+    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'succeeded',
+        'result' => [...converge_receipt(), 'executor_database_recipient' => $second]]);
+    expect($this->node->refresh()->executor_database_recipient)->toBe($second);
+
+    // No executor on the Node: null keeps the record.
+    $this->operation->forceFill(['status' => 'running', 'result' => null])->save();
+    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'succeeded',
+        'result' => [...converge_receipt(), 'executor_database_recipient' => null]]);
+    expect($this->node->refresh()->executor_database_recipient)->toBe($second);
+});
+
+it('refuses an executor database recipient from an agent phase that did not pass, or one that is no public key', function (array $receipt): void {
+    expect(fn () => NodeConvergeResult::parse($receipt))->toThrow(ResourceOperationException::class, 'terminal result is invalid');
+})->with([
+    'unchanged agent phase' => [[...converge_receipt(null, [], ['agent']), 'executor_database_recipient' => str_repeat('A', 43).'=']],
+    'failed agent phase' => [[...converge_receipt('agent'), 'executor_database_recipient' => str_repeat('A', 43).'=']],
+    'not base64' => [[...converge_receipt(), 'executor_database_recipient' => str_repeat('!', 43).'=']],
+    'private length' => [[...converge_receipt(), 'executor_database_recipient' => str_repeat('A', 86).'==']],
+]);
+
 it('keeps the full-scope digests across a scoped converge and drops each phase it changed', function (int $agentChanges, ?array $network, array $unchanged, array $kept): void {
     // docs/reference/node-provisioning.md#skip-a-phase-whose-input-did-not-change: Op 30545 on Beast recorded its partial intent's
     // digests, and the next unchanged full converge ran every phase.

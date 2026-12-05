@@ -419,7 +419,7 @@ pub(crate) async fn sign(
     let intent = json!({
         "server_id": server.server_id,
         "process_id": server.process_id,
-        "recipient": credentials::recipient(server.node_id).ok_or_else(invalid)?,
+        "recipient": credentials::recipient(server.node_id).await?.ok_or_else(invalid)?,
     });
     let credential = credentials::admin(server.node_id, &intent).await?;
     crate::engine::sign_order_with(

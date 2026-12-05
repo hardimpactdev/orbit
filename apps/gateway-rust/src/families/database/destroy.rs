@@ -108,7 +108,7 @@ pub(super) async fn destroy(
             .bind(target.id).bind(server).scalar::<i64>().await?.is_some() {
             return Ok(problem(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
         }
-        let recipient = credentials::recipient(node);
+        let recipient = credentials::recipient_in(&mut tx, node).await?;
         let mut intent = json!({"server_id":server,"process_id":process,"connection_id":target.id,
             "container":container,"image":image,"database":database,"owner":owner,"recipient":recipient});
         let previous_drop = tx.query(

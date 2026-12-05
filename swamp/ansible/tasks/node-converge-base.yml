@@ -59,6 +59,16 @@
 - name: Install the executor on a Node whose roles need it
   when: intent.executor | default(None) != None
   ansible.builtin.include_tasks: node-executor.yml
+# The public half of the executor's database recipient key, for the Operation result's reader, which records it on the Node
+# (docs/reference/executor.md#the-database-recipient-key). Null when this converge installed no executor.
+- name: Record the executor's database recipient
+  ansible.builtin.copy:
+    dest: "{{ orbit_run }}/agent-result.json"
+    content: "{{ {'executor_database_recipient': executor_database_recipient | default(None)} | to_json }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  changed_when: false
 # The units of the Node's roles (NodeRoleUnits): written and loaded, never started or restarted. A running service takes the new text
 # at its next start: a Swamp worker at its renewal restart, Reverb at a reboot, a new Reverb release or a changed .env. Never the
 # Swamp serve unit.

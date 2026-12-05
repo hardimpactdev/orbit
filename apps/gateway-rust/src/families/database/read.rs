@@ -254,7 +254,7 @@ async fn admit(
     if !advertises(report.as_ref(), action.name()) {
         return Ok(executor_unavailable("missing_capability"));
     }
-    if recipient(node).is_none()
+    if super::credentials::recipient_in(tx, node).await?.is_none()
         || (action == Action::PostgresCatalogRead && catalog_keys().is_none())
     {
         return Ok(executor_unavailable("recipient_unavailable"));
@@ -431,12 +431,6 @@ pub(super) fn intent_invalid() -> laravel::Error {
     laravel::abort_with(500, "database.connection_intent_invalid")
 }
 
-pub(super) fn recipient(node: i64) -> Option<String> {
-    std::env::var(format!("SPIKE_DATABASE_RECIPIENT_{node}"))
-        .ok()
-        .filter(|key| seal::contributory(key))
-}
-
 fn credential(ciphertext: &str) -> Option<String> {
     laravel::crypt::decrypt_string(ciphertext)
         .ok()
@@ -466,7 +460,7 @@ pub(super) async fn order_secret(
         .ok_or_else(intent_invalid)?;
     let server = intent["server_id"].as_i64().ok_or_else(intent_invalid)?;
     let node = intent["node_id"].as_i64().ok_or_else(intent_invalid)?;
-    let recipient = recipient(node).ok_or_else(intent_invalid)?;
+    let recipient = super::credentials::recipient(node).await?.ok_or_else(intent_invalid)?;
     let db = gateway_db()?;
     let ciphertext = db
         .query(

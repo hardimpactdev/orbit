@@ -664,53 +664,69 @@ def prepare_observers():
 
 
 # The managed database fixture (docs/reference/verification-cases.mdx#the-database-fixture): the database family served by the Rust
-# Gateway, app-dev's executor enrolled as the database recipient, and one managed PostgreSQL and one MySQL server on app-dev, made through
-# the Gateway's own database_server.create over HTTP. The servers still ride database_server.create's Swamp workflow until that
-# operation migrates. Every step is idempotent: a base that already holds the fixture changes nothing.
+# Gateway, app-dev's executor enrolled as the database recipient through Orbit's own path, and one managed PostgreSQL and one MySQL server
+# on app-dev, made through the Gateway's own database_server.create over HTTP. Enrollment is a `node:converge --base` of app-dev: its
+# executor install makes the key pair on the Node and the converge reports the public half, which the Gateway records on the Node
+# (docs/reference/executor.md#the-database-recipient-key). The setup never writes the key or the record. The servers still ride
+# database_server.create's Swamp workflow until that operation migrates. Every step is idempotent: a base that already holds the
+# fixture changes nothing.
 DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
 DATABASE_FAMILY = 'database'
-DATABASE_KEY = '/etc/orbit/executor/database.key'
 DATABASE_SECONDS = 420
-# The PKCS#8 DER prefix of a raw X25519 private key, so openssl derives the public key from the 32 bytes the executor reads.
-X25519_PREFIX = '302e020100300506032b656e04220420'
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
+DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'
+
+
+def database_facts(request, what):
+    """One call of tools/swamp-proof-guest/database-facts.php in the nested Gateway, as its managed user: its JSON answer."""
+    command = ['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c',
+               f'cd {NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={NODE_HOME} php {DATABASE_FACTS}']
+    try:
+        done = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=90)
+        lines = done.stdout.strip().splitlines()
+        if done.returncode or not lines:
+            raise FleetError(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+        return json.loads(lines[-1])
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        raise FleetError(f'{what}: {type(error).__name__}') from error
 
 
 def database_recipient(fleet):
-    """app-dev's executor recipient: the base64 X25519 public key of DATABASE_KEY, made once (root, 0600, raw key in base64)."""
-    script = f"""set -eu
-umask 077
-key={DATABASE_KEY}
-if [ ! -s "$key" ]; then
-  openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 -w0 > "$key.next"
-  chown root:root "$key.next"; chmod 0600 "$key.next"; mv -f "$key.next" "$key"
-fi
-{{ python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' {X25519_PREFIX}; base64 -d "$key"; }} | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0
-"""
-    done = fleet.sh(DATABASE_NODE, script)
-    public = done.stdout.strip()
-    if done.returncode or len(public) != 44:
-        raise FleetError(f'{DATABASE_NODE}: cannot enroll the database recipient: {(done.stderr or done.stdout).strip()[-200:]}')
-    return public
+    """The executor database recipient the nested Gateway records on app-dev, or None."""
+    return database_facts({'recipient': {'node': DATABASE_NODE}}, f'cannot read the database recipient of {DATABASE_NODE}').get('recipient')
 
 
-def database_environment(node_id, recipient):
-    """The nested Gateway's `.env` with the database family on the Rust Gateway and the app-dev recipient. True when it changed."""
+def database_enroll(fleet):
+    """Enroll app-dev's executor as the database recipient the supported way: a base converge of app-dev, whose executor install makes
+    the key on the Node and whose result the Gateway records. Nothing when the Gateway already records one."""
+    if database_recipient(fleet):
+        return
+    node_id = fleet.nodes[DATABASE_NODE]['node_id']
+    done = fleet.cli(['node:converge', str(node_id), '--base'])
+    status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
+    if done['rc'] or status != 'succeeded':
+        raise FleetError(f'{DATABASE_NODE}: the converge that enrolls the database recipient did not succeed: rc {done["rc"]}, '
+                         f'{status}, {(done["stderr"] or done["stdout"]).strip()[-300:]}')
+    if not database_recipient(fleet):
+        raise FleetError(f'{DATABASE_NODE}: the converge succeeded but the Gateway records no database recipient')
+
+
+def database_environment():
+    """The nested Gateway's `.env` with the database family on the Rust Gateway. True when it changed."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     script = r"""set -eu
-env=$1; family=$2; name=$3; value=$4
+env=$1; family=$2
 current=$(sed -n 's/^ORBIT_RUST_FAMILIES=//p' "$env" | tail -1)
-case ",$current," in *",$family,"*) families=$current ;; *) families=${current:+$current,}$family ;; esac
-held=$(sed -n "s/^$name=//p" "$env" | tail -1)
-[ "$families" = "$current" ] && [ "$held" = "$value" ] && exit 3
-grep -v -e '^ORBIT_RUST_FAMILIES=' -e "^$name=" "$env" > "$env.next" || :
-printf 'ORBIT_RUST_FAMILIES=%s\n%s=%s\n' "$families" "$name" "$value" >> "$env.next"
+case ",$current," in *",$family,"*) exit 3 ;; esac
+families=${current:+$current,}$family
+grep -v -e '^ORBIT_RUST_FAMILIES=' "$env" > "$env.next" || :
+printf 'ORBIT_RUST_FAMILIES=%s\n' "$families" >> "$env.next"
 chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
 cat "$env.next" > "$env"; rm -f "$env.next"
 """
-    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, DATABASE_FAMILY,
-                           f'SPIKE_DATABASE_RECIPIENT_{node_id}', recipient], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, DATABASE_FAMILY],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     if done.returncode == 3:
         return False
     if done.returncode:
@@ -741,7 +757,8 @@ def database_servers(fleet):
 
 
 def database_fixture_ready(fleet):
-    """Whether the base holds both fixture servers, active on app-dev (one read; the stamps cover the key and the `.env`)."""
+    """Whether the base holds app-dev's recorded database recipient and both fixture servers, active on app-dev (the stamps cover the
+    `.env`)."""
     try:
         listed = fleet.api({'method': 'GET', 'path': '/api/v1/database-servers', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
     except FleetError:
@@ -749,12 +766,19 @@ def database_fixture_ready(fleet):
     rows = (listed.get('body') or {}).get('data') if listed.get('status') == 200 else None
     node_id = fleet.nodes[DATABASE_NODE]['node_id']
     held = {(row.get('slug'), row.get('driver'), row.get('node_id'), row.get('status')) for row in rows or [] if isinstance(row, dict)}
+    try:
+        if not database_recipient(fleet):
+            return False
+    except FleetError:
+        return False
     return all((slug, driver, node_id, 'active') in held for slug, driver in DATABASE_SERVERS)
 
 
 def database_fixture(fleet, phases=None):
-    recipient = database_recipient(fleet)
-    if database_environment(fleet.nodes[DATABASE_NODE]['node_id'], recipient):
+    database_enroll(fleet)
+    if phases:
+        phases.lap('database_recipient')
+    if database_environment():
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
                    'cannot restart the nested Gateway after selecting the database family')
         # systemctl restart returns once the units report started; one read confirms both run.
