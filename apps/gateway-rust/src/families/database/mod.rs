@@ -3,7 +3,6 @@ use laravel::routing::Routing;
 mod create;
 pub(super) mod credentials;
 mod destroy;
-mod destroy_statements;
 mod engine;
 mod import;
 mod notices;
@@ -44,7 +43,7 @@ const ENGINE_DEFINITIONS: &[&engine::Definition] = &[
     &server_destroy::ENGINE,
     &server_close::ENGINE,
     &server_create::ENGINE,
-    &destroy::ENGINE,
+    &destroy::worker::ENGINE,
     &import::ENGINE,
     &read::ENGINE,
     &write::ENGINE,
@@ -85,28 +84,15 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[super::EngineHandl
 }];
 
 async fn bound_definition(id: i64) -> laravel::Result<Option<&'static engine::Definition>> {
-    let binding = crate::activity_http::gateway_db()?
-        .query(
-            "select kind, case when kind=? then case
-            when json_type(input,'$.recovery_binding')='object' then 'drop'
-            when json_type(input,'$.create_binding.database_oid')='null' then 'create'
-            end end from operations where id=?",
-        )
-        .bind(destroy::KIND)
+    let kind = crate::activity_http::gateway_db()?
+        .query("select kind from operations where id=?")
         .bind(id)
-        .select_one_as::<(String, Option<String>)>()
+        .scalar::<String>()
         .await?;
-    binding
-        .map(|(kind, recovery)| {
-            match recovery.as_deref() {
-                Some("drop") => return Ok(&destroy::RECOVERY),
-                Some("create") => return Ok(&destroy::CREATE_RECOVERY),
-                _ => {}
-            }
-            engine_definition(&kind)
-                .ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
-        })
-        .transpose()
+    kind.map(|kind| {
+        engine_definition(&kind).ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
+    })
+    .transpose()
 }
 
 pub(crate) use create::object;

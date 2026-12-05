@@ -221,6 +221,11 @@ actions! {
     DatabaseOwnerCreate = "database.owner.create", Host, Node, fenced, at_most_once;
     /// Read the server identity and whether the owner and planned databases are free on one exact PostgreSQL or MySQL run.
     DatabaseOwnerRead = "database.owner.read", Host, Node, fenced, once_per_order;
+    /// Drop the databases and users a removal read found Orbit's, bound by OID or re-read, on one exact PostgreSQL or MySQL
+    /// run (database.destroy).
+    DatabaseRemovalDrop = "database.removal.drop", Host, Node, fenced, at_most_once;
+    /// Classify a connection's owner, users and databases and read what still uses them, on one exact PostgreSQL or MySQL run.
+    DatabaseRemovalRead = "database.removal.read", Host, Node, fenced, once_per_order;
     /// Create the planned databases for their owner and restrict their grants on one exact PostgreSQL or MySQL run.
     DatabaseSchemaCreate = "database.schema.create", Host, Node, fenced, at_most_once;
     /// Create a vacant private directory and return its filesystem identity. Its target is the Node.
@@ -743,6 +748,7 @@ mod tests {
         for action in [
             Action::DatabaseLoginRead,
             Action::DatabaseOwnerRead,
+            Action::DatabaseRemovalRead,
             Action::PostgresAclEnsure,
             Action::PostgresAclRead,
             Action::PostgresAclRestrict,
@@ -767,7 +773,12 @@ mod tests {
             assert!(!action.outside_journal(&input), "{action}");
         }
         assert!(Action::DatabaseDumpLoadRead.outside_journal(&input));
-        for action in [Action::DatabaseDumpLoadStart, Action::DatabaseOwnerCreate, Action::DatabaseSchemaCreate] {
+        for action in [
+            Action::DatabaseDumpLoadStart,
+            Action::DatabaseOwnerCreate,
+            Action::DatabaseRemovalDrop,
+            Action::DatabaseSchemaCreate,
+        ] {
             assert_eq!(action.replay(&input), Replay::AtMostOnce, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }

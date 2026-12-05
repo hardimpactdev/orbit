@@ -1509,15 +1509,18 @@ def dump_file(run, args):
 
 
 def database_plant(run, args):
-    """Setup only: someone else's database on a fixture server (`server`, `database`), a Database server record on app-dev with no
-    Process (`record`: slug, driver, status), or a PostgreSQL connection as the Swamp path recorded it (`legacy`), through the same
-    guest program as database_facts."""
-    if 'legacy' in args:
-        request = {'plant': {'legacy': args['legacy']}}
-    elif 'role' in args:
-        request = {'plant': {'role': args['role']}}
+    """Setup only, case inputs Orbit did not make through its current path: someone else's database on a fixture server (`server`,
+    `database`), a Database server record on app-dev with no Process (`record`: slug, driver, status), a PostgreSQL connection as the
+    Swamp path recorded it (`legacy`), someone else's role (`role`, a MySQL `host` on request), an outside change to a role (`alter`),
+    a CONNECT grant on someone else's database and its revoke (`grant`, `revoke`), an extra user as the Swamp path made it (`user`)
+    and a Valkey connection record (`valkey`), through the same guest program as database_facts."""
+    kinds = [kind for kind in ('legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey') if kind in args]
+    if len(kinds) > 1:
+        raise Infra(f'database_plant takes one kind, not {", ".join(kinds)}')
+    if kinds:
+        request = {'plant': {kinds[0]: args[kinds[0]]}}
     elif ('record' in args) == ('database' in args) or ('database' in args) != ('server' in args):
-        raise Infra('database_plant needs server and database, record, or legacy')
+        raise Infra('database_plant needs server and database, record, legacy, role, alter, grant, revoke, user or valkey')
     else:
         request = {'plant': {'record': args['record']} if 'record' in args else {'server': args['server'], 'database': args['database']}}
     command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '

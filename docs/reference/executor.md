@@ -164,6 +164,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `database.login.read` | The password login of one owner over TCP on one exact PostgreSQL or MySQL run, which must refuse a wrong password first | Built ([contract](#managed-database-creation)) | The owner check of the `operation-database-create` workflow |
 | `database.owner.create` | One locked-then-opened PostgreSQL role or MySQL account with its credential, tagged with the create attempt | Built ([contract](#managed-database-creation)) | The owner part of the `operation-database-create` batch |
 | `database.owner.read` | The server identity and whether one owner and its planned databases are free on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The name guard of the `operation-database-create` batch |
+| `database.removal.drop` | The databases and users a removal read found Orbit's, dropped by OID behind a journaled connection fence (PostgreSQL) or after a fresh check in the same session (MySQL) | Built ([contract](#managed-database-removal)) | The fence, drop, check and restore batches of the `operation-database-destroy` workflow |
+| `database.removal.read` | The classification of one connection's owner, extra users and databases, and what still uses them, on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-removal)) | The blocker query of the `operation-database-destroy` drop batch |
 | `database.schema.create` | The planned databases of one owner and their grants on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The database and grant part of the `operation-database-create` batch |
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
@@ -1191,6 +1193,23 @@ On MySQL the test prefix grant covers every database under the prefix. The read 
 The schema create makes each database for the owner and reads its grants back. On PostgreSQL it sets the owner and locale, revokes `PUBLIC` and grants the public schema to the owner. On MySQL it grants the owner each database and the test prefix first, then creates the databases.
 
 The login read first offers a wrong password and requires the server to refuse it (`database.login_unverified` otherwise), then logs in as the owner on its first database. Capability features `database.owner.create_attempt` and `database.schema.create_attempt` report attempt tagging. Failures carry a code only: `database.connect_failed`, `database.query_failed`, `database.run_unavailable` or `database.owner_login_failed`.
+
+##### Managed database removal
+
+`database:destroy` runs two driver-neutral actions on one exact PostgreSQL or MySQL run, with the same `driver` and `run` input, the same sealed administrative `password` and the same exact-run checks as [Managed database creation](#managed-database-creation). The drop has a 60-second budget; the restore after a failed drop has 15 more.
+
+| Action | Additional input | JSON receipt output |
+| --- | --- | --- |
+| `database.removal.read` | `owner`, `users` (the connection's extra users, each `name` and recorded `replication`), `drop` (the users to drop), `databases`, optional `test_prefix` (MySQL), `attempts`, optional `adopt_owner`, `strict`, `journal` | `server`; `databases` and `users` in input order (the owner first), each with `name`, `state` (`absent`, `own` or `foreign`) and the PostgreSQL `oid`; `foreign`, the foreign names. With `strict` and a foreign name: `refused: database.ownership_unproven` and `foreign` instead. |
+| `database.removal.drop` | `server`, `owner`, `owner_oid` (PostgreSQL), `users`, `databases` and `drop` (each `name` and PostgreSQL `oid`), `keep` (Orbit's users that stay), optional `test_prefix`, `attempts`, optional `adopt_owner`, `journal` | `server`, and the names of the dropped `databases` and `users`. |
+
+A user is Orbit's when it is plain: not reserved, no superuser, create-database, create-role or row-security bypass rights, and on MySQL only `name@'%'` with no account of the name at another host. The owner has no REPLICATION and carries one of `attempts` as its tag, unless `adopt_owner` is true. An extra user may have REPLICATION only when its record says so. A database is Orbit's only when the owner is Orbit's and holds it: PostgreSQL's database owner by OID, or MySQL's grant on the database or on `test_prefix%`.
+
+The read fails with `database.in_use` when something uses the Orbit's databases or the users to drop. On PostgreSQL that means sessions, replication slots, prepared transactions, subscriptions, or `pg_shdepend` rows of a user to drop outside those databases. On MySQL it means processlist sessions, metadata locks, definers of a user to drop outside those schemas, or foreign keys from other schemas.
+
+On PostgreSQL the drop checks each database's OID and owner. It inserts the database's original `ALLOW_CONNECTIONS` into the `journal` table (`schema` and `table`, two plain identifiers) keyed by OID (`ON CONFLICT DO NOTHING`), sets it false, checks blockers again and runs `DROP DATABASE` without FORCE. It then drops each user by OID after another dependency check. On MySQL it repeats the whole classification in its session right before each `DROP DATABASE` and `DROP USER '<name>'@'%'`, and revokes a kept user's grants on the dropped names and the test prefix. A name already absent counts as dropped; one that changed fails with `database.identity_mismatch`.
+
+Any failure with a known outcome, a timeout included, gives each surviving fenced database its journaled value back and clears its journal row. A failed restore answers `database.write_outcome_unknown`, which the Gateway resumes as `resume-drop`. A drop that leaves a name fails with `database.destroy_incomplete`.
 
 
 ##### Managed database import
