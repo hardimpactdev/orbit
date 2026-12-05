@@ -25,8 +25,8 @@ use crate::{invalid, Failure};
 
 /// The time one action may take, from its attach to its last check.
 const BUDGET: Duration = Duration::from_secs(30);
-/// A password the login check offers first. A server that accepts it does not check passwords.
-const WRONG_PASSWORD: &str = "orbit-login-probe-not-the-credential";
+/// Random bytes of the password the login check offers first. A server that accepts it does not check passwords.
+const PROBE_BYTES: usize = 24;
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -235,7 +235,6 @@ impl Session {
                     .password(password)
                     .database(database)
                     .ssl_mode(PgSslMode::Prefer)
-                    .application_name("orbit-executor")
                     .options([
                         ("statement_timeout", "30000"),
                         ("idle_in_transaction_session_timeout", "30000"),
@@ -342,7 +341,7 @@ impl Session {
                 };
                 // A separate read: information_schema and mysql.user compare names under different collations.
                 sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT JSON_UNQUOTE(JSON_EXTRACT(ATTRIBUTE, '$.orbit_attempt')) FROM information_schema.USER_ATTRIBUTES
+                    "SELECT JSON_UNQUOTE(JSON_EXTRACT(ATTRIBUTE, '$.attempt')) FROM information_schema.USER_ATTRIBUTES
                      WHERE USER = ? AND HOST = '%'",
                 )
                 .bind(name)
@@ -622,7 +621,7 @@ async fn create_mysql_owner(
 /// The account starts locked; it opens only after its credential reads back installed.
 fn mysql_create_user_sql(owner: &str, attempt: &str, password: &str) -> String {
     format!(
-        "CREATE USER '{owner}'@'%' IDENTIFIED BY {} ACCOUNT LOCK ATTRIBUTE '{{\"orbit_attempt\":\"{attempt}\"}}'",
+        "CREATE USER '{owner}'@'%' IDENTIFIED BY {} ACCOUNT LOCK ATTRIBUTE '{{\"attempt\":\"{attempt}\"}}'",
         mysql_literal(password)
     )
 }
@@ -817,21 +816,14 @@ pub fn database_login_read(order: &VerifiedOrder, key: &Path) -> Result<Value, F
     validate_databases(input.driver, std::slice::from_ref(&input.database))?;
     let login: Admin = database_run::secret(order, key)?;
     database_run::validate_password(&login.password)?;
-    if login.password == WRONG_PASSWORD {
+    let probe = probe_password()?;
+    if login.password == probe {
         return Err(invalid("the owner credential is the probe password"));
     }
     let exact = Exact::attach(&input.run, input.driver)?;
     let owner = &input.run.user;
     within(exact.deadline, async {
-        match Session::open(
-            input.driver,
-            exact.address,
-            owner,
-            WRONG_PASSWORD,
-            &input.database,
-        )
-        .await
-        {
+        match Session::open(input.driver, exact.address, owner, &probe, &input.database).await {
             Ok(session) => {
                 session.close().await;
                 return Err(Failure::new(
@@ -870,6 +862,22 @@ pub fn database_login_read(order: &VerifiedOrder, key: &Path) -> Result<Value, F
             json!({"authenticated": true, "password_required": true, "user": user, "database": database}),
         )
     })
+}
+
+/// A fresh random password, never the credential: 24 bytes from the kernel, in standard base64.
+fn probe_password() -> Result<String, Failure> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::Read as _;
+    let mut bytes = [0_u8; PROBE_BYTES];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| {
+            Failure::new(
+                "database.query_failed",
+                "no random bytes for the login probe",
+            )
+        })?;
+    Ok(STANDARD.encode(bytes))
 }
 
 async fn whoami(session: Session) -> Result<(String, String), Failure> {

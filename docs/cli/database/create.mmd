@@ -11,7 +11,7 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
   participant GW as Gateway<br/>state machine
-  participant N as Node 12<br/>agent executor · beast-mysql
+  participant N as Node 12<br/>agent executor
   CLI->>GW: database:create shop
   %%> Command:
   %%> - `orbit database:create shop --driver=sqlite --path=/srv/shop.sqlite`
@@ -77,7 +77,7 @@ sequenceDiagram
   %%> What you get:
   %%> - the connection record at once; there is nothing to follow
   opt --server
-    Note over GW: Validate, reserve the name<br/>connection reserved · Operation #5121
+    Note over GW: Validate, reserve the name<br/>Operation #5121
     %%> Requirements:
     %%> - the slug `shop` is free (`database.slug_conflict`)
     %%> - with `--server`: Database server `beast-mysql` is active (`database.server_inactive`), and your Node has an access grant to Node 12
@@ -154,7 +154,7 @@ sequenceDiagram
       N-->>GW: owner logs in
       %%> Returns:
       %%> - the session is the owner on its database
-      Note over GW: Record create success<br/>connection shop · Operation succeeded
+      Note over GW: Record create success<br/>connection shop active
       %%> Result:
       %%> - connection `shop` stays linked to `beast-mysql`, with Node 12's address and port
       %%> - Operation #5121 succeeds with result `backend: active`; `database.created` is broadcast
@@ -162,7 +162,7 @@ sequenceDiagram
       N--xGW: name taken or step failed
       %%> When:
       %%> - a name is taken, SQL fails, the run changed, or the owner cannot log in
-      Note over GW: Keep the connection<br/>Operation failed · rerun after a fix
+      Note over GW: Keep the connection<br/>rerun after a fix
       %%> Result:
       %%> - connection `shop` stays reserved with its encrypted owner password
       %%> - Operation #5121 fails with `database.name_conflict`, `database.server_admin_failed` or `database.owner_login_failed`

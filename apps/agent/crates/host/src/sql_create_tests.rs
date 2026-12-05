@@ -186,7 +186,7 @@ fn statements_name_only_validated_identifiers() {
     let attempt = "0123456789abcdef0123456789abcdef";
     assert_eq!(
         mysql_create_user_sql("shop", attempt, "p'w"),
-        format!("CREATE USER 'shop'@'%' IDENTIFIED BY 'p''w' ACCOUNT LOCK ATTRIBUTE '{{\"orbit_attempt\":\"{attempt}\"}}'")
+        format!("CREATE USER 'shop'@'%' IDENTIFIED BY 'p''w' ACCOUNT LOCK ATTRIBUTE '{{\"attempt\":\"{attempt}\"}}'")
     );
     assert_eq!(
         mysql_alter_sql("shop", "pw"),
@@ -246,5 +246,16 @@ fn drivers_name_their_admin_and_port() {
             Driver::Mysql.container_port()
         ),
         (5432, 3306)
+    );
+}
+
+#[test]
+fn the_login_probe_is_random_and_a_valid_password() {
+    let (first, second) = (probe_password().unwrap(), probe_password().unwrap());
+    assert_ne!(first, second, "each probe is fresh");
+    assert_eq!(first.len(), 32, "24 bytes in base64");
+    assert!(
+        database_run::validate_password(&first).is_ok(),
+        "the probe is a valid password"
     );
 }
