@@ -180,11 +180,16 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
 /// inspect or the name check (the name may be someone else's, and nothing was checked or made yet), and the owner create's
 /// own refusal of a foreign name. A recorded owner is then always one Orbit made or accepted. A repair's existing
 /// connection is never removed. The Operation stays for audit.
-fn releases_reservation(intent: &Value, failed: &str, code: &str) -> bool {
+pub(super) fn releases_reservation(intent: &Value, failed: &str, code: &str) -> bool {
     intent["reserved_connection"] == true
         && (matches!(failed, "inspect-container" | "check-names")
             || (code == "database.name_conflict"
                 && matches!(failed, "create-owner" | "resume-create-owner")))
+}
+
+/// Only a reservation that still exists and no Instance attaches is removed.
+fn releasable(held: Option<i64>, targeted: Option<i64>) -> bool {
+    held.is_some() && targeted.is_none()
 }
 
 async fn release(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result<()> {
@@ -197,7 +202,13 @@ async fn release(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result
         .bind(intent["server_id"].as_i64())
         .scalar::<i64>()
         .await?;
-    if held.is_none() {
+    // An attached connection stays, as PHP keeps one with targets: its Instance names it.
+    let targeted = tx
+        .query("select 1 from database_connection_targets where database_connection_id=? limit 1")
+        .bind(connection)
+        .scalar::<i64>()
+        .await?;
+    if !releasable(held, targeted) {
         return Ok(());
     }
     super::super::notices::connection(tx, "database.deleted", connection).await?;
@@ -569,6 +580,19 @@ mod tests {
                 "{intent} {failed} {code}"
             );
         }
+    }
+
+    #[test]
+    fn an_attached_or_missing_connection_is_never_released() {
+        assert!(releasable(Some(4), None));
+        assert!(
+            !releasable(Some(4), Some(1)),
+            "an Instance target keeps the connection"
+        );
+        assert!(
+            !releasable(None, None),
+            "a connection already gone is left alone"
+        );
     }
 
     #[test]

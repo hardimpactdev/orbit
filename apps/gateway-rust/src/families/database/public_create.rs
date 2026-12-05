@@ -602,7 +602,7 @@ async fn admit_managed(
             Ok(target) => target,
             Err(answer) => return Ok(Err(answer)),
         };
-        return start(tx, id, replay, server, &target, public).await;
+        return start(tx, id, replay, server, &target, as_retry(public)).await;
     }
     if instance.is_some() && server.driver == "redis" {
         return Ok(Err(reject(
@@ -756,6 +756,13 @@ async fn admit_managed(
         .ok_or_else(|| std::io::Error::other("database create input is not an object"))?
         .extend(extra.as_object().cloned().unwrap_or_default());
     start(tx, id, replay, server, &target, public).await
+}
+
+/// A retry follows a run that kept its connection: check-names passed, so the owner and maybe databases exist. The retry
+/// never gives the connection back, whatever step it fails at.
+fn as_retry(mut public: Value) -> Value {
+    public["reserved_connection"] = json!(false);
+    public
 }
 
 /// What the executor needs before anything is recorded: a driver with create actions (Valkey has none yet), the server's
@@ -1676,4 +1683,29 @@ fn clone_valkey_allow(privileges: &str) -> Result<Vec<String>, Answer> {
         }
     }
     Ok(deduped)
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::as_retry;
+    use serde_json::json;
+
+    #[test]
+    fn a_retried_input_never_owns_a_reservation() {
+        let retried =
+            as_retry(json!({"connection_id":4,"reserved_connection":true,"create_attempt":"a"}));
+        assert_eq!(retried["reserved_connection"], false);
+        assert_eq!(
+            retried["create_attempt"], "a",
+            "the retry keeps its attempt"
+        );
+        assert!(
+            !super::super::create::releases_reservation_for_test(
+                &retried,
+                "check-names",
+                "database.name_conflict"
+            ),
+            "a retried run that fails at check-names keeps the connection"
+        );
+    }
 }

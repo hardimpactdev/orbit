@@ -10,6 +10,15 @@ use crate::activity_http::{Answer, respond};
 
 pub(super) mod worker;
 
+#[cfg(test)]
+pub(super) fn releases_reservation_for_test(
+    intent: &serde_json::Value,
+    failed: &str,
+    code: &str,
+) -> bool {
+    worker::releases_reservation(intent, failed, code)
+}
+
 pub(super) fn register(routing: &mut Routing) {
     routing.api(|route| {
         route.post("/v1/database-connections", super::public_create::dispatch);
