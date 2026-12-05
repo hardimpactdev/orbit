@@ -144,6 +144,8 @@ function roleLogin(string $slug, string $name): array
     $database = $server->driver === 'pgsql' ? 'postgres' : '';
 
     return ['role_login' => login($server, $name, $password, $database)];
+}
+
 /** The public half only: the private half never leaves its Node. */
 function recipient(array $request): array
 {
