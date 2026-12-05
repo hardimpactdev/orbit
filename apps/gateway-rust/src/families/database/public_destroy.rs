@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 
 use laravel::{
     axum::{
-        Extension,
         body::Bytes,
         extract::{ConnectInfo, Path},
         http::{HeaderMap, StatusCode, Uri},
@@ -15,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::{
     create::{problem, reserved_role, system_database, system_database_error, valid_slug},
     destroy::{self, Connection, KIND},
-    destroy_statements, notices,
+    notices, public_create,
     server_create::{accepted, reject},
     user_public::{fingerprint_for, replay_kind},
 };
@@ -23,10 +22,7 @@ use crate::{
     activity_http::{self, Answer, gateway_db},
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
-    firewall_ingress::PhpIngress,
-    firewall_notices,
     public_http::{CommandAudit, PublicInput},
-    swamp_start,
 };
 
 const COMMAND: &str = "database:destroy";
@@ -34,14 +30,10 @@ const COMMAND: &str = "database:destroy";
 pub(super) async fn dispatch(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(slug): Path<String>,
-    ingress: Option<Extension<PhpIngress>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(ingress) = ingress {
-        return destroy::destroy(ConnectInfo(peer), Path(slug), ingress, headers).await;
-    }
     let id = activity_http::request_id(&headers);
     let response_id = id.clone();
     laravel::task::spawn(async move {
@@ -192,19 +184,14 @@ pub(crate) async fn commit(
             None,
         ));
     };
-    let plan = match managed_plan(&mut tx, &target, server).await? {
-        Ok(plan) => plan,
-        Err(answer) => return Ok(answer),
-    };
-    let operation = native_operation(&mut tx, id, replay.as_ref(), server, plan).await?;
-    let data = firewall::operation_data(&mut tx, operation, false).await?;
-    tx.commit().await?;
-    Ok(accepted(data, id))
-}
-
-struct Plan {
-    node: i64,
-    public: Value,
+    match admit_managed(&mut tx, id, replay.as_ref(), &target, server).await? {
+        Ok((data, operation)) => {
+            tx.commit().await?;
+            destroy::worker::publish(operation).await;
+            Ok(accepted(data, id))
+        }
+        Err(answer) => Ok(answer),
+    }
 }
 
 #[derive(laravel::db::FromRow)]
@@ -218,25 +205,27 @@ struct Host {
     default_open: i64,
 }
 
-async fn managed_plan(
+/// The executor cannot run this removal: a Valkey server (no removal action yet), or any gap the shared executor check
+/// finds. Nothing is recorded.
+fn executor_unavailable() -> Answer {
+    problem(
+        StatusCode::CONFLICT,
+        "database.executor_unavailable",
+        "The Node cannot run this database removal on its executor.",
+    )
+}
+
+/// Admits a managed removal as one engine run under the server fence. The read classifies the connection's owner, its
+/// recorded users and its databases; the drop list holds only the users no other connection on the server records, so a
+/// shared Instance owner stays.
+async fn admit_managed(
     tx: &mut AnyTransaction<'_>,
+    id: &str,
+    replay: Option<&Replay>,
     target: &Connection,
     server: i64,
-) -> laravel::Result<Result<Plan, Answer>> {
-    if tx.query("select id from operations where kind in ('database.create','database.destroy','database.import')
-        and lock_key=? and json_extract(state,'$.engine.owner')='rust'
-        and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1)")
-        .bind(format!("database_server:{server}")).scalar::<i64>().await?.is_some()
-    {
-        return Ok(Err(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.")));
-    }
-    if tx.query("select id from operations where kind='database.create' and target_type='database_server' and target_id=?
-        and status='failed' and error_code='database.name_conflict' and json_extract(state,'$.engine.owner')='rust'
-        and json_extract(input,'$.connection_id')=?")
-        .bind(server).bind(target.id).scalar::<i64>().await?.is_some()
-    {
-        return Ok(Err(reject(StatusCode::CONFLICT, "database.ownership_unproven", "The Database connection has no exclusive recorded owner.")));
-    }
+) -> laravel::Result<Result<(Value, i64), Answer>> {
+    let fence = format!("database_server:{server}");
     let host = tx
         .query(
             "select s.node_id as node,s.driver,s.port,n.wireguard_ip as address,
@@ -247,8 +236,25 @@ async fn managed_plan(
         .select_one_as::<Host>()
         .await?
         .ok_or_else(|| std::io::Error::other("database server disappeared during removal"))?;
-    if let Err(answer) = swamp_start::ssh_input(tx, host.node).await? {
-        return Ok(Err(answer));
+    if tx
+        .query(
+            "select id from operations where lock_key=? or (status in ('queued','running','waiting')
+            and (lock_key in (?,?,?) or (target_type='database_server' and target_id=?))) limit 1",
+        )
+        .bind(&fence)
+        .bind(format!("database_user:{server}"))
+        .bind(host.process.map(|process| format!("process:{process}")))
+        .bind(format!("database_connection:{}", target.id))
+        .bind(server)
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    {
+        return Ok(Err(reject(
+            StatusCode::CONFLICT,
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        )));
     }
     let databases = match database_names(
         target.database.as_deref(),
@@ -259,42 +265,153 @@ async fn managed_plan(
         Ok(names) => names,
         Err(answer) => return Ok(Err(answer)),
     };
-    let mut users = tx.query("select username from database_connections where id=? and username is not null
+    if host.driver == "redis" {
+        return Ok(Err(executor_unavailable()));
+    }
+    let owner = target.username.clone().unwrap_or_default();
+    let users = tx
+        .query(
+            "select username,coalesce(replication,0) from database_users where database_connection_id=? and username<>?
+            order by id",
+        )
+        .bind(target.id)
+        .bind(&owner)
+        .select_as::<(String, i64)>()
+        .await?;
+    let mut drop = tx.query("select username from database_connections where id=? and username is not null
         union select username from database_users where database_connection_id=?
         except select username from database_connections where database_server_id=? and id<>? and username is not null
         except select u.username from database_users u join database_connections c on c.id=u.database_connection_id
             where c.database_server_id=? and c.id<>?")
         .bind(target.id).bind(target.id).bind(server).bind(target.id).bind(server).bind(target.id)
         .select_as::<(String,)>().await?;
-    users.retain(|(user,)| !user.is_empty() && user != "default" && !reserved(&host.driver, user));
-    let users: Vec<String> = users.into_iter().map(|(user,)| user).collect();
-    let Some(statements) = destroy_statements::render(&host.driver, &databases, &users) else {
+    drop.retain(|(user,)| !user.is_empty() && user != "default" && !reserved(&host.driver, user));
+    let drop: Vec<String> = drop.into_iter().map(|(user,)| user).collect();
+    if !plain_names(&host.driver, &owner, &users, &databases) {
         return Ok(Err(reject(
             StatusCode::UNPROCESSABLE_ENTITY,
             "database.server_admin_invalid",
             "A database or user name is not a plain identifier.",
         )));
-    };
-    let container = host
+    }
+    let Some((process, name)) = host
         .process
-        .zip(host.name)
+        .zip(host.name.as_deref())
         .filter(|(_, name)| valid_slug(name))
-        .map(|(process, name)| format!("orbit-process-{process}-{name}"));
-    let owners: Map<String, Value> = databases
-        .iter()
-        .map(|name| {
-            (
-                name.clone(),
-                json!(target.username.as_deref().unwrap_or_default()),
-            )
-        })
-        .collect();
-    Ok(Ok(Plan {
-        node: host.node,
-        public: json!({"connection_ids":[target.id],"driver":host.driver,
-        "container":container,"host":host.address,"port":host.port,"default_open":host.default_open != 0,
-        "databases":databases,"users":users,"owners":owners,"statements":statements}),
-    }))
+    else {
+        return Ok(Err(executor_unavailable()));
+    };
+    let Some(executor) = public_create::executor_target_for(
+        tx,
+        (server, host.node, &host.driver),
+        destroy::worker::REQUIRED,
+        destroy::worker::FEATURES,
+    )
+    .await?
+    else {
+        return Ok(Err(executor_unavailable()));
+    };
+    let creates = tx
+        .query(
+            "select status,json_extract(input,'$.create_attempt'),coalesce(json_extract(input,'$.adopt_owner'),0),
+            json_extract(state,'$.engine.owner') from operations
+            where kind='database.create' and json_extract(input,'$.connection_id')=? order by id",
+        )
+        .bind(target.id)
+        .select_as::<(String, Option<String>, i64, Option<String>)>()
+        .await?;
+    let identity = Identity::of(&creates);
+    let input = json!({
+        "connection_id": target.id, "server_id": server, "node_id": host.node, "driver": host.driver,
+        "process_id": process, "container": format!("orbit-process-{process}-{name}"),
+        "host": host.address, "port": host.port, "container_port": executor.container_port, "user": executor.admin,
+        "owner": owner,
+        "users": users.iter().map(|(name, replication)| json!({"name": name, "replication": *replication != 0}))
+            .collect::<Vec<_>>(),
+        "drop": drop, "databases": databases,
+        "test_prefix": target.test_database.as_deref().filter(|_| host.driver == "mysql"),
+        "attempts": identity.attempts, "adopt_owner": identity.adopt, "strict": identity.strict,
+        "recorded": {"database": target.database, "username": target.username,
+            "test_database": target.test_database, "test_processes": target.test_processes},
+        "default_open": host.default_open != 0,
+        "recipient": executor.recipient, "server_revision": executor.server_revision,
+        "process_revision": executor.process_revision,
+    });
+    let now = engine::now();
+    let operation = tx
+        .query(
+            "insert into operations
+        (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
+         triggered_by,request_id,idempotency_key,idempotency_fingerprint,lock_key,created_at,updated_at)
+        values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id",
+        )
+        .bind(KIND)
+        .bind(server)
+        .bind(host.node)
+        .bind(input.to_string())
+        .bind(id)
+        .bind(replay.map(|value| value.key.as_str()))
+        .bind(replay.map(|value| value.fingerprint.as_str()))
+        .bind(&fence)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no database removal Operation"))?;
+    destroy::worker::admit(tx, operation).await?;
+    let data = firewall::operation_data(tx, operation, false).await?;
+    Ok(Ok((data, operation)))
+}
+
+/// How the removal proves the owner is Orbit's, from the connection's create Operations.
+#[derive(Debug, PartialEq, Eq)]
+struct Identity {
+    /// The attempts of this connection's own creates that made the owner (none adopted it).
+    attempts: Vec<String>,
+    /// The Gateway recorded the owner before any create of this connection made it: an Instance's shared owner, a repair,
+    /// or a connection the Swamp path made (no Rust create). Any plain role of the name is then Orbit's.
+    adopt: bool,
+    /// The connection was created once: a succeeded create of either path, or a row with no failed Rust create. A foreign
+    /// name then refuses the removal; only a connection whose Rust create failed keeps foreign names and goes.
+    strict: bool,
+}
+
+impl Identity {
+    fn of(creates: &[(String, Option<String>, i64, Option<String>)]) -> Self {
+        let rust: Vec<_> = creates
+            .iter()
+            .filter(|(_, attempt, _, owner)| owner.as_deref() == Some("rust") && attempt.is_some())
+            .collect();
+        let attempts = rust
+            .iter()
+            .filter_map(|(_, attempt, ..)| attempt.clone())
+            .fold(Vec::new(), |mut list, attempt| {
+                if !list.contains(&attempt) {
+                    list.push(attempt);
+                }
+                list
+            });
+        let adopt = rust.is_empty() || rust.iter().any(|(_, _, adopt, _)| *adopt != 0);
+        let succeeded = creates.iter().any(|(status, ..)| status == "succeeded");
+        let failed_rust = rust.iter().any(|(status, ..)| status != "succeeded");
+        Self {
+            attempts,
+            adopt,
+            strict: succeeded || !failed_rust,
+        }
+    }
+}
+
+/// Every name the removal sends is one plain identifier the drivers accept unquoted.
+fn plain_names(driver: &str, owner: &str, users: &[(String, i64)], databases: &[String]) -> bool {
+    let user_max = if driver == "mysql" { 32 } else { 63 };
+    let plain = |name: &str, max: usize| {
+        (1..=max).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    plain(owner, user_max)
+        && users.iter().all(|(name, _)| plain(name, user_max))
+        && databases.iter().all(|name| plain(name, 64))
 }
 
 fn database_names(
@@ -352,45 +469,6 @@ pub(super) fn reserved(driver: &str, user: &str) -> bool {
         ),
         _ => false,
     }
-}
-
-async fn native_operation(
-    tx: &mut AnyTransaction<'_>,
-    id: &str,
-    replay: Option<&Replay>,
-    server: i64,
-    Plan { node, mut public }: Plan,
-) -> laravel::Result<i64> {
-    let now = engine::now();
-    let payload = json!({"commands":[],"projection":{"delete_connections":public["connection_ids"]},
-        "admission":{"kind":KIND,"input":public}});
-    let sealed = laravel::crypt::encrypt_string(&payload.to_string())?;
-    let intent = tx.query("insert into database_execution_intents(target_type,target_id,node_id,payload,created_at,updated_at)
-        values ('database_server',?,?,?,?,?) returning id").bind(server).bind(node).bind(sealed)
-        .bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(|| std::io::Error::other("no database removal intent id"))?;
-    public["intent_id"] = json!(intent);
-    let operation = tx
-        .query(
-            "insert into operations
-        (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
-         triggered_by,request_id,idempotency_key,idempotency_fingerprint,created_at,updated_at)
-        values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?) returning id",
-        )
-        .bind(KIND)
-        .bind(server)
-        .bind(node)
-        .bind(public.to_string())
-        .bind(id)
-        .bind(replay.map(|value| value.key.as_str()))
-        .bind(replay.map(|value| value.fingerprint.as_str()))
-        .bind(&now)
-        .bind(&now)
-        .insert_returning_id()
-        .await?
-        .ok_or_else(|| std::io::Error::other("no database removal Operation"))?;
-    swamp_start::start(tx, operation, node, Some("operation-database-destroy")).await?;
-    firewall_notices::operation(tx, operation, true, true).await?;
-    Ok(operation)
 }
 
 pub(super) async fn dependency_guard(

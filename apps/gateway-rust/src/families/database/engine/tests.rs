@@ -323,21 +323,22 @@ async fn receipt_failure_maps_executor_code_before_projection() {
 }
 
 #[tokio::test]
-async fn role_cleanup_runs_after_the_database_drop_even_with_cancellation() {
+async fn a_resumed_removal_drop_runs_even_with_cancellation() {
     let file = tempfile::NamedTempFile::new().unwrap();
     setup(&file)
         .scope(async || {
             admit().await;
             let mut run = current().await;
-            let definition = &super::super::destroy::ENGINE;
-            let guard = &definition.steps[1];
-            let cleanup = &definition.steps[3];
+            let definition = &super::super::destroy::worker::ENGINE;
+            let check = &definition.steps[1];
+            let resume = super::super::destroy::worker::recovery(&definition.steps[2]).unwrap();
+            run.op.kind = super::super::destroy::KIND.to_owned();
             run.op.cancel_requested_at = Some("requested".into());
-            run.spec = *guard;
+            run.spec = *check;
             assert_eq!(next(&run, run.ready_ms, false), Next::Cancel);
-            run.spec = *cleanup;
+            run.spec = resume;
             assert_eq!(
-                next(&run, run.ready_ms + cleanup.budget_ms, false),
+                next(&run, run.ready_ms + resume.budget_ms, false),
                 Next::Send
             );
         })

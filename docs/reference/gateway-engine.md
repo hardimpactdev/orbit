@@ -133,13 +133,13 @@ The worker holds the server fence and inspects the exact Docker run. It then run
 
 A definitive failure releases the server fence. An uncertain write keeps the fence and resumes under the same Operation with the admitted attempt, which tags the owner the executor made. A rerun of a failed create within 24 hours reuses that attempt.
 
-## Managed PostgreSQL removal in the development spike
+## Managed database removal
 
-The `database` entry in `ORBIT_RUST_FAMILIES` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
+The `database` entry in `ORBIT_RUST_FAMILIES` routes `DELETE /api/v1/database-connections/{database_connection}` to the Rust handler. Removing a connection without a server deletes the record at once. A managed removal on a MySQL or PostgreSQL server runs on the engine with no Swamp path. Admission requires the server's running Docker Process, an enrolled recipient and a current executor report of `database.removal.read` and `database.removal.drop`. Otherwise it answers `409 database.executor_unavailable` before it records anything. A Valkey removal gets the same refusal until Valkey has a removal action.
 
-Removal of a definitively failed create binds the original attempt and carries its signed catalog evidence forward. Before a database committed, Rust verifies its absence and removes only a role with the recorded OID and attempt comment. Once a database committed, the guard checks its recorded OID and the same role identity before removal. The Gateway removes the connection record and publishes the change after the required absence receipts.
+Admission records the connection's owner, its extra users, the users to drop (those no other connection on the server records) and how to prove the owner: the create attempts of this connection, or adoption for an Instance's shared owner, a repaired connection or one the Swamp path made. It also records whether the connection was ever created.
 
-The worker seals to the server Node's recorded [database recipient key](/reference/executor#the-database-recipient-key), which the Node's converge enrolls. It reads the admin credential from the encrypted server record and binds its sealed order input to the signed nonce. See [the executor input contract](/reference/executor#database-actions-bound-to-a-container-run).
+The worker holds the server fence and inspects the exact Docker run. `database.removal.read` classifies every name. A created connection with a foreign name fails with `database.ownership_unproven` before any drop, and the Operation result lists the names. `database.removal.drop` drops only what the read found Orbit's, bound to the same identities. An unknown drop outcome resumes as `resume-drop` and keeps the fence. The Gateway deletes the connection and its users, and broadcasts `database.deleted`, only while the record is the one it admitted and no Instance attaches it. [Managed database removal](/reference/executor#managed-database-removal)
 
 ## SQL query and database import
 

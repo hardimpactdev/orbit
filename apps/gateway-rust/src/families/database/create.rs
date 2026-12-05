@@ -1,4 +1,4 @@
-use laravel::axum::{http::StatusCode, response::Response};
+use laravel::axum::http::StatusCode;
 use laravel::routing::Routing;
 use orbit_executor_core::action::Action;
 use orbit_nats::machine::NodeCapabilities;
@@ -6,7 +6,7 @@ use serde::Deserializer as _;
 use serde::de::{MapAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::activity_http::{Answer, respond};
+use crate::activity_http::Answer;
 
 pub(super) mod worker;
 
@@ -186,30 +186,7 @@ pub(super) fn system_database_error() -> Answer {
     )
 }
 
-pub(super) fn outside_scope() -> Answer {
-    problem(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "database.candidate_scope",
-        "This database request is outside the Rust candidate scope.",
-    )
-}
-
 pub(super) use super::server_create::reject as problem;
-
-pub(super) fn finish(kind: &str, request: &str, result: laravel::Result<Answer>) -> Response {
-    let (status, body, _) = result.unwrap_or_else(|_| {
-        tracing::warn!(
-            kind,
-            "Database candidate admission could not read Gateway state"
-        );
-        problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "gateway.unhandled",
-            "The gateway could not complete the request.",
-        )
-    });
-    respond(status, request, body)
-}
 
 /// The Node cannot run this create on its executor: no recipient key, no admin credential, no reported actions, or a
 /// driver without create actions (Valkey). Nothing is recorded.

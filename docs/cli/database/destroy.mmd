@@ -1,18 +1,16 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, DECISIONS R1-R4, 5 (swamp role SSH identity), round 2 bugs (server admin password by its own vault key, cleanup on pass or fail). docs/reference/database-servers.md#remove-a-database.
-  %% Tightened: flow-tighten 2026-11-02, rules 6, 16, 19, 22 (no copied scripts or cleanup, no ownership read, blocker check and drops in one SQL batch on stdin).
+  %% Target design: ADR 0244 task, DECISIONS R1-R4; docs/reference/database-servers.md#remove-a-database; ADR 0271 and docs/reference/gateway-engine.md (execution).
+  %% Engine flow (phase 1): a managed removal runs on the server Node's executor through the driver-neutral sqlx removal actions. Admission requires the server's running Docker Process, the Node's enrolled database recipient and a current executor report of the removal actions; otherwise 409 database.executor_unavailable before anything is recorded. Valkey gets the same refusal until it has a removal action. No Swamp path; instance:destroy keeps its own Swamp child for owned databases.
   %% status: draft
   %% command: database:destroy
   %% kind: database.destroy
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>serve on Node 209
-  participant N as Node 12<br/>beast-mysql server
+  participant GW as Gateway<br/>state machine
+  participant N as Node 12<br/>agent executor
   CLI->>GW: database:destroy shop
   %%> Command:
   %%> - `orbit database:destroy shop --force`
@@ -25,116 +23,76 @@ sequenceDiagram
   Note over CLI: Confirm destruction<br/>default No
   %%> What it does:
   %%> - ask on a terminal before sending the request; decline cancels
-  Note over GW: Check, plan the removal<br/>task #5124 · lock beast-mysql
+  Note over GW: Check, plan the removal<br/>task #5124 · lock beast-pg
   %%> Requirements:
-  %%> - your Node has an access grant to Node 12
+  %%> - your Node has an access grant to the Gateway Node
   %%> - no Instance attaches `shop` (`database.connection_attached`); detach with `instance:database:remove` first
   %%> - AI router setup and Analytics do not use it
-  %%> - no database creation or other removal runs on `beast-mysql`; the Gateway holds one lock per Database server
+  %%> - no other Operation holds `beast-pg` (`operation.target_busy`); the Gateway holds one lock per Database server
   %%> Plans:
   %%> - the databases: `shop`, its test database and the recorded test pool on MySQL or PostgreSQL
-  %%> - the users Orbit created for `shop` that no other connection on the server uses
+  %%> - the users to drop: the owner and recorded extra users that no other connection on the server records; a shared Instance owner stays
+  %%> - how to prove the owner is Orbit's: the create attempts that tagged it, or the record alone for an adopted, repaired or Swamp-made owner
   %%> - system databases such as `mysql` or `postgres` are refused before any run
-  %%> Decides:
-  %%> - whether only the record goes, or the database must leave the server
   alt connection without a server
     Note over GW: Delete only the record<br/>R1: no run, database stays
     %%> When:
     %%> - a registered external database or SQLite file
     %%> Result:
-    %%> - connection `shop` is deleted
-    %%> - the database itself stays where it is; Orbit never created it
-    %%> - no Swamp run starts (R1)
+    %%> - connection `shop` is deleted at once (200); the database stays where it is
     GW-->>CLI: Connection destroyed<br/>database kept
-    %%> What you get:
-    %%> - the final result at once; there is nothing to follow
+  else Valkey server, or the Node cannot run it
+    Note over GW: Refuse, record nothing<br/>409 executor_unavailable
+    %%> When:
+    %%> - a Valkey server: it has no removal action yet
+    %%> - the server's Docker Process is not running, the Node's database recipient is not enrolled, or its executor does not report `database.removal.read` and `database.removal.drop`
+    %%> Result:
+    %%> - `database.executor_unavailable` (409); no Operation, the record stays
+    GW-->>CLI: 409 refused<br/>database.executor_unavailable
   else database on a server
-    GW->>SW: Start run, full intent<br/>operation-database-destroy
-    %%> What it does:
-    %%> - starts one Swamp run on serve (Node 209)
-    %%> Inputs:
-    %%> - the planned databases (with the recorded test database and pool) and unshared users
-    %%> - four vault key names, one per batch (`database-destroy-5124-fence`, `-drop`, `-gone`, `-restore`); each value is the admin password line and its statements, so the password never enters the intent
-    %%> - Node 12's address and SSH host keys; the SSH identity comes from the `swamp` role
     GW-->>CLI: 202 Accepted<br/>task #5124
     %%> What you get:
-    %%> - the task number, at once
-    %%> Next:
-    %%> - the CLI follows the task with `operation:show`
-    opt PostgreSQL server
-      SW->>N: Fence new clients<br/>docker exec -i · SQL on stdin
-      %%> How:
-      %%> - Swamp reaches Node 12 over SSH from 209 with the official `@swamp/ssh` behavior; nothing is copied to the Node
-      %%> - one `docker exec -i` into the server container, the admin password as the first stdin line, then the statements
-      %%> What it does:
-      %%> - stops new clients from connecting to every planned database
-      %%> - journals each database's prior value in `orbit_admin.database_removal_fences`, in the same transaction
-      %%> Not included:
-      %%> - existing clients stay connected; Orbit never force-disconnects them
-    end
-    SW->>N: Drop databases and users<br/>docker exec -i · SQL on stdin
+    %%> - the task number, at once; the CLI follows it with `operation:show`
+    GW->>N: docker.container.read<br/>the exact server run
     %%> What it does:
-    %%> - one statement batch on stdin: first the blocker query, then each planned database, then each planned user that no other connection on `beast-mysql` uses
-    %%> - a missing database or user counts as removed
-    %%> Blocks:
-    %%> - PostgreSQL: sessions, replication slots, prepared transactions, subscriptions, outside dependencies of a removed role
-    %%> - MySQL: connected clients, metadata locks, outside definers, cross-schema foreign keys
-    %%> - any blocker ends the batch with `database.in_use` before the first drop
-    %%> Per driver:
-    %%> - admin login: the admin password as the first stdin line, from the vault, read inside the container
-    %%> - Valkey: no database; `ACL DELUSER`, then `ACL SAVE`; the user's keys stay
-    %%> - Valkey default login: the removal plan excludes `default`; its credentials and keys stay
-    %%> Not included:
-    %%> - no ownership read first: the plan comes from the Gateway's records
-    SW->>N: Check they are gone<br/>docker exec -i · SELECT
+    %%> - reads the server container's id and start time; every later order binds to that run
+    GW->>N: database.removal.read<br/>classify, check blockers
     %%> What it does:
-    %%> - checks that no planned database or user is left on the server; the check fails the run while one remains
-    %%> Why:
-    %%> - the removal only counts when the server shows it; this is the one end check, and a parent run such as `instance:destroy` sees a refusal too
-    opt a step failed
-      SW->>N: Restore the fence<br/>prior ALLOW_CONNECTIONS
-      %%> When:
-      %%> - only after a failed step on a fenced PostgreSQL server: a step with `dependsOn` and the condition `failed`
-      %%> What it does:
-      %%> - gives each surviving database its exact prior value from the journal
+    %%> - logs in with sqlx at the published endpoint as the admin, sealed to the Node
+    %%> - classifies each name as absent, Orbit's or foreign
+    %%> Orbit's:
+    %%> - a user that is plain: not reserved, no superuser, create, role or RLS rights, and on MySQL only `name@'%'` with no account at another host
+    %%> - the owner also carries a create attempt of this connection, unless the Gateway adopted it; an extra user has REPLICATION only when its record says so
+    %%> - a database only when that owner holds it (PostgreSQL owner, MySQL grant)
+    %%> Blocks with `database.in_use`, before any drop:
+    %%> - PostgreSQL: sessions, replication slots, prepared transactions, subscriptions, outside dependencies of a user to drop
+    %%> - MySQL: connected clients, metadata locks, outside definers of a user to drop, cross-schema foreign keys
+    alt a created connection with a foreign name
+      Note over GW: Fail, keep everything<br/>ownership_unproven
+      %%> Result:
+      %%> - the task fails with `database.ownership_unproven`; its result names the foreign names
+      %%> - nothing is dropped; the record stays
+    else Orbit's names, or a create that never succeeded
+      GW->>N: database.removal.drop<br/>by OID, behind a fence
+      %%> PostgreSQL:
+      %%> - each database: checks its OID, journals `ALLOW_CONNECTIONS` in `orbit_admin.database_removal_fences`, closes it to new clients, checks blockers, then `DROP DATABASE` without FORCE
+      %%> - then each user to drop, by OID
+      %%> MySQL:
+      %%> - before each drop, repeats the whole classification in the same session; only a name still Orbit's goes
+      %%> - a kept shared owner loses its grants on the dropped names and the test prefix
       %%> If it fails:
-      %%> - the journal stays; the next `database:destroy` restores or finishes
-    end
-    alt every step passes
-      N-->>SW: set absent
-      %%> Returns:
-      %%> - the check passed for every database and user
-      SW-->>GW: Run succeeded<br/>terminal event
-      %%> How the Gateway learns it:
-      %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
+      %%> - each surviving database gets its journaled value back; an unknown outcome runs again as `resume-drop`
+      %%> Never:
+      %%> - a foreign name, or a user another connection records
+      N-->>GW: Dropped, checked gone<br/>names and OIDs
       Note over GW: Delete the connection<br/>users too · task succeeded
       %%> Result:
-      %%> - connection `shop` and its recorded users are deleted
-      %%> - task #5124 succeeds
-    else blocked or a drop fails
-      N--xSW: in use or exit ≠ 0
-      %%> When:
-      %%> - a blocker, an ownership refusal, a failed drop, or a lost SSH connection
-      SW--xGW: Run failed<br/>error_code, failed step
-      %%> The Gateway reads:
-      %%> - which step failed and its error code, for example `database.in_use`
-      Note over GW: Keep the connection<br/>task failed · rerun after a fix
-      %%> Result:
-      %%> - connection `shop` stays with its users and attachments; the task records the failure
-      %%> - task #5124 fails
-      %%> On the Node:
-      %%> - after a blocker, nothing was dropped
-      %%> - after a failed drop, the dropped objects stay gone; there is no rollback
-      %%> Retry:
-      %%> - stop the clients or remove the blockers, then run the same command again
-      %%> - a rerun repeats the checks and counts missing objects as removed
+      %%> - connection `shop` and its recorded users are deleted, and `database.deleted` is broadcast
+      %%> - the result lists what was dropped and what was kept
+      %%> - the record stays (`record: kept`) if it changed or an Instance attached it meanwhile
     end
     loop every 2 s until terminal
       CLI->>GW: operation:show #5124
-      %%> What it does:
-      %%> - asks for the task's status every 2 seconds until it has ended
       GW-->>CLI: status + result
-      %%> Returns:
-      %%> - the current status, and the result once the task has ended
     end
   end

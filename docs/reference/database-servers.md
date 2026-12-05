@@ -216,7 +216,7 @@ The user receives `LOGIN REPLICATION`, database `CONNECT`, `public` schema `USAG
 
 ## How Orbit runs admin commands
 
-`database:create` logs in with sqlx at the server's published endpoint, through the executor actions in [Managed database creation](/reference/executor#managed-database-creation). The admin password reaches the executor sealed to the Node's database recipient.
+`database:create` and `database:destroy` log in with sqlx at the server's published endpoint, through the executor actions in [Managed database creation](/reference/executor#managed-database-creation) and [Managed database removal](/reference/executor#managed-database-removal). The admin password reaches the executor sealed to the Node's database recipient.
 
 Other admin batches run via `docker exec -i` inside the server container, reading the admin password from the first line of standard input followed by the statements. Passwords never appear in command arguments, host environment variables, Docker exec metadata, or files on disk. Connection [reads](/reference/database-connections#inspect-a-registered-connection) and [writes](/reference/database-connections#direct-sql-writes) run the same way as the connection's own user.
 
@@ -228,17 +228,24 @@ The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It 
 
 ## Remove a database
 
-`database:destroy` drops the primary database, test database, recorded test pool, and any user created for the connection that no other connection on the server shares. Unrecorded names, admin logins, and system roles are never dropped. Orbit deletes the Gateway record only after every planned object is gone; if a failure interrupts removal, repeat the command to finish.
+`database:destroy` drops the primary database, test database, recorded test pool, and the users recorded for the connection that no other connection on the server records. An Instance's shared owner stays while another connection uses it; on MySQL it loses its grants on the dropped databases and the test prefix. Admin logins and system roles are never dropped. Orbit deletes the Gateway record only after every name it dropped is gone; if a failure interrupts removal, repeat the command to finish.
 
-Before dropping anything, Orbit checks the complete removal set:
+A managed removal on MySQL or PostgreSQL runs on the server Node's executor, with no Swamp path. The Node must be able to run it: the server's Docker Process is running, the Node's database recipient is enrolled and its executor reports the removal actions. Otherwise Orbit answers `database.executor_unavailable` (409) before it records anything. Valkey has no executor removal action yet, so removing a connection on a `redis` server gets the same answer. [Managed database removal](/reference/gateway-engine#managed-database-removal)
 
-- **PostgreSQL:** fences new connections, then checks active sessions, replication slots (including inactive logical slots), prepared transactions, subscriptions, and external role dependencies.
-- **MySQL:** checks connected clients, metadata locks on planned schemas, external stored objects whose definer is a removed user, and cross-schema foreign keys.
-- **Valkey:** deletes the connection's ACL user with `ACL DELUSER` and runs `ACL SAVE`, leaving keys intact. A connection with no username (logging in as `default`) deletes only the Gateway record.
+Before dropping anything, Orbit reads what the server holds under each name:
 
-Any blocker fails the Operation with `database.in_use` (409) without dropping anything; Orbit never force-disconnects clients. Stop clients or remove blocking dependencies and retry. [`instance:destroy`](/reference/instance-removal#replication-slots) also checks PostgreSQL replication slots before admission and refuses with `instance.database_replication_slot`.
+- **Orbit's user:** a plain login (no superuser, create-database, create-role or row-security bypass rights, and on MySQL only the `'%'` account with no account of the name at another host). The owner must also carry this connection's create attempt, unless Orbit adopted it: an Instance's shared owner, a repaired connection, or one the Swamp path made. A recorded extra user may have REPLICATION only when its record says so.
+- **Orbit's database:** one that Orbit's owner holds: the PostgreSQL database owner, or the MySQL grant on it or on its test prefix.
+- **Foreign:** anything else. Orbit never drops a foreign name. For a connection that was ever created, a foreign name fails the Operation with `database.ownership_unproven` before any drop, and the Operation result names it; the record stays. Only a connection whose create never succeeded keeps its foreign names and goes. For example, `ALTER ROLE shop CREATEDB` for parallel tests makes the owner foreign, so the removal keeps `shop` and its data.
 
-The Rust-routed removal of a standalone PostgreSQL database uses a non-forced drop with the database and owner OIDs recorded by the executor. A PostgreSQL session that opens before the drop can still block removal. The connection policy stays as recorded on the server.
+Orbit then checks what still uses the names it would drop:
+
+- **PostgreSQL:** active sessions, replication slots (including inactive logical slots), prepared transactions, subscriptions, and dependencies of a user to drop outside the dropped databases.
+- **MySQL:** connected clients, metadata locks on planned schemas, stored objects outside the dropped schemas whose definer is a user to drop, and cross-schema foreign keys.
+
+Any blocker fails the Operation with `database.in_use` without dropping anything; Orbit never force-disconnects clients. Stop clients or remove blocking dependencies and retry. [`instance:destroy`](/reference/instance-removal#replication-slots) also checks PostgreSQL replication slots before admission and refuses with `instance.database_replication_slot`.
+
+The drop binds each PostgreSQL database and role to the OID the read saw. Each database is closed to new clients first, with its original `ALLOW_CONNECTIONS` journaled by OID in `orbit_admin.database_removal_fences`, then dropped without FORCE. A failure restores each surviving database's journaled value. On MySQL the drop repeats the whole check in its own session right before each `DROP`.
 
 ## Remove a server
 
