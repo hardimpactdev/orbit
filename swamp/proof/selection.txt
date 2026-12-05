@@ -116,6 +116,7 @@ packages/php-sdk/src/Requests/Instances/MigrateInstanceRequest.php  instance:mig
 swamp/ansible/tasks/node-ufw.yml                          node:converge
 swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
+swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
 swamp/proof/node/list.cases.yaml                          node:list
 apps/cli/app/Commands/Nodes/**                               node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key
 apps/cli/app/Support/CommandVocabulary/node.php              node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key

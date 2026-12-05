@@ -1111,6 +1111,8 @@ The converge reports the public half in its result. The Gateway records it on th
 
 Every database operation that seals a secret for the executor reads the recipient from the Node record. A Node with no record answers `409 database.executor_unavailable` before anything is recorded. Run `orbit node:converge <node> --base` to enroll a Node. If the key file on a Node is lost while the record stays, sealed orders fail on the Node. Run `orbit node:converge <node> --base --full`, which makes a new key and records it.
 
+`node.agent_rekey` seals the new agent secret to the same recipient. Its `file.sealed.ensure` names `/etc/orbit/executor/database.key` as `recipient_path`, and the Gateway sends it only to an executor that reports `file.sealed.ensure_recipient_base64` ([Agent secret](/reference/node-agent#agent-secret)).
+
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
 | `postgres.acl.ensure` | `cluster`, `database`, `owner`, `schema`, `identity`, `role`, `role_oid`, and `resource` | `password` | `identity`, `role_oid`, and `present: true`. |
