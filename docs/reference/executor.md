@@ -1200,10 +1200,17 @@ The login read first offers a wrong password and requires the server to refuse i
 `database.dump.load.start` (at most once, sealed to the database recipient) takes `driver`, `run` (as above, with the owner as `run.user`), `database`, `path`, `file_account` (the Node's SSH user, as the Node record names it) and `load`, 32 lowercase hex digits that name the load. Its box's `secret` is the owner's `password`. In order, it:
 
 1. checks the path rule again: absolute, `.sql` or `.sql.gz`, only letters, digits, `.`, `_`, `-` and `/`, no `.` or `..` part;
-2. opens the file on a thread with the SSH user's uid and gid and no supplementary groups. `openat2` refuses a symbolic link anywhere in the path. The open does not block, so a named pipe never holds it. The open file must be a regular file that this user owns. An account with uid 0 is refused;
+2. opens the file as the SSH user (see the file rules below);
 3. attaches to the exact run and logs in as the owner over TCP at the published port: PostgreSQL with SCRAM, MySQL over TLS;
 4. proves the database is the recorded one: the session's user and database are the owner and the recorded database (see the identity rules below);
 5. counts the tables: PostgreSQL relations of kinds `r`, `p`, `v`, `m` and `f` outside `information_schema` and `pg_*`, MySQL tables and views with `TABLE_SCHEMA` the recorded name. More than 0 refuses.
+
+The file rules of step 2:
+
+- The open runs on a thread with the SSH user's uid and gid and no supplementary groups. An account with uid 0 is refused.
+- `openat2` refuses a symbolic link anywhere in the path.
+- The open does not block, so a named pipe never holds it.
+- The open file must be a regular file that this user owns.
 
 The identity rules of step 4:
 
