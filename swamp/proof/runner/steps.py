@@ -1282,8 +1282,20 @@ def reply_call(run, label, args, request, node_id=None, follow='data.id'):
     except fleet_module.FleetError as error:
         raise Infra(str(error)) from error
     run.calls += 1
-    run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
+    run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': redacted(request), 'answer': answer}, indent=2))
     return answer, before
+
+
+# Request fields the evidence never keeps: the Vault fixture account's credentials a case sends in a body.
+SECRET_FIELDS = frozenset({'client_secret', 'master_password'})
+
+
+def redacted(value):
+    if isinstance(value, dict):
+        return {key: '[REDACTED]' if key in SECRET_FIELDS else redacted(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redacted(item) for item in value]
+    return value
 
 
 def api_from(run, node, request):
@@ -1476,6 +1488,84 @@ def database_facts(run, args):
     return check_json(facts, args.get('expect') or [])
 
 
+def vault_fixture(run, args):
+    """Batch setup of the `vault` batch (fleet.py `vault_fixture`): the vault family on the Rust Gateway, the extension, the planted
+    Vaultwarden and its private Route, and the seeded account."""
+    try:
+        fleet_module.vault_fixture(run.fleet)
+    except fleet_module.FleetError as error:
+        raise Infra(f'vault_fixture: {error}') from error
+    return []
+
+
+def vault_credentials(run, args):
+    """Binds the fixture account for the case's requests: ${vault_url}, ${vault_client_id}, ${vault_client_secret},
+    ${vault_master_password}, ${vault_organization} and ${vault_collection}. The api evidence redacts the two secrets."""
+    done = run.fleet.sh('gateway', f'cat {fleet_module.VAULT_CREDENTIALS}')
+    try:
+        found = json.loads(done.stdout)
+    except ValueError:
+        found = None
+    keys = ('url', 'client_id', 'client_secret', 'master_password', 'organization', 'collection')
+    if done.returncode or not isinstance(found, dict) or not all(isinstance(found.get(key), str) and found[key] for key in keys):
+        raise Infra('vault_credentials: the Vault fixture has no account; the batch needs vault_fixture')
+    run.names.update({f'vault_{key}': found[key] for key in keys})
+    return []
+
+
+# The guest-side scan of `vault_facts`, as root on the nested Gateway: whether a fixture secret or a `wrong` text appears in the
+# journal, the kept Reverb events or the Gateway's application logs. It reads the secrets there and prints only booleans.
+VAULT_LEAKS = r"""
+import json, pathlib, subprocess, sys
+fixture = json.load(open(sys.argv[1]))
+secrets = [value for value in [fixture.get('client_secret'), fixture.get('master_password'), *json.loads(sys.argv[2])]
+           if isinstance(value, str) and len(value) >= 8]
+def holds(text):
+    return any(secret in text for secret in secrets)
+journal = subprocess.run(['journalctl', '--no-pager', '-o', 'cat'], capture_output=True, text=True, errors='replace').stdout
+def scan(folder, pattern):
+    return any(holds(path.read_text(errors='replace')) for path in pathlib.Path(folder).glob(pattern) if path.is_file())
+print(json.dumps({'journal': holds(journal), 'events': scan(sys.argv[3], '*.jsonl'), 'logs': scan(sys.argv[4], '*.log')}))
+"""
+
+
+def vault_facts(run, args):
+    """What vault:setup left (tools/swamp-proof-guest/vault-facts.php on the nested Gateway): the stored configuration, the verification
+    time, the last error, the sealed snapshots, with `operation` an Operation's owner and status, with `activity: latest` the newest
+    vault:setup Activity row, and `leaks`: where a fixture secret or a `wrong` text appears in the Gateway's tables, journal, kept
+    Reverb events or logs. `vault_items` counts the ciphers the fixture account's organization holds in Vaultwarden, live or trashed,
+    read from its own store on app-dev. `expect` checks paths of those facts. No secret leaves the guests."""
+    wrong = [str(text) for text in args.get('wrong') or []]
+    request = {'wrong': wrong, **{key: args[key] for key in ('operation', 'activity') if key in args}}
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/vault-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    if done.returncode or not facts:
+        raise Infra(f'vault_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    scan = run.fleet.sh('gateway', shlex.join(['python3', '-I', '-c', VAULT_LEAKS, fleet_module.VAULT_CREDENTIALS, json.dumps(wrong), CAPTURE,
+                                                fleet_module.NODE_CHECKOUT + '/apps/gateway/storage/logs']), timeout=90)
+    found = json_line(scan.stdout.strip().splitlines()[-1]) if scan.stdout.strip() else {}
+    if scan.returncode or not found:
+        raise Infra(f'vault_facts: the leak scan failed: exit {scan.returncode}, {(scan.stderr or scan.stdout).strip()[-300:]}')
+    facts['leaks'] = {'tables': facts.get('leaks'), **found}
+    items = run.fleet.sh(fleet_module.VAULT_NODE, shlex.join(['python3', '-I', '-c', VAULT_ITEMS, fleet_module.VAULT_DATA + '/db.sqlite3']), timeout=60)
+    facts['vault_items'] = int(items.stdout.strip()) if items.returncode == 0 and items.stdout.strip().isdigit() else None
+    run.calls += 1
+    run.evidence_text(f'vault-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
+# The ciphers of every organization in the planted Vaultwarden's own SQLite store, live and trashed: the fixture account has one
+# organization and Orbit's setup probe is its only writer, so a setup that cleans up leaves none.
+VAULT_ITEMS = r"""
+import sqlite3, sys
+database = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)
+print(database.execute('SELECT count(*) FROM ciphers WHERE organization_uuid IS NOT NULL').fetchone()[0])
+"""
+
+
 def dump_file(run, args):
     """Setup only, caller input: the dump a caller copies to the server's Node before database:import (as `scp` would), at `path` on `on`
     (default app-dev). `content` is written as the Node's SSH user (the `user` the Node record shows), compressed with `gzip: true`.
@@ -1566,6 +1656,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
+FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,

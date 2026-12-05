@@ -35,6 +35,9 @@ STEPS = {
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
+    'vault_fixture': (('setup',), set(), set()),
+    'vault_credentials': (('setup',), set(), set()),
+    'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -329,6 +332,10 @@ def placeholders(value):
     return set()
 
 
+# The names `vault_credentials` binds (steps.py): the Vault fixture account a case sends.
+VAULT_NAMES = tuple(f'vault_{key}' for key in ('url', 'client_id', 'client_secret', 'master_password', 'organization', 'collection'))
+
+
 def bound_names(steps, extra):
     """Names the listener steps bind, plus the names the case brings."""
     names = set(extra)
@@ -339,6 +346,8 @@ def bound_names(steps, extra):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
+        if step.name == 'vault_credentials':
+            names.update(VAULT_NAMES)
         if step.name == 'listener':
             names.update(step.args.get('ports') or [])
             if step.args.get('block'):
