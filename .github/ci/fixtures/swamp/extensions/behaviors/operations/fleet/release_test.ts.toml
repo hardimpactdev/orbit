@@ -5,7 +5,6 @@ inputs = [
   "swamp/extensions/behaviors/operations/fleet/release.ts",
   "swamp/extensions/behaviors/operations/fleet/release_local.ts",
   "swamp/workflows/workflow-operation-fleet-rollout.yaml",
-  "swamp/workflows/workflow-operation-fleet-cli-converge.yaml",
   "swamp/workflows/workflow-fleet-release-node.yaml",
 ]
 cases = [

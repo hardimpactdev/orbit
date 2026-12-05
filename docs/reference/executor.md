@@ -186,10 +186,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.volume.read` | One named Docker volume and its ordered ownership labels | Built. [Its contract](#dockervolumeread) | Retained-volume observation of `metrics.disable` |
 | `dotenv.ensure` | Keys of one dotenv file, on the Node or inside one Incus instance (`at`, feature `dotenv.ensure_at`) | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `dotenv.guest.merge` | Merge one private render into an observed guest dotenv file | Built | Preserve unrelated lines and report key names only |
-| `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. | Built | Fleet CLI convergence |
+| `executable.inspect` | Read a sanitized version token and self-update help capability from one named executable as a non-root account. The executor drops to that account itself (supplementary groups, group, uid, no new privileges, the environment `runuser` gives) and runs only the inspected program. | Built | Fleet CLI convergence |
 | `file.create_if_absent` | Publish one file at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `file.delete_if_digest` | Delete one plain file matching a digest. | Built ([contract](#conditional-files-and-apt-observations)) |  The guarded peer-file deletion of `node.remove` |
-| `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. | Built | Versioned release assets |
+| `file.download.ensure` | One absent or digest-pinned file from a digest-pinned HTTPS URL, with byte and time limits and explicit owner, mode and redirect hosts. An identical file reports zero changes. The executor fetches it in process (HTTPS only, no proxy, the host's trust store, no redirect followed without the policy check), with no `curl`. | Built | Versioned release assets |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.executable.version` | One digest-pinned executable run under its non-root owner to confirm a version | Built ([contract](#conditional-files-and-apt-observations)) | Check a prepared Process release |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
@@ -643,6 +643,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
+
+An `owner` names its user and group; host primitives on the Node resolve them through the host's NSS in process (glibc `getpwnam_r` and `getgrnam_r`, a name of digits only read as an id, as `getent` reads it), so every `nsswitch.conf` source answers in its order without starting a process. `account.read` and `account.ensure` keep their fixed `getent` calls (below).
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 

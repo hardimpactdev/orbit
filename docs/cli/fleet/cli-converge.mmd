@@ -1,73 +1,72 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, DECISIONS R1-R4, rule 22 (official cfgmgmt, no shipped script). docs/reference/node-provisioning.md#orbit-cli.
-  %% Real steps 2026-11-02: prepare, node-N (fleet-release-node: gate, cli, record), finish.
+  %% Target design: ADR 0244 task, DECISIONS R1-R4, rule 22. docs/reference/node-provisioning.md#orbit-cli; ADR 0271 and docs/reference/gateway-engine.md (execution).
+  %% Engine flow (phase 1): PHP admits the fleet and its desired CLI release (DesiredFleetState), then binds one receipt plan that the Gateway engine runs over NATS and each Node's executor. A Node that would install needs a current executor report of executable.inspect, file.read, file.download.ensure and file.ensure with their guard features; otherwise 409 fleet.executor_unavailable before anything is recorded. No Swamp path.
   %% status: draft
   %% command: none · POST /api/v1/fleet/cli/converge
   %% kind: fleet.cli_converge
   autonumber
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>serve on Node 209
-  participant N as Target Node<br/>reached over ssh
-  Note over GW: Converge the CLI<br/>task #5170
+  participant CLI as Caller<br/>API · MCP tool
+  participant GW as Gateway<br/>state machine
+  participant N as Node 12<br/>agent executor
+  CLI->>GW: POST /api/v1/fleet/cli/converge
   %%> When:
-  %%> - an operator or a tool calls `POST /api/v1/fleet/cli/converge`, for the CLI-eligible Nodes of the rollout set
+  %%> - an operator or a tool calls `POST /api/v1/fleet/cli/converge` (MCP `fleet-cli-converge`), for the CLI-eligible Nodes of the rollout set
   %%> Input:
   %%> - optional API field `node_ids`, for example `[12]`, limits convergence to those eligible Nodes
-  %%> - without it, the whole rollout set is selected; an ineligible listed Node is rejected before admission
+  %%> - without it, the whole rollout set is selected; an ineligible listed Node is rejected before admission (`fleet.cli_target_excluded`, 422), and so is an empty fleet
+  Note over GW: Plan each Node<br/>task #5170 · publication lease
+  %%> Requirements:
+  %%> - your Node has an access grant to the Gateway Node
+  %%> - the serving Gateway has a recorded Node (`fleet.cli_plan_failed`, 409)
   %%> What it decides:
-  %%> - per Node: the CLI release with its SHA-256, the root profile, and the public SSH descriptor of each Node that installs
-  %%> - a Node without a CLI caller is skipped (`cli_not_required`); a Node whose release is unpublished is also skipped; neither needs an SSH target
-  %%> Result:
-  %%> - task #5170 recorded with the full intent; the Gateway replies 202
-  GW->>SW: Start run, full intent<br/>operation-fleet-cli-converge
-  %%> What it does:
-  %%> - starts one Swamp run on serve (Node 209) for the selected Nodes
-  Note over SW: Freeze the Node list<br/>prepare
-  %%> What it does:
-  %%> - validates the full admitted workflow input and records the Nodes in order; no Gateway read
-  loop each Node, one at a time
-    Note over SW: Check the Node may publish<br/>fleet-release-node · gate
-    %%> What it does:
-    %%> - the `fleet-release-node` child starts on Node 209; its `gate` step checks that every earlier Node succeeded; native cancellation stops the run
-    %%> - a skipped Node or a planning error records the outcome without touching the Node
-    SW->>N: Install the CLI release<br/>cli · node-cli-install
-    %%> How:
-    %%> - Swamp reaches Node 12 over SSH from 209, with `@swamp/ssh` and the admitted host keys
-    %%> What it does:
-    %%> - reads `orbit --version`; a Node that runs this release, a newer one, or a commit build keeps it
-    %%> - otherwise downloads the release with `@swamp/cfgmgmt/fetch` and its `checksum`, checks the new file reports the release version, and switches the link with `@swamp/cfgmgmt/link`
-    %%> - a file that does not report a valid Orbit version is replaced by the admitted release
-    %%> - writes root's profile, 0600, with `@swamp/cfgmgmt/file`
-    Note over SW: Record the CLI outcome<br/>record
-    %%> What it does:
-    %%> - the `record` step on Node 209 records `converged` or `unchanged` with the CLI version, or `cli.install_failed`
-    %%> Not included:
-    %%> - the Node agent; its `observer` step runs only for `fleet.rollout`, so this task needs no worker on Node 12
-  end
-  Note over SW: Report each Node<br/>finish
-  %%> What it does:
-  %%> - reads each Node's `record` output and returns one bounded result per Node
-  %%> - a native assertion fails the run after a failed Node; the Gateway captures the completed result even in a failed run
-  alt every Node converged
-    SW-->>GW: Run succeeded<br/>terminal event · per Node
-    %%> How the Gateway learns it:
-    %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
-    Note over GW: Record each Node<br/>task done
-    %%> Result:
-    %%> - task #5170 succeeds; `operation:show` returns each Node's outcome and CLI version
-  else a Node fails
-    N--xSW: install or check failed
+  %%> - per Node: the CLI release with its SHA-256 and the root profile
+  %%> - a Node without a CLI caller is skipped (`cli_not_required`), and so is a Node whose release is unpublished
+  %%> - a Node whose release, account or profile cannot be planned fails at admission (`fleet.cli_plan_failed`) without an order
+  alt a Node to install cannot run it
+    Note over GW: Refuse, record nothing<br/>409 executor_unavailable
     %%> When:
-    %%> - a download, checksum, version check, link or profile write fails on Node 12
-    SW--xGW: Run failed<br/>Node 12 · cli.install_failed
-    %%> What it does:
-    %%> - Swamp visits no later Node; later Nodes stay `pending`
-    Note over GW: Fail the task<br/>Node 12 · task failed
-    %%> On the Node:
-    %%> - the old CLI link stays when the switch did not happen; there is no rollback
-    %%> Retry:
-    %%> - fix the cause and call converge again; it is a new task and safe to rerun
+    %%> - a Node that would install has no current executor report of `executable.inspect`, `file.read`, `file.download.ensure` and `file.ensure`, or lacks the features `file.download.ensure_expected_digest`, `file.ensure_expected_link` or `file.read_entries`
+    %%> Result:
+    %%> - `fleet.executor_unavailable` (409) with `error.details.node_id`; no Operation, no lease
+    GW-->>CLI: 409 refused<br/>fleet.executor_unavailable
+  else every Node can be planned
+    GW-->>CLI: 202 Accepted<br/>task #5170
+    %%> What you get:
+    %%> - the task number, at once; follow it with `operation:show`
+    loop each Node, in order
+      Note over GW: Take the Node's lease<br/>skip or fail at admission
+      %%> What it does:
+      %%> - a skipped Node or a planning error records its outcome without an order
+      %%> - otherwise the engine takes the Node's publication lease, shared with `fleet.rollout` and `node:converge`; a busy Node is deferred (`node.update_busy`)
+      GW->>N: executable.inspect<br/>orbit --version as the Node user
+      %%> What it does:
+      %%> - runs `/usr/local/bin/orbit --version` and `self-update --help` as the Node's account, with no new privileges
+      %%> - a Node that runs this release, a newer one with self-update, or a commit build keeps it, and skips the install steps
+      GW->>N: file.read, file.download.ensure<br/>pinned SHA-256
+      %%> What it does:
+      %%> - reads the link and the candidate file, then downloads the release over HTTPS (no proxy, the host's trust store, at most three redirects to the asset host) and checks its SHA-256 before it publishes `orbit-<version>`, 0755 root
+      GW->>N: executable.inspect, file.ensure link<br/>the candidate reports the release
+      %%> What it does:
+      %%> - the candidate must report exactly the release version; the link switches only from the revision it read
+      GW->>N: file.ensure profile<br/>/root/.orbit/config.json 0600
+      %%> What it does:
+      %%> - writes root's profile and reads back the directory, file mode and digest
+    end
+    alt every Node converged
+      Note over GW: Record each Node<br/>task done
+      %%> Result:
+      %%> - task #5170 succeeds; `operation:show` returns each Node's outcome (`converged`, `unchanged`, `skipped`, `deferred`) and CLI version
+    else a Node fails
+      N--xGW: install or check failed
+      %%> When:
+      %%> - a download, checksum, version check, link or profile write fails on Node 12
+      Note over GW: Fail the task<br/>Node 12 · cli.install_failed
+      %%> What it does:
+      %%> - later Nodes stay `pending`; the old CLI link stays when the switch did not happen; there is no rollback
+      %%> Retry:
+      %%> - fix the cause and call converge again; it is a new task and safe to rerun
+    end
   end

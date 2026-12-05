@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace App\Domain\Fleet;
 
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
+use App\Support\ValidatedData;
+use LogicException;
 
 final readonly class RustFleetCliConverge
 {
@@ -17,18 +20,47 @@ final readonly class RustFleetCliConverge
 
     public function __construct(private RustReceiptPlan $worker) {}
 
-    /** @param list<array<string,mixed>> $nodes
-     * @return array<string,array<string,mixed>>|null
+    /**
+     * The admitted rows, with `plan_error` set on a row that would install but whose release, account or profile the plan
+     * cannot use, so the Node fails at admission with that code instead of sending an order.
+     *
+     * @param  list<array<string,mixed>>  $nodes
+     * @return list<array<string,mixed>>
      */
-    public function plan(array $nodes): ?array
+    public function admitted(array $nodes): array
     {
-        $qualified = config()->array('orbit.rust_fleet_cli_nodes');
+        return array_map(static function (array $node): array {
+            $release = $node['release'];
+            $user = $node['user'];
+            if (! is_string($node['skip_reason']) && ! is_string($node['plan_error']) && (! is_array($release)
+                || ! is_string($user) || $user === 'root' || preg_match('/\A[a-z_][a-z0-9_-]{0,31}\z/D', $user) !== 1
+                || ! is_string($release['version'] ?? null) || preg_match('/\A0\.[1-9][0-9]{0,9}\.0\z/D', $release['version']) !== 1
+                || ! is_string($release['url'] ?? null) || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $release['url']) !== 1
+                || ! is_string($release['sha256'] ?? null) || preg_match('/\A[0-9a-f]{64}\z/D', $release['sha256']) !== 1
+                || ! is_string($node['profile']) || strlen($node['profile']) > 1024 * 1024)) {
+                $node['plan_error'] = 'fleet.cli_plan_failed';
+            }
+
+            return $node;
+        }, $nodes);
+    }
+
+    /**
+     * The receipt plan of every admitted Node ({@see self::admitted()}). A Node that is skipped, or whose release could not
+     * be planned, gets one `inspect` step that ends at admission without an order. A Node that would install must have an
+     * executor that reports every action and feature the plan sends, or the whole admission is refused and nothing is
+     * recorded.
+     *
+     * @param  list<array<string,mixed>>  $nodes
+     * @return array<string,array<string,mixed>>
+     */
+    public function plan(array $nodes): array
+    {
         $steps = [];
-        $hasHost = false;
         foreach ($nodes as $node) {
             $id = $node['node_id'];
             if (! is_int($id)) {
-                return null;
+                throw new LogicException('A fleet CLI member needs its Node ID.');
             }
             $skip = $node['skip_reason'];
             $error = $node['plan_error'];
@@ -38,21 +70,19 @@ final readonly class RustFleetCliConverge
 
                 continue;
             }
-
-            $release = $node['release'];
-            $user = $node['user'];
-            if (! in_array((string) $id, $qualified, true) || ! is_array($release)
-                || ! is_string($user) || $user === 'root' || preg_match('/\A[a-z_][a-z0-9_-]{0,31}\z/D', $user) !== 1
-                || ! is_string($version = $release['version'] ?? null) || preg_match('/\A0\.[1-9][0-9]{0,9}\.0\z/D', $version) !== 1
-                || ! is_string($url = $release['url'] ?? null) || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $url) !== 1
-                || ! is_string($sha = $release['sha256'] ?? null) || preg_match('/\A[0-9a-f]{64}\z/D', $sha) !== 1
-                || ! is_string($profile = $node['profile']) || strlen($profile) > 1024 * 1024
-                || ! $this->worker->available(self::Kind, $id, self::Actions,
-                    ['file.download.ensure_expected_digest', 'file.ensure_expected_link', 'file.read_entries'])) {
-                return null;
+            if (! $this->worker->available(self::Kind, $id, self::Actions,
+                ['file.download.ensure_expected_digest', 'file.ensure_expected_link', 'file.read_entries'], owned: true)) {
+                throw new ResourceOperationException('fleet.executor_unavailable',
+                    'A Node to converge has no executor that can install the CLI.', 409, details: ['node_id' => $id]);
             }
+            // admitted() checked each of these before the row reached the plan.
+            $release = ValidatedData::object($node['release']);
+            $version = ValidatedData::string($release['version'] ?? null);
+            $url = ValidatedData::string($release['url'] ?? null);
+            $sha = ValidatedData::string($release['sha256'] ?? null);
+            $user = ValidatedData::string($node['user']);
+            $profile = ValidatedData::string($node['profile']);
 
-            $hasHost = true;
             $inspect = ['action' => 'executable.inspect', 'input' => ['path' => self::Path, 'user' => $user, 'banner' => 'Orbit'],
                 'expect' => true, 'capture' => true, 'version' => $version];
             $candidate = self::Path.'-'.$version;
@@ -87,7 +117,7 @@ final readonly class RustFleetCliConverge
             }
         }
 
-        return $hasHost ? $steps : null;
+        return $steps;
     }
 
     /** @param array<string,array<string,mixed>> $steps */

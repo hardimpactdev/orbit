@@ -5,7 +5,6 @@ use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{fchown, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags, RenameFlags};
@@ -17,6 +16,7 @@ use crate::{absolute, fs, invalid, parse, Failure, Ids, Owner, System, DIGEST};
 const FAILED: &str = "file.download_failed";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_URL: usize = 4096;
+const USER_AGENT: &str = "orbit-executor";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +84,10 @@ pub fn download_ensure(
     ensure(system, value, fetch)
 }
 
-#[expect(clippy::too_many_lines, reason = "Keep the digest guard and publication sequence in one place")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the digest guard and publication sequence in one place"
+)]
 fn ensure(
     system: &impl System,
     value: &serde_json::Value,
@@ -303,72 +306,198 @@ fn url_host(url: &str) -> Option<&str> {
     hostname(host).then_some(host)
 }
 
-/// No redirect is followed by curl. The next URL, if any, is checked by the caller before a new invocation.
+/// One request of at most `max` body bytes within `left`, with no redirect followed: the next URL, made absolute against
+/// this one as curl's `redirect_url` was, goes back to the caller, which checks it against the signed policy first.
+/// Only HTTPS, no proxy (the executor's environment names none), the host's own trust store, and no content encoding.
 fn fetch(url: &str, left: Duration, max: u64, dest: &mut File) -> Result<Option<String>, Failure> {
-    let millis = left.as_millis();
-    if millis == 0 {
+    if left.as_millis() == 0 {
         return Err(failed());
     }
-    let seconds = format!("{}.{:03}", millis / 1000, millis % 1000);
-    let mut child = Command::new("/usr/bin/timeout")
-        .env_clear()
-        .args([
-            "--signal=KILL",
-            &seconds,
-            "/usr/bin/curl",
-            "-q",
-            "--silent",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--max-time",
-            &seconds,
-            "--max-filesize",
-            &max.to_string(),
-            "--write-out",
-            "%{stderr}%{http_code}\n%{redirect_url}",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let current = reqwest::Url::parse(url).map_err(|_| failed())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|_| failed())?;
-    let stderr = child.stderr.take().expect("piped curl stderr");
-    let report = std::thread::spawn(move || {
-        let mut report = Vec::new();
-        stderr.take(u64::try_from(MAX_URL).map_err(io::Error::other)? + 5).read_to_end(&mut report)?;
-        Ok::<_, io::Error>(report)
-    });
-    let transferred = (|| {
-        let mut request = child.stdin.take().ok_or_else(failed)?;
-        writeln!(request, "url = \"{url}\"").map_err(|_| failed())?;
-        drop(request);
-        let stdout = child.stdout.take().ok_or_else(failed)?;
-        let length = io::copy(&mut stdout.take(max + 1), dest).map_err(|_| failed())?;
-        (length <= max).then_some(()).ok_or_else(failed)
-    })();
-    let response = child.wait().map_err(|_| failed());
-    let report = report.join().map_err(|_| failed())?.map_err(|_| failed())?;
-    transferred?;
-    if !response?.success() || report.len() > MAX_URL + 4 {
+    let client = client(left)
+        .https_only(true)
+        .build()
+        .map_err(|_| failed())?;
+    runtime.block_on(async {
+        tokio::time::timeout(left, transfer(&client, current, max, dest))
+            .await
+            .map_err(|_| failed())?
+    })
+}
+
+fn client(left: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .tls_built_in_native_certs(true)
+        .user_agent(USER_AGENT)
+        .timeout(left)
+}
+
+async fn transfer(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    max: u64,
+    dest: &mut File,
+) -> Result<Option<String>, Failure> {
+    let mut response = client.get(url.clone()).send().await.map_err(|_| failed())?;
+    let status = response.status().as_u16();
+    let next = match status {
+        200 => None,
+        301 | 302 | 303 | 307 | 308 => {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(failed)?;
+            let next = url.join(location).map_err(|_| failed())?;
+            if next.as_str().len() > MAX_URL || url_host(next.as_str()).is_none() {
+                return Err(failed());
+            }
+            Some(next.to_string())
+        }
+        _ => return Err(failed()),
+    };
+    if response.content_length().is_some_and(|length| length > max) {
         return Err(failed());
     }
-    let report = std::str::from_utf8(&report).map_err(|_| failed())?;
-    match report.split_once('\n') {
-        Some(("200", "")) => Ok(None),
-        Some(("301" | "302" | "303" | "307" | "308", redirect)) if url_host(redirect).is_some() => {
-            Ok(Some(redirect.to_owned()))
-        }
-        _ => Err(failed()),
+    let mut length = 0_u64;
+    while let Some(chunk) = response.chunk().await.map_err(|_| failed())? {
+        length = length
+            .checked_add(u64::try_from(chunk.len()).map_err(|_| failed())?)
+            .filter(|total| *total <= max)
+            .ok_or_else(failed)?;
+        dest.write_all(&chunk).map_err(|_| failed())?;
     }
+    Ok(next)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::NodeSystem;
+    use std::process::Command;
+
+    /// Answers one connection with `reply` (the raw HTTP response), after `delay`.
+    async fn serve(reply: &'static [u8], delay: Duration) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = socket.read(&mut request).await;
+            tokio::time::sleep(delay).await;
+            let _ = socket.write_all(reply).await;
+            let _ = socket.shutdown().await;
+        });
+        format!("http://{address}/dir/file")
+    }
+
+    #[test]
+    fn transfer_follows_no_redirect_and_bounds_status_size_and_time() {
+        type Case = (
+            &'static str,
+            &'static [u8],
+            u64,
+            u64,
+            Result<Option<&'static str>, ()>,
+            &'static [u8],
+        );
+        let cases: [Case; 9] = [
+            ("200 body", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nrelease", 64, 0, Ok(None), b"release"),
+            ("200 at the limit", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nrelease", 7, 0, Ok(None), b"release"),
+            ("declared too large", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nrelease", 6, 0, Err(()), b""),
+            ("chunked too large", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nrele\r\n3\r\nase\r\n0\r\n\r\n", 6, 0, Err(()), b"rele"),
+            ("absolute redirect", b"HTTP/1.1 302 Found\r\nLocation: https://assets.example.org/a?s=1\r\nContent-Length: 0\r\n\r\n", 64, 0, Ok(Some("https://assets.example.org/a?s=1")), b""),
+            ("307 redirect with body", b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://assets.example.org/b\r\nContent-Length: 4\r\n\r\nmove", 64, 0, Ok(Some("https://assets.example.org/b")), b"move"),
+            ("plain HTTP redirect", b"HTTP/1.1 301 Moved\r\nLocation: http://assets.example.org/a\r\nContent-Length: 0\r\n\r\n", 64, 0, Err(()), b""),
+            ("not found", b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope", 64, 0, Err(()), b""),
+            ("too slow", b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nrelease", 64, 600, Err(()), b""),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (name, reply, max, delay, expected, body) in cases {
+            let scratch = tempfile::tempfile().unwrap();
+            let mut file = scratch;
+            let left = Duration::from_millis(300);
+            let outcome = runtime.block_on(async {
+                let url = serve(reply, Duration::from_millis(delay)).await;
+                let client = client(left).build().unwrap();
+                tokio::time::timeout(
+                    left,
+                    transfer(&client, reqwest::Url::parse(&url).unwrap(), max, &mut file),
+                )
+                .await
+                .map_err(|_| failed())
+                .and_then(|result| result)
+            });
+            assert_eq!(
+                outcome.map_err(|_| ()),
+                expected.map(|next| next.map(str::to_owned)),
+                "{name}"
+            );
+            let mut written = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut written).unwrap();
+            assert_eq!(written, body, "{name}");
+        }
+    }
+
+    #[test]
+    fn relative_redirect_becomes_absolute_against_the_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut file = tempfile::tempfile().unwrap();
+        // A relative Location joins the request URL, as curl's redirect_url did; a plain-HTTP origin then fails the HTTPS check.
+        let outcome = runtime.block_on(async {
+            let url = serve(
+                b"HTTP/1.1 302 Found\r\nLocation: other\r\nContent-Length: 0\r\n\r\n",
+                Duration::ZERO,
+            )
+            .await;
+            transfer(
+                &client(Duration::from_secs(1)).build().unwrap(),
+                reqwest::Url::parse(&url).unwrap(),
+                64,
+                &mut file,
+            )
+            .await
+        });
+        assert!(outcome.is_err());
+        let base = reqwest::Url::parse("https://release.example.org/dir/file").unwrap();
+        assert_eq!(
+            base.join("other").unwrap().as_str(),
+            "https://release.example.org/dir/other"
+        );
+    }
+
+    #[test]
+    fn fetch_refuses_plain_http_and_an_empty_budget() {
+        let mut file = tempfile::tempfile().unwrap();
+        assert!(fetch(
+            "http://127.0.0.1:9/file",
+            Duration::from_secs(1),
+            64,
+            &mut file
+        )
+        .is_err());
+        assert!(fetch(
+            "https://release.example.org/file",
+            Duration::from_micros(500),
+            64,
+            &mut file
+        )
+        .is_err());
+    }
 
     #[test]
     fn download_checks_redirects_and_digest_before_publishing_and_replays_locally() {

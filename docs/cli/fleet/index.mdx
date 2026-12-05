@@ -3,7 +3,9 @@ title: "fleet"
 sidebarTitle: "Overview"
 description: "How the fleet rollout and CLI convergence bring the managed Nodes to the Gateway's release, and how the fleet reboot reboots them into their security fixes."
 covers:
-  - swamp/workflows/workflow-operation-fleet-{rollout,cli-converge,reboot}.yaml
+  - swamp/workflows/workflow-operation-fleet-{rollout,reboot}.yaml
+  - apps/gateway/app/Actions/Fleet/AdmitFleetCliAction.php
+  - apps/gateway/app/Domain/Fleet/RustFleetCliConverge.php
   - swamp/workflows/workflow-fleet-reboot-node.yaml
 ---
 
@@ -17,7 +19,7 @@ The Gateway supplies each run's full Node intent and records its terminal result
 
 <div className="flow-at" data-chart="fleet/rollout"></div>
 
-`POST /api/v1/fleet/cli/converge` publishes only the CLI, through the same children. It names why it leaves a Node out as that Node's skip reason.
+`POST /api/v1/fleet/cli/converge` publishes only the CLI. It runs on the Gateway engine, over NATS and each Node's executor, not in Swamp: the Gateway reads the installed CLI, downloads the pinned release, switches the link and writes root's profile with signed executor orders. It names why it leaves a Node out as that Node's skip reason. A Node that would install but whose executor cannot run those orders refuses the whole request with `fleet.executor_unavailable` (409), and nothing is recorded.
 
 <div className="flow-at" data-chart="fleet/cli-converge"></div>
 

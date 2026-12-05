@@ -47,6 +47,7 @@
 //! checked by its SHA-256.
 
 mod account;
+mod nss;
 mod account_ensure;
 mod account_file;
 mod acl;
@@ -425,8 +426,7 @@ pub trait System {
     ///
     /// A message when the user does not exist.
     fn user(&self, name: &str) -> Result<u32, String> {
-        let line = self.run(10, &strings(&["/usr/bin/getent", "passwd", name]))?;
-        line.trim().split(':').nth(2).and_then(|uid| uid.parse().ok()).ok_or_else(|| format!("no user {name}"))
+        nss::user(name).ok_or_else(|| format!("no user {name}"))
     }
 
     /// A group's id by name.
@@ -435,8 +435,7 @@ pub trait System {
     ///
     /// A message when the group does not exist.
     fn group(&self, name: &str) -> Result<u32, String> {
-        let line = self.run(10, &strings(&["/usr/bin/getent", "group", name]))?;
-        line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
+        nss::group(name).ok_or_else(|| format!("no group {name}"))
     }
 
     /// The uid, gid and permission bits of a path, without following a final link.

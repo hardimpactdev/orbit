@@ -157,7 +157,7 @@ iPadOS devices join WireGuard as unmanaged peers with no SSH host key, no roles,
 
 ## Orbit CLI
 
-Only Nodes with an active `ci-runner` assignment carry the packaged Orbit CLI. `fleet.cli_converge` (`POST /api/v1/fleet/cli/converge`), `fleet.rollout`, and enrollment run `node-cli-install` from the Swamp Node over SSH:
+Only Nodes with an active `ci-runner` assignment carry the packaged Orbit CLI. `fleet.rollout` and enrollment run `node-cli-install` from the Swamp Node over SSH. `fleet.cli_converge` (`POST /api/v1/fleet/cli/converge`) installs the same files through the Gateway engine and the Node's executor (`executable.inspect`, `file.download.ensure`, `file.ensure`); a Node whose executor cannot run them refuses the request with `fleet.executor_unavailable` (409):
 
 | Item | Path or value |
 | --- | --- |
@@ -165,7 +165,7 @@ Only Nodes with an active `ci-runner` assignment carry the packaged Orbit CLI. `
 | Symlink | `/usr/local/bin/orbit` pointing to the active version |
 | Profile | `/root/.orbit/config.json` (`root:root`, `0600`) pointing to `https://<gateway-wg-ip>` with `/etc/orbit/agent/ca.pem` |
 
-Existing newer releases or commit builds are kept unless you run `orbit node:converge NODE --base --full`. Nodes without CLI intent have managed CLI files removed during base convergence. Error codes: `cli.release_unavailable`, `cli.architecture_unsupported`, `cli.install_failed`, and `cli.configuration_failed`.
+Existing newer releases or commit builds are kept unless you run `orbit node:converge NODE --base --full`. Nodes without CLI intent have managed CLI files removed during base convergence. Error codes: `cli.release_unavailable`, `cli.architecture_unsupported`, `cli.install_failed`, and `cli.configuration_failed`; `fleet.cli_converge` adds `fleet.cli_plan_failed` for a Node it cannot plan, `fleet.cli_target_excluded` (422) for an ineligible or empty selection, and `fleet.executor_unavailable` (409).
 
 ## Converge the Orbit footprint
 

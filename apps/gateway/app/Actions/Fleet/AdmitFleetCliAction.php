@@ -9,7 +9,6 @@ use App\Domain\Fleet\CliConvergePlan;
 use App\Domain\Fleet\FleetRolloutMembership;
 use App\Domain\Fleet\RustFleetCliConverge;
 use App\Domain\Gateway\GatewayServingHost;
-use App\Domain\Nodes\SwampNode;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use App\Models\Operation;
@@ -21,11 +20,6 @@ final readonly class AdmitFleetCliAction
 {
     public function __construct(private StartOperationAction $start, private CliConvergePlan $plan,
         private FleetRolloutMembership $membership, private GatewayServingHost $gateway) {}
-
-    public function execute(Node $node, ?string $triggeredBy = null, ?string $requestId = null): Operation
-    {
-        return $this->admit([$node], $node->id, $triggeredBy, $requestId);
-    }
 
     /** @param list<int>|null $nodeIds */
     public function fleet(?array $nodeIds = null): Operation
@@ -39,24 +33,29 @@ final readonly class AdmitFleetCliAction
             throw new ResourceOperationException('fleet.cli_target_excluded', 'The requested Nodes are not eligible fleet members.', 422);
         }
 
-        return DB::transaction(fn (): Operation => $this->admit($nodes, $root, 'swamp', null, manual: true));
+        if ($nodes === []) {
+            throw new ResourceOperationException('fleet.cli_target_excluded', 'The fleet has no eligible member to converge.', 422);
+        }
+
+        return DB::transaction(fn (): Operation => $this->admit($nodes, $root));
     }
 
-    /** @param list<Node> $nodes */
-    private function admit(array $nodes, int $root, ?string $triggeredBy, ?string $requestId, bool $manual = false): Operation
+    /**
+     * The Gateway engine runs the plan over NATS and each Node's executor; no Swamp workflow runs. A refusal from the
+     * plan (`fleet.executor_unavailable`) comes before the Operation exists, so nothing is recorded.
+     *
+     * @param  list<Node>  $nodes
+     */
+    private function admit(array $nodes, int $root): Operation
     {
-        $members = array_map(fn (Node $node): array => ['node_id' => $node->id, ...$this->plan->fleetInput($node), 'agent' => null], $nodes);
         $worker = app(RustFleetCliConverge::class);
-        $steps = $manual ? $worker->plan($members) : null;
-        // Its steps run on the Swamp Node and read and record this intent, so that Node owns it.
-        $operation = $this->start->execute('fleet.cli_converge', 'fleet', $root, SwampNode::node()->id, [
+        $members = $worker->admitted(array_map(fn (Node $node): array => ['node_id' => $node->id, ...$this->plan->input($node), 'agent' => null], $nodes));
+        $steps = $worker->plan($members);
+        $operation = $this->start->execute('fleet.cli_converge', 'fleet', $root, $root, [
             'nodes' => $members,
-            'participant_node_ids' => array_values(array_unique([$root, SwampNode::id(), ...array_map(static fn (Node $node): int => $node->id, $nodes)])),
-        ], $triggeredBy, $requestId, lockKey: $steps === null ? null : 'fleet_cli_converge:'.Str::uuid(),
-            start: $steps === null, workerPublication: $steps !== null);
-        if ($steps !== null) {
-            $worker->bind($operation, $steps);
-        }
+            'participant_node_ids' => array_values(array_unique([$root, ...array_map(static fn (Node $node): int => $node->id, $nodes)])),
+        ], 'swamp', null, lockKey: 'fleet_cli_converge:'.Str::uuid(), start: false, workerPublication: true);
+        $worker->bind($operation, $steps);
 
         return $operation;
     }
