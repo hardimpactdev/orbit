@@ -712,7 +712,10 @@ jobs:
       swamp_checks: ${{ steps.plan.outputs.swamp_checks }}
       gateway_release: ${{ steps.plan.outputs.gateway_release }}
       swamp_base_ref: ${{ steps.plan.outputs.swamp_base_ref }}
-      proof_run: ${{ steps.plan.outputs.proof_run }}
+      # Phase 1 of the Rust Gateway migration proves each operation in its own fresh-clone job, so pull requests into
+      # its branch select no CI proof: the eligibility and proof jobs skip and Required checks does not wait for them.
+      # A retarget to main does not rerun CI; see "The proof run job" in docs/reference/implementation-loop.md.
+      proof_run: ${{ github.base_ref == 'feat/gateway-rust-migration' && 'false' || steps.plan.outputs.proof_run }}
       proof_base: ${{ steps.plan.outputs.proof_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
