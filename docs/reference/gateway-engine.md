@@ -153,7 +153,7 @@ The worker holds the server fence and inspects the exact Docker run. `database.r
 
 The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. For a query, the private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
 
-The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
+The existing query workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
 
 The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
 
