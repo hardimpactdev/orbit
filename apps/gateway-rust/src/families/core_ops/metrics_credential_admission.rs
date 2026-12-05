@@ -4,8 +4,9 @@ use laravel::db::AnyTransaction;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+pub(super) use super::metrics_credentials_worker::KIND;
 use super::metrics_credentials_worker::{
-    ACTION, ACTIVE_KEY, FENCE, KIND, PENDING_KEY, admit_step, protected_setting, recipient,
+    ACTION, ACTIVE_KEY, FENCE, PENDING_KEY, admit_step, protected_setting, recipient,
 };
 use crate::activity_http::{Answer, error, gateway_db};
 use crate::credential_admission::Replay;
