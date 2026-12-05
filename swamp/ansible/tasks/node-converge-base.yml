@@ -21,7 +21,8 @@
 - name: Require the admitted verifier
   when: *manual_only
   ansible.builtin.assert:
-    that: [agent_secret.stat.checksum | default('') in secrets.agent_verifier.split(',')]
+    that:
+      - agent_secret.stat.checksum | default('') in secrets.agent_verifier.split(',')
     quiet: true
   no_log: true
 - name: Protect the existing agent secret
