@@ -254,7 +254,7 @@ async fn admit(
     if !advertises(report.as_ref(), action.name()) {
         return Ok(executor_unavailable("missing_capability"));
     }
-    if super::credentials::recipient_in(tx, node).await?.is_none()
+    if super::credentials::recipient_in(&mut tx, node).await?.is_none()
         || (action == Action::PostgresCatalogRead && catalog_keys().is_none())
     {
         return Ok(executor_unavailable("recipient_unavailable"));

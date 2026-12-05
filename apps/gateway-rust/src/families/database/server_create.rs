@@ -15,7 +15,7 @@ use laravel::{
     db::AnyTransaction,
     routing::Routing,
 };
-use orbit_executor_core::{action::Action, seal};
+use orbit_executor_core::action::Action;
 use orbit_nats::machine::{NodeCapabilities, Outcome};
 use sha2::{Digest, Sha256};
 

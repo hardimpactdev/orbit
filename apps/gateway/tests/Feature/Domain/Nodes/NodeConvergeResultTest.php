@@ -19,6 +19,7 @@ use App\Models\Operation;
 use App\Models\Tool;
 use App\Models\ToolManagerRecord;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Str;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -379,21 +380,24 @@ it('records the phase digests after a succeeded converge and none after a failed
 it('records the executor database recipient a passed agent phase reports, keeps it out of the Operation result, and replaces a changed one', function (): void {
     $first = str_repeat('A', 43).'=';
     $second = str_repeat('B', 43).'=';
-    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'failed',
-        'result' => [...converge_receipt('roles'), 'executor_database_recipient' => $first]]);
+    $converge = function (array $result): Operation {
+        $operation = $this->operation->replicate()->fill(['lock_key' => 'converge-test-'.Str::random(8)]);
+        $operation->save();
+        app(NodeConvergeProjection::class)->apply($operation, [...$this->native, 'status' => $result['outcome'], 'result' => $result]);
 
+        return $operation->refresh();
+    };
+
+    // The agent phase passed, though a later phase failed: the key is on the Node.
+    $operation = $converge([...converge_receipt('roles'), 'executor_database_recipient' => $first]);
     expect($this->node->refresh()->executor_database_recipient)->toBe($first)
-        ->and($this->operation->refresh()->result)->not->toHaveKey('executor_database_recipient');
+        ->and($operation->result)->not->toHaveKey('executor_database_recipient');
 
-    $this->operation->forceFill(['status' => 'running', 'result' => null])->save();
-    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'succeeded',
-        'result' => [...converge_receipt(), 'executor_database_recipient' => $second]]);
+    $converge([...converge_receipt(null, [], ['tools']), 'executor_database_recipient' => $second]);
     expect($this->node->refresh()->executor_database_recipient)->toBe($second);
 
     // No executor on the Node: null keeps the record.
-    $this->operation->forceFill(['status' => 'running', 'result' => null])->save();
-    app(NodeConvergeProjection::class)->apply($this->operation, [...$this->native, 'status' => 'succeeded',
-        'result' => [...converge_receipt(), 'executor_database_recipient' => null]]);
+    $converge([...converge_receipt(null, [], ['tools']), 'executor_database_recipient' => null]);
     expect($this->node->refresh()->executor_database_recipient)->toBe($second);
 });
 
