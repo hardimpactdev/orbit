@@ -12,6 +12,10 @@ declare(strict_types=1);
 //   {"server": "<server slug>", "names": ["<name>", ...]}          whether a database or owner of each name exists
 //   {"plant": {"server": "<slug>", "database": "<name>"}}           a database of that name owned by the admin login: someone
 //                                                                   else's name on the server
+//   {"plant": {"legacy": {"server", "slug", "instance_id", "database", "test_database", "test_processes", "username"}}}
+//                                                                   a PostgreSQL connection as the Swamp path recorded it: an
+//                                                                   untagged owner with a password, its primary database, and
+//                                                                   the connection and owner records
 //   {"plant": {"record": {"slug", "driver", "status"}}}             a Database server record on app-dev with no Process, in the
 //                                                                   given status (a refusal's target; nothing runs on it)
 //
@@ -51,6 +55,9 @@ function plant(array $plant): array
 
         return ['planted' => 'record', 'id' => $id];
     }
+    if (isset($plant['legacy'])) {
+        return legacy($plant['legacy']);
+    }
     if (preg_match('/\A[a-z0-9_]{1,63}\z/D', (string) $plant['database']) !== 1) {
         throw new InvalidArgumentException('a planted database is one lower-case identifier');
     }
@@ -58,6 +65,34 @@ function plant(array $plant): array
     admin($server)->exec($server->driver === 'pgsql' ? "CREATE DATABASE \"{$plant['database']}\"" : "CREATE DATABASE `{$plant['database']}`");
 
     return ['planted' => 'database', 'database' => $plant['database']];
+}
+
+/** A pre-executor connection: Orbit's old batch made the owner without a creation attempt and only the primary database. */
+function legacy(array $legacy): array
+{
+    foreach (['database', 'test_database', 'username'] as $key) {
+        if (preg_match('/\A[a-z0-9_]{1,63}\z/D', (string) $legacy[$key]) !== 1) {
+            throw new InvalidArgumentException("a legacy {$key} is one lower-case identifier");
+        }
+    }
+    $server = server((string) $legacy['server']);
+    if ($server->driver !== 'pgsql') {
+        throw new InvalidArgumentException('a legacy connection is on a PostgreSQL server');
+    }
+    $password = bin2hex(random_bytes(20));
+    $admin = admin($server);
+    $admin->exec("CREATE ROLE \"{$legacy['username']}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{$password}'");
+    $admin->exec("CREATE DATABASE \"{$legacy['database']}\" OWNER \"{$legacy['username']}\"");
+    $record = DB::table('database_servers')->where('slug', $legacy['server'])->first(['id', 'node_id', 'port']);
+    $host = DB::table('nodes')->where('id', $record->node_id)->value('wireguard_ip');
+    $id = DB::table('database_connections')->insertGetId(['slug' => $legacy['slug'], 'driver' => 'pgsql', 'node_id' => $record->node_id,
+        'database_server_id' => $record->id, 'owner_instance_id' => (int) $legacy['instance_id'], 'host' => $host, 'port' => $record->port,
+        'database' => $legacy['database'], 'test_database' => $legacy['test_database'], 'test_processes' => (int) $legacy['test_processes'],
+        'username' => $legacy['username'], 'password' => Crypt::encryptString($password), 'created_at' => now(), 'updated_at' => now()]);
+    DB::table('database_users')->insert(['database_connection_id' => $id, 'username' => $legacy['username'],
+        'privileges' => "DATA WRITE ON \"{$legacy['database']}\"", 'created_by' => 'gateway', 'created_at' => now(), 'updated_at' => now()]);
+
+    return ['planted' => 'legacy', 'id' => $id];
 }
 
 function server(string $slug): object
@@ -145,7 +180,11 @@ function database(PDO $admin, object $server, string $name, ?string $owner): ?ar
         return null;
     }
 
-    return ['exists' => true];
+    // The owner's full grant on this database, as MySQL records a database grant (`_` and `%` escaped).
+    $granted = $owner !== null && one($admin, "SELECT 1 FROM mysql.db WHERE User = ? AND Host = '%' AND Db = ? AND Create_priv = 'Y'",
+        [$owner, addcslashes($name, '_%')]) !== null;
+
+    return ['exists' => true, 'owner_granted' => $granted];
 }
 
 function grants(PDO $admin, string $driver, string $owner): array

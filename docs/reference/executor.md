@@ -1161,9 +1161,9 @@ Each input names `driver` (`pgsql` or `mysql`) and a `run` object: the full Dock
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
-| `database.owner.read` | `owner`, `databases` (up to 33 distinct names), optional `attempt` | Administrative `password` | `server`, `owner` (`absent` or `own`), and `databases` in input order, each with `name` and `state` (`absent` or `own`). |
-| `database.owner.create` | `server`, `owner`, `attempt` | Administrative `password` and `credential`: the owner's SCRAM verifier for PostgreSQL, its password for MySQL | `server`, `owner`, and `open: true`. |
-| `database.schema.create` | `server`, `owner`, `attempt`, `databases`, `test_prefix` (MySQL only, or null), `locale` (PostgreSQL `C` or `C.UTF-8`, or null) | Administrative `password` | `server`, `owner`, and `databases`. |
+| `database.owner.read` | `owner`, `databases` (up to 34 distinct names: the primary, its test database and 32 workers), optional `attempt`, optional `test_prefix` (MySQL), optional `adopt_owner` | Administrative `password` | `server`, `owner` (`absent` or `own`), and `databases` in input order, each with `name` and `state` (`absent` or `own`). |
+| `database.owner.create` | `server`, `owner`, `attempt`, optional `adopt_owner` | Administrative `password` and `credential`: the owner's SCRAM verifier for PostgreSQL, its password for MySQL | `server`, `owner`, and `open: true`. |
+| `database.schema.create` | `server`, `owner`, `attempt`, `databases`, `test_prefix` (MySQL only, or null), `locale` (PostgreSQL `C` or `C.UTF-8`, or null), optional `adopt_owner` | Administrative `password` | `server`, `owner`, and `databases`. |
 | `database.login.read` | `database`. `run.user` is the owner. | The owner's `password` | `authenticated: true`, `password_required: true`, `user` and `database` of the session. |
 
 `server` is the server identity the read returns: `pgsql:<system id>:<postmaster start in microseconds>` or `mysql:<server UUID>`. The writes refuse another server with `database.identity_mismatch`. A name that the server holds for someone else fails with `database.name_conflict`.
@@ -1171,6 +1171,10 @@ Each input names `driver` (`pgsql` or `mysql`) and a `run` object: the full Dock
 The owner create makes the account locked and opens it only after its credential reads back installed. On PostgreSQL that is one transaction: `NOLOGIN`, the verifier through a session setting with statement logging off, then `LOGIN`. On MySQL the account starts with `ACCOUNT LOCK` and gets its password over TLS before it is unlocked.
 
 The 32-character lowercase hex `attempt` tags the owner: a PostgreSQL role comment or a MySQL user attribute. A repeat with the same attempt answers the owner and databases it made. That lets the Gateway resume an unknown outcome (`database.write_outcome_unknown`).
+
+`adopt_owner: true` marks an owner the Gateway recorded before: an Instance's shared owner, or a repair's. The read and the writes then accept any plain owner of that name, whatever attempt tagged it. The owner create installs the recorded credential again: an open owner stays open, so the Instance's other databases keep working, and a closed one opens only after the credential reads back.
+
+On MySQL the test prefix grant covers every database under the prefix. The read and the schema create refuse with `database.name_conflict` when the server holds a database under the prefix that the order did not plan.
 
 The schema create makes each database for the owner and reads its grants back. On PostgreSQL it sets the owner and locale, revokes `PUBLIC` and grants the public schema to the owner. On MySQL it grants the owner each database and the test prefix first, then creates the databases.
 

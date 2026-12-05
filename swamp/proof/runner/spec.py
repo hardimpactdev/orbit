@@ -32,7 +32,7 @@ STEPS = {
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
     'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'expect'}),
-    'database_plant': (('setup',), set(), {'server', 'database', 'record'}),
+    'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy'}),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),

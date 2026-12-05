@@ -594,14 +594,14 @@ async fn admit_managed(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    let target = match executor_target(tx, server).await? {
-        Ok(target) => target,
-        Err(answer) => return Ok(Err(answer)),
-    };
     let existing = stored(tx, input.slug).await?;
     if let Some(connection) = &existing
         && let Some(public) = retry(tx, input, connection).await?
     {
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
         return start(tx, id, replay, server, &target, public).await;
     }
     if instance.is_some() && server.driver == "redis" {
@@ -622,7 +622,9 @@ async fn admit_managed(
         Ok(names) => names,
         Err(answer) => return Ok(Err(answer)),
     };
-    let (connection, repair) = if let Some(connection) = existing {
+    // The executor check follows the request's own refusals (slug, driver, names), as PHP orders them, and precedes the
+    // first record. `adopt` marks an owner the Gateway already recorded: the Instance's shared owner, or a repair's.
+    let (connection, repair, adopt, target) = if let Some(connection) = existing {
         let data: Value = serde_json::from_str(&connection.attributes)?;
         if server.driver != "pgsql"
             || instance.is_none()
@@ -635,7 +637,11 @@ async fn admit_managed(
         {
             return Ok(Err(slug_conflict(input.slug)));
         }
-        (connection, true)
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        (connection, true, true, target)
     } else {
         let (user, password, new) =
             credentials(tx, input, server, instance.as_ref(), database.as_deref()).await?;
@@ -653,6 +659,10 @@ async fn admit_managed(
         {
             return Ok(Err(answer));
         }
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
         let now = engine::now();
         let password = laravel::crypt::encrypt_string(&password)?;
         let connection = tx.query(r#"insert into database_connections
@@ -676,6 +686,8 @@ async fn admit_managed(
                 .await?
                 .ok_or_else(|| std::io::Error::other("reserved database connection disappeared"))?,
             false,
+            !new,
+            target,
         )
     };
     let Some((process, name)) = server
@@ -737,7 +749,7 @@ async fn admit_managed(
     let extra = json!({"node_id":server.node, "process_id":process, "container":format!("orbit-process-{process}-{name}"),
         "owner":planned.0, "databases":planned.1, "test_prefix":planned.2, "locale":input.locale,
         "host":server.host, "port":server.port, "container_port":target.container_port, "user":target.admin,
-        "attach_instance":input.instance_id, "create_attempt":attempt});
+        "attach_instance":input.instance_id, "create_attempt":attempt, "adopt_owner":adopt});
     public
         .as_object_mut()
         .ok_or_else(|| std::io::Error::other("database create input is not an object"))?
@@ -1116,6 +1128,10 @@ async fn retry(
         return Ok(None);
     }
     let public: Value = serde_json::from_str(&public)?;
+    // A create the Swamp path admitted has no attempt or engine fields; the request runs as a repair instead.
+    if !public["create_attempt"].is_string() {
+        return Ok(None);
+    }
     let Some(intent) = public["intent_id"].as_i64() else {
         return Ok(None);
     };

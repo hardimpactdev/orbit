@@ -78,14 +78,18 @@ fn databases_refuse_system_names_repeats_and_long_lists() {
         (Driver::Pgsql, names(&["shop", "shop"]), false),
         (Driver::Pgsql, names(&["a`b"]), false),
         (Driver::Pgsql, names(&[""]), false),
+        // The primary database, its test database and a pool of 32 workers is the most a create plans.
         (
             Driver::Pgsql,
-            (0..34).map(|n| format!("db_{n}")).collect(),
+            (0..35).map(|n| format!("db_{n}")).collect(),
             false,
         ),
         (
-            Driver::Pgsql,
-            (0..33).map(|n| format!("db_{n}")).collect(),
+            Driver::Mysql,
+            ["shop".to_owned(), "shop_test".to_owned()]
+                .into_iter()
+                .chain((1..=32).map(|n| format!("shop_test_test_{n}")))
+                .collect(),
             true,
         ),
     ] {
@@ -257,5 +261,87 @@ fn the_login_probe_is_random_and_a_valid_password() {
     assert!(
         database_run::validate_password(&first).is_ok(),
         "the probe is a valid password"
+    );
+}
+
+#[test]
+fn an_owner_is_this_creates_by_its_tag_or_by_adoption() {
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let owner = |tag: Option<&str>, plain| Owner {
+        tag: tag.map(str::to_owned),
+        open: true,
+        credential: true,
+        plain,
+    };
+    for (found, adopt, ours) in [
+        (owner(Some(attempt), true), Claim::Tagged, true),
+        (
+            owner(Some("ffffffffffffffffffffffffffffffff"), true),
+            Claim::Tagged,
+            false,
+        ),
+        (owner(None, true), Claim::Tagged, false),
+        (owner(None, true), Claim::Adopted, true),
+        (
+            owner(Some("ffffffffffffffffffffffffffffffff"), true),
+            Claim::Adopted,
+            true,
+        ),
+        (owner(None, false), Claim::Adopted, false),
+        (owner(Some(attempt), false), Claim::Tagged, false),
+    ] {
+        assert_eq!(
+            owns(&found, Some(attempt), adopt),
+            ours,
+            "{found:?} {adopt:?}"
+        );
+    }
+    assert!(
+        !owns(&owner(None, true), None, Claim::Tagged),
+        "no attempt and no adoption owns nothing"
+    );
+}
+
+#[test]
+fn the_test_prefix_pattern_escapes_like_wildcards() {
+    for (prefix, pattern) in [
+        ("shop_test", "shop\\_test%"),
+        ("a%b", "a\\%b%"),
+        ("plain", "plain%"),
+    ] {
+        assert_eq!(like_prefix(prefix), pattern, "{prefix}");
+    }
+}
+
+#[test]
+fn an_open_adopted_account_gets_its_credential_without_a_lock() {
+    assert_eq!(
+        mysql_reset_sql("shop", "p'w"),
+        "ALTER USER 'shop'@'%' IDENTIFIED BY 'p''w'"
+    );
+    assert!(
+        mysql_alter_sql("shop", "pw").ends_with("ACCOUNT LOCK"),
+        "a closed account stays locked"
+    );
+}
+
+#[test]
+fn adoption_and_the_test_prefix_default_to_off() {
+    let run = json!({"id":"a","started_at":"t","container_port":3306,"host":"10.45.0.2","port":3306,"user":"root"});
+    let read: ReadInput = serde_json::from_value(
+        json!({"run":run,"driver":"mysql","owner":"o","databases":["d"],"attempt":null,"sealed":"x"}),
+    )
+    .unwrap();
+    assert!(
+        read.claim == Claim::Tagged && read.test_prefix.is_none(),
+        "older orders adopt nothing"
+    );
+    let adopted: OwnerInput =
+        serde_json::from_value(json!({"run":run,"driver":"mysql","server":"s","owner":"o",
+        "attempt":"0123456789abcdef0123456789abcdef","adopt_owner":true,"sealed":"x"}))
+        .unwrap();
+    assert!(
+        adopted.claim == Claim::Adopted,
+        "the Gateway can adopt a recorded owner"
     );
 }

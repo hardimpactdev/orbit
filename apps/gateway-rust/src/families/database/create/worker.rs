@@ -89,7 +89,8 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
                 Ok(
                     json!({"run":run(intent, previous, true)?, "driver":intent["driver"],
                     "owner":intent["owner"], "databases":intent["databases"],
-                    "attempt":intent["create_attempt"]}),
+                    "attempt":intent["create_attempt"], "test_prefix":intent["test_prefix"],
+                    "adopt_owner":adopt(intent)}),
                 )
             },
             names_evidence,
@@ -101,7 +102,7 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
                 Ok(
                     json!({"run":run(intent, previous, true)?, "driver":intent["driver"],
                     "server":server(previous)?, "owner":intent["owner"],
-                    "attempt":intent["create_attempt"]}),
+                    "attempt":intent["create_attempt"], "adopt_owner":adopt(intent)}),
                 )
             },
             |intent, previous, outcome| {
@@ -121,7 +122,8 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
                     json!({"run":run(intent, previous, true)?, "driver":intent["driver"],
                     "server":server(previous)?, "owner":intent["owner"],
                     "attempt":intent["create_attempt"], "databases":intent["databases"],
-                    "test_prefix":intent["test_prefix"], "locale":intent["locale"]}),
+                    "test_prefix":intent["test_prefix"], "locale":intent["locale"],
+                    "adopt_owner":adopt(intent)}),
                 )
             },
             |intent, previous, outcome| {
@@ -182,6 +184,11 @@ fn run(intent: &Value, previous: Option<&Value>, admin: bool) -> laravel::Result
     Ok(json!({"id":proof["id"], "started_at":proof["started_at"],
         "container_port":intent["container_port"], "host":intent["host"],
         "port":intent["port"], "user":user}))
+}
+
+/// Whether the Gateway recorded the owner before this create: the executor then adopts a plain owner of that name.
+fn adopt(intent: &Value) -> bool {
+    intent["adopt_owner"] == true
 }
 
 fn server(previous: Option<&Value>) -> laravel::Result<Value> {
@@ -463,6 +470,11 @@ mod tests {
         );
         assert_eq!(run(&intent, Some(&proof), false).unwrap()["user"], "shop");
         assert!(run(&intent, None, true).is_err());
+        assert!(!adopt(&intent), "an intent without the flag adopts nothing");
+        assert!(
+            adopt(&json!({"adopt_owner":true})),
+            "a recorded owner is adopted"
+        );
         assert!(server(Some(&proof)).is_err());
     }
 

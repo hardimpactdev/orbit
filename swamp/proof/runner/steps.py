@@ -1430,11 +1430,15 @@ def database_facts(run, args):
 
 
 def database_plant(run, args):
-    """Setup only: someone else's database on a fixture server (`server`, `database`), or a Database server record on app-dev with no
-    Process (`record`: slug, driver, status), through the same guest program as database_facts."""
-    if ('record' in args) == ('database' in args) or ('database' in args) != ('server' in args):
-        raise Infra('database_plant needs server and database, or record')
-    request = {'plant': {'record': args['record']} if 'record' in args else {'server': args['server'], 'database': args['database']}}
+    """Setup only: someone else's database on a fixture server (`server`, `database`), a Database server record on app-dev with no
+    Process (`record`: slug, driver, status), or a PostgreSQL connection as the Swamp path recorded it (`legacy`), through the same
+    guest program as database_facts."""
+    if 'legacy' in args:
+        request = {'plant': {'legacy': args['legacy']}}
+    elif ('record' in args) == ('database' in args) or ('database' in args) != ('server' in args):
+        raise Infra('database_plant needs server and database, record, or legacy')
+    else:
+        request = {'plant': {'record': args['record']} if 'record' in args else {'server': args['server'], 'database': args['database']}}
     command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php']))
     done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))

@@ -25,6 +25,10 @@ use crate::{invalid, Failure};
 
 /// The time one action may take, from its attach to its last check.
 const BUDGET: Duration = Duration::from_secs(30);
+/// The most test workers an Instance's pool has, as Gateway admission allows.
+const MAX_TEST_PROCESSES: usize = 32;
+/// The primary database, its test database and one database a test worker.
+const MAX_DATABASES: usize = 2 + MAX_TEST_PROCESSES;
 /// Random bytes of the password the login check offers first. A server that accepts it does not check passwords.
 const PROBE_BYTES: usize = 24;
 
@@ -87,6 +91,13 @@ struct ReadInput {
     owner: String,
     databases: Vec<String>,
     attempt: Option<String>,
+    /// MySQL: the test prefix the create grants; a database under it that is not planned belongs to someone else.
+    #[serde(default)]
+    test_prefix: Option<String>,
+    /// The Gateway recorded this owner already (an Instance's shared owner, or a repair): a plain owner of that name is
+    /// adopted whatever attempt tagged it (`adopt_owner: true`).
+    #[serde(default, rename = "adopt_owner", deserialize_with = "adopt_owner")]
+    claim: Claim,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -99,6 +110,8 @@ struct OwnerInput {
     server: String,
     owner: String,
     attempt: String,
+    #[serde(default, rename = "adopt_owner", deserialize_with = "adopt_owner")]
+    claim: Claim,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -114,6 +127,8 @@ struct SchemaInput {
     databases: Vec<String>,
     test_prefix: Option<String>,
     locale: Option<String>,
+    #[serde(default, rename = "adopt_owner", deserialize_with = "adopt_owner")]
+    claim: Claim,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -392,6 +407,27 @@ impl Session {
     }
 }
 
+impl Session {
+    /// MySQL: the test prefix grant covers every database under the prefix, so one that is not planned belongs to
+    /// someone else and refuses the create (`database.name_conflict`).
+    async fn refuse_unplanned(&mut self, prefix: &str, planned: &[String]) -> Result<(), Failure> {
+        let Self::My(connection) = self else {
+            return Ok(());
+        };
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE ? ESCAPE '\\\\'",
+        )
+        .bind(like_prefix(prefix))
+        .fetch_all(connection)
+        .await
+        .map_err(|_| query_failed())?;
+        if found.iter().any(|name| !planned.contains(name)) {
+            return Err(name_conflict());
+        }
+        Ok(())
+    }
+}
+
 async fn mysql_granted(
     connection: &mut MySqlConnection,
     owner: &str,
@@ -417,6 +453,11 @@ pub fn database_owner_read(order: &VerifiedOrder, key: &Path) -> Result<Value, F
     validate_owner(input.driver, &input.owner)?;
     validate_databases(input.driver, &input.databases)?;
     let attempt = input.attempt.as_deref().map(attempt_tag).transpose()?;
+    let prefix = input
+        .test_prefix
+        .as_deref()
+        .map(|prefix| validate_prefix(input.driver, prefix))
+        .transpose()?;
     let admin: Admin = database_run::secret(order, key)?;
     let exact = Exact::attach(&input.run, input.driver)?;
     within(exact.deadline, async {
@@ -425,11 +466,12 @@ pub fn database_owner_read(order: &VerifiedOrder, key: &Path) -> Result<Value, F
         let owner = session.owner(&input.owner).await?;
         let owner_state = match &owner {
             None if !session.owner_elsewhere(&input.owner).await? => "absent",
-            Some(found) if attempt.is_some() && found.tag.as_deref() == attempt && found.plain => {
-                "own"
-            }
+            Some(found) if owns(found, attempt, input.claim) => "own",
             _ => return Err(name_conflict()),
         };
+        if let Some(prefix) = prefix {
+            session.refuse_unplanned(prefix, &input.databases).await?;
+        }
         let mut databases = Vec::with_capacity(input.databases.len());
         for name in &input.databases {
             let state = match session.database(name, &input.owner).await? {
@@ -471,16 +513,30 @@ pub fn database_owner_create(order: &VerifiedOrder, key: &Path) -> Result<Value,
         }
         match input.driver {
             Driver::Pgsql => {
-                create_pg_owner(&mut session, &input.owner, attempt, &secret.credential).await?;
+                create_pg_owner(
+                    &mut session,
+                    &input.owner,
+                    attempt,
+                    input.claim,
+                    &secret.credential,
+                )
+                .await?;
             }
             Driver::Mysql => {
-                create_mysql_owner(&mut session, &input.owner, attempt, &secret.credential).await?;
+                create_mysql_owner(
+                    &mut session,
+                    &input.owner,
+                    attempt,
+                    input.claim,
+                    &secret.credential,
+                )
+                .await?;
             }
         }
         let owner = session.owner(&input.owner).await.map_err(|_| unknown())?;
         session.close().await;
         if !owner.is_some_and(|owner| {
-            owner.open && owner.credential && owner.plain && owner.tag.as_deref() == Some(attempt)
+            owner.open && owner.credential && owns(&owner, Some(attempt), input.claim)
         }) {
             return Err(unknown());
         }
@@ -493,6 +549,7 @@ async fn create_pg_owner(
     session: &mut Session,
     owner: &str,
     attempt: &str,
+    claim: Claim,
     verifier: &str,
 ) -> Result<(), Failure> {
     let Session::Pg(connection) = &mut *session else {
@@ -520,6 +577,9 @@ async fn create_pg_owner(
         return Err(query_failed());
     };
     match found {
+        // An adopted owner gets the recorded credential again in this transaction; an open one stays open meanwhile, so
+        // the Instance's other databases keep working, and a closed one opens only once the verifier reads back.
+        Some(found) if claim == Claim::Adopted && found.plain => {}
         Some(found) if found.tag.as_deref() == Some(attempt) && found.plain => {
             if found.open && found.credential {
                 return sqlx::raw_sql("COMMIT")
@@ -590,10 +650,30 @@ async fn create_mysql_owner(
     session: &mut Session,
     owner: &str,
     attempt: &str,
+    claim: Claim,
     password: &str,
 ) -> Result<(), Failure> {
     let found = session.owner(owner).await?;
     match found {
+        // An adopted owner gets the recorded credential again. An open one is not locked, so the Instance's other databases
+        // keep working; a locked one stays locked until the credential reads back installed.
+        Some(found)
+            if claim == Claim::Adopted
+                && found.plain
+                && !session.owner_elsewhere(owner).await? =>
+        {
+            session
+                .execute(if found.open {
+                    mysql_reset_sql(owner, password)
+                } else {
+                    mysql_alter_sql(owner, password)
+                })
+                .await
+                .map_err(|_| unknown())?;
+            if found.open {
+                return Ok(());
+            }
+        }
         Some(found) if found.tag.as_deref() == Some(attempt) && found.plain => {
             if found.open && found.credential {
                 return Ok(());
@@ -608,8 +688,7 @@ async fn create_mysql_owner(
             .map_err(|_| unknown())?,
     }
     let locked = session.owner(owner).await?;
-    if !locked.is_some_and(|account| account.credential && account.tag.as_deref() == Some(attempt))
-    {
+    if !locked.is_some_and(|account| account.credential && owns(&account, Some(attempt), claim)) {
         return Err(unknown());
     }
     session
@@ -622,6 +701,14 @@ async fn create_mysql_owner(
 fn mysql_create_user_sql(owner: &str, attempt: &str, password: &str) -> String {
     format!(
         "CREATE USER '{owner}'@'%' IDENTIFIED BY {} ACCOUNT LOCK ATTRIBUTE '{{\"attempt\":\"{attempt}\"}}'",
+        mysql_literal(password)
+    )
+}
+
+/// The recorded credential of an open, adopted account, installed in place without locking it.
+fn mysql_reset_sql(owner: &str, password: &str) -> String {
+    format!(
+        "ALTER USER '{owner}'@'%' IDENTIFIED BY {}",
         mysql_literal(password)
     )
 }
@@ -679,9 +766,12 @@ pub fn database_schema_create(order: &VerifiedOrder, key: &Path) -> Result<Value
         if !session
             .owner(&input.owner)
             .await?
-            .is_some_and(|owner| owner.tag.as_deref() == Some(attempt) && owner.plain)
+            .is_some_and(|owner| owns(&owner, Some(attempt), input.claim))
         {
             return Err(stale());
+        }
+        if let Some(prefix) = prefix {
+            session.refuse_unplanned(prefix, &input.databases).await?;
         }
         let mut present = Vec::with_capacity(input.databases.len());
         for name in &input.databases {
@@ -955,6 +1045,43 @@ fn endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     Some(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
+/// How a create claims an existing owner: only one its own attempt tagged, or any plain owner of the name, because the
+/// Gateway recorded it before (an Instance's shared owner, or a repair's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Claim {
+    #[default]
+    Tagged,
+    Adopted,
+}
+
+/// The order's `adopt_owner` flag, read as a [`Claim`].
+fn adopt_owner<'de, D: serde::Deserializer<'de>>(flag: D) -> Result<Claim, D::Error> {
+    Ok(if <bool as Deserialize>::deserialize(flag)? {
+        Claim::Adopted
+    } else {
+        Claim::Tagged
+    })
+}
+
+/// Whether an existing owner is this create's under `claim`.
+fn owns(owner: &Owner, attempt: Option<&str>, claim: Claim) -> bool {
+    owner.plain
+        && (claim == Claim::Adopted || (attempt.is_some() && owner.tag.as_deref() == attempt))
+}
+
+/// A MySQL `LIKE` pattern for the names under `prefix`, with `_`, `%` and `\` escaped.
+fn like_prefix(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for ch in prefix.chars() {
+        if matches!(ch, '_' | '%' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
 fn identifier(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.len())
         && value
@@ -996,7 +1123,7 @@ fn system_database(name: &str) -> bool {
 }
 
 fn validate_databases(driver: Driver, names: &[String]) -> Result<(), Failure> {
-    if names.len() > 33
+    if names.len() > MAX_DATABASES
         || names
             .iter()
             .any(|name| !identifier(name, driver.database_max()) || system_database(name))

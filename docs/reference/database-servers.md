@@ -154,7 +154,7 @@ Repeat the original `database:create` command for an Instance-owned PostgreSQL c
 orbit database:create app-dev --server=beast-pg --instance=606 --test-processes=4
 ```
 
-Orbit repeats the create under the connection's last creation attempt. It checks `<name>_test` and each recorded worker database, creates only missing members with the recorded locale and owner, and reapplies managed ownership and `public` schema grants across all recorded members. The primary database, existing member data, credentials, and attachments stay untouched. If a pool name is owned by another role, the Operation fails with `database.name_conflict` before it changes anything. A missing managed owner is created again under the same attempt. Stop running tests before repairing, and check your [connection budget](/reference/database-connections#test-databases) before restarting them.
+Orbit repeats the create and adopts the recorded owner, also one an earlier Orbit made without a creation attempt. It checks `<name>_test` and each recorded worker database, creates only missing members with the recorded locale and owner, and reapplies managed ownership and `public` schema grants across all recorded members. The primary database, existing member data, credentials, and attachments stay untouched. If a pool name is owned by another role, the Operation fails with `database.name_conflict` before it changes anything. A missing managed owner is created again under the same attempt. Stop running tests before repairing, and check your [connection budget](/reference/database-connections#test-databases) before restarting them.
 
 ## Create an ACL user on a Valkey server
 

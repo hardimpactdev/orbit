@@ -197,7 +197,8 @@ cases:
             - {path: databases.dbc_attach_test.exists, equals: true}
             - {path: databases.dbc_attach_test_test_1.exists, equals: true}
             - {path: databases.dbc_attach_test_test_2.exists, equals: true}
-            - {path: "grants[1]", equals: "GRANT ALL PRIVILEGES ON `dbc\\_attach`.* TO `webtest_default`@`%`"}
+            - {path: databases.dbc_attach.owner_granted, equals: true}
+            - {path: databases.dbc_attach_test_test_2.owner_granted, equals: true}
             - {path: login.ok, equals: true}
       - api:
           method: GET
@@ -220,6 +221,100 @@ cases:
             - {path: attachment.env.DB_DATABASE, equals: dbc_attach}
             - {path: attachment.env.DB_USERNAME, equals: webtest_default}
             - {path: attachment.env.DB_PASSWORD.matches, equals: true}
+
+  - id: instance-second-database
+    batch: database
+    covers: [managed, succeeded]
+    summary: A second database for the same Instance on the same server adopts the Instance's recorded owner; both databases keep working with its one password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-inst-one, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-inst-two, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: true}, {path: data.input.owner, equals: webtest_default}]
+            operation: [{path: status, equals: succeeded}, {path: error_code, equals: null}]
+    expect:
+      - database_facts:
+          slug: dbc-inst-two
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: owner.login, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: databases.dbc_inst_two.owner_granted, equals: true}
+            - {path: databases.dbc_inst_two_test_test_1.owner_granted, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: login.wrong_password_refused, equals: true}
+      - database_facts:
+          slug: dbc-inst-one
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: login.ok, equals: true}
+
+  - id: legacy-owner-repair
+    batch: database
+    covers: [managed, succeeded]
+    summary: A repair of an Instance's PostgreSQL connection whose owner an earlier Orbit made without a creation attempt adopts that owner, creates the missing test pool and keeps its password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant:
+          legacy: {server: proof-pgsql, slug: dbc-legacy, instance_id: "${instance}", database: dbc_legacy, test_database: dbc_legacy_test, test_processes: 2, username: legacy_owner}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-legacy, server: proof-pgsql, instance_id: "${instance}", test_processes: 2}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: true}, {path: data.input.owner, equals: legacy_owner}]
+            operation: [{path: status, equals: succeeded}, {path: error_code, equals: null}]
+    expect:
+      - database_facts:
+          slug: dbc-legacy
+          expect:
+            - {path: username, equals: legacy_owner}
+            - {path: owner.login, equals: true}
+            - {path: owner.privileged, equals: false}
+            - {path: databases.dbc_legacy.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy.public_connect, equals: false}
+            - {path: databases.dbc_legacy_test.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_1.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_2.owner, equals: legacy_owner}
+            - {path: databases.dbc_legacy_test_test_2.owner_schema_create, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: login.wrong_password_refused, equals: true}
+
+  - id: mysql-foreign-under-test-prefix
+    batch: database
+    covers: [failed]
+    summary: A MySQL database under the planned test prefix that the create did not plan fails it with database.name_conflict, because the prefix grant would cover it; Orbit creates nothing.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant: {server: proof-mysql, database: dbc_pfx_test_extra}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-pfx, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]
+    expect:
+      - database_facts:
+          server: proof-mysql
+          names: [dbc_pfx, dbc_pfx_test, dbc_pfx_test_extra]
+          expect:
+            - {path: names.dbc_pfx.database, equals: false}
+            - {path: names.dbc_pfx_test.database, equals: false}
+            - {path: names.dbc_pfx_test_extra.database, equals: true}
 
   - id: foreign-name-fails
     batch: database
