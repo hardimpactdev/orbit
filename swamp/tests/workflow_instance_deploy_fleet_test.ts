@@ -290,3 +290,35 @@ Deno.test("the restart after a restore keeps the failed phase's result and adds 
         Deno.removeSync(folder, { recursive: true });
     }
 });
+
+Deno.test("a restore step that cannot reach the Node keeps the deployment's failure and adds its own text as restore_failure", () => {
+    // A deployment failed, then the restore's Node did not answer: each restore step must leave the first failure with its code,
+    // detail and receipt, plus the step's diagnostic, as "Start the restored fleet" already did.
+    const folder = Deno.makeTempDirSync();
+    try {
+        Deno.mkdirSync(`${folder}/venv/bin`, { recursive: true });
+        const python = new TextDecoder().decode(new Deno.Command("sh", { args: ["-c", "command -v python3"] }).outputSync().stdout).trim();
+        Deno.symlinkSync(python, `${folder}/venv/bin/python`);
+        Deno.mkdirSync(`${folder}/files`);
+        Deno.copyFileSync(new URL("../ansible/files/play_record.py", import.meta.url), `${folder}/files/play_record.py`);
+        Deno.writeTextFileSync(`${folder}/venv/bin/ansible-playbook`,
+            "#!/bin/sh\necho 'TASK [Start the units] *****'\necho 'fatal: [node]: UNREACHABLE! => {\"changed\": false, \"msg\": \"Failed to connect to the host via ssh: Connection timed out\", \"unreachable\": true}'\nexit 4\n");
+        Deno.chmodSync(`${folder}/venv/bin/ansible-playbook`, 0o755);
+        const receipt = { status: "done", operation: "31729", action: "discard", target: "2454", delivery: "swamp" };
+        const failure = { error_code: "deployment.branch_diverged", detail: "The branch diverged.", executor: receipt };
+        for (const name of restoreSteps) {
+            Deno.writeTextFileSync(`${folder}/result.json`, JSON.stringify(failure));
+            // "Restore the old seed" makes failed.json itself; the steps after it find it.
+            if (name !== "Restore the old seed") Deno.writeTextFileSync(`${folder}/failed.json`, JSON.stringify(failure));
+            const run = step(name).task.inputs.run!.replaceAll("/opt/orbit/ansible/venv", `${folder}/venv`);
+            const done = new Deno.Command("sh", { args: ["-c", run], env: { ORBIT_RUN: folder, ORBIT_ANSIBLE: folder } }).outputSync();
+            assertEquals(done.code, 4, name);
+            const { restore_failure, ...kept } = JSON.parse(Deno.readTextFileSync(`${folder}/result.json`));
+            assertEquals(kept, failure, name);
+            assert(String(restore_failure).includes("Ansible could not reach node (exit 4)"), `${name}: ${restore_failure}`);
+            assert(String(restore_failure).includes("Connection timed out"), `${name}: ${restore_failure}`);
+        }
+    } finally {
+        Deno.removeSync(folder, { recursive: true });
+    }
+});

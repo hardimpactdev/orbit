@@ -9,11 +9,12 @@ output, so the Gateway could only say that the result could not be read. A step 
     python -I play_record.py [--] COMMAND [ARGUMENT...]
 
 The command's output goes through unchanged, as it is written, and its exit code is this program's. After a nonzero exit of
-instance-container.yml that left no `result.json` written during the run, this program writes one: `instance.host_unavailable` and the
+instance-container.yml that left no failure in `result.json`, this program writes one: `instance.host_unavailable` and the
 unreachable message for exit 4, the time limit and the last task for the `timeout` exit 124, and the last task and the end of the
-output for any other. A result of an earlier step is kept for its other fields, but a failure that no step rewrote is left as it is. When the run folder holds `failed.json`, the
+output for any other. A result without a failure (an earlier step's, or the checkpoint a passed phase of this play wrote) is kept for
+its other fields, but a failure, the play's own or one that no step rewrote, is left as it is. When the run folder holds `failed.json`, the
 deployment already failed and the play is a step of its restore: the failure keeps its code and detail, and this program's text goes
-under `restore_failure`, as the play's own rescue does. It writes nothing for another play, and nothing when ORBIT_RUN, the run
+under `restore_failure`, as the play's own rescue does; a failure the play wrote itself in that step becomes that text. It writes nothing for another play, and nothing when ORBIT_RUN, the run
 folder, is not set.
 """
 
@@ -135,27 +136,41 @@ def load(path: Path) -> dict[str, object] | None:
 
 def record(command: list[str], code: int, output: str, errors: str, before: tuple[int, int, int] | None) -> bool:
     """Writes the missing result of the play; whether it did. `before` is the snapshot of result.json taken before the play started: the
-    play wrote its own result only if the file is another file or has other bytes now, however recently the file before it was written."""
+    play wrote result.json during the run only if the file is another file or has other bytes now, however recently the file before it
+    was written. What the play wrote is its failure only when it holds a code; a result without one is the checkpoint of a phase that
+    passed before the play ended badly, and the failure is added to it."""
     folder = os.environ.get("ORBIT_RUN", "")
     if code == 0 or not folder or not any(os.path.basename(argument) == RESULT_PLAYBOOK for argument in command):
         return False
     run = Path(folder)
     result = run / "result.json"
-    if not run.is_dir() or snapshot(result) != before:
+    if not run.is_dir():
         return False
-    written = detail(command, code, output, errors)
+    changed = snapshot(result) != before
+    current = load(result) or {}
     original = load(run / "failed.json")
-    earlier = load(result) or {}
     if original is not None:
-        # A step of the restore after a failed deployment: the deployment's own failure stays the run's result.
-        content = {**original, "restore_failure": written["detail"]}
-    elif isinstance(earlier.get("error_code"), str):
-        # A failure that no step rewrote. It ended the chain of steps that read it, so it is this play's own, written with the bytes that
-        # were there (Ansible's `copy` rewrites nothing for identical bytes), or the failure that an always-run step must leave as it is.
+        # A step of the restore after a failed deployment: the deployment's own failure stays the run's result, with its receipts.
+        if "restore_failure" in current:
+            # The play's own rescue already added its text to the deployment's failure.
+            return False
+        if changed and isinstance(current.get("error_code"), str):
+            # The play's own failure in a restore step is the restore's text, never the run's code.
+            reason = current.get("detail") or current["error_code"]
+        else:
+            reason = detail(command, code, output, errors)["detail"]
+        # A receipt of an order this play signed joins a failure that had none, as "Start on the old seed" does on its success.
+        receipts = {key: current[key] for key in ("executor", "wake") if key in current} if changed and "executor" not in original else {}
+        content = {**original, **receipts, "restore_failure": clean(reason)}
+    elif isinstance(current.get("error_code"), str):
+        # The play's own failure, or a failure that no step rewrote. An unchanged one ended the chain of steps that read it, so it is
+        # this play's own, written with the bytes that were there (Ansible's `copy` rewrites nothing for identical bytes), or the
+        # failure that an always-run step must leave as it is.
         return False
     else:
-        # An earlier step's result stays for its other fields (the phases that passed): its detail is its own, never this run's.
-        content = {key: value for key, value in earlier.items() if key != "detail"} | written
+        # A result without a failure: an earlier step's, or a checkpoint this play wrote as a phase passed. Its other fields (the phases
+        # that passed, the receipts) stay; its detail is never this run's failure.
+        content = {key: value for key, value in current.items() if key != "detail"} | detail(command, code, output, errors)
     temporary = run / f".result.json.{os.getpid()}"
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:

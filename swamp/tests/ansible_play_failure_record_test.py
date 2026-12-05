@@ -36,6 +36,12 @@ PLAYBOOK = """---
   connection: local
   gather_facts: false
   tasks:
+    - name: Write a passed phase's result
+      ansible.builtin.copy:
+        content: "{{ checkpoint | to_json }}"
+        dest: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}/result.json"
+        mode: "0600"
+      when: checkpoint is defined
     - ansible.builtin.add_host:
         name: node
         groups: [container_node]
@@ -189,6 +195,39 @@ class PlayFailureRecordTest(unittest.TestCase):
         self.assertEqual({'status': 'done'}, result['executor'])
         self.assertIn('Ansible could not reach node (exit 4)', result['restore_failure'])
         self.assertNotIn('instance.host_unavailable', json.dumps(result))
+
+    @NEEDS_ANSIBLE
+    def test_a_checkpoint_a_passed_phase_wrote_before_the_node_went_away_gets_the_failure_and_keeps_its_phases(self):
+        # `start,probe` in one play: `start` passed and wrote its result, then `probe` could not reach the Node.
+        receipt = {'status': 'done', 'action': 'wake'}
+        code, out, err = self.play(checkpoint={'commit': 'abc', 'phases_passed': ['start'], 'executor': receipt})
+        self.assertEqual(4, code, out + err)
+        result = self.result
+        self.assertEqual('instance.host_unavailable', result['error_code'])
+        self.assertIn('Ansible could not reach node (exit 4)', result['detail'])
+        self.assertIn('Connection timed out during banner exchange', result['detail'])
+        self.assertEqual(['start'], result['phases_passed'])
+        self.assertEqual('abc', result['commit'])
+        self.assertEqual(receipt, result['executor'])
+
+    @NEEDS_ANSIBLE
+    def test_a_restore_step_whose_play_wrote_its_own_failure_keeps_the_deployments_failure_with_that_text(self):
+        (self.work / 'run/failed.json').write_text('{"error_code": "deployment.branch_diverged", "detail": "The branch diverged.", "executor": {"status": "done"}}')
+        (self.work / 'run/result.json').write_text('{"error_code": "deployment.branch_diverged", "detail": "The branch diverged."}')
+        code, out, err = self.play(reachable=True, phase_command='false', outside_failure='stop')
+        self.assertEqual(2, code, out + err)
+        self.assertEqual({'error_code': 'deployment.branch_diverged', 'detail': 'The branch diverged.', 'executor': {'status': 'done'},
+                          'restore_failure': 'the phase failed'}, self.result)
+
+    @NEEDS_ANSIBLE
+    def test_a_restore_step_that_signed_an_order_before_the_node_went_away_adds_its_receipt_to_a_failure_without_one(self):
+        (self.work / 'run/failed.json').write_text('{"error_code": "deployment.branch_diverged", "detail": "The branch diverged."}')
+        receipt = {'status': 'done', 'action': 'wake'}
+        code, *_ = self.play(checkpoint={'commit': 'abc', 'executor': receipt})
+        self.assertEqual(4, code)
+        result = self.result
+        self.assertEqual(('deployment.branch_diverged', 'The branch diverged.', receipt), (result['error_code'], result['detail'], result['executor']))
+        self.assertIn('Ansible could not reach node (exit 4)', result['restore_failure'])
 
     @NEEDS_ANSIBLE
     def test_a_failed_json_that_is_not_an_object_is_no_restore(self):

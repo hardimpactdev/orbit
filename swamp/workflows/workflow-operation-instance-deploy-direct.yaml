@@ -2028,7 +2028,8 @@ jobs:
   - name: Restore the old seed
     # A nested-fleet default that failed after its container changed (from the checkout on) goes back to its newest seed, the one
     # the `seed` phase of "Prepare the container" took or a newer one, and starts again through `start`, so the start delivers what every start delivers.
-    # The failed phase's result file stays the run's result.
+    # The failed phase's result file stays the run's result. A failed restore leaves the recorder's file, that result with the
+    # restore's own text as `restore_failure`.
     labels:
       role: swamp
     writes: true
@@ -2052,7 +2053,7 @@ jobs:
       behaviorName: ${{ ("instance-deploy-container-fleet-restore-" + string(inputs.node_id) + "-" + string(inputs.intent.instance_id)).split(".").join("-") }}
       methodName: execute
       inputs:
-        run: 'k="$ORBIT_RUN/failed.json"; cp -- "$ORBIT_RUN/result.json" "$k" 2>/dev/null; /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 150 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags fleet_restore "$ORBIT_ANSIBLE/instance-container.yml"; s=$?; if [ -e "$k" ]; then cp -- "$k" "$ORBIT_RUN/result.json"; fi; exit $s'
+        run: 'k="$ORBIT_RUN/failed.json"; cp -- "$ORBIT_RUN/result.json" "$k" 2>/dev/null; /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 150 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags fleet_restore "$ORBIT_ANSIBLE/instance-container.yml"; s=$?; if [ "$s" -eq 0 ] && [ -e "$k" ]; then cp -- "$k" "$ORBIT_RUN/result.json"; fi; exit $s'
         env: *container_ansible
   - name: Start on the old seed
     labels:
@@ -2073,7 +2074,8 @@ jobs:
         # an order of this Operation: the order's receipt joins that result when the failed run had none, so the Gateway reads the
         # receipt and the failure's own code instead of ending the Operation without a known executor result (ADR 0266, R2). It joins
         # failed.json too, so a failed "Start the restored fleet", whose failure starts from failed.json, keeps it.
-        run: 'k="$ORBIT_RUN/failed.json"; /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags start "$ORBIT_ANSIBLE/instance-container.yml"; s=$?; if [ -e "$k" ]; then timeout 5 /opt/orbit/ansible/venv/bin/python -I -c ''import json,sys; r=sys.argv[1]; f=json.load(open(r+"/failed.json")); n=json.load(open(r+"/result.json")); f.update({} if "executor" in f else {x: n[x] for x in ("executor", "wake") if x in n}); [json.dump(f, open(r+"/"+x, "w")) for x in ("failed.json", "result.json")]'' "$ORBIT_RUN" || cp -- "$k" "$ORBIT_RUN/result.json"; fi; exit $s'
+        # A failed restart keeps the recorder's `restore_failure` in the result.
+        run: 'k="$ORBIT_RUN/failed.json"; /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags start "$ORBIT_ANSIBLE/instance-container.yml"; s=$?; if [ -e "$k" ]; then timeout 5 /opt/orbit/ansible/venv/bin/python -I -c ''import json,sys; r=sys.argv[1]; f=json.load(open(r+"/failed.json")); n=json.load(open(r+"/result.json")); f.update({} if "executor" in f else {x: n[x] for x in ("executor", "wake") if x in n}); json.dump(f, open(r+"/failed.json", "w")); f.update({x: n[x] for x in ("restore_failure",) if x in n}); json.dump(f, open(r+"/result.json", "w"))'' "$ORBIT_RUN" || cp -- "$k" "$ORBIT_RUN/result.json"; fi; exit $s'
         env:
           ORBIT_RUN: ${{ "/tmp/orbit-ansible-" + run.id }}
           ORBIT_RUN_ID: ${{ run.id }}
