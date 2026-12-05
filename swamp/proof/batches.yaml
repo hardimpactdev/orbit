@@ -36,3 +36,7 @@ batches:
     summary: >-
       As fresh-fleet, with the managed database fixture the base preparation makes: the database family on the Rust Gateway, app-dev's
       executor enrolled as the database recipient, and the servers proof-pgsql and proof-mysql on app-dev.
+  database-foreign-owner:
+    summary: >-
+      As database, apart so that no case of the same run records an owner for the Instance on proof-pgsql first: a case plants
+      someone else's role under the Instance's owner name.

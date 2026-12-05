@@ -425,3 +425,48 @@ cases:
           method: GET
           path: database-connections/dbc-slug
           expect: {status: 200, json: [{path: data.server, equals: proof-pgsql}, {path: data.driver, equals: pgsql}]}
+
+  - id: foreign-owner-not-adopted
+    batch: database-foreign-owner
+    covers: [failed, refused]
+    summary: >-
+      A failed create leaves a reservation that names someone else's role. A second database for the same Instance does not
+      adopt it (409 database.name_conflict, nothing recorded), a retry of the failed create fails again, and the role keeps its
+      own password.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - database_plant: {role: {server: proof-pgsql, name: webtest_default}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-a, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-b, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 409, code: database.name_conflict, request: none}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-foreign-a, server: proof-pgsql, instance_id: "${instance}", test_processes: 1}
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: false}]
+            operation: [{path: status, equals: failed}, {path: error_code, equals: database.name_conflict}]
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          role_login: webtest_default
+          expect:
+            - {path: role_login.ok, equals: true}
+            - {path: role_login.user, equals: webtest_default}
+            - {path: role_login.wrong_password_refused, equals: true}
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_foreign_a, dbc_foreign_b]
+          expect:
+            - {path: names.dbc_foreign_a.database, equals: false}
+            - {path: names.dbc_foreign_b.database, equals: false}
+      - api: {method: GET, path: database-connections/dbc-foreign-b, expect: {status: 404}}

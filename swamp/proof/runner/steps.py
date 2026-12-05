@@ -1414,9 +1414,12 @@ def database_facts(run, args):
     (tools/swamp-proof-guest/database-facts.php on the nested Gateway): with `slug`, the connection's owner, databases, grants and
     the owner's own password login; with `server` and `names`, whether a database or owner of each name exists. `expect` checks paths
     of those facts. No credential leaves the guest."""
-    request = {'slug': args['slug']} if 'slug' in args else {'server': args['server'], 'names': args['names']}
-    if ('slug' in args) == ('server' in args) or ('server' in args) != ('names' in args):
-        raise Infra('database_facts needs slug, or server and names')
+    if 'role_login' in args:
+        request = {'server': args['server'], 'role_login': args['role_login']}
+    elif ('slug' in args) == ('server' in args) or ('server' in args) != ('names' in args):
+        raise Infra('database_facts needs slug, server and names, or server and role_login')
+    else:
+        request = {'slug': args['slug']} if 'slug' in args else {'server': args['server'], 'names': args['names']}
     command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php']))
     done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
@@ -1435,6 +1438,8 @@ def database_plant(run, args):
     guest program as database_facts."""
     if 'legacy' in args:
         request = {'plant': {'legacy': args['legacy']}}
+    elif 'role' in args:
+        request = {'plant': {'role': args['role']}}
     elif ('record' in args) == ('database' in args) or ('database' in args) != ('server' in args):
         raise Infra('database_plant needs server and database, record, or legacy')
     else:

@@ -16,6 +16,9 @@ declare(strict_types=1);
 //                                                                   a PostgreSQL connection as the Swamp path recorded it: an
 //                                                                   untagged owner with a password, its primary database, and
 //                                                                   the connection and owner records
+//   {"plant": {"role": {"server", "name"}}}                         someone else's plain login of that name, with a password this
+//                                                                   program keeps in a private temporary file
+//   {"server": "<slug>", "role_login": "<name>"}                   whether that planted login still works with its own password
 //   {"plant": {"record": {"slug", "driver", "status"}}}             a Database server record on app-dev with no Process, in the
 //                                                                   given status (a refusal's target; nothing runs on it)
 //
@@ -33,6 +36,7 @@ const WRONG_PASSWORD = 'orbit-proof-wrong-password';
 
 $result = match (true) {
     isset($input['plant']) => plant($input['plant']),
+    isset($input['role_login']) => roleLogin((string) $input['server'], (string) $input['role_login']),
     isset($input['slug']) => connection((string) $input['slug']),
     default => names((string) $input['server'], $input['names']),
 };
@@ -57,6 +61,9 @@ function plant(array $plant): array
     }
     if (isset($plant['legacy'])) {
         return legacy($plant['legacy']);
+    }
+    if (isset($plant['role'])) {
+        return plantRole((string) $plant['role']['server'], (string) $plant['role']['name']);
     }
     if (preg_match('/\A[a-z0-9_]{1,63}\z/D', (string) $plant['database']) !== 1) {
         throw new InvalidArgumentException('a planted database is one lower-case identifier');
@@ -93,6 +100,39 @@ function legacy(array $legacy): array
         'privileges' => "DATA WRITE ON \"{$legacy['database']}\"", 'created_by' => 'gateway', 'created_at' => now(), 'updated_at' => now()]);
 
     return ['planted' => 'legacy', 'id' => $id];
+}
+
+function roleFile(string $server, string $name): string
+{
+    if (preg_match('/\A[a-z0-9_]{1,32}\z/D', $name) !== 1 || preg_match('/\A[a-z0-9-]{1,63}\z/D', $server) !== 1) {
+        throw new InvalidArgumentException('a planted role is one lower-case identifier on a known server');
+    }
+
+    return sys_get_temp_dir()."/orbit-proof-role-{$server}-{$name}";
+}
+
+/** Someone else's plain login: Orbit did not make it, so no create may take it over. */
+function plantRole(string $slug, string $name): array
+{
+    $server = server($slug);
+    $password = bin2hex(random_bytes(20));
+    admin($server)->exec($server->driver === 'pgsql'
+        ? "CREATE ROLE \"{$name}\" LOGIN PASSWORD '{$password}'"
+        : "CREATE USER '{$name}'@'%' IDENTIFIED BY '{$password}'");
+    $file = roleFile($slug, $name);
+    file_put_contents($file, $password);
+    chmod($file, 0600);
+
+    return ['planted' => 'role', 'name' => $name];
+}
+
+function roleLogin(string $slug, string $name): array
+{
+    $server = server($slug);
+    $password = (string) file_get_contents(roleFile($slug, $name));
+    $database = $server->driver === 'pgsql' ? 'postgres' : '';
+
+    return ['role_login' => login($server, $name, $password, $database)];
 }
 
 function server(string $slug): object
