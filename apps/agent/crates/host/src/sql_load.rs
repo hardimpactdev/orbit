@@ -47,8 +47,6 @@ const CHECK: Duration = Duration::from_secs(10);
 const START_WAIT: Duration = Duration::from_secs(30);
 /// After the hard limit, a load without a result is lost.
 const LOST_AFTER: Duration = Duration::from_secs(120);
-/// Where each finished load's result stays, so a read answers it after an executor restart.
-const STATE_DIR: &str = "/var/lib/orbit/executor/database-loads";
 /// How long a finished result stays.
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// PostgreSQL's statement cap (one protocol message is at most 1 GB).
@@ -182,8 +180,8 @@ fn valid_account(account: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
-fn state_file(key: &str) -> PathBuf {
-    Path::new(STATE_DIR).join(format!("{key}.json"))
+fn state_file(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
 }
 
 /// Starts one load. A refusal before the load (the file, the login, the database's identity, a database with tables)
@@ -192,7 +190,11 @@ fn state_file(key: &str) -> PathBuf {
 /// # Errors
 ///
 /// The order's input or sealed password is invalid, or the checks did not end in time.
-pub fn database_dump_load_start(order: &VerifiedOrder, key: &Path) -> Result<Value, Failure> {
+pub fn database_dump_load_start(
+    order: &VerifiedOrder,
+    key: &Path,
+    state: &Path,
+) -> Result<Value, Failure> {
     let input: StartInput = database_run::input(order)?;
     if !valid_key(&input.load)
         || !valid_path(&input.path)
@@ -208,11 +210,11 @@ pub fn database_dump_load_start(order: &VerifiedOrder, key: &Path) -> Result<Val
     let owner: Owner = database_run::secret(order, key)?;
     database_run::validate_password(&owner.password)?;
     if LOADS.lock().map_err(|_| busy())?.contains_key(&input.load)
-        || state_file(&input.load).exists()
+        || state_file(state, &input.load).exists()
     {
         return Ok(json!({"state": "loading"}));
     }
-    prune();
+    prune(state);
     let Ok(file) = open_dump(&input.path, &input.file_account) else {
         return Ok(file_refused().json());
     };
@@ -229,14 +231,15 @@ pub fn database_dump_load_start(order: &VerifiedOrder, key: &Path) -> Result<Val
     let (sender, receiver) = mpsc::channel();
     let mut password = owner.password.clone();
     let worker = Arc::clone(&load);
+    let dir = state.to_path_buf();
     let key = input.load.clone();
     let registered = key.clone();
     let spawned = std::thread::Builder::new()
-        .name("orbit-dump-load".to_owned())
+        .name("dump-load".to_owned())
         .spawn(move || {
             let answer = run_load(&input, address, &password, file, &sender, &worker);
             password.zeroize();
-            record(&key, &worker, &answer);
+            record(&dir, &key, &worker, &answer);
         });
     if spawned.is_err() {
         LOADS.lock().map_err(|_| busy())?.remove(&registered);
@@ -263,7 +266,7 @@ pub fn database_dump_load_start(order: &VerifiedOrder, key: &Path) -> Result<Val
 /// # Errors
 ///
 /// The input is not one load key.
-pub fn database_dump_load_read(_: &NodeSystem, input: &Value) -> Result<Value, Failure> {
+pub fn database_dump_load_read(state: &Path, input: &Value) -> Result<Value, Failure> {
     let input: ReadInput = serde_json::from_value(input.clone())
         .map_err(|_| invalid("invalid database load read input"))?;
     if !valid_key(&input.load) {
@@ -279,7 +282,7 @@ pub fn database_dump_load_read(_: &NodeSystem, input: &Value) -> Result<Value, F
         }
         return Ok(json!({"state": "lost"}));
     }
-    match std::fs::read(state_file(&input.load))
+    match std::fs::read(state_file(state, &input.load))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     {
@@ -296,12 +299,11 @@ fn busy() -> Failure {
 }
 
 /// Keeps the result in memory and on disk (root only), for a read after an executor restart.
-fn record(key: &str, load: &Load, answer: &Answer) {
+fn record(dir: &Path, key: &str, load: &Load, answer: &Answer) {
     let value = answer.json();
     if let Ok(mut slot) = load.result.lock() {
         *slot = Some(value.clone());
     }
-    let dir = Path::new(STATE_DIR);
     let _ = std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -314,15 +316,15 @@ fn record(key: &str, load: &Load, answer: &Answer) {
         .mode(0o600)
         .open(&temporary)
         .and_then(|mut file| std::io::Write::write_all(&mut file, value.to_string().as_bytes()))
-        .and_then(|()| std::fs::rename(&temporary, state_file(key)));
+        .and_then(|()| std::fs::rename(&temporary, state_file(dir, key)));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
 }
 
 /// Removes finished results older than a week.
-fn prune() {
-    let Ok(entries) = std::fs::read_dir(STATE_DIR) else {
+fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
@@ -444,7 +446,7 @@ impl Session {
                     .password(password)
                     .database(database)
                     .ssl_mode(PgSslMode::Prefer)
-                    .application_name("orbit-import")
+                    .application_name("dump-load")
                     .disable_statement_logging()
                     .connect()
                     .await?,
@@ -649,7 +651,7 @@ async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> 
                         }
                         Ok(None) => break,
                         Err(refusal) => {
-                            let _ = copy.abort("orbit import refused the dump").await;
+                            let _ = copy.abort("the import refused the dump").await;
                             return Err(Stop::Refused(refusal));
                         }
                     }

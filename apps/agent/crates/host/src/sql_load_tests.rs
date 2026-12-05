@@ -77,10 +77,13 @@ fn a_failed_load_reports_the_recounted_state() {
 #[test]
 fn an_unknown_load_reads_as_lost() {
     let read = database_dump_load_read(
-        &NodeSystem::new(""),
+        Path::new("/nonexistent/loads"),
         &json!({"load":"ffffffffffffffffffffffffffffffff"}),
     )
     .expect("a read");
     assert_eq!(read, json!({"state":"lost"}));
-    assert!(database_dump_load_read(&NodeSystem::new(""), &json!({"load":"../etc"})).is_err());
+    assert!(
+        database_dump_load_read(Path::new("/nonexistent/loads"), &json!({"load":"../etc"}))
+            .is_err()
+    );
 }
