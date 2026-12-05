@@ -162,8 +162,11 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
             Ok(json!({"backend":"active"}))
         })
     },
-    project_failure: Some(|_, _, _, failed, _| {
+    project_failure: Some(|tx, intent, _, failed, code| {
         Box::pin(async move {
+            if releases_reservation(intent, failed, code) {
+                release(tx, intent).await?;
+            }
             Ok(if failed == "attest-login" {
                 "Check the owner login"
             } else {
@@ -172,6 +175,42 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
         })
     }),
 };
+
+/// A create that ends before it changed anything on the server gives back the connection it reserved: any failure at the
+/// inspect or the name check (the name may be someone else's, and nothing was checked or made yet), and the owner create's
+/// own refusal of a foreign name. A recorded owner is then always one Orbit made or accepted. A repair's existing
+/// connection is never removed. The Operation stays for audit.
+fn releases_reservation(intent: &Value, failed: &str, code: &str) -> bool {
+    intent["reserved_connection"] == true
+        && (matches!(failed, "inspect-container" | "check-names")
+            || (code == "database.name_conflict"
+                && matches!(failed, "create-owner" | "resume-create-owner")))
+}
+
+async fn release(tx: &mut AnyTransaction<'_>, intent: &Value) -> laravel::Result<()> {
+    let connection = intent["connection_id"]
+        .as_i64()
+        .ok_or_else(read::intent_invalid)?;
+    let held = tx
+        .query("select id from database_connections where id=? and database_server_id=?")
+        .bind(connection)
+        .bind(intent["server_id"].as_i64())
+        .scalar::<i64>()
+        .await?;
+    if held.is_none() {
+        return Ok(());
+    }
+    super::super::notices::connection(tx, "database.deleted", connection).await?;
+    tx.query("delete from database_users where database_connection_id=?")
+        .bind(connection)
+        .statement()
+        .await?;
+    tx.query("delete from database_connections where id=?")
+        .bind(connection)
+        .statement()
+        .await?;
+    Ok(())
+}
 
 /// The exact run the inspect step attested, at the server's published endpoint. The owner's login uses the owner's name.
 fn run(intent: &Value, previous: Option<&Value>, admin: bool) -> laravel::Result<Value> {
@@ -476,6 +515,60 @@ mod tests {
             "a recorded owner is adopted"
         );
         assert!(server(Some(&proof)).is_err());
+    }
+
+    #[test]
+    fn only_a_reservation_that_changed_nothing_is_released() {
+        let reserved = json!({"reserved_connection":true});
+        let repair = json!({"reserved_connection":false});
+        for (intent, failed, code, released) in [
+            (&reserved, "check-names", "database.name_conflict", true),
+            (&reserved, "create-owner", "database.name_conflict", true),
+            (
+                &reserved,
+                "resume-create-owner",
+                "database.name_conflict",
+                true,
+            ),
+            (
+                &reserved,
+                "create-database",
+                "database.name_conflict",
+                false,
+            ),
+            (
+                &reserved,
+                "check-names",
+                "database.server_admin_failed",
+                true,
+            ),
+            (
+                &reserved,
+                "attest-login",
+                "database.owner_login_failed",
+                false,
+            ),
+            (
+                &reserved,
+                "inspect-container",
+                "database.server_command_failed",
+                true,
+            ),
+            (
+                &reserved,
+                "create-owner",
+                "database.server_admin_failed",
+                false,
+            ),
+            (&repair, "check-names", "database.name_conflict", false),
+            (&json!({}), "check-names", "database.name_conflict", false),
+        ] {
+            assert_eq!(
+                releases_reservation(intent, failed, code),
+                released,
+                "{intent} {failed} {code}"
+            );
+        }
     }
 
     #[test]

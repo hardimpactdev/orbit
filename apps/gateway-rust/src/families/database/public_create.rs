@@ -641,9 +641,7 @@ async fn admit_managed(
             Ok(target) => target,
             Err(answer) => return Ok(Err(answer)),
         };
-        // A repair adopts only an owner the Gateway made or accepted; otherwise it claims what its recorded attempt made.
-        let adopt = owner_accepted(tx, connection.id).await?;
-        (connection, true, adopt, target)
+        (connection, true, true, target)
     } else {
         let (user, password, new) =
             credentials(tx, input, server, instance.as_ref(), database.as_deref()).await?;
@@ -751,7 +749,8 @@ async fn admit_managed(
     let extra = json!({"node_id":server.node, "process_id":process, "container":format!("orbit-process-{process}-{name}"),
         "owner":planned.0, "databases":planned.1, "test_prefix":planned.2, "locale":input.locale,
         "host":server.host, "port":server.port, "container_port":target.container_port, "user":target.admin,
-        "attach_instance":input.instance_id, "create_attempt":attempt, "adopt_owner":adopt});
+        "attach_instance":input.instance_id, "create_attempt":attempt, "adopt_owner":adopt,
+        "reserved_connection":!repair});
     public
         .as_object_mut()
         .ok_or_else(|| std::io::Error::other("database create input is not an object"))?
@@ -982,23 +981,17 @@ async fn credentials(
     database: Option<&str>,
 ) -> laravel::Result<(String, String, bool)> {
     let user = if let Some(instance) = instance {
-        // Only an owner the Gateway made or accepted is shared: one whose connection's last create succeeded, or a
-        // legacy connection with no executor create. A reservation whose create failed may name someone else's role.
-        let rows = tx
+        if let Some((Some(user), Some(password))) = tx
             .query(
-                "select id,username,password from database_connections
-            where database_server_id=? and owner_instance_id=? order by id",
+                "select username,password from database_connections
+            where database_server_id=? and owner_instance_id=? order by id limit 1",
             )
             .bind(server.id)
             .bind(input.instance_id)
-            .select_as::<(i64, Option<String>, Option<String>)>()
-            .await?;
-        for (connection, user, password) in rows {
-            if let (Some(user), Some(password)) = (user, password)
-                && owner_accepted(tx, connection).await?
-            {
-                return Ok((user, laravel::crypt::decrypt_string(&password)?, false));
-            }
+            .select_one_as::<(Option<String>, Option<String>)>()
+            .await?
+        {
+            return Ok((user, laravel::crypt::decrypt_string(&password)?, false));
         }
         managed_name(
             &normalize(&format!("{}_{}", instance.project, instance.name)),
@@ -1014,33 +1007,6 @@ async fn credentials(
     getrandom::fill(&mut random)
         .map_err(|_| std::io::Error::other("database credential generation failed"))?;
     Ok((user, hex::encode(random), true))
-}
-
-/// Whether the Gateway made or accepted the owner a connection records: its last `database.create` succeeded, or it never
-/// had an executor create (a legacy connection, whose creates carry no attempt).
-async fn owner_accepted(tx: &mut AnyTransaction<'_>, connection: i64) -> laravel::Result<bool> {
-    let latest = tx
-        .query(
-            "select status, json_type(input,'$.create_attempt')='text' from operations where kind=?
-            and json_extract(input,'$.connection_id')=? order by id desc limit 1",
-        )
-        .bind(KIND)
-        .bind(connection)
-        .select_one_as::<(String, bool)>()
-        .await?;
-    Ok(owner_evidence_holds(
-        latest
-            .as_ref()
-            .map(|(status, tagged)| (status.as_str(), *tagged)),
-    ))
-}
-
-/// The evidence rule: no create, a legacy create, or a succeeded create.
-fn owner_evidence_holds(latest: Option<(&str, bool)>) -> bool {
-    match latest {
-        None | Some((_, false)) => true,
-        Some((status, true)) => status == "succeeded",
-    }
 }
 
 #[expect(
@@ -1163,7 +1129,9 @@ async fn retry(
         return Ok(None);
     }
     let public: Value = serde_json::from_str(&public)?;
-    // A create the Swamp path admitted has no attempt or engine fields; the request runs as a repair instead.
+    // Operations are found by the connection's id: a reservation a refused create deleted leaves none, so its request
+    // is admitted fresh and checked again. A create the Swamp path admitted has no attempt or engine fields; the request
+    // runs as a repair instead.
     if !public["create_attempt"].is_string() {
         return Ok(None);
     }
@@ -1708,25 +1676,4 @@ fn clone_valkey_allow(privileges: &str) -> Result<Vec<String>, Answer> {
         }
     }
     Ok(deduped)
-}
-
-#[cfg(test)]
-mod owner_evidence_tests {
-    use super::owner_evidence_holds;
-
-    #[test]
-    fn only_a_made_or_accepted_owner_is_adopted() {
-        for (latest, adopt) in [
-            (None, true),
-            (Some(("failed", false)), true),
-            (Some(("succeeded", false)), true),
-            (Some(("succeeded", true)), true),
-            (Some(("failed", true)), false),
-            (Some(("cancelled", true)), false),
-            (Some(("running", true)), false),
-            (Some(("queued", true)), false),
-        ] {
-            assert_eq!(owner_evidence_holds(latest), adopt, "{latest:?}");
-        }
-    }
 }

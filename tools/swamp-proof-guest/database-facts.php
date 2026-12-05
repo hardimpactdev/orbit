@@ -14,8 +14,9 @@ declare(strict_types=1);
 //                                                                   else's name on the server
 //   {"plant": {"legacy": {"server", "slug", "instance_id", "database", "test_database", "test_processes", "username"}}}
 //                                                                   a PostgreSQL connection as the Swamp path recorded it: an
-//                                                                   untagged owner with a password, its primary database, and
-//                                                                   the connection and owner records
+//                                                                   untagged owner with a password, its primary database, the
+//                                                                   connection and owner records, and its succeeded
+//                                                                   database.create Operation in PHP's shape
 //   {"plant": {"role": {"server", "name"}}}                         someone else's plain login of that name, with a password this
 //                                                                   program keeps in a private temporary file
 //   {"server": "<slug>", "role_login": "<name>"}                   whether that planted login still works with its own password
@@ -98,6 +99,12 @@ function legacy(array $legacy): array
         'username' => $legacy['username'], 'password' => Crypt::encryptString($password), 'created_at' => now(), 'updated_at' => now()]);
     DB::table('database_users')->insert(['database_connection_id' => $id, 'username' => $legacy['username'],
         'privileges' => "DATA WRITE ON \"{$legacy['database']}\"", 'created_by' => 'gateway', 'created_at' => now(), 'updated_at' => now()]);
+    // The create as PHP and Swamp recorded it: no creation attempt and no engine fields.
+    DB::table('operations')->insert(['operation_version' => 1, 'kind' => 'database.create', 'target_type' => 'database_server',
+        'target_id' => $record->id, 'node_id' => $record->node_id, 'status' => 'succeeded', 'sequence' => 1, 'attempts' => 1,
+        'triggered_by' => 'operator', 'state' => '[]', 'result' => json_encode(['backend' => 'active']),
+        'input' => json_encode(['connection_id' => $id, 'server_id' => $record->id, 'driver' => 'pgsql']),
+        'started_at' => now(), 'finished_at' => now(), 'created_at' => now(), 'updated_at' => now()]);
 
     return ['planted' => 'legacy', 'id' => $id];
 }
