@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Instances\InstancePlacement;
 use Symfony\Component\Process\Process as LocalProcess;
+use Tests\Support\TimeBudget;
 
 /*
  * The production reader (resources/instances/workspace-git-read.py) against real Git repositories, with a local Incus
@@ -11,27 +12,10 @@ use Symfony\Component\Process\Process as LocalProcess;
  */
 
 beforeEach(function (): void {
+    // Each test builds a repository with several Git processes: up to 1.3 s of processor time and 2 s of wall clock in a four-worker run.
+    TimeBudget::seconds(15);
     $this->folder = sys_get_temp_dir().'/workspace-read-'.bin2hex(random_bytes(6));
-    mkdir($this->folder, 0700);
-    copy(base_path('tests/Fixtures/workspace-git-incus.py'), $this->folder.'/incus');
-    chmod($this->folder.'/incus', 0700);
-    workspaceGit($this->folder, 'init', '-q', '--bare', '-b', 'main', $this->folder.'/origin.git');
-    workspaceGit($this->folder, 'clone', '-q', $this->folder.'/origin.git', $this->folder.'/default');
-    $default = $this->folder.'/default';
-    workspaceCommit($default, 'README.md', "readme\n");
-    workspaceGit($default, 'push', '-q', 'origin', 'main');
-    // Local-only work the default holds: two branches nobody pushed, a stash and an untracked file.
-    workspaceGit($default, 'checkout', '-q', '-b', 'feature-a');
-    workspaceCommit($default, 'a.txt', "a1\n");
-    workspaceCommit($default, 'a.txt', "a2\n");
-    workspaceGit($default, 'checkout', '-q', '-b', 'backup', 'main');
-    workspaceCommit($default, 'b.txt', "b\n");
-    workspaceGit($default, 'checkout', '-q', 'main');
-    file_put_contents($default.'/README.md', "stashed\n");
-    workspaceGit($default, 'stash', 'push', '-q', '-m', 'kept');
-    file_put_contents($default.'/notes.txt', "untracked\n");
-    file_put_contents($default.'/.env', "APP_KEY=x\n");
-    new LocalProcess(['cp', '-a', $default, $this->folder.'/clone'])->mustRun();
+    $default = workspaceRepositories($this->folder);
     $this->containers = [
         'instance-1' => ['status' => 'Running', 'repo' => $default],
         'instance-2' => ['status' => 'Running', 'repo' => $this->folder.'/clone'],
@@ -41,6 +25,51 @@ beforeEach(function (): void {
 afterEach(function (): void {
     new LocalProcess(['rm', '-rf', '--', $this->folder])->run();
 });
+
+/**
+ * The Git fixture of each test in `$folder`: a bare origin, a default with local-only work, and a copy of it as the clone. Built once per
+ * process, with some 25 Git processes, and copied by every test: the copy takes the origin's path anew in both remotes.
+ */
+function workspaceRepositories(string $folder): string
+{
+    static $template = null;
+    if ($template === null) {
+        $template = sys_get_temp_dir().'/workspace-read-template-'.bin2hex(random_bytes(6));
+        // Only the process that built the template removes it: a forked child that exits runs inherited shutdown functions too.
+        $owner = getmypid();
+        register_shutdown_function(static function () use ($template, $owner): void {
+            if (getmypid() === $owner) {
+                new LocalProcess(['rm', '-rf', '--', $template])->run();
+            }
+        });
+        mkdir($template, 0700);
+        copy(base_path('tests/Fixtures/workspace-git-incus.py'), $template.'/incus');
+        chmod($template.'/incus', 0700);
+        workspaceGit($template, 'init', '-q', '--bare', '-b', 'main', $template.'/origin.git');
+        workspaceGit($template, 'clone', '-q', $template.'/origin.git', $template.'/default');
+        $default = $template.'/default';
+        workspaceCommit($default, 'README.md', "readme\n");
+        workspaceGit($default, 'push', '-q', 'origin', 'main');
+        // Local-only work the default holds: two branches nobody pushed, a stash and an untracked file.
+        workspaceGit($default, 'checkout', '-q', '-b', 'feature-a');
+        workspaceCommit($default, 'a.txt', "a1\n");
+        workspaceCommit($default, 'a.txt', "a2\n");
+        workspaceGit($default, 'checkout', '-q', '-b', 'backup', 'main');
+        workspaceCommit($default, 'b.txt', "b\n");
+        workspaceGit($default, 'checkout', '-q', 'main');
+        file_put_contents($default.'/README.md', "stashed\n");
+        workspaceGit($default, 'stash', 'push', '-q', '-m', 'kept');
+        file_put_contents($default.'/notes.txt', "untracked\n");
+        file_put_contents($default.'/.env', "APP_KEY=x\n");
+        new LocalProcess(['cp', '-a', $default, $template.'/clone'])->mustRun();
+    }
+    new LocalProcess(['cp', '-a', '--', $template, $folder])->mustRun();
+    foreach (['default', 'clone'] as $repository) {
+        workspaceGit($folder.'/'.$repository, 'remote', 'set-url', 'origin', $folder.'/origin.git');
+    }
+
+    return $folder.'/default';
+}
 
 function workspaceGit(string $directory, string ...$arguments): string
 {

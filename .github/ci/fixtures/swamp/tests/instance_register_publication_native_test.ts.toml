@@ -1,0 +1,12 @@
+order = 861
+cases = [
+  "registration keeps the site published during setup when the Route child installs its Caddyfile",
+]
+file = "swamp/tests/instance_register_publication_native_test.ts"
+self_hosted = true
+cost = 20
+inputs = [
+  "swamp/tests/_support/native_auth.ts",
+  "swamp/extensions/behaviors/node-worker/config.ts",
+  "swamp/workflows/workflow-operation-instance-register.yaml",
+]

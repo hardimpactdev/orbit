@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 use App\Data\Operations\OperationData;
 use App\Domain\GitHub\GitHubApiException;
+use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\GitHub\GitHubReadFailure;
 use App\Domain\GitHub\GitHubReadFailureKind;
 use App\Domain\GitHub\GitHubReview;
 use App\Domain\GitHub\GitHubReviewState;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Proof\ProofAdmissionJobs;
 use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
@@ -20,6 +24,7 @@ use App\Domain\Proof\ProofCopies;
 use App\Domain\Proof\ProofMergeBaseReplay;
 use App\Domain\Proof\ProofPullRequest;
 use App\Domain\Proof\ProofRunIntent;
+use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskVmRemoved;
@@ -27,6 +32,8 @@ use App\Http\Mcp\ApiDispatcher;
 use App\Http\Mcp\ApiOperationTool;
 use App\Http\Mcp\ToolManifest;
 use App\Jobs\Proof\AdmitProofRun;
+use App\Jobs\Proof\CancelProofGroup;
+use App\Jobs\Tasks\DestroyTaskCopy;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
@@ -34,11 +41,23 @@ use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Request;
 use Illuminate\Support\Env;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 
 uses(LazilyRefreshDatabase::class);
 
 const PROOF_SHA = 'b3f1c0de00000000000000000000000000000001';
+
+/**
+ * A Gateway queue payload for Laravel's command handler with the given data.
+ *
+ * @param  array<string,mixed>  $data
+ */
+function proofQueueEntry(array $data): string
+{
+    return json_encode(['uuid' => 'proof-test', 'job' => 'Illuminate\\Queue\\CallQueuedHandler@call', 'data' => $data], JSON_THROW_ON_ERROR);
+}
 
 /** A repository that GitHub would describe: configure what the commit is, what it changes and who approved it. */
 function proofSource(): object
@@ -80,12 +99,16 @@ function proofSource(): object
 
         public array $checkedCommits = [];
 
-        public array $pathSets = [];
+        /** Runs at the first read of the admission, while a worker holds its job. */
+        public ?Closure $onExists = null;
 
         public function commitExists(string $sha): bool
         {
             $this->reads++;
             $this->checkedCommits[] = $sha;
+            if ($this->onExists !== null) {
+                ($this->onExists)();
+            }
 
             return $this->down ? throw $this->failure ?? GitHubApiException::unavailable() : $this->exists;
         }
@@ -130,31 +153,30 @@ function proofSource(): object
 
         public ?array $selection = null;
 
-        public array $selections = [];
-
         public function caseSelection(string $base, string $head): ?array
         {
-            return $this->selections[$head] ?? $this->selection;
+            return $this->selection;
         }
 
         public function proofPaths(string $sha): array
         {
-            return $this->pathSets[$sha] ?? $this->paths;
+            return $this->paths;
         }
 
-        /** @var array<string,ProofCommitRange|null> release commit => how the merge base stands to it; an unknown commit is null */
+        /** @var array<string,ProofCommitRange|null> base SHA => comparison with the tested head */
         public array $ranges = [];
 
-        public ?array $history = null;
+        /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
+        public ?array $history = [];
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, array $present = []): ?array
         {
             return $this->history;
         }
 
         public function range(string $from, string $to): ?ProofCommitRange
         {
-            return $this->ranges[$from] ?? null;
+            return $to === PROOF_SHA ? ($this->ranges[$from] ?? null) : null;
         }
     };
 }
@@ -295,6 +317,160 @@ describe('proof:run admission', function (): void {
             ->and($seconds)->toBeLessThan(1.0)
             ->and(Task::query()->count())->toBe(0)->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
         Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+    });
+
+    it('ends a proof whose admission job no worker took within minutes, not after the two-hour budget', function (): void {
+        // CI run 47270753367: the job of proof 51637 was never taken, and the proof read `running` for 2 h 05 min before it failed.
+        Queue::fake();
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+
+        $this->travel(ProofRunIntent::PickupSeconds - 30)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        $this->travel(60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+
+        $proof->refresh();
+        expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and(proofFailureDetail($proof))->toBe(ProofRunWatch::Lost)
+            ->and($proof->result)->toMatchArray(['commit' => PROOF_SHA, 'outcome' => 'failed', 'cases' => [], 'receipt_url' => null]);
+    });
+
+    it('keeps a proof whose admission job still waits in the queue past the pickup time, and ends it once the job is gone', function (): void {
+        // A release drain or busy workers can hold a healthy job longer than five minutes: only a job the queue no longer holds was lost.
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        expect(DB::table('jobs')->where('queue', 'tasks')->count())->toBe(1);
+
+        $this->travel(ProofRunIntent::PickupSeconds + 1500)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // A worker took the job and holds it: the job stays in the queue's store until it ends.
+        DB::table('jobs')->where('queue', 'tasks')->update(['reserved_at' => now()->getTimestamp(), 'attempts' => 1]);
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+        expect($proof->refresh()->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline while the queue cannot be read, and checks again on the next pass', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        // A Redis server that refuses the connection.
+        config(['queue.connections.gateway' => ['driver' => 'redis', 'connection' => 'proof-unreachable', 'queue' => 'tasks'],
+            'database.redis.proof-unreachable' => ['host' => '127.0.0.1', 'port' => 1, 'database' => 0, 'timeout' => 1]]);
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        Log::spy();
+
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+        Log::shouldHaveReceived('warning')->withArgs(static fn (string $message): bool => str_contains($message, 'could not read the queue'));
+
+        // The job's queue answers again; here it is the database queue, as a later dispatch recorded it.
+        config(['queue.connections.gateway' => ['driver' => 'database', 'connection' => null, 'table' => 'jobs', 'queue' => 'tasks']]);
+        $proof->forceFill(['state' => [...$proof->state, ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]])->save();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline when the watchdog reads another queue than the one its job went to', function (): void {
+        // A configuration change between the dispatch and the watch: an empty queue elsewhere says nothing of the job.
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        expect($proof->refresh()->state[ProofAdmissionJobs::IdentityKey])->toMatchArray(['driver' => 'database', 'table' => 'jobs', 'queue' => 'tasks']);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        config(['queue.connections.gateway.table' => 'failed_jobs']);
+
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // Back on the job's own queue, which no longer holds it.
+        config(['queue.connections.gateway.table' => 'jobs']);
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof without a recorded queue identity until the admission budget ends', function (): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $proof->refresh()->forceFill(['state' => array_diff_key($proof->state ?? [], [ProofAdmissionJobs::IdentityKey => true])])->save();
+        DB::table('jobs')->where('queue', 'tasks')->delete();
+
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        $this->travel(ProofRunWatch::AdmissionSeconds)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    });
+
+    it('keeps a proof past its admission deadline while the queue holds an entry it cannot classify', function (Closure $entry): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        // Only other jobs beside it: another proof's admission and another job class.
+        Queue::connection('gateway')->push(new AdmitProofRun($proof->id + 1));
+        Queue::connection('gateway')->push(new DestroyTaskCopy(7));
+        $own = DB::table('jobs')->where('queue', 'tasks')->orderBy('id')->value('id');
+        DB::table('jobs')->where('id', $own)->update(['payload' => $entry($proof->id)]);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+
+        expect(app(ProofAdmissionJobs::class)->held($proof->refresh()))->toBeNull()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+
+        // Every entry left is another job: the admission job is gone.
+        DB::table('jobs')->where('id', $own)->delete();
+        expect(app(ProofAdmissionJobs::class)->held($proof))->toBeFalse()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
+    })->with([
+        'a payload that is not JSON' => [static fn (int $id): string => '{"job":'],
+        'a command without a name that cannot be read' => [static fn (int $id): string => proofQueueEntry(['command' => 'O:9:"broken'])],
+        'a command name of the wrong type' => [static fn (int $id): string => proofQueueEntry(['commandName' => 7, 'command' => serialize(new DestroyTaskCopy(7))])],
+        'a command name that is not the command' => [static fn (int $id): string => proofQueueEntry(['commandName' => DestroyTaskCopy::class, 'command' => serialize(new AdmitProofRun($id + 1))])],
+        'a missing command name on another class' => [static fn (int $id): string => proofQueueEntry(['command' => serialize(new DestroyTaskCopy(7))])],
+        'an admission command whose proof cannot be read' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class,
+            'command' => 'O:'.strlen(AdmitProofRun::class).':"'.AdmitProofRun::class.'":0:{}'])],
+        'an encrypted command that does not decrypt' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class, 'command' => 'eyJpdiI6IiJ9'])],
+        'an empty handler beside a matching admission command' => [static fn (int $id): string => json_encode(['uuid' => 'proof-test', 'job' => '',
+            'data' => ['commandName' => AdmitProofRun::class, 'command' => serialize(new AdmitProofRun($id))]], JSON_THROW_ON_ERROR)],
+    ]);
+
+    it('finds the admission job beside an entry it cannot classify, as Laravel would run it', function (Closure $entry): void {
+        proofWorld(proofSource());
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        DB::table('jobs')->where('queue', 'tasks')->update(['payload' => $entry($proof->id)]);
+        DB::table('jobs')->insert(['queue' => 'tasks', 'payload' => '{"job":', 'attempts' => 0, 'available_at' => now()->getTimestamp(), 'created_at' => now()->getTimestamp()]);
+        $this->travel(ProofRunIntent::PickupSeconds + 60)->seconds();
+
+        expect(app(ProofAdmissionJobs::class)->held($proof->refresh()))->toBeTrue()
+            ->and(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Running);
+    })->with([
+        // Laravel's CallQueuedHandler reads the command, not its name.
+        'without a command name' => [static fn (int $id): string => proofQueueEntry(['command' => serialize(new AdmitProofRun($id))])],
+        'encrypted' => [static fn (int $id): string => proofQueueEntry(['commandName' => AdmitProofRun::class, 'command' => encrypt(serialize(new AdmitProofRun($id)))])],
+    ]);
+
+    it('lets a worker finish a slow pass within the job timeout, and ends the proof once that worker stopped', function (): void {
+        Queue::fake();
+        $source = proofSource();
+        proofWorld($source);
+        $proof = app(ProofRunIntent::class)->start(PROOF_SHA, false, 'tester', null);
+        $kept = null;
+        $ended = null;
+        $source->onExists = function () use ($proof, &$kept, &$ended): void {
+            // Past the pickup time, but the worker took the job: its pass may run as long as the job's timeout.
+            $this->travel(ProofRunIntent::PickupSeconds + 300)->seconds();
+            $kept = app(ProofRunWatch::class)->sweep() === 0 && ! $proof->refresh()->status->terminal();
+            // A pass past the job's timeout has no worker left: the queue stopped it.
+            $this->travel(AdmitProofRun::TimeoutSeconds)->seconds();
+            $ended = app(ProofRunWatch::class)->sweep();
+        };
+
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        $proof->refresh();
+        expect($kept)->toBeTrue()->and($ended)->toBe(1)
+            ->and($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and($proof->input['runs'])->toBe([])
+            ->and(Operation::query()->where('kind', 'proof.command')->count())->toBe(0);
     });
 
     it('refuses the request itself only for what the database shows: no Swamp Node', function (): void {
@@ -442,6 +618,158 @@ describe('proof:run admission', function (): void {
         $proof = proofAdmitted(all: true);
 
         expect($proof->error_code)->toBe('proof.execution_disabled')->and($proof->input['cases'])->toHaveCount(1);
+    });
+
+    it('plans the declared commands with cases when the changed file list is incomplete', function (): void {
+        $source = proofSource();
+        $source->complete = false;
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $import = 'swamp/proof/database/import.cases.yaml';
+        $source->paths = [$deploy, $import];
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->documents[PROOF_SHA.':'.$import] = "command: database:import\ncases: []\n";
+        proofWorld($source);
+
+        $proof = proofAdmitted();
+
+        expect($proof->input['everything_because'])->toBe('file_list_incomplete')
+            ->and($proof->input['selected_commands'])->toBe(['gateway:release:deploy'])
+            ->and(array_column($proof->input['batches'], 'command'))->toBe(['gateway:release:deploy'])
+            ->and($proof->input['uncovered'])->toBe([['path' => $import, 'reason' => 'none: no case yet']]);
+    });
+
+    it('refuses an explicitly mapped command when its cases file declares a different command', function (bool $range, bool $capped): void {
+        $source = proofSource();
+        $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
+        $source->files = [$workflow];
+        if ($capped) {
+            foreach (range(1, 299) as $i) {
+                $source->files[] = new ProofChangedFile("docs/{$i}.md", 'added');
+            }
+            $source->complete = false;
+        }
+        $source->documents[PROOF_SHA.':swamp/proof/firewall/allow.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+        $base = str_repeat('a', 40);
+        $source->selection = ['version' => 1, 'base' => $base, 'head' => PROOF_SHA, 'files' => [
+            ['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'only' => [], 'reasons' => []],
+        ]];
+        if ($range) {
+            $changes = new ProofChangedFiles($base, $source->files, $source->complete);
+            $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, $changes);
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? $base : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command firewall:allow has no valid cases.');
+    })->with(['head' => [false, false], 'range' => [true, false], 'capped head' => [false, true], 'capped range' => [true, true]]);
+    it('refuses an explicit mapping that disagrees with its cases file when the changed file list is incomplete', function (bool $range): void {
+        $source = proofSource();
+        $source->complete = false;
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$code], false)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('refuses two explicit names that resolve to one cases file when the file declares only one', function (bool $range): void {
+        $source = proofSource();
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $actions = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $commands = new ProofChangedFile('apps/cli/app/Commands/Gateway/ReleaseDeployCommand.php', 'modified');
+        $source->files = [$actions, $commands];
+        $source->paths = [$deploy];
+        $source->list = "apps/gateway/**  gateway:release-deploy\napps/cli/**  gateway:release:deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$actions, $commands], true)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('refuses an explicit mapping to a cases file with no case yet when the file declares a different command', function (bool $range): void {
+        $source = proofSource();
+        $source->complete = false;
+        $import = 'swamp/proof/database/import.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Database/ImportDatabase.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$import];
+        $source->list = "apps/gateway/**  database:import\n";
+        $source->documents[PROOF_SHA.':'.$import] = "command: database:export\ncases: []\n";
+        if ($range) {
+            $source->history = [PROOF_SHA => new ProofChangedFiles(str_repeat('a', 40), [$code], false)];
+            $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, $source->complete));
+        }
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: $range ? str_repeat('a', 40) : null);
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command database:import has no valid cases.');
+    })->with(['head' => false, 'range with --base' => true]);
+
+    it('runs a renamed command under --base: each commit checks its own mapping, the range runs the head command', function (): void {
+        config(['proof.execution' => false]);
+        $source = proofSource();
+        $earlier = str_repeat('b', 40);
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->documents[$earlier.':swamp/proof/selection.txt'] = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[$earlier.':'.$deploy] = "command: gateway:release-deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->list = "apps/gateway/**  gateway:release:deploy\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->history = [$earlier => new ProofChangedFiles(str_repeat('a', 40), [$code], true), PROOF_SHA => new ProofChangedFiles($earlier, [new ProofChangedFile('swamp/proof/selection.txt', 'modified')], true)];
+        $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, true));
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: str_repeat('a', 40));
+
+        expect($proof->error_code)->toBe('proof.execution_disabled')
+            ->and($proof->input['selected_commands'])->toBe(['gateway:release:deploy'])
+            ->and(array_column($proof->input['cases'], 'file'))->toBe([$deploy]);
+    });
+
+    it('refuses an earlier commit mapping that its own cases file does not declare under --base', function (): void {
+        $source = proofSource();
+        $earlier = str_repeat('b', 40);
+        $deploy = 'swamp/proof/gateway/release-deploy.cases.yaml';
+        $code = new ProofChangedFile('apps/gateway/app/Actions/Fleet/DeployRelease.php', 'modified');
+        $source->files = [$code];
+        $source->paths = [$deploy];
+        $source->documents[$earlier.':swamp/proof/selection.txt'] = "apps/gateway/**  gateway:release-deploy\n";
+        $source->documents[$earlier.':'.$deploy] = "command: gateway:release:deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        // The head's file declares the earlier name, so only the check at the commit that named it can catch the mismatch.
+        $source->list = "apps/gateway/**  skip\n";
+        $source->documents[PROOF_SHA.':'.$deploy] = "command: gateway:release-deploy\ncases:\n  - {id: deploy, batch: fresh-fleet}\n";
+        $source->history = [$earlier => new ProofChangedFiles(str_repeat('a', 40), [$code], true), PROOF_SHA => new ProofChangedFiles($earlier, [new ProofChangedFile('swamp/proof/selection.txt', 'modified')], true)];
+        $source->ranges[str_repeat('a', 40)] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles(str_repeat('a', 40), $source->files, true));
+        proofWorld($source);
+
+        $proof = proofAdmitted(base: str_repeat('a', 40));
+
+        expect($proof->error_code)->toBe('proof.selection_invalid')
+            ->and(proofFailureDetail($proof))->toBe('Selected command gateway:release-deploy has no valid cases.');
     });
 
     it('lists a cases file with no case as uncovered, for --all and when its command code changed', function (): void {
@@ -641,6 +969,7 @@ it('honors validated empty execution coverage alongside another selected command
     $source->files = [new ProofChangedFile('swamp/ansible/instance-migrate.yml', 'modified'),
         new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified')];
     $source->paths[] = $migrateFile;
+    $source->documents[PROOF_SHA.':'.$migrateFile] = "command: instance:migrate\ncases:\n  - {id: migrate, batch: fresh-fleet}\n";
     $source->selection = ['version' => 1, 'base' => str_repeat('a', 40), 'head' => $artifact === 'stale' ? str_repeat('f', 40) : PROOF_SHA,
         'files' => [
             ['command' => 'instance:migrate', 'file' => $migrateFile, 'only' => [], 'reasons' => []],
@@ -679,31 +1008,67 @@ it('admits a waiting proof from its retry job, and no other status', function ()
     expect($waiting->refresh()->input)->toHaveKey('cases')->and($queued->refresh()->input)->not->toHaveKey('cases');
 });
 
-it('unions per-commit selections despite an empty net diff and drops IDs gone at the tested SHA', function (): void {
+it('uses the head mapping for a new top-level path added before its rule', function (): void {
     config(['proof.execution' => false]);
     $source = proofSource();
-    $source->branches = ['main'];
     $base = str_repeat('a', 40);
-    $middle = str_repeat('c', 40);
-    $file = 'swamp/proof/firewall/allow.cases.yaml';
-    $source->history = [$middle => new ProofChangedFiles($base, [new ProofChangedFile($file, 'modified')], true),
-        PROOF_SHA => new ProofChangedFiles($middle, [new ProofChangedFile($file, 'modified')], true)];
-    foreach ([$middle => [$base, ['first', 'removed']], PROOF_SHA => [$middle, ['second[one]']]] as $sha => [$parent, $ids]) {
-        $source->selections[$sha] = ['version' => 1, 'base' => $parent, 'head' => $sha, 'files' => [
-            ['command' => 'firewall:allow', 'file' => $file, 'only' => $ids, 'reasons' => array_fill_keys($ids, 'changed')],
-        ]];
-    }
-    $source->documents[PROOF_SHA.':'.$file] = "command: firewall:allow\ncases:\n  - {id: first, batch: fresh-fleet}\n  - {id: second, batch: fresh-fleet, variants: [{name: one}, {name: two}]}\n";
+    $first = str_repeat('c', 40);
+    $code = new ProofChangedFile('newdir/allow.php', 'added');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // The first commit's own list maps no line to the new path; that adds nothing and refuses nothing.
+    $source->documents[$first.':swamp/proof/selection.txt'] = "swamp/proof/selection.txt  skip\n";
+    $source->list = "newdir/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    $source->history = [$first => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($first, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
     proofWorld($source);
 
     $proof = proofAdmitted(base: $base);
 
-    expect($proof->input['base'])->toBe($base);
-    expect($source->checkedCommits)->toBe([PROOF_SHA]);
-    expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => $file,
-        'only' => ['first', 'second[one]'], 'reasons' => ['first' => 'changed', 'second[one]' => 'changed']]]);
-    expect($proof->input['uncovered'])->toBe([['path' => $file.'#removed', 'reason' => 'gone at tested SHA']]);
-    expect($proof->error_code)->toBe('proof.execution_disabled');
+    expect($proof->error_code)->toBe('proof.execution_disabled')
+        ->and($proof->input['selected_commands'])->toBe(['firewall:allow'])
+        ->and($source->checkedCommits)->toBe([PROOF_SHA]);
+});
+
+it('selects only the PR diff when the head merges a large target update', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $base = str_repeat('a', 40); // The target tip is the merge base after the sync.
+    $first = str_repeat('c', 40); // The PR commit before it merged the target.
+    $workflow = new ProofChangedFile('swamp/workflows/workflow-firewall-direct.yaml', 'modified');
+    $source->paths[] = 'swamp/proof/firewall/deny.cases.yaml';
+    $source->documents[PROOF_SHA.':swamp/proof/firewall/deny.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+    // The history leaves the sync merge out, so the target's files select nothing.
+    $source->history = [$first => new ProofChangedFiles(str_repeat('d', 40), [$workflow], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$workflow], true));
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['everything_because'])->toBeNull()
+        ->and($proof->input['selected_commands'])->toBe(['firewall:allow']);
+});
+
+it('uses the CI case selection when a cleanup leaves one file from a capped commit', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $file = 'swamp/proof/firewall/allow.cases.yaml';
+    $surviving = new ProofChangedFile($file, 'modified');
+    $reverted = array_map(static fn (int $i): ProofChangedFile => new ProofChangedFile("docs/{$i}.md", 'modified'), range(1, 299));
+    $source->history = [$middle => new ProofChangedFiles($base, [...$reverted, $surviving], false), PROOF_SHA => new ProofChangedFiles($middle, $reverted, true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$surviving], true));
+    $source->paths[] = 'swamp/proof/firewall/deny.cases.yaml';
+    $source->documents[PROOF_SHA.':swamp/proof/firewall/deny.cases.yaml'] = "command: firewall:deny\ncases:\n  - {id: deny, batch: fresh-fleet}\n";
+    $source->documents[PROOF_SHA.':'.$file] = "command: firewall:allow\ncases:\n  - {id: allow, batch: fresh-fleet}\n  - {id: other, batch: fresh-fleet}\n";
+    $selected = ['command' => 'firewall:allow', 'file' => $file, 'only' => ['allow'], 'reasons' => ['allow' => 'changed']];
+    $source->selection = ['version' => 1, 'base' => $base, 'head' => PROOF_SHA, 'files' => [$selected]];
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['everything_because'])->toBeNull()
+        ->and($proof->input['cases'])->toBe([$selected]);
 });
 
 it('uses the historical selection list and current population for a whole-file selection', function (string $state): void {
@@ -713,11 +1078,16 @@ it('uses the historical selection list and current population for a whole-file s
     $base = str_repeat('a', 40);
     $middle = str_repeat('c', 40);
     $file = 'swamp/proof/firewall/allow.cases.yaml';
-    $source->history = [$middle => new ProofChangedFiles($base, [new ProofChangedFile('old/input.py', 'modified')], true), PROOF_SHA => new ProofChangedFiles($middle, [], true)];
+    $code = new ProofChangedFile('old/input.py', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // Commit 1 maps its code to firewall:allow; commit 2 changes only the list, so the same path now matches skip.
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
     $source->documents[$middle.':swamp/proof/selection.txt'] = "old/input.py  firewall:allow\n";
+    $source->list = "old/**  skip\nswamp/proof/selection.txt  skip\n";
     $source->documents[PROOF_SHA.':'.$file] = $state === 'empty' ? "command: firewall:allow\ncases: []\n" : "command: firewall:allow\ncases:\n  - {id: newly-added, batch: fresh-fleet}\n";
     if ($state === 'missing') {
-        $source->pathSets[PROOF_SHA] = [];
+        $source->paths = [];
     }
     proofWorld($source);
 
@@ -725,29 +1095,78 @@ it('uses the historical selection list and current population for a whole-file s
 
     if ($state !== 'current') {
         expect($proof->result['outcome'])->toBe('nothing_to_prove');
-        // A file that is gone is gone; a file that is there with no case has no case yet.
-        expect($proof->input['uncovered'])->toBe([['path' => $file, 'reason' => $state === 'empty' ? 'none: no case yet' : 'gone at tested SHA']]);
+        // A file that is gone has no cases file; a file that is there with no case has no case yet.
+        expect($proof->input['uncovered'])->toBe([$state === 'empty' ? ['path' => $file, 'reason' => 'none: no case yet'] : ['path' => 'old/input.py', 'reason' => 'no cases file for firewall:allow']]);
     } else {
         expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => $file, 'reasons' => ['*' => 'command code changed']]]);
         expect(app(ProofBatchPlan::class)->read(PROOF_SHA, $proof->input['cases'])[0]['cases'])->toBe(['newly-added']);
     }
 })->with(['current', 'empty', 'missing']);
 
-it('refuses a nonancestor range without admitting copies', function (): void {
+it('keeps an earlier mapping when a later commit changes it to skip, but not for a change the head reverted', function (bool $reverted): void {
+    config(['proof.execution' => false]);
     $source = proofSource();
-    $source->branches = ['main'];
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, $reverted ? [$code, $list] : [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, $reverted ? [$list] : [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    $source->list = "apps/**  skip\nswamp/proof/selection.txt  skip\n";
     proofWorld($source);
 
-    $proof = proofAdmitted(base: str_repeat('a', 40));
+    $proof = proofAdmitted(base: $base);
 
-    expect($proof->error_code)->toBe('proof.base_not_ancestor');
-    expect($proof->input['runs'])->toBe([]);
+    if ($reverted) {
+        expect($proof->result['outcome'])->toBe('nothing_to_prove');
+    } else {
+        expect($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
+            ->and($proof->error_code)->toBe('proof.execution_disabled');
+    }
+})->with(['still changed' => false, 'reverted at head' => true]);
+
+it('selects with the head rules over the whole range when a later commit maps an earlier commit path', function (): void {
+    config(['proof.execution' => false]);
+    $source = proofSource();
+    $source->branches = ['main'];
+    $base = str_repeat('a', 40);
+    $middle = str_repeat('c', 40);
+    $code = new ProofChangedFile('apps/cli/app/Commands/Firewall/AllowCommand.php', 'modified');
+    $list = new ProofChangedFile('swamp/proof/selection.txt', 'modified');
+    // Commit 1 changes code that its own rules skip; commit 2 maps that code to firewall:allow.
+    $source->history = [$middle => new ProofChangedFiles($base, [$code], true), PROOF_SHA => new ProofChangedFiles($middle, [$list], true)];
+    $source->ranges[$base] = new ProofCommitRange(GitHubComparisonStatus::Ahead, new ProofChangedFiles($base, [$code, $list], true));
+    $source->documents[$middle.':swamp/proof/selection.txt'] = "apps/**  skip\n";
+    $source->list = "apps/cli/app/Commands/Firewall/**  firewall:allow\nswamp/proof/selection.txt  skip\n";
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->input['selected_commands'])->toBe(['firewall:allow'])
+        ->and($proof->input['cases'])->toBe([['command' => 'firewall:allow', 'file' => 'swamp/proof/firewall/allow.cases.yaml', 'reasons' => ['*' => 'command code changed']]])
+        ->and($proof->error_code)->toBe('proof.execution_disabled');
 });
+
+it('refuses a missing or nonancestor base without admitting copies', function (?GitHubComparisonStatus $status): void {
+    $source = proofSource();
+    $base = str_repeat('a', 40);
+    if ($status !== null) {
+        $source->ranges[$base] = new ProofCommitRange($status, new ProofChangedFiles(str_repeat('c', 40), [], true));
+    }
+    $source->history = null;
+    proofWorld($source);
+
+    $proof = proofAdmitted(base: $base);
+
+    expect($proof->error_code)->toBe('proof.base_not_ancestor')
+        ->and($proof->input['runs'])->toBe([]);
+})->with([null, GitHubComparisonStatus::Behind, GitHubComparisonStatus::Diverged]);
 
 it('has nothing to prove for equal ancestor and head', function (): void {
     $source = proofSource();
     $source->branches = ['main'];
-    $source->history = [];
+    $source->ranges[PROOF_SHA] = new ProofCommitRange(GitHubComparisonStatus::Identical, new ProofChangedFiles(PROOF_SHA, [], true));
     proofWorld($source);
 
     $proof = proofAdmitted(base: PROOF_SHA);
@@ -779,4 +1198,74 @@ it('admits the generated MCP range input through the typed request and queues th
     expect($proof->input['base'])->toBe($base);
     expect($source->reads)->toBe(0);
     Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+});
+
+/** A proof as `orbit proof:run` starts it, under the idempotency key that bin/ci-proof-run sends. */
+function proofKeyed(string $key, string $commit, ?Node $caller): Operation
+{
+    return app(OperationIdempotency::class)->under(OperationKinds::ProofRun, $key, hash('sha256', $key),
+        fn (): Operation => app(ProofRunIntent::class)->start($commit, false, 'tester', null, authenticatedCaller: $caller));
+}
+
+function proofCiRunner(string $name, string $ip): Node
+{
+    $node = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => $name, 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit']));
+    $node->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+
+    return $node;
+}
+
+describe('a newer CI proof of the same pull request', function (): void {
+    // PR #4610 on 2026-12-04: the jobs of a15dc5f4 and f2f4bfc7 were cancelled, but their proofs 52333 and 52474 held the only proof
+    // place for hours, so the proof 52481 of the head 3d2fc507 failed proof.capacity_timeout without ever starting.
+    it('cancels the older open proofs of that pull request at other commits once it is trusted, and frees their places', function (): void {
+        Queue::fake();
+        proofWorld(proofSource());
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $operator = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'laptop', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.20', 'public_ssh_host' => '10.44.0.20', 'user' => 'orbit']));
+        $old = str_repeat('c', 40);
+
+        $queued = proofKeyed('ci-proof.pr-7.100.1', $old, $runner);
+        $group = Task::query()->create(['project_id' => Project::query()->create(['name' => 'p', 'slug' => 'p', 'repository_url' => 'https://github.com/hardimpactdev/orbit.git', 'default_branch' => 'main', 'root' => 'public'])->id,
+            'title' => 'Proof', 'brief' => 'Brief', 'status' => 'running']);
+        $working = proofKeyed('ci-proof.pr-7.101.1', str_repeat('d', 40), $runner);
+        $shard = Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => 1, 'status' => OperationStatus::Running,
+            'input' => ['proof_operation_id' => $working->id, 'command' => 'firewall:allow', 'file' => 'f']]);
+        $working->update(['input' => [...$working->input, 'runs' => [['command' => 'firewall:allow', 'file' => 'f', 'group_id' => $group->id, 'operation_id' => $shard->id]]], 'started_at' => now()]);
+        $kept = [
+            'another pull request' => proofKeyed('ci-proof.pr-8.102.1', $old, $runner),
+            'a pull request whose number starts the same' => proofKeyed('ci-proof.pr-70.103.1', $old, $runner),
+            'the same commit' => proofKeyed('ci-proof.pr-7.104.1', PROOF_SHA, $runner),
+            'a manual CI dispatch' => proofKeyed('ci-proof.105.1', $old, $runner),
+            'a manual proof:run' => proofKeyed('proof.run.0b5f7d0e-6a43-4a43-9a6e-4f4f4f4f4f4f', $old, $runner),
+            'a proof outside the CI pool' => proofKeyed('ci-proof.pr-7.106.1', $old, $operator),
+        ];
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        $newer = proofKeyed('ci-proof.pr-7.201.1', str_repeat('e', 40), $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        foreach ([$queued, $working] as $superseded) {
+            expect($superseded->refresh()->status)->toBe(OperationStatus::Cancelled)
+                ->and($superseded->state[ProofRunIntent::SupersededByKey])->toBe($proof->id)->and($superseded->error_code)->toBeNull();
+        }
+        Queue::assertPushed(CancelProofGroup::class, static fn (CancelProofGroup $job): bool => $job->operationId === $shard->id);
+        foreach ([...$kept, 'a newer proof' => $newer] as $case => $other) {
+            expect($other->refresh()->status)->not->toBe(OperationStatus::Cancelled, $case)->and($other->state)->not->toHaveKey(ProofRunIntent::SupersededByKey);
+        }
+        expect($proof->refresh()->status)->not->toBe(OperationStatus::Cancelled);
+    });
+
+    it('cancels nothing when it is refused at its trust check', function (): void {
+        Queue::fake();
+        proofWorld($source = proofSource());
+        $source->branches = [];
+        $runner = proofCiRunner('shark', '10.44.0.13');
+        $older = proofKeyed('ci-proof.pr-7.100.1', str_repeat('c', 40), $runner);
+
+        $proof = proofKeyed('ci-proof.pr-7.200.1', PROOF_SHA, $runner);
+        app(ProofRunIntent::class)->admit($proof->id);
+
+        expect($proof->refresh()->error_code)->toBe('proof.commit_untrusted')->and($older->refresh()->status)->toBe(OperationStatus::Running);
+    });
 });

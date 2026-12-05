@@ -33,6 +33,10 @@ All development container features are active on `app-dev` and CI proof Nodes. T
 - Installs bridge ACL `orbitinst0-egress`, NIC ACL `orbitinst0-proxy`, Squid egress proxy on `<gateway>:3128`, the bridge refresh timer (every 15 s under `/var/lib/orbit/instance-bridge/writer.lock`, writing `/var/lib/orbit/instance-bridge/health.json`), and shared folders.
 - Installs `/usr/local/libexec/orbit-instance-power` and fast-wake units, and builds the stock (and optional nested-fleet) container images.
 
+### The roles phase bound
+
+A converge bounds its `roles` phase at 900 s. The converge of a Node that runs the container branch above (`InstanceHostIntent::role` names the selected role: `app-dev`, or `ci-runner` on a `ciOnly` Node) sends `intent.roles_seconds: 1800` instead, whether the Node is a nested-fleet Node or any other container host. That phase may rebuild the stock, Instance and nested-fleet images and the runtime folder: a change to the [image packages](#image-packages) makes a new alias, and each build waits about 2 minutes for cloud-init, then about 2 minutes for apt, before it publishes. The workflow takes `roles_seconds` from 900 to 1800 and refuses any other value.
+
 ### Admission
 
 ### Container-only admission
@@ -231,7 +235,7 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 
 ### Network
 
-Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
+Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers. Clone creation verifies that UFW saved each forwarding rule before it reports success.
 
 ### Private names of the access plan
 
@@ -257,7 +261,7 @@ The answer holds `token` and `expires_at`. The token is an App installation toke
 
 #### The refresher
 
-`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay.
+`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, which Composer uses to authenticate GitHub API downloads. The token is never a command argument. Other entries in the file stay.
 
 The refresher writes only inside `agent`'s home, after it resolves every link. It skips a Composer home under the workspace, inside any Git checkout (including when `agent`'s home is itself a checkout or lies inside one), or outside the home, such as one that `COMPOSER_HOME` names, and logs why.
 
@@ -267,7 +271,7 @@ If it finds one, Orbit stands down: it removes only its own entry from `auth.jso
 
 The refresher's unit sets no `COMPOSER_AUTH` or other Composer setting of its own. A `COMPOSER_AUTH` that `agent` sets only in a shell does not reach the timer's run, and it needs no stand-down: Composer ranks it above `auth.json`, so `agent`'s own Composer runs use it. Otherwise it asks Composer which `github-oauth.github.com` credential Composer would use, from `auth.json` or `config.json`. It writes only when Composer has none, or the credential is one of Orbit's. Just before it writes, it asks Composer again, so a credential that `agent` sets during the fetch wins.
 
-`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
+`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. The refresher locates the global home directly from `COMPOSER_HOME` or Composer’s Linux home-directory rules. Before running Composer or contacting the token route, it removes its own expired or malformed entry. If the route is unavailable, Composer can still run and download anonymously.
 
 #### Limits
 
@@ -620,6 +624,8 @@ Refresh compares `orbit:node-converge-digest --base` digests and skips convergin
 ### The seed on each CI Node
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
+
+A seed holds the files that name its own Node's Instance bridge address: `/etc/nftables.conf`, apt's egress proxy in `/etc/apt/apt.conf.d/90orbit-egress`, and the runtime environment in `90-orbit-runtime.conf` and `90-orbit-runtime.sh`. So a copy made on another Node than its default's gets these files for its own Node's bridge before its first start. Without them, apt, the firewall and the units would use the default Node's address, which the copy's Node does not serve.
 
 ### The doctor warning
 

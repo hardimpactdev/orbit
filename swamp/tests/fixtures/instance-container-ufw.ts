@@ -31,8 +31,9 @@ if (args.join(" ") === "status numbered") {
 } else if (args.includes("delete")) {
     concurrent();
     const at = args.indexOf("delete");
-    const spec = [...args.slice(0, at), ...args.slice(at + 1)].join(" ");
-    rules = rules.filter((rule) => rule.spec !== spec);
+    const rule = [...args.slice(0, at), ...args.slice(at + 1)];
+    const spec = rule.slice(0, -2).join(" ");
+    rules = rules.filter((row) => row.spec !== spec || row.comment !== rule.at(-1));
     save();
 } else {
     console.error(`ufw fixture: unsupported ${Deno.args.join(" ")}`);

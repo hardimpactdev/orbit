@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% env:sync on a container Instance: Orbit never renders an existing container .env again, so it writes only the attached connections' keys and the keys env:update stored since the last sync, in place.
+  %% env:sync on a container Instance: Orbit never renders an existing container .env again, so it writes only the attached connections' keys and the keys env:update stored since the last sync, in place, and removes the Orbit-owned keys a detach left.
   %% status: draft
   %% command: env:sync
   %% kind: instance.connection_environment
@@ -20,7 +20,8 @@ sequenceDiagram
   %%> - a running container, active, with no unfinished lifecycle work; hold its Instance lock
   %%> - key names of every attached connection, of the websocket app, and of each key that `env:update` stored since the last sync; a connection's own line wins
   %%> - each path's ACL egress rule, bridge endpoint and UFW rule, the private names, and the Instance's running units
-  %%> - with no key to write, the run still starts: it withdraws a removed websocket app's path
+  %%> - the names of the keys to remove: Orbit-owned keys that are no longer stored or attached, such as a removed websocket app's seven keys
+  %%> - with no key to write or remove, the run still starts: it withdraws a removed websocket app's path
   %%> On failure:
   %%> - a stopped container or busy work start no run
   GW->>SW: Push lines to the vault<br/>env-5140
@@ -32,15 +33,15 @@ sequenceDiagram
   %%> What it does:
   %%> - adds the missing database egress rules, bridge endpoints and UFW rules; removes none of them
   %%> - reconciles the websocket path and a clone's own-site rules by description: keeps only the rules and the UFW rule the plan names, writes the plan's private names into `/etc/hosts`
-  %%> - replaces each key's line in `.env`, adds a missing key at the end; a `${...}` value stays and is named
+  %%> - replaces each key's line in `.env`, adds a missing key at the end, deletes the line of each key to remove; a `${...}` value stays and is named
   %%> - every other byte stays; the lines reach the Node script on stdin, never argv or a log
   %%> - a changed file clears Laravel's config cache and try-restarts the Instance's running units
   alt keys written
     %% path: main
-    N-->>SW: Key names per outcome<br/>written · added · kept · unchanged
+    N-->>SW: Key names per outcome<br/>written · added · removed · kept
     SW-->>GW: Run succeeded<br/>terminal result
     %%> Result:
-    %%> - the written keys become Orbit-owned keys of Instance 24
+    %%> - the written keys become Orbit-owned keys of Instance 24; the keys to remove are Orbit's no more
     %%> - each key `env:update` stored leaves the wait list: the next sync writes it no more, so a later hand edit stays
   else file refused or phase failed
     %% path: failed

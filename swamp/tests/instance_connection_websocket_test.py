@@ -216,7 +216,7 @@ class NoKeyRunTest(unittest.TestCase):
             path.write_text(yaml.safe_dump(play))
             result = subprocess.run([executable, '-i', 'localhost,', str(path)], capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(json.loads(out.read_text()), {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': []})
+            self.assertEqual(json.loads(out.read_text()), {'status': 'unchanged', 'written': [], 'added': [], 'kept': [], 'unchanged': [], 'removed': []})
             self.assertRegex(result.stdout, r'Write the connection keys\] \*+\nskipping')
 
 

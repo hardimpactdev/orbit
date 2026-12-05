@@ -75,7 +75,8 @@ The runner supports a closed set of steps (`swamp/proof/runner/spec.py`):
 | `use` | Any | Expand a named `fixture` with parameters. |
 | `listener` | `setup` | Start TCP/UDP listeners on free ports (or consecutive `block` ranges). |
 | `ufw_rule`, `ufw_delete` | `setup`, `negative` | Insert or delete test-owned UFW rules directly on a Node. |
-| `fault`, `busy_node` | `setup`, `act` | Inject `ufw` command failures or hold a firewall write lock (cleaned up on case exit). |
+| `ufw_concurrency` | `expect` | Race eight Instance route adds against a sibling delete and check each saved and kernel rule before and after reload. It first runs the Node's `firewall.route-lan` command with the digest of the proof's agent delivery: the pin when the agent source commit is the pinned one, else a build of that source. Runs exclusively on a disposable Node. |
+| `fault`, `busy_node` | `setup`, `act` | Inject `ufw` command failures or hold a firewall write lock (cleaned up on case exit). A `fault` with `phase: role-firewall` appends an invalid port to the database role add’s firewall input on the disposable Gateway. Clearing it restores normal inputs. |
 | `agent_report`, `node_down` | `setup` | Wait for fresh agent facts, or stop agent + SSH until offline. |
 | `node_access_remove`, `ipv6_addresses` | Batch setup | Remove a Node access grant, or assign IPv6 addresses on the proof bridge. |
 | `node_fixture`, `recorded_request` | `setup`, `act` | Seed a recorded Node fixture or send a request through the candidate Gateway HTTP kernel. Runs alone. |

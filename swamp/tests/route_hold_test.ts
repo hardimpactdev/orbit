@@ -14,7 +14,6 @@ const workflows = new URL("../workflows/", import.meta.url);
 
 /** A task claim and its release publish no Route. The parents that hold the Route-serving Nodes for their Route-publish step only, with the name of each window. */
 const windows: Record<string, { hold: string; route: string; release: string }[]> = {
-    "instance-register": [{ hold: "Hold the Route Nodes", route: "Create the Route", release: "Release the Route Nodes" }],
     "cluster-router": [
         { hold: "Hold the Route Nodes", route: "Install certs, publish", release: "Release the Route Nodes" },
         { hold: "Hold the Nodes to retire", route: "Retire the old Router", release: "Release the retired Nodes" },
@@ -58,7 +57,7 @@ Deno.test("every Route-publish step is wrapped in the same hold and release call
 });
 
 Deno.test("the hold command asks again while the Gateway answers busy, and sends only the run", async () => {
-    const all = await steps("instance-register");
+    const all = await steps("cluster-router-unset");
     const hold = String(all.find((step) => step.name === "Hold the Route Nodes")!.task?.inputs?.run);
     const release = String(all.find((step) => step.name === "Release the Route Nodes")!.task?.inputs?.run);
     // curl retries a 423 only with --retry-all-errors, and fails the step when the Gateway never grants the hold.

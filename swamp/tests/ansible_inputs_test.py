@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import yaml
@@ -180,6 +182,117 @@ class RoleAddPhasesTest(unittest.TestCase):
         self.assertIn({'job': 'phase_1', 'condition': {'type': 'succeeded'}}, self.jobs['analytics_cleanup']['dependsOn'])
         self.assertIn('analytics == null', self.jobs['analytics_cleanup']['steps'][0]['guard'])
         self.assertIn('node.role_converge', self.jobs['analytics_cleanup']['steps'][0]['guard'])
+
+    def test_loopback_uri_probes_disable_http_proxy(self):
+        from ansible.parsing.dataloader import DataLoader
+        from ansible.template import Templar, trust_as_template
+
+        def walk(items):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if 'ansible.builtin.uri' in item:
+                    yield item
+                for key in ('tasks', 'block', 'rescue', 'always'):
+                    if isinstance(item.get(key), list):
+                        yield from walk(item[key])
+
+        loopback_only = {
+            'tasks/instance-container-power.yml': {"Read Caddy's loaded configuration"},
+            'tasks/node-role-runtime.yml': {'Wait for Reverb'},
+        }
+        for relative, names in loopback_only.items():
+            tasks = {task['name']: task['ansible.builtin.uri'] for task in walk(yaml.safe_load((ANSIBLE / relative).read_text()))}
+            for name in names:
+                self.assertIn(name, tasks, f'{relative}: {name}')
+                self.assertIs(tasks[name].get('use_proxy'), False, f'{relative}: {name}')
+
+        per_item = [
+            ('operation-node-role-add.yml', 'Check Prometheus and every exporter endpoint', lambda url: url),
+            ('operation-node-role-add.yml', 'Check runtime endpoints', lambda url: {'url': url, 'require_success': True}),
+            ('tasks/node-role-runtime.yml', 'Wait for Metrics', lambda url: {'url': url, 'require_success': True}),
+            ('tasks/node-converge-role-check.yml', 'Check selected role endpoints', lambda url: {'url': url, 'require_success': True}),
+        ]
+        for relative, name, wrap in per_item:
+            tasks = {task['name']: task['ansible.builtin.uri'] for task in walk(yaml.safe_load((ANSIBLE / relative).read_text()))}
+            self.assertIn(name, tasks, f'{relative}: {name}')
+            expr = tasks[name].get('use_proxy')
+            self.assertIsInstance(expr, str, f'{relative}: {name} must decide use_proxy per item')
+            for url, expected_proxy in [
+                ('http://127.0.0.1:9090/-/ready', False),
+                ('http://localhost:8080/', False),
+                ('http://[::1]:8080/', False),
+                ('http://10.45.0.2:3000/api/health', True),
+                ('http://10.45.0.3:9100/metrics', True),
+            ]:
+                templar = Templar(loader=DataLoader(), variables={'item': wrap(url)})
+                self.assertIs(templar.template(trust_as_template(expr)), expected_proxy, f'{relative}: {name} ({url})')
+
+    def test_mixed_role_endpoint_probes_bypass_proxy_only_for_loopback(self):
+        direct_hits, proxy_hits = [], []
+
+        class DirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                direct_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            def log_message(self, *_args):
+                pass
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                proxy_hits.append(self.path)
+                status = 200 if self.path == 'http://10.45.0.2:3000/api/health' else 502
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(b'proxied' if status == 200 else b'refused')
+
+            def log_message(self, *_args):
+                pass
+
+        direct = HTTPServer(('127.0.0.1', 0), DirectHandler)
+        proxy = HTTPServer(('127.0.0.1', 0), ProxyHandler)
+        for server in (direct, proxy):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+        role_check = yaml.safe_load((ANSIBLE / 'tasks/node-converge-role-check.yml').read_text())
+        endpoint_task = next(
+            task for item in role_check for task in item.get('block', [])
+            if task.get('name') == 'Check selected role endpoints'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            play = folder / 'play.yml'
+            play.write_text(json.dumps([{
+                'hosts': 'localhost',
+                'gather_facts': False,
+                'vars': {'rt': {'probes': [
+                    {'url': f'http://127.0.0.1:{direct.server_port}/ready', 'require_success': True},
+                    {'url': 'http://10.45.0.2:3000/api/health', 'require_success': True},
+                ]}},
+                'tasks': [endpoint_task],
+            }]))
+            proxy_url = f'http://127.0.0.1:{proxy.server_port}'
+            env = {
+                **os.environ,
+                'ANSIBLE_CONFIG': str(ANSIBLE / 'ansible.cfg'),
+                'ANSIBLE_NOCOLOR': '1',
+                'HTTP_PROXY': proxy_url,
+                'http_proxy': proxy_url,
+                'NO_PROXY': 'example.test',
+                'no_proxy': 'example.test',
+            }
+            result = subprocess.run(
+                [str(Path(sys.executable).with_name('ansible-playbook')), '-i', 'localhost,', '-c', 'local', str(play)],
+                check=False, capture_output=True, text=True, env=env,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(direct_hits, ['/ready'])
+        self.assertEqual(proxy_hits, ['http://10.45.0.2:3000/api/health'])
 
     def test_composed_observations_keep_literal_jinja_and_private_modes(self):
         with tempfile.TemporaryDirectory() as folder:

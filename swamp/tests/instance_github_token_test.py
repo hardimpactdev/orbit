@@ -1,7 +1,6 @@
 """The container's public GitHub read token refresher (swamp/ansible/files/instance-github-token.py), which `agent` runs.
 
-Composer is played by a stand-in that answers as Composer does: `config --global home` names the home, and
-`config --global github-oauth.github.com` reports the credential it would use, `auth.json` before `config.json`. One test runs real Composer.
+Most tests stub Composer's effective credential query. The runtime PHAR test uses a loopback proxy as the GitHub dist endpoint.
 Every test runs with an explicit environment: no `COMPOSER_*` of the shell or the CI job reaches the refresher or Composer, and `HOME` is
 the test's own.
 """
@@ -13,10 +12,14 @@ import io
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 import urllib.error
+import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +27,7 @@ PROGRAM = Path(__file__).resolve().parents[1] / "ansible" / "files" / "instance-
 
 
 def stamp(minutes):
-    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class Response(io.BytesIO):
@@ -37,7 +40,9 @@ class Response(io.BytesIO):
 
 class RefresherTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp()).resolve()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
         self.home = self.root / "home" / "agent"
         self.home.mkdir(parents=True)
         self.composer = self.home / ".config" / "composer"
@@ -48,8 +53,8 @@ class RefresherTest(unittest.TestCase):
         self.state = Path(self.names["STATE"])
         (self.root / "model.env").write_text("ORBIT_GITHUB_KEY=" + "a" * 64 + "\nORBIT_GITHUB_API=http://10.253.0.1:8319/orbit/v1/github\n")
         self.calls = []
-        environment = {name: value for name, value in os.environ.items() if not name.startswith("COMPOSER")}
-        self.environment = patch.dict(os.environ, {**environment, "HOME": str(self.home)}, clear=True)
+        environment = {name: value for name, value in os.environ.items() if not name.startswith(("COMPOSER", "XDG_"))}
+        self.environment = patch.dict(os.environ, {**environment, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config")}, clear=True)
         self.environment.start()
         self.patch = patch("subprocess.run", self.fake_composer)
         self.patch.start()
@@ -60,8 +65,6 @@ class RefresherTest(unittest.TestCase):
 
     def fake_composer(self, argv, **options):
         self.calls.append(argv)
-        if argv[-2:] == ["--global", "home"]:
-            return subprocess.CompletedProcess(argv, 0, str(self.composer) + "\n", "")
         for name, keys in (("auth.json", ["github-oauth"]), ("config.json", ["config", "github-oauth"])):
             value = json.loads((self.composer / name).read_text()) if (self.composer / name).exists() else {}
             for key in keys + ["github.com"]:
@@ -118,8 +121,8 @@ class RefresherTest(unittest.TestCase):
         for home in (checkout / "composer-home", self.root / "elsewhere", self.home / "project" / "vendor-home"):
             if home.parent.name == "project":
                 (home.parent / ".git").mkdir(parents=True, exist_ok=True)
-            self.composer = home
-            refusal = self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+            with patch.dict(os.environ, {"COMPOSER_HOME": str(home)}):
+                refusal = self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
             self.assertIn("nothing is written", refusal)
             self.assertFalse((home / "auth.json").exists())
         # A link inside the home that leads out of it is refused too.
@@ -139,6 +142,87 @@ class RefresherTest(unittest.TestCase):
             self.assertFalse(self.state.exists())
             (checkout / ".git").rmdir()
 
+    def test_home_matches_composer_for_existing_and_new_linux_homes(self):
+        self.patch.stop()
+        legacy = self.home / ".composer"
+        for folder in (None, legacy, self.composer):
+            if folder:
+                folder.mkdir(parents=True)
+            found = self.names["composer_home"]()
+            result = subprocess.run(["composer", "config", "--global", "home"], cwd=self.root, capture_output=True, text=True, check=True)
+            self.assertEqual(found, result.stdout.strip())
+            # Composer may create its chosen home during the query.
+            shutil.rmtree(found, ignore_errors=True)
+
+    def test_cleanup_precedes_the_first_composer_command_and_survives_a_failed_fetch(self):
+        other = {"http-basic": {"repo.example": {"username": "u", "password": "p"}}}
+        self.state.parent.mkdir(parents=True)
+        for token, minutes in (("ghs_expired-with-hyphen", -1), ("invalid token", 50)):
+            self.write("auth.json", {**other, "github-oauth": {"github.com": token}})
+            self.state.write_text(json.dumps({"tokens": [{"sha256": self.names["digest"](token), "expires_at": stamp(minutes)}]}))
+
+            def query(*args):
+                self.assertEqual(self.auth(), other)
+                return self.fake_composer(list(args))
+
+            with patch.dict(self.names, {"composer": query}):
+                self.assertIsNone(self.refresh(fail=True))
+            self.assertEqual(self.auth(), other)
+
+    def test_runtime_phar_loads_the_installation_token_and_authenticates_a_dist_download(self):
+        self.patch.stop()
+        recipe = PROGRAM.parents[3] / "apps/gateway/resources/machine-software/core.yaml"
+        pin = json.loads(recipe.read_text())["instances"]["runtime"]["composer"]
+        phar = Path(shutil.which("composer")).resolve()
+        self.assertEqual(hashlib.sha256(phar.read_bytes()).hexdigest(), pin["artifacts"]["amd64"]["sha256"])
+        os.environ["COMPOSER_HOME"] = str(self.composer)
+        token = "ghs_synthetic-installation." + "a" * 48
+        self.assertIsNone(self.refresh({"token": token, "expires_at": stamp(50)}))
+
+        url = "http://api.github.com/repos/example/package/zipball/test"
+        package = {"name": "example/package", "version": "1.0", "dist": {"type": "zip", "url": url}}
+        (self.root / "composer.json").write_text(json.dumps({
+            "repositories": [{"packagist.org": False}, {"type": "package", "package": package}],
+            "require": {"example/package": "1.0"},
+            "config": {"secure-http": False},
+            "scripts": {"docs-build": "@php build.php"},
+        }))
+        (self.root / "build.php").write_text("<?php file_put_contents('built', 'ok');")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as dist:
+            dist.writestr("package/README", "authenticated dist")
+
+        class GitHubDist(BaseHTTPRequestHandler):
+            def do_GET(handler):
+                if handler.path != url or handler.headers.get("Authorization") != "token " + token:
+                    handler.send_error(403)
+                    return
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(archive.getvalue())
+
+            def log_message(handler, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), GitHubDist) as proxy:
+            worker = threading.Thread(target=proxy.serve_forever)
+            worker.start()
+            try:
+                address = f"http://127.0.0.1:{proxy.server_port}"
+                env = {**os.environ, "http_proxy": address, "HTTP_PROXY": address, "https_proxy": address,
+                       "HTTPS_PROXY": address, "NO_PROXY": "", "no_proxy": ""}
+                for command in (["dump-autoload"], ["config", "--global", "home"], ["docs-build"], ["install", "--prefer-dist"]):
+                    with self.subTest(command=command):
+                        result = subprocess.run([str(phar), "--no-interaction", *command], cwd=self.root, env=env,
+                                                capture_output=True, text=True, timeout=30, check=False)
+                        self.assertFalse(token in result.stdout or token in result.stderr, "Composer disclosed the credential")
+                        self.assertEqual(result.returncode, 0)
+            finally:
+                proxy.shutdown()
+                worker.join()
+        self.assertEqual((self.root / "built").read_text(), "ok")
+        self.assertEqual((self.root / "vendor/example/package/README").read_text(), "authenticated dist")
+
     def test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it(self):
         self.patch.stop()
         try:
@@ -152,7 +236,7 @@ class RefresherTest(unittest.TestCase):
                 self.assertEqual(self.auth(), {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
                 self.assertIn("stood_down", json.loads(self.state.read_text()))
                 shown = subprocess.run(["composer", "--no-interaction", "config", "--global", "github-oauth.github.com"],
-                                       capture_output=True, text=True, timeout=60, cwd=self.root)
+                                       capture_output=True, text=True, timeout=60, cwd=self.root, check=True)
                 self.assertEqual(shown.stdout.strip(), "ghp_user")
         finally:
             self.patch.start()
