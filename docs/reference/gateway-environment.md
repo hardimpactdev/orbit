@@ -52,7 +52,7 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server and keeps credentials in the protected Gateway store. Managed creates run on the executor and seal to the server Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. A Node without one answers `database.executor_unavailable`; no variable sets it. Other managed changes keep their native Swamp workflows. [Managed database creation](/reference/gateway-engine#managed-database-creation)
 
-Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. The private Rust worker prepares the protected execution intent. The Operations run through the existing Swamp workflows.
+Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. An import runs on the server Node's executor, with no Swamp path ([Managed database import](/reference/gateway-engine#managed-database-import)). SQL query Operations run through the existing Swamp workflows.
 
 Include `database_server` in `ORBIT_RUST_FAMILIES` to route Database Server creation, close and destroy through the Rust Gateway. The worker admits native Swamp execution. PHP serves Database Server lists and details.
 

@@ -1,18 +1,746 @@
-# Format: docs/reference/verification-cases.
-# The runner has no Database server fixture yet; every outcome is an uncovered request. Gateway Pest tests and the
-# import script test cover these boundaries locally.
+# The cases of database:import. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result (bytes_read, exit_code, tables and, on a failure,
+# database_state and error), the tables the target database really holds (read with the server's admin login), and the Reverb events. The
+# same cases prove the PHP or the Rust Gateway.
+#
+# The fixture servers proof-pgsql and proof-mysql on app-dev come from the base preparation (swamp/proof/runner/fleet.py
+# `database_fixture`). Each case makes its own empty database through POST /api/v1/database-connections, the product path.
+# The dump files are caller input: `dump_file` writes them on app-dev as the Node's SSH user, as a caller copies a dump with scp before
+# importing it. It writes no product state. Imports on one server hold its fence, so the cases run one at a time.
 command: database:import
 chart: database/import
 target: app-dev
-sources: [gateway, app-prod]
+sources: [gateway]
 baseline: [operations]
+parallel: 1
 
 uncovered:
-  "path:main": "Need a MySQL and a PostgreSQL Database server fixture on app-dev with an empty owned database, and a dump file owned by the Node's SSH user, to prove a plain and a gzipped import succeed with bytes_read, exit_code 0 and the table count, and that database:tables then lists the tables."
-  "case:not-empty": "Need the same server fixture to prove a second import refuses with database.not_empty, database_state unchanged, and the table count unchanged."
-  "case:file-refused": "Need a fixture file step on app-dev to prove a symbolic link, a file of another user and a directory refuse with database.import_file_refused before any login."
-  "case:mysql-partial": "Need a MySQL server fixture and a dump that fails after its first table to prove database.import_failed with database_state partial, and the PostgreSQL twin ending empty."
-  "case:no-grant": "Need a server fixture on app-dev to prove a caller without a grant to the Gateway Node is refused with node_access.required and no Operation."
-  "case:secret-absent": "Need Operation input, result and run-log assertions to prove the owner password appears in none of them."
+  "case:interrupted": "Need fault injection that restarts app-dev's executor mid-load to prove the run ends with database.import_failed and database_state unknown, and releases the server fence. The Rust engine tests cover the poll's timeout, and the executor's own hard limit ends every load."
+  "case:binary": "A dump with bytes that are not UTF-8 cannot be written as YAML text; the executor's splitter tests load real mysqldump output with _binary literals and prove the X'…' rewrite."
 
-cases: []
+cases:
+
+  - id: pgsql-import-plain
+    batch: database
+    covers: [main, succeeded]
+    summary: A plain pg_dump (restrict pair, $$ body, COPY data, a view) loads as the owner on the executor; the result counts the bytes and tables, and the database holds them.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-pg, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/shop.sql
+          save: size
+          content: |
+            --
+            -- PostgreSQL database dump
+            --
+
+            \restrict Q1w2E3r4T5y6U7i8O9p0
+
+            SET statement_timeout = 0;
+            SET client_encoding = 'UTF8';
+            SET standard_conforming_strings = on;
+            SELECT pg_catalog.set_config('search_path', '', false);
+            SET check_function_bodies = false;
+
+            CREATE FUNCTION public.label(x text) RETURNS text
+                LANGUAGE sql
+                AS $_$ SELECT 'item; ' || x $_$;
+
+            CREATE TABLE public.items (
+                id integer NOT NULL,
+                name text NOT NULL,
+                data bytea
+            );
+
+            CREATE TABLE public.orders (
+                id integer NOT NULL,
+                item integer
+            );
+
+            CREATE VIEW public.named AS
+             SELECT public.label(name) AS label FROM public.items;
+
+            COPY public.items (id, name, data) FROM stdin;
+            1	it's; here	\\x00ff
+            2	tab\there	\N
+            \.
+
+            COPY public.orders (id, item) FROM stdin;
+            1	1
+            \.
+
+            ALTER TABLE ONLY public.items
+                ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+
+            \unrestrict Q1w2E3r4T5y6U7i8O9p0
+
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-pg/import
+          body: {file: /home/orbit/imports/shop.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/shop.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.exit_code, equals: 0}
+              - {path: result.bytes_read, equals: "${size}"}
+              - {path: result.tables, equals: 3}
+    expect:
+      - database_facts:
+          tables: dbi-pg
+          expect:
+            - {path: tables, equals: [items, named, orders]}
+            - {path: rows.items, equals: 2}
+            - {path: rows.orders, equals: 1}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "database:import"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: mysql-import-gzip
+    batch: database
+    covers: [main, succeeded, gzip]
+    summary: A gzipped mysqldump (versioned comments, LOCK TABLES, a trigger under DELIMITER ;; and NO_BACKSLASH_ESCAPES) loads; bytes_read counts the compressed file.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-my, server: proof-mysql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/shop.sql.gz
+          gzip: true
+          save: size
+          content: |
+            -- MySQL dump 10.13  Distrib 8.4
+            /*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+            /*!50503 SET NAMES utf8mb4 */;
+            /*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+            /*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+            DROP TABLE IF EXISTS `items`;
+            CREATE TABLE `items` (
+              `id` int NOT NULL AUTO_INCREMENT,
+              `name` varchar(64) NOT NULL,
+              `note` text,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            LOCK TABLES `items` WRITE;
+            INSERT INTO `items` VALUES (1,'it\'s; here','a \\ b'),(2,'two',NULL);
+            UNLOCK TABLES;
+            CREATE TABLE `orders` (`id` int NOT NULL, `item` int, PRIMARY KEY (`id`));
+            INSERT INTO `orders` VALUES (1,1);
+            /*!50003 SET @saved_sql_mode       = @@sql_mode */ ;
+            /*!50003 SET sql_mode              = 'NO_BACKSLASH_ESCAPES' */ ;
+            DELIMITER ;;
+            /*!50003 CREATE*/ /*!50003 TRIGGER `items_note` BEFORE INSERT ON `items` FOR EACH ROW BEGIN
+              IF NEW.note IS NULL THEN SET NEW.note = 'none; \'; END IF;
+            END */;;
+            DELIMITER ;
+            /*!50003 SET sql_mode              = @saved_sql_mode */ ;
+            /*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+            /*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;
+
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-my/import
+          body: {file: /home/orbit/imports/shop.sql.gz}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/shop.sql.gz}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: succeeded}
+              - {path: result.exit_code, equals: 0}
+              - {path: result.bytes_read, equals: "${size}"}
+              - {path: result.tables, equals: 2}
+    expect:
+      - database_facts:
+          tables: dbi-my
+          expect:
+            - {path: tables, equals: [items, orders]}
+            - {path: rows.items, equals: 2}
+            - {path: rows.orders, equals: 1}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: mcp-import-gzip
+    batch: database
+    covers: [main, succeeded, gzip]
+    summary: The MCP tool database-import starts the same executor import; a gzipped pg_dump loads.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-mcp, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/mcp.sql.gz
+          gzip: true
+          content: |
+            --
+            -- PostgreSQL database dump
+            --
+
+            \restrict Q1w2E3r4T5y6U7i8O9p0
+
+            SET statement_timeout = 0;
+            SET client_encoding = 'UTF8';
+            SET standard_conforming_strings = on;
+            SELECT pg_catalog.set_config('search_path', '', false);
+            SET check_function_bodies = false;
+
+            CREATE FUNCTION public.label(x text) RETURNS text
+                LANGUAGE sql
+                AS $_$ SELECT 'item; ' || x $_$;
+
+            CREATE TABLE public.items (
+                id integer NOT NULL,
+                name text NOT NULL,
+                data bytea
+            );
+
+            CREATE TABLE public.orders (
+                id integer NOT NULL,
+                item integer
+            );
+
+            CREATE VIEW public.named AS
+             SELECT public.label(name) AS label FROM public.items;
+
+            COPY public.items (id, name, data) FROM stdin;
+            1	it's; here	\\x00ff
+            2	tab\there	\N
+            \.
+
+            COPY public.orders (id, item) FROM stdin;
+            1	1
+            \.
+
+            ALTER TABLE ONLY public.items
+                ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+
+            \unrestrict Q1w2E3r4T5y6U7i8O9p0
+
+    act:
+      - mcp:
+          tool: database-import
+          arguments: {database_connection: dbi-mcp, file: /home/orbit/imports/mcp.sql.gz}
+          is_error: false
+          expect:
+            json:
+              - {path: operation.kind, equals: database.import}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.tables, equals: 3}
+    expect:
+      - database_facts:
+          tables: dbi-mcp
+          expect:
+            - {path: count, equals: 3}
+
+  - id: not-empty-refused
+    batch: database
+    covers: [not-empty]
+    summary: A second import into a database with tables fails with database.not_empty and database_state unchanged; the tables stay as they were.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-twice, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/twice.sql
+          content: |
+            --
+            -- PostgreSQL database dump
+            --
+
+            \restrict Q1w2E3r4T5y6U7i8O9p0
+
+            SET statement_timeout = 0;
+            SET client_encoding = 'UTF8';
+            SET standard_conforming_strings = on;
+            SELECT pg_catalog.set_config('search_path', '', false);
+            SET check_function_bodies = false;
+
+            CREATE FUNCTION public.label(x text) RETURNS text
+                LANGUAGE sql
+                AS $_$ SELECT 'item; ' || x $_$;
+
+            CREATE TABLE public.items (
+                id integer NOT NULL,
+                name text NOT NULL,
+                data bytea
+            );
+
+            CREATE TABLE public.orders (
+                id integer NOT NULL,
+                item integer
+            );
+
+            CREATE VIEW public.named AS
+             SELECT public.label(name) AS label FROM public.items;
+
+            COPY public.items (id, name, data) FROM stdin;
+            1	it's; here	\\x00ff
+            2	tab\there	\N
+            \.
+
+            COPY public.orders (id, item) FROM stdin;
+            1	1
+            \.
+
+            ALTER TABLE ONLY public.items
+                ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+
+            \unrestrict Q1w2E3r4T5y6U7i8O9p0
+
+      - api:
+          method: POST
+          path: database-connections/dbi-twice/import
+          body: {file: /home/orbit/imports/twice.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/twice.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: succeeded}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-twice/import
+          body: {file: /home/orbit/imports/twice.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/twice.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.not_empty}
+              - {path: result.error_code, equals: database.not_empty}
+              - {path: result.database_state, equals: unchanged}
+              - {path: result.tables, equals: 3}
+    expect:
+      - database_facts:
+          tables: dbi-twice
+          expect:
+            - {path: count, equals: 3}
+            - {path: rows.items, equals: 2}
+
+  - id: mysql-partial
+    batch: database
+    covers: [import-failed, partial]
+    summary: A MySQL dump that fails after its first table fails with database.import_failed and database_state partial; the table loaded before the error stays.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-my-bad, server: proof-mysql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/bad-my.sql
+          content: |
+            CREATE TABLE `first` (`id` int PRIMARY KEY);
+            INSERT INTO `first` VALUES (1);
+            INSERT INTO `missing` VALUES (1);
+            CREATE TABLE `never` (`id` int);
+
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-my-bad/import
+          body: {file: /home/orbit/imports/bad-my.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/bad-my.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_failed}
+              - {path: result.database_state, equals: partial}
+              - {path: result.exit_code, equals: 1}
+              - {path: result.tables, equals: 1}
+              - {path: result.error, equals: "ERROR 1146 (42S02) at line 3"}
+    expect:
+      - database_facts:
+          tables: dbi-my-bad
+          expect:
+            - {path: tables, equals: [first]}
+
+  - id: pgsql-partial-twin-empty
+    batch: database
+    covers: [import-failed]
+    summary: The PostgreSQL twin of the failing dump rolls back its one transaction and ends empty.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-pg-bad, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/bad-pg.sql
+          content: |
+            CREATE TABLE public.first (id integer PRIMARY KEY);
+            INSERT INTO public.first VALUES (1);
+            INSERT INTO public.missing VALUES (1);
+            CREATE TABLE public.never (id integer);
+
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-pg-bad/import
+          body: {file: /home/orbit/imports/bad-pg.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/bad-pg.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_failed}
+              - {path: result.database_state, equals: empty}
+              - {path: result.exit_code, equals: 1}
+              - {path: result.tables, equals: 0}
+              - {path: result.error, equals: "ERROR 42P01 at line 3"}
+    expect:
+      - database_facts:
+          tables: dbi-pg-bad
+          expect:
+            - {path: count, equals: 0}
+
+  - id: client-commands-refused
+    batch: database
+    covers: [import-failed]
+    summary: A psql meta-command in a dump fails the import before it runs, and the database ends empty; MySQL's LOAD DATA LOCAL INFILE cannot read a Node file.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-meta, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-local, server: proof-mysql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/meta.sql
+          content: |
+            CREATE TABLE public.first (id integer);
+            \! id > /tmp/orbit-import-meta
+            CREATE TABLE public.never (id integer);
+
+      - dump_file:
+          path: /home/orbit/imports/local.sql
+          content: |
+            CREATE TABLE `first` (`line` text);
+            LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE `first`;
+
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-meta/import
+          body: {file: /home/orbit/imports/meta.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/meta.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_failed}
+              - {path: result.database_state, equals: empty}
+              - {path: result.error, equals: "meta command at line 2"}
+      - api:
+          method: POST
+          path: database-connections/dbi-local/import
+          body: {file: /home/orbit/imports/local.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/local.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_failed}
+              - {path: result.database_state, equals: partial}
+              - {path: result.tables, equals: 1}
+    expect:
+      - database_facts:
+          tables: dbi-local
+          expect:
+            - {path: rows.first, equals: 0}
+
+  - id: file-refused
+    batch: database
+    covers: [file-refused]
+    summary: A symbolic link, a file of another user and a directory are refused with database.import_file_refused before any login; the database is unchanged.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-file, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file:
+          path: /home/orbit/imports/real.sql
+          content: |
+            --
+            -- PostgreSQL database dump
+            --
+
+            \restrict Q1w2E3r4T5y6U7i8O9p0
+
+            SET statement_timeout = 0;
+            SET client_encoding = 'UTF8';
+            SET standard_conforming_strings = on;
+            SELECT pg_catalog.set_config('search_path', '', false);
+            SET check_function_bodies = false;
+
+            CREATE FUNCTION public.label(x text) RETURNS text
+                LANGUAGE sql
+                AS $_$ SELECT 'item; ' || x $_$;
+
+            CREATE TABLE public.items (
+                id integer NOT NULL,
+                name text NOT NULL,
+                data bytea
+            );
+
+            CREATE TABLE public.orders (
+                id integer NOT NULL,
+                item integer
+            );
+
+            CREATE VIEW public.named AS
+             SELECT public.label(name) AS label FROM public.items;
+
+            COPY public.items (id, name, data) FROM stdin;
+            1	it's; here	\\x00ff
+            2	tab\there	\N
+            \.
+
+            COPY public.orders (id, item) FROM stdin;
+            1	1
+            \.
+
+            ALTER TABLE ONLY public.items
+                ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+
+            \unrestrict Q1w2E3r4T5y6U7i8O9p0
+
+      - dump_file: {path: /home/orbit/imports/link.sql, kind: symlink, target: /home/orbit/imports/real.sql}
+      - dump_file: {path: /home/orbit/root-owned.sql, owner: root, content: "CREATE TABLE public.root_table (id integer);"}
+      - dump_file: {path: /home/orbit/imports/folder.sql, kind: directory}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-file/import
+          body: {file: /home/orbit/imports/link.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/link.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_file_refused}
+              - {path: result.database_state, equals: unchanged}
+      - api:
+          method: POST
+          path: database-connections/dbi-file/import
+          body: {file: /home/orbit/root-owned.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/root-owned.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_file_refused}
+      - api:
+          method: POST
+          path: database-connections/dbi-file/import
+          body: {file: /home/orbit/imports/folder.sql}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.import}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_connection}
+              - {path: data.input.file, equals: /home/orbit/imports/folder.sql}
+              - {path: data.input.password, absent: true}
+            operation:
+              - {path: kind, equals: database.import}
+              - {path: state.engine.owner, equals: rust}
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.import_file_refused}
+    expect:
+      - database_facts:
+          tables: dbi-file
+          expect:
+            - {path: count, equals: 0}
+
+  - id: path-invalid
+    batch: database
+    covers: [refused]
+    summary: A relative path is refused with 422 database.import_path_invalid; nothing is recorded.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-path, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-path/import
+          body: {file: imports/shop.sql}
+          expect: {status: 422, code: database.import_path_invalid, request: none}
+    expect: []
+
+  - id: node-access-required
+    batch: database
+    covers: [refused, caller-refused]
+    summary: A caller Node without an access grant to the Gateway Node (app-dev in the base fleet) is refused with 403 node_access.required; no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-grant, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file: {path: /home/orbit/imports/grant.sql, content: "CREATE TABLE public.t (id integer);"}
+    act:
+      - api:
+          as: app-dev
+          method: POST
+          path: database-connections/dbi-grant/import
+          body: {file: /home/orbit/imports/grant.sql}
+          expect: {status: 403, code: node_access.required, request: none}
+    expect:
+      - database_facts:
+          tables: dbi-grant
+          expect:
+            - {path: count, equals: 0}
+
+  - id: executor-unavailable-refused
+    batch: database
+    covers: [refused]
+    summary: A Node whose executor reports no import actions answers 409 database.executor_unavailable; nothing is recorded and no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-noexec, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file: {path: /home/orbit/imports/noexec.sql, content: "CREATE TABLE public.t (id integer);"}
+      - executor_families: {on: app-dev, without: [host]}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-noexec/import
+          body: {file: /home/orbit/imports/noexec.sql}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - database_facts:
+          tables: dbi-noexec
+          expect:
+            - {path: count, equals: 0}
+
+  - id: recipient-missing-refused
+    batch: database
+    covers: [refused]
+    summary: A Node with no recorded executor database recipient answers 409 database.executor_unavailable; no Operation starts.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbi-nokey, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - dump_file: {path: /home/orbit/imports/nokey.sql, content: "CREATE TABLE public.t (id integer);"}
+      - database_recipient_clear: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: database-connections/dbi-nokey/import
+          body: {file: /home/orbit/imports/nokey.sql}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect: []

@@ -672,7 +672,8 @@ def prepare_observers():
 # fixture changes nothing.
 DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
-DATABASE_FAMILY = 'database'
+# The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
+DATABASE_FAMILIES = ('database', 'database_import')
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'
@@ -713,19 +714,22 @@ def database_enroll(fleet):
 
 
 def database_environment():
-    """The nested Gateway's `.env` with the database family on the Rust Gateway. True when it changed."""
+    """The nested Gateway's `.env` with the database families on the Rust Gateway. True when it changed."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     script = r"""set -eu
-env=$1; family=$2
+env=$1; shift
 current=$(sed -n 's/^ORBIT_RUST_FAMILIES=//p' "$env" | tail -1)
-case ",$current," in *",$family,"*) exit 3 ;; esac
-families=${current:+$current,}$family
+families=$current
+for family in "$@"; do
+  case ",$families," in *",$family,"*) ;; *) families=${families:+$families,}$family ;; esac
+done
+[ "$families" = "$current" ] && exit 3
 grep -v -e '^ORBIT_RUST_FAMILIES=' "$env" > "$env.next" || :
 printf 'ORBIT_RUST_FAMILIES=%s\n' "$families" >> "$env.next"
 chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
 cat "$env.next" > "$env"; rm -f "$env.next"
 """
-    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, DATABASE_FAMILY],
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *DATABASE_FAMILIES],
                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     if done.returncode == 3:
         return False

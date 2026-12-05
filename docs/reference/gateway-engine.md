@@ -133,6 +133,12 @@ The worker holds the server fence and inspects the exact Docker run. It then run
 
 A definitive failure releases the server fence. An uncertain write keeps the fence and resumes under the same Operation with the admitted attempt, which tags the owner the executor made. A rerun of a failed create within 24 hours reuses that attempt.
 
+## Managed database import
+
+The `database_import` entry in `ORBIT_RUST_FAMILIES` routes `POST /api/v1/database-connections/{slug}/import` to Rust, where it runs on the engine with no Swamp path, for MySQL and PostgreSQL. Admission requires the server's running Docker Process, the Node's recorded database recipient key and a current executor report of `docker.container.read`, `database.dump.load.start` and `database.dump.load.read`. Otherwise it answers `409 database.executor_unavailable` before it records anything.
+
+The worker holds the server fence. It inspects the exact Docker run, then sends `database.dump.load.start` with the owner's password sealed to the Node. The start opens the dump, logs in and checks the database, and answers at once. The load runs on its own, so a long load never holds the executor's target lock. The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
+
 ## Managed PostgreSQL removal in the development spike
 
 The `database` entry in `ORBIT_RUST_FAMILIES` selects the private database handler behind the PHP API. A standalone managed PostgreSQL removal holds the server fence and binds the live container, database and owner identities. The database drop journals its connection setting, fences new connections, checks blockers and confirms absence. The role drop follows even after cancellation. A new request can resume role cleanup against the original container run and PostgreSQL identities after a verified database drop.
@@ -143,7 +149,7 @@ The worker seals to the server Node's recorded [database recipient key](/referen
 
 ## SQL query and database import
 
-The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint. The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. For a query, the private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
 
 The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
 

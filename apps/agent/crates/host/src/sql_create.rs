@@ -49,7 +49,7 @@ impl Driver {
     }
 
     /// The container port the server listens on.
-    fn container_port(self) -> u16 {
+    pub(crate) fn container_port(self) -> u16 {
         match self {
             Self::Pgsql => 5432,
             Self::Mysql => 3306,
@@ -75,12 +75,12 @@ impl Driver {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Endpoint {
-    id: String,
-    started_at: String,
-    container_port: u16,
-    host: String,
-    port: u16,
-    user: String,
+    pub(crate) id: String,
+    pub(crate) started_at: String,
+    pub(crate) container_port: u16,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +209,7 @@ impl<'a> Exact<'a> {
     }
 }
 
-fn published(run: &Endpoint, address: SocketAddr, deadline: Instant) -> Result<u32, Failure> {
+pub(crate) fn published(run: &Endpoint, address: SocketAddr, deadline: Instant) -> Result<u32, Failure> {
     orbit_executor_docker::NodeSystem::new("/var/run/docker.sock", deadline)
         .exact_published_tcp(&run.id, &run.started_at, run.container_port, address)
         .map_err(|_| run_unavailable())
@@ -992,7 +992,7 @@ async fn whoami(session: Session) -> Result<(String, String), Failure> {
 }
 
 /// A refused login: PostgreSQL `28P01` or `28000`, MySQL's access denied (`28000`).
-fn auth_refused(error: &sqlx::Error) -> bool {
+pub(crate) fn auth_refused(error: &sqlx::Error) -> bool {
     error
         .as_database_error()
         .and_then(sqlx::error::DatabaseError::code)
@@ -1032,7 +1032,7 @@ fn run_until<T>(
 }
 
 /// An IPv4 literal and a port: the endpoint Docker must publish for the run.
-fn endpoint(host: &str, port: u16) -> Option<SocketAddr> {
+pub(crate) fn endpoint(host: &str, port: u16) -> Option<SocketAddr> {
     let ip: Ipv4Addr = host.parse().ok()?;
     if port == 0
         || ip.is_unspecified()
@@ -1082,7 +1082,7 @@ fn like_prefix(prefix: &str) -> String {
     pattern
 }
 
-fn identifier(value: &str, max: usize) -> bool {
+pub(crate) fn identifier(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.len())
         && value
             .bytes()

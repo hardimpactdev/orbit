@@ -122,9 +122,9 @@ The result holds the affected `row_count` (`ROW_COUNT()` on MySQL, the command t
 
 ### Dump imports
 
-[`database:import`](/cli/database/import) loads a plain or gzipped SQL dump into an empty database on a MySQL or PostgreSQL server. It opens the admitted file once as the Node's SSH user without `sudo` (the file must be regular and owned by that user), then runs a throwaway container of the server's image on the server's Docker network. The client logs in as the database owner over TCP so the server's grants confine the dump to that owner's databases.
+[`database:import`](/cli/database/import) loads a plain or gzipped SQL dump into an empty database on a MySQL or PostgreSQL server. It runs on the server Node's executor (`database.dump.load.start` and `database.dump.load.read`, [contract](/reference/executor#managed-database-import)); a Node that cannot run it answers `database.executor_unavailable` (409) and nothing is recorded. The executor opens the file as the Node's SSH user (a regular file that user owns, no symbolic link in its path), logs in as the database owner over TCP at the server's published port, and runs the dump with sqlx, so the server's grants confine it to that owner's databases.
 
-To block client commands inside caller dumps, `psql` reads an Orbit-generated `\restrict <random key>` before the dump (dropping any outer `\restrict`/`\unrestrict` pair produced by `pg_dump`), and `mysql` runs with `--skip-commands --skip-system-command`. The Operation records `bytes_read`, `exit_code`, and `tables`, plus `database_state` and the client's error code and line on failure.
+No client program runs. Orbit splits the dump by the client's rules and refuses psql meta-commands (except `pg_dump`'s own `\restrict` pair), MySQL client commands and a `USE` of another database. The Operation records `bytes_read`, `exit_code`, and `tables`, plus `database_state` and the server's error code and line on failure.
 
 ### Client commands
 

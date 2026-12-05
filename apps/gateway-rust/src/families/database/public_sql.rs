@@ -47,11 +47,12 @@ impl Sql {
         }
     }
 
+    /// The Swamp workflow of a read or write. An import runs on the executor (`import::ENGINE`).
     fn workflow(&self) -> &'static str {
-        match self {
-            Self::Read { .. } => "operation-database-read",
-            Self::Write { .. } => "operation-database-write",
-            Self::Import { .. } => "operation-database-import",
+        if matches!(self, Self::Write { .. }) {
+            "operation-database-write"
+        } else {
+            "operation-database-read"
         }
     }
 }
@@ -311,6 +312,8 @@ struct Target {
     server: Option<i64>,
     server_node: Option<i64>,
     server_status: Option<String>,
+    server_host: Option<String>,
+    server_port: Option<i64>,
     host: Option<String>,
     port: Option<i64>,
     database: Option<String>,
@@ -394,7 +397,7 @@ pub(crate) async fn commit(
     let Some(target) = tx
         .query(
             r#"select c.driver,c.node_id as node,s.id as server,s.node_id as server_node,
-        s.status as server_status,c.host,c.port,c."database",c.username,c.password,c.path,
+        s.status as server_status,s.host as server_host,s.port as server_port,c.host,c.port,c."database",c.username,c.password,c.path,
         c.owner_instance_id as owner_instance,
         p.id as process,p.name as process_name,json_extract(p.runtime_config,'$.image') as image
         from database_connections c left join database_servers s on s.id=c.database_server_id
@@ -413,10 +416,19 @@ pub(crate) async fn commit(
         return Ok(answer);
     }
     let (node, mut public, command) = match &input {
-        Sql::Import { file } => match import_intent(&mut tx, &target, connection, file).await? {
-            Ok(plan) => plan,
-            Err(answer) => return Ok(answer),
-        },
+        Sql::Import { file } => {
+            let (node, plan) = match import_intent(&mut tx, &target, connection, file).await? {
+                Ok(plan) => plan,
+                Err(answer) => return Ok(answer),
+            };
+            let (data, operation) =
+                super::import::record(&mut tx, id, replay.as_ref(), connection, node, &plan)
+                    .await?;
+            tx.commit().await?;
+            drop(writer);
+            super::import::publish(operation).await;
+            return Ok(accepted(data, id));
+        }
         Sql::Read { sql } | Sql::Write { sql } => match query_intent(
             &mut tx,
             &target,
@@ -673,7 +685,7 @@ async fn import_intent(
     target: &Target,
     connection: i64,
     file: &str,
-) -> laravel::Result<Intent> {
+) -> laravel::Result<Result<(i64, Value), Answer>> {
     let status = StatusCode::UNPROCESSABLE_ENTITY;
     let unsupported = || {
         reject(
@@ -682,25 +694,25 @@ async fn import_intent(
             "The connection is not a MySQL or PostgreSQL database on an active Database server.",
         )
     };
-    let (Some(server), Some(node), Some(user), Some(database)) = (
+    let (Some(server), Some(node), Some(user), Some(database), Some(process)) = (
         target.server,
         target.server_node,
         &target.username,
         &target.database,
+        target.process,
     ) else {
         return Ok(Err(unsupported()));
     };
     if !matches!(target.driver.as_str(), "pgsql" | "mysql")
         || target.server_status.as_deref() != Some("active")
-        || target.process.is_none()
     {
         return Ok(Err(unsupported()));
     }
-    let password = match target.password() {
-        Ok(password) if !password.is_empty() => password,
+    match target.password() {
+        Ok(password) if !password.is_empty() => {}
         Ok(_) => return Ok(Err(unsupported())),
         Err(answer) => return Ok(Err(answer)),
-    };
+    }
     let name_valid = |value: &str| {
         (1..=64).contains(&value.len())
             && value
@@ -735,23 +747,54 @@ async fn import_intent(
             "The file must be an absolute path ending in .sql or .sql.gz, with only letters, digits, \".\", \"_\", \"-\" and \"/\", and no \".\" or \"..\" part.",
         )));
     }
-    if tx.query("select id from operations where kind in ('database.create','database.destroy','database.import')
-        and lock_key=? and json_extract(state,'$.engine.owner')='rust'
-        and (status in ('queued','running','waiting') or json_extract(state,'$.engine.hold_resource')=1) limit 1")
-        .bind(format!("database_server:{server}")).scalar::<i64>().await?.is_some() {
+    // The executor reads the file as the Node's SSH user and logs in at the server's published port.
+    let account = tx
+        .query("select user from nodes where id=?")
+        .bind(node)
+        .scalar::<String>()
+        .await?
+        .filter(|account| valid_account(account));
+    let (Some(host), Some(port), Some(account)) =
+        (target.server_host.as_deref(), target.server_port, account)
+    else {
+        return Ok(Err(super::import::executor_unavailable()));
+    };
+    let Some(recipient) = super::import::executor_ready(tx, server, node).await? else {
+        return Ok(Err(super::import::executor_unavailable()));
+    };
+    if tx
+        .query("select id from operations where lock_key=? or (status in ('queued','running','waiting')
+            and (lock_key in (?,?) or (target_type='database_server' and target_id=?))) limit 1")
+        .bind(format!("database_server:{server}"))
+        .bind(format!("database_user:{server}"))
+        .bind(format!("process:{process}"))
+        .bind(server)
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    {
         return Ok(Err(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.")));
     }
+    let container_port = if target.driver == "pgsql" { 5432 } else { 3306 };
     Ok(Ok((
         node,
-        json!({"connection_id":connection,"driver":target.driver,"file":file}),
-        json!({
-            "name":"database.import",
-            "input":{"argv":["timeout","3600","bash","-c",
-                include_str!("../../../../gateway/app/Domain/DatabaseServers/database-import.sh").trim_end_matches('\n'),
-                "bash",file,container,image,target.driver,user,database],"password":password},
-            "protected":["password"]
-        }),
+        json!({"connection_id":connection,"driver":target.driver,"file":file,
+            "server_id":server,"node_id":node,"process_id":process,"container":container,
+            "host":host,"port":port,"container_port":container_port,"owner":user,"database":database,
+            "file_account":account,"load":uuid::Uuid::new_v4().simple().to_string(),"recipient":recipient}),
     )))
+}
+
+/// A Node's SSH user, as a POSIX account name.
+fn valid_account(account: &str) -> bool {
+    (1..=32).contains(&account.len())
+        && account
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
 fn valid_path(path: &str) -> bool {

@@ -465,3 +465,17 @@ async fn ambiguous_create_recovery_keeps_the_same_intent_and_ignores_cancellatio
         })
         .await;
 }
+
+#[test]
+fn only_the_imports_poll_is_an_order_outside_the_journal() {
+    let import = &super::super::import::ENGINE;
+    let poll = &import.steps[2];
+    let intent = json!({"load":"0123456789abcdef0123456789abcdef"});
+    assert!(order_input(import.kind, poll, &intent, None).is_ok());
+    assert!(order_input("database.test", poll, &intent, None).is_err());
+    assert!(polled(import.kind, "read-load"));
+    assert!(!polled(import.kind, "start-load") && !polled("database.test", "read-load"));
+    assert!(
+        fleet(import.kind) && fleet(super::super::create::worker::KIND) && !fleet("database.test")
+    );
+}

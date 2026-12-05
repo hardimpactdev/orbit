@@ -1278,12 +1278,27 @@ def reply_call(run, label, args, request, node_id=None, follow='data.id'):
     before = newest_operation(run, node_id) if 'request' in expect else None
     request = {**request, 'follow': follow if 'operation' in expect else None, 'seconds': API_OPERATION_SECONDS}
     try:
-        answer = run.fleet.api(request)
+        answer = api_from(run, args['as'], request) if args.get('as') else run.fleet.api(request)
     except fleet_module.FleetError as error:
         raise Infra(str(error)) from error
     run.calls += 1
     run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
     return answer, before
+
+
+def api_from(run, node, request):
+    """One public HTTP request from a nested Node that holds the tested checkout (app-dev), over its WireGuard link: the Gateway sees that
+    Node as the caller. The request trusts the Node's own CA store (Orbit's managed root)."""
+    name = nodes_of(run, 'api as', node)[0]
+    payload = {'url': f'https://{fleet_module.NESTED_GATEWAY}', 'ca': '/etc/ssl/certs/ca-certificates.crt', **request}
+    done = run.fleet.sh(name, shlex.join(['python3', '-I', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/api_call.py']),
+                        timeout=API_OPERATION_SECONDS + 30, stdin_text=json.dumps(payload))
+    if done.returncode:
+        raise fleet_module.FleetError(f"{request['method']} {request['path']} as {name}: {(done.stderr or done.stdout).strip()[-300:]}")
+    try:
+        return json.loads(done.stdout)
+    except ValueError as error:
+        raise fleet_module.FleetError(f"{request['method']} {request['path']} as {name}: no JSON") from error
 
 
 def api(run, args):
@@ -1415,7 +1430,9 @@ def database_facts(run, args):
     (tools/swamp-proof-guest/database-facts.php on the nested Gateway): with `slug`, the connection's owner, databases, grants and
     the owner's own password login; with `server` and `names`, whether a database or owner of each name exists. `expect` checks paths
     of those facts. No credential leaves the guest."""
-    if 'role_login' in args:
+    if 'tables' in args:
+        request = {'tables': args['tables']}
+    elif 'role_login' in args:
         request = {'server': args['server'], 'role_login': args['role_login']}
     elif ('slug' in args) == ('server' in args) or ('server' in args) != ('names' in args):
         raise Infra('database_facts needs slug, server and names, or server and role_login')
@@ -1431,6 +1448,38 @@ def database_facts(run, args):
     if done.returncode or not facts:
         raise Infra(f'database_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
     return check_json(facts, args.get('expect') or [])
+
+
+def dump_file(run, args):
+    """Setup only, caller input: the dump a caller copies to the server's Node before database:import (as `scp` would), at `path` on `on`
+    (default app-dev). `content` is written as the Node's SSH user (the `user` the Node record shows), compressed with `gzip: true`.
+    `owner: root` writes it as root instead (another user's file). `kind: symlink` makes `path` a symbolic link to `target`, and
+    `kind: directory` a directory, both as the SSH user. `save` binds the file's size in bytes. No product state is written."""
+    name = nodes_of(run, 'dump_file', args.get('on', 'app-dev'))[0]
+    shown = run.fleet.api({'method': 'GET', 'path': f"/api/v1/nodes/{run.fleet.nodes[name]['node_id']}", 'body': None, 'headers': {},
+                           'follow': None, 'seconds': 30})
+    user = ((shown.get('body') or {}).get('data') or {}).get('user')
+    if shown.get('status') != 200 or not isinstance(user, str) or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
+        raise Infra(f'dump_file {name}: the Node record shows no SSH user')
+    path = str(args['path'])
+    kind = args.get('kind', 'file')
+    as_user = ['runuser', '-u', 'root' if args.get('owner') == 'root' else user, '--']
+    if kind == 'symlink':
+        script, stdin = 'mkdir -p "$(dirname "$1")" && ln -sfn "$2" "$1"', None
+    elif kind == 'directory':
+        script, stdin = 'mkdir -p "$1"', None
+    elif kind == 'file':
+        script = 'mkdir -p "$(dirname "$1")" && ' + ('gzip -c > "$1"' if args.get('gzip') else 'cat > "$1"') + ' && stat -c %s "$1"'
+        stdin = str(args.get('content', ''))
+    else:
+        raise Infra(f'dump_file: unknown kind {kind}')
+    command = shlex.join([*as_user, 'sh', '-c', script, 'sh', path, str(args.get('target', ''))])
+    done = run.fleet.sh(name, command, stdin_text=stdin)
+    if done.returncode:
+        raise Infra(f'dump_file {path}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    if args.get('save'):
+        run.names[args['save']] = int(done.stdout.strip().splitlines()[-1])
+    return []
 
 
 def database_plant(run, args):
@@ -1488,7 +1537,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

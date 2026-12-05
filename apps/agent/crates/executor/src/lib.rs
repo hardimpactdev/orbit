@@ -221,6 +221,8 @@ impl Run for Families {
             Action::PhpactorIndexEnsure => host(order, orbit_executor_host::phpactor_index_ensure, json),
             Action::PlatformRead => host(order, orbit_executor_host::platform_read, json),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
+            Action::DatabaseDumpLoadRead => host(order, orbit_executor_host::database_dump_load_read, json),
+            Action::DatabaseDumpLoadStart => database(order, |key| orbit_executor_host::database_dump_load_start(order, key)),
             Action::DatabaseLoginRead => database(order, |key| orbit_executor_host::database_login_read(order, key)),
             Action::DatabaseOwnerCreate => database(order, |key| orbit_executor_host::database_owner_create(order, key)),
             Action::DatabaseOwnerRead => database(order, |key| orbit_executor_host::database_owner_read(order, key)),

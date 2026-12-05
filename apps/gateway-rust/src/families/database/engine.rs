@@ -34,6 +34,44 @@ pub(super) struct Definition {
     pub project_failure: Option<FailureProjector>,
 }
 
+/// What one kind adds to its step table: a step it polls, its own reading of receipts and the result fields of a
+/// failure. Only `database.import` has one; every other kind runs unchanged.
+pub(super) struct Extension {
+    /// The step whose order is a read outside the journal, sent again until it answers a final state.
+    pub poll_step: &'static str,
+    /// How long after a `running` answer the poll is sent again.
+    pub poll_ms: i64,
+    /// Reads one receipt of a step; it replaces the step's evidence.
+    pub verdict: fn(&str, &Value, Option<&Value>, orbit_nats::machine::Outcome) -> Verdict,
+    /// The result fields of a failure without evidence (a timeout, an interrupted run), by step.
+    pub failure_result: fn(&str) -> Value,
+}
+
+/// An extension's reading of one receipt.
+pub(super) enum Verdict {
+    /// The step's evidence; the run goes on.
+    Proof(Value),
+    /// The polled work still runs: send the poll again later.
+    Running,
+    /// The run fails with this code and these result fields.
+    Failed { code: &'static str, result: Value },
+}
+
+/// The extension of a kind, if it has one.
+fn extension(kind: &str) -> Option<&'static Extension> {
+    (kind == super::import::KIND).then_some(&super::import::EXTENSION)
+}
+
+/// Whether a step is a kind's polled read.
+fn polled(kind: &str, step: &str) -> bool {
+    extension(kind).is_some_and(|extension| extension.poll_step == step)
+}
+
+/// Kinds whose status changes are broadcast on private-orbit too, as PHP does for their endpoints.
+fn fleet(kind: &str) -> bool {
+    kind == super::create::worker::KIND || kind == super::import::KIND
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct StepDefinition {
     pub name: &'static str,
@@ -96,12 +134,14 @@ async fn step(tx: &mut AnyTransaction<'_>, id: i64, name: &str) -> laravel::Resu
 }
 
 fn order_input(
+    kind: &str,
     def: &StepDefinition,
     intent: &Value,
     previous: Option<&Value>,
 ) -> laravel::Result<Value> {
     let input = (def.order_input)(intent, previous)?;
-    if def.action.outside_journal(&input)
+    // A polled read may run outside the journal: each send is a fresh read and it changes nothing.
+    if (def.action.outside_journal(&input) && !(def.action.read_only() && polled(kind, def.name)))
         || (!def.action.read_only() && !def.action.receipt_fenced())
     {
         return Err(invalid("engine.order_not_journaled"));
@@ -137,7 +177,7 @@ pub(super) async fn record_start(
     {
         return Err(invalid("engine.admission_mismatch"));
     }
-    order_input(&def.steps[0], &intent, None)?;
+    order_input(def.kind, &def.steps[0], &intent, None)?;
     if state.as_array().is_some_and(Vec::is_empty) {
         state = json!({});
     }
@@ -303,6 +343,13 @@ fn can_stop_before_send(run: &Run) -> bool {
 
 fn next(run: &Run, now: i64, deadline: bool) -> Next {
     let published = run.step.first_order_expires_ms;
+    // A polled read changes nothing, so its budget ends the run even after it was sent.
+    if published.is_some()
+        && polled(&run.op.kind, run.spec.name)
+        && now >= run.ready_ms.saturating_add(run.spec.budget_ms)
+    {
+        return Next::Timeout;
+    }
     let create_read = run.op.kind == super::create::worker::KIND
         && !super::create::worker::mutates(run.spec.action);
     if (published.is_none() || create_read) && can_stop_before_send(run) {
@@ -378,7 +425,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
             bus::change(
                 &mut tx,
                 id,
-                run.op.kind == super::create::worker::KIND,
+                fleet(&run.op.kind),
                 "status='running',started_at=coalesce(started_at,?),current_step=?,state=?",
                 vec![json!(bus::now()), json!(run.spec.name), run.state.clone()],
             )
@@ -399,6 +446,9 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         _ => None,
     };
     let secret = match run.spec.action {
+        _ if def.kind == super::import::KIND => {
+            super::import::order_secret(run.spec.action, &run.intent).await?
+        }
         _ if def.kind == super::create::worker::KIND => {
             super::create::worker::order_secret(run.spec.action, &run.intent).await?
         }
@@ -422,7 +472,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
         run.op.node_id,
         run.spec.action.name(),
         &run.step.target,
-        order_input(&run.spec, &run.intent, run.previous.as_ref())?,
+        order_input(def.kind, &run.spec, &run.intent, run.previous.as_ref())?,
         |payload| {
             if let Some(credential) = credential {
                 return credential.seal(payload);
@@ -493,9 +543,8 @@ async fn finish(
         |step| json!({"failed_step":step,"stderr_recorded":false}),
     );
     let lock = (run.state["engine"]["hold_resource"] == true).then_some(run.fence.as_str());
-    // A database create broadcasts its status on private-orbit too, as PHP does for the endpoint.
-    let fleet = run.op.kind == super::create::worker::KIND;
-    bus::change(tx, id, fleet,
+    // A database create or import broadcasts its status on private-orbit too, as PHP does for the endpoint.
+    bus::change(tx, id, fleet(&run.op.kind),
         "status=?,finished_at=?,lock_key=?,current_step=null,failed_step=?,error_code=?,result=?,state=?",
         vec![json!(status),json!(bus::now()),json!(lock),json!(failed),json!(code),result,run.state.clone()]).await
 }
@@ -507,6 +556,20 @@ async fn fail_run(
     run: &mut Run,
     status: &str,
     code: &str,
+) -> laravel::Result<()> {
+    let fields = extension(def.kind).map(|extension| (extension.failure_result)(run.spec.name));
+    fail_run_with(tx, id, def, run, status, code, fields).await
+}
+
+/// [`fail_run`] with the result fields of the failure, which follow its `error_code`.
+async fn fail_run_with(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    def: &Definition,
+    run: &mut Run,
+    status: &str,
+    code: &str,
+    fields: Option<Value>,
 ) -> laravel::Result<()> {
     settle_step(tx, run, None, Some(code)).await?;
     let public_step = match def.project_failure {
@@ -522,7 +585,16 @@ async fn fail_run(
         run.state["engine"]["hold_resource"] = json!(true);
     }
     let failed = (status == "failed").then_some(public_step);
-    let result = failed.map_or_else(|| json!([]), |_| json!({"error_code":code}));
+    let result = failed.map_or_else(
+        || json!([]),
+        |_| {
+            let mut result = json!({"error_code":code});
+            if let (Some(Value::Object(fields)), Some(object)) = (fields, result.as_object_mut()) {
+                object.extend(fields);
+            }
+            result
+        },
+    );
     finish(tx, id, run, status, Some(code), failed, result).await
 }
 
@@ -603,6 +675,39 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         let Some(outcome) = receipt::outcome(&line, &run) else {
             return Ok(());
         };
+        if let Some(extension) = extension(def.kind) {
+            match (extension.verdict)(run.spec.name, &run.intent, run.previous.as_ref(), outcome) {
+                Verdict::Proof(proof) => {
+                    settle_step(&mut tx, &run, Some(&proof), None).await?;
+                    if run.final_step {
+                        let result = (def.project)(&mut tx, &run.intent, &proof).await?;
+                        finish(&mut tx, id, &mut run, "succeeded", None, None, result).await?;
+                        return tx.commit().await;
+                    }
+                    tx.commit().await?;
+                    drop(_writer);
+                    return advance(def, id, false).await;
+                }
+                Verdict::Running => {
+                    let at = bus::now_ms().saturating_add(extension.poll_ms);
+                    tx.query(
+                        "update operation_engine_steps set resend_at_ms=?,updated_at=? where id=?",
+                    )
+                    .bind(at)
+                    .bind(bus::now())
+                    .bind(run.step.id)
+                    .statement()
+                    .await?;
+                    tx.commit().await?;
+                    drop(_writer);
+                    return bus::schedule_deadline(id, run.spec.name, run.step.sends, at).await;
+                }
+                Verdict::Failed { code, result } => {
+                    fail_run_with(&mut tx, id, def, &mut run, "failed", code, Some(result)).await?;
+                    return tx.commit().await;
+                }
+            }
+        }
         let proof = match outcome {
             orbit_nats::machine::Outcome::Failed { code, .. } => {
                 let ambiguous = matches!(
