@@ -62,11 +62,11 @@ When registration or update fails field validation, HTTP 422 returns the fields 
 | `GET` | `/api/v1/database-connections/{slug}/schema` | List the columns of every table (202). |
 | `GET` | `/api/v1/database-connections/{slug}/describe/{table}` | List the columns of one table (202). |
 
-Writes that change a Node return an [Operation](/reference/operations) with HTTP 202. The CLI follows the Operation automatically; pass `--idempotency-key` to retry safely after a lost start response. Server-targeted actions refuse a Node without a stored SSH host key (`swamp.ssh_target_unavailable`) before recording anything. Create and user creation refuse while removal targets the same server, and removal refuses while creation is unfinished.
+Writes that change a Node return an [Operation](/reference/operations) with HTTP 202. The CLI follows the Operation automatically; pass `--idempotency-key` to retry safely after a lost start response. Server-targeted actions that still run on Swamp refuse a Node without a stored SSH host key (`swamp.ssh_target_unavailable`) before recording anything. Managed create and removal run on the server Node's executor instead and refuse a Node that cannot run them with `database.executor_unavailable` (409). Create and user creation refuse while removal targets the same server, and removal refuses while creation is unfinished.
 
 User creation takes `username`, `password`, optional `read_only`, and optional `replication` (strict booleans, default `false`). List responses include `replication` without passwords. [Add a user](/reference/database-servers#add-a-user) and [Logical replication users](/reference/database-servers#logical-replication-users) describe the SQL grants and WAL requirements.
 
-Deletion returns `database.connection_attached` (409) while an Instance still uses the connection, and `database_connection.required_by_ai_router` (409) while [AI router setup](/reference/ai-router#follow-the-cache-connection) uses it. The AI router guard stays active even when the extension switch is off; teardown releases it.
+Deletion of a managed connection drops its databases and the users only it records, on the server Node's executor. It never drops a name Orbit cannot prove is its own: for a connection that was ever created, such a name fails the Operation with `database.ownership_unproven`. See [Remove a database](/reference/database-servers#remove-a-database). Deletion returns `database.connection_attached` (409) while an Instance still uses the connection, and `database_connection.required_by_ai_router` (409) while [AI router setup](/reference/ai-router#follow-the-cache-connection) uses it. The AI router guard stays active even when the extension switch is off; teardown releases it.
 
 Updating a record does not change the keys an earlier Instance attachment wrote; attach the connection again to update them. Updating a SQLite connection's `node_id` while it is attached to an Instance on another Node returns `database.node_mismatch` (422). Only changing the database index on a managed Valkey server contacts the Node to verify the index is below the server's database count (`database.index_invalid` otherwise). Every other record update finishes immediately. Updating the configured AI router cache returns `operation.kind_unavailable` so the collector is never left with stale credentials.
 
@@ -83,7 +83,10 @@ A managed connection's driver, Node, host, port, database name, username, and pa
 | Code | HTTP | Meaning |
 | --- | --- | --- |
 | `database.server_in_use` | 409 | Another managed database removal holds a server in the planned set. Retry when it finishes. |
-| `database.in_use` | 409 | A session or dependency blocks managed database removal. Nothing is dropped. |
+| `database.in_use` | Operation | A session or dependency blocks managed database removal. Nothing is dropped. |
+| `database.ownership_unproven` | Operation | A managed removal found a name Orbit cannot prove is its own on a connection that was created. Nothing is dropped, and the result lists the names. |
+| `database.destroy_incomplete` | Operation | A name the removal dropped is still on the server. |
+| `database.executor_unavailable` | 409 | The server Node cannot run the managed create or removal on its executor, or the server is a Valkey server. Nothing is recorded. |
 | `database.server_missing` | 404 | No server has that slug. |
 | `database.server_inactive` | 409 | The server is not active yet. |
 | `database.slug_conflict` | 409 | Another connection has the slug. |
@@ -137,7 +140,7 @@ Orbit prevents the client from interpreting caller SQL:
 
 Passwords always travel on the first line of standard input into the client's environment and never enter command arguments, files, or logs.
 
-The Rust-routed managed PostgreSQL removal holds the server through receipt settlement. PHP refuses a new attachment or connection identity change while that hold is active.
+A managed removal on MySQL or PostgreSQL holds the server fence until its executor receipts settle. The record goes only while it is the one admitted and no Instance attaches it.
 
 ## Owned databases
 
