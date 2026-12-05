@@ -126,6 +126,7 @@ mod postgres_create;
 mod postgres_login;
 mod postgres_availability;
 mod postgres_removal;
+mod sql_create;
 mod valkey;
 mod snapshot;
 
@@ -240,6 +241,7 @@ pub use postgres_create::{
     postgres_role_credential_ensure,
 };
 pub use postgres_load::postgres_plain_load;
+pub use sql_create::{database_login_read, database_owner_create, database_owner_read, database_schema_create};
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};
 pub use valkey::{valkey_acl_file_create, valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_authenticate, valkey_endpoint_read};
@@ -967,6 +969,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.private.match", &["file.private.match_numeric_owner"]),
         (5, "postgres.role.create", &["postgres.role.create_attempt"]),
         (5, "postgres.database.create", &["postgres.database.create_attempt"]),
+        // database.create (sqlx): the owner and its databases are tagged with the create attempt, so a repeat answers its own.
+        (5, "database.owner.create", &["database.owner.create_attempt"]),
+        (5, "database.schema.create", &["database.schema.create_attempt"]),
         (5, "postgres.database.guard", &["postgres.database.guard_create_binding"]),
         (5, "postgres.role.drop", &["postgres.role.drop_create_binding"]),
         (5, "file.ensure", &["file.ensure.guest_move"]),

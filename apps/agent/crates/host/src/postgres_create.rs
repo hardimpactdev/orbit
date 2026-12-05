@@ -291,7 +291,7 @@ pub fn postgres_role_create(order: &VerifiedOrder, key: &Path) -> Result<Value, 
     })
 }
 
-fn verifier_ok(verifier: &str) -> bool {
+pub(crate) fn verifier_ok(verifier: &str) -> bool {
     let Some((salt, keys)) = verifier
         .strip_prefix("SCRAM-SHA-256$4096:")
         .and_then(|v| v.split_once('$'))

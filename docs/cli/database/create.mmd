@@ -1,19 +1,17 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, DECISIONS R1-R4, 5 (swamp role SSH identity), round 2 bugs (server admin password by its own vault key; the owner password is staged and always removed), flow-tighten. docs/reference/database-servers.md.
-  %% Tightened: flow-tighten 2026-11-02, rules 14, 16, 22 (one docker exec -i with SQL on stdin, no staged password or cleanup, no script read, report or assert step).
+  %% Target design: ADR 0244 task, DECISIONS R1-R4; docs/reference/database-servers.md; ADR 0271 and docs/reference/gateway-engine.md (execution).
+  %% Engine flow (phase 1): a managed create runs on the target Node's executor through the driver-neutral sqlx actions. Admission requires the server's running Docker Process, the Node's enrolled database recipient and a current executor report of the create actions; otherwise 409 database.executor_unavailable before anything is recorded. No Swamp path.
   %% Verified: the parallel test database pool applies to MySQL and PostgreSQL in CreateServerDatabaseAction.
   %% status: draft
   %% command: database:create
   %% kind: database.create
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>serve on Node 209
-  participant N as Node 12<br/>beast-mysql server
+  participant GW as Gateway<br/>state machine
+  participant N as Node 12<br/>agent executor
   CLI->>GW: database:create shop
   %%> Command:
   %%> - `orbit database:create shop --driver=sqlite --path=/srv/shop.sqlite`
@@ -79,22 +77,24 @@ sequenceDiagram
   %%> What you get:
   %%> - the connection record at once; there is nothing to follow
   opt --server
-    Note over GW: Validate, reserve the name<br/>connection reserved · task #5121
+    Note over GW: Validate, reserve the name<br/>Operation #5121
     %%> Requirements:
     %%> - the slug `shop` is free (`database.slug_conflict`)
-    %%> - with `--server`: Database server `beast-mysql` is active, and your Node has an access grant to Node 12
+    %%> - with `--server`: Database server `beast-mysql` is active (`database.server_inactive`), and your Node has an access grant to Node 12
     %%> - `--locale` only on PostgreSQL; `--test-processes` on MySQL and PostgreSQL; `--pattern` and `--allow` only on Valkey
-    %%> - no database removal runs on `beast-mysql`; the Gateway holds one lock per Database server
+    %%> - no database removal runs on `beast-mysql`; the Gateway holds one lock per Database server (`operation.target_busy`)
+    %%> - Node 12 can run the create: the server's Docker Process is running, the Node's database recipient is enrolled and its executor reports the create actions; otherwise `database.executor_unavailable` (HTTP 409) before anything is recorded, with no Swamp fallback
+    %%> - a Valkey server is `database.executor_unavailable` until Valkey has a create action
     %%> Builds:
     %%> - without an Instance: database `shop` and its own owner `shop`
-    %%> - a new password for the standalone owner
+    %%> - a new password for the standalone owner, encrypted in the record; the Operation input names no secret
     opt --instance
       Note over GW: Use the Instance owner
       %%> What it changes:
       %%> - Requires a MySQL or PostgreSQL server and existing Instance 42.
       %%> - Use the Instance owner and password, reusing them when already recorded on this server.
-      %%> - Add the test database and default eight-worker pool to the same create batch.
-      %%> - After native success, project the attachment to Instance 42 under DB; run `env:sync` to install its keys (on a container Instance it writes only the connection's keys in place).
+      %%> - Add the test database and default eight-worker pool to the same create.
+      %%> - After the owner login passes, attach the connection to Instance 42 under DB and write its keys to the Instance environment; run `env:sync` to install them.
     end
     opt --test-processes
       Note over GW: Set the test pool size
@@ -104,91 +104,71 @@ sequenceDiagram
     opt --locale
       Note over GW: Set PostgreSQL locale
       %%> What it changes:
-      %%> - Use C or C.UTF-8 and template0 instead of inheriting the image default.
+      %%> - Use C or C.UTF-8 on the builtin provider with UTF8 and template0 instead of inheriting the image default.
     end
     opt --pattern
       Note over GW: Set Valkey key patterns
       %%> What it changes:
-      %%> - Required for a Valkey server; restrict the ACL user to these key patterns.
+      %%> - Required for a Valkey server; the create is refused before it starts.
     end
     opt --allow
       Note over GW: Set Valkey commands
       %%> What it changes:
-      %%> - Required for a Valkey server; replace the allowed command list.
+      %%> - Required for a Valkey server; the create is refused before it starts.
     end
     opt --database
       Note over GW: Set the Valkey index
       %%> What it changes:
-      %%> - On a server, only Valkey accepts this option; check it against the live database count.
+      %%> - On a server, only Valkey accepts this option.
     end
-    GW->>SW: Store the owner password<br/>database-create-intent-5121
-    %%> What it does:
-    %%> - puts two whole values into the Swamp vault on Node 209, after the task is committed (R3)
-    %%> - `database-create-intent-5121`: the admin password line, then the create batch with the owner password inside
-    %%> - `database-create-owner-5121`: the owner password line, then the owner check
-    %%> Why:
-    %%> - secrets go Gateway → vault → step; workflow inputs carry only vault key names
-    GW->>SW: Start run, full intent<br/>operation-database-create
-    %%> What it does:
-    %%> - starts one Swamp run on serve (Node 209)
-    %%> Inputs:
-    %%> - the driver, database names, owner name, test pool size and locale
-    %%> - the vault key names `database-create-intent-5121` and `database-create-owner-5121`
-    %%> - Node 12's address and SSH host keys; the SSH identity comes from the `swamp` role
-    GW-->>CLI: 202 Accepted<br/>task #5121
+    GW-->>CLI: 202 Accepted<br/>Operation #5121
     %%> What you get:
-    %%> - the task number, at once
+    %%> - the Operation, at once; the server fence `database_server:<id>` is held until it ends
     %%> Next:
-    %%> - the CLI follows the task with `operation:show`
-    SW->>N: Create owner and databases<br/>docker exec -i · SQL on stdin
-    %%> How:
-    %%> - Swamp reaches Node 12 over SSH from 209 with the official `@swamp/ssh` behavior and the `swamp` role's SSH identity; nothing is copied to the Node
-    %%> - one `docker exec -i` into the server container per statement batch, with the statements on stdin; the owner password from `vault.get` sits inside the SQL, never in argv or a file
-    %%> - admin login: inside the container, the first stdin line is the admin password, read into the client's password variable, never in argv or a file
-    %%> What it does, in order:
-    %%> - creates the owner login, or keeps it when it already exists with this password
-    %%> - creates the primary database and grants its standalone owner access
-    %%> - grants the owner only the databases in the admitted batch
-    %%> Refuses:
-    %%> - a name the server already has for something else (`database.name_conflict`); the batch refuses by itself before any change, so no read runs first, and prints the refusal for the Gateway
-    %%> Per driver:
-    %%> - MySQL: one grant per database; the Instance block adds the test prefix grant
-    %%> - PostgreSQL: the chosen locale and `TEMPLATE template0`; revokes PUBLIC access, then grants the public schema to the owner
-    %%> - Valkey: `CONFIG GET databases`, then `ACL SETUSER shop reset on #<hash> resetchannels ~<pattern> -@all +<rule> -@admin -@dangerous -function -script`, then `ACL SAVE`; the Gateway checks index 1 against the live count
-    %%> - Valkey with `--allow=flushdb`: `+flushdb` follows the final deny; give the user its own `--database` index
-    SW->>N: Check the owner login<br/>docker exec -i · as the owner
+    %%> - the CLI follows the Operation with `operation:show`
+    GW->>N: Read the server run<br/>docker.container.read
     %%> What it does:
-    %%> - logs in as the owner, password as the first stdin line, and reads its own name; the Gateway checks the answer
+    %%> - attests the exact run of the server's container: its id, start time and Orbit labels
+    GW->>N: Check the names<br/>database.owner.read
+    %%> How:
+    %%> - every database action logs in with sqlx at the server's host and port from the order, which Docker must publish for that exact run; the run is checked again after the work
+    %%> - the admin password reaches the executor sealed to the Node's database recipient, bound to the signed order; never in argv, a log or a receipt
+    %%> Refuses:
+    %%> - an owner or database of a planned name that the server holds for someone else (`database.name_conflict`)
+    GW->>N: Create the owner<br/>database.owner.create
+    %%> What it does:
+    %%> - creates the owner locked, installs its credential, and opens it only once the credential reads back installed
+    %%> - PostgreSQL: one transaction with `NOLOGIN`, the SCRAM verifier (the plaintext never reaches SQL), then `LOGIN`
+    %%> - MySQL: `ACCOUNT LOCK`, the password over TLS, then `ACCOUNT UNLOCK`
+    %%> - the owner is tagged with the create attempt, so a resumed step answers the owner it made
+    GW->>N: Create the databases<br/>database.schema.create
+    %%> Per driver:
+    %%> - PostgreSQL: each database owned by the owner, with the chosen locale; revokes PUBLIC access, then grants the public schema to the owner
+    %%> - MySQL: one grant per database and, with an Instance, the test prefix grant, then the databases
+    GW->>N: Check the owner login<br/>database.login.read
+    %%> What it does:
+    %%> - the server must refuse a wrong password, then accept the owner's own password over TCP on its first database
     %%> Why:
-    %%> - the connection only counts as active when the server accepts it; this is the one end check
-    %%> Not included:
-    %%> - no staged password file, so no cleanup step; no report or assert step
+    %%> - the connection only counts as active when the server accepts it with a password; this is the one end check
     alt every step passes
-      N-->>SW: owner logs in
+      N-->>GW: owner logs in
       %%> Returns:
-      %%> - the check passed for every database
-      SW-->>GW: Run succeeded<br/>terminal event
-      %%> How the Gateway learns it:
-      %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
-      Note over GW: Record create success<br/>connection shop · task succeeded
+      %%> - the session is the owner on its database
+      Note over GW: Record create success<br/>connection shop active
       %%> Result:
       %%> - connection `shop` stays linked to `beast-mysql`, with Node 12's address and port
-      %%> - task #5121 succeeds
+      %%> - Operation #5121 succeeds with result `backend: active`; `database.created` is broadcast
     else a step fails
-      N--xSW: name taken or exit ≠ 0
+      N--xGW: name taken or step failed
       %%> When:
-      %%> - a name is taken, SQL fails, SSH fails, or the owner cannot log in
-      SW--xGW: Run failed<br/>error_code, failed step
-      %%> The Gateway reads:
-      %%> - which step failed and its exit code, mapped to `error_code` such as `database.name_conflict`
-      Note over GW: Keep the connection<br/>task failed · rerun after a fix
+      %%> - a name is taken, SQL fails, the run changed, or the owner cannot log in
+      Note over GW: Keep the connection<br/>rerun after a fix
       %%> Result:
       %%> - connection `shop` stays reserved with its encrypted owner password
-      %%> - an invalid Valkey index removes an unattached connection and its recorded user; the ACL user can remain on the server
-      %%> - task #5121 fails
+      %%> - Operation #5121 fails with `database.name_conflict`, `database.server_admin_failed` or `database.owner_login_failed`
       %%> On the Node:
       %%> - an owner or database created before the failure stays; there is no rollback
-      %%> - that is safe: the name check accepts objects that already belong to this connection
+      %%> - that is safe: a rerun within 24 hours uses the same attempt, and the name check accepts the objects that attempt made
       %%> Retry:
       %%> - run the same command again; it reuses the reservation and finishes the missing steps
       %%> - a changed request is a conflict (`database.slug_conflict`)
@@ -196,9 +176,9 @@ sequenceDiagram
     loop every 2 s until terminal
       CLI->>GW: operation:show #5121
       %%> What it does:
-      %%> - asks for the task's status every 2 seconds until it has ended
+      %%> - asks for the Operation's status every 2 seconds until it has ended
       GW-->>CLI: status + result
       %%> Returns:
-      %%> - the current status, and the result once the task has ended
+      %%> - the current status, and the result once the Operation has ended
     end
   end

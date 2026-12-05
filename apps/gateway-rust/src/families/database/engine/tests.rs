@@ -368,7 +368,7 @@ async fn ready_create(name: &str) {
               (select id from operation_engine_steps where name=?)",
     )
     .bind(
-        json!({"role_oid":16400,"database_oid":16401,"cluster":{"system_id":"7","epoch":23}})
+        json!({"id":"a".repeat(64),"started_at":"2026-12-05T00:00:00Z","server":"pgsql:7:23"})
             .to_string(),
     )
     .bind(bus::now_ms())
@@ -391,7 +391,7 @@ async fn definitive_create_login_failure_releases_the_server_fence() {
                 9,
                 json!({
                     "status":"failed","operation":"1:attest-login","target":"9",
-                    "action":"postgres.login.read","code":"postgres.query_failed"
+                    "action":"database.login.read","code":"database.login_unverified"
                 }),
             )
             .await
@@ -451,11 +451,17 @@ async fn ambiguous_create_recovery_keeps_the_same_intent_and_ignores_cancellatio
             published("resume-create-database").await;
             on_receipt(def, 9, json!({
                 "status":"output","operation":"1:resume-create-database","target":"9",
-                "action":"postgres.database.create",
-                "stdout":json!({"database_oid":16401,"role_oid":16400,"cluster":{"system_id":"7","epoch":23}}).to_string()
+                "action":"database.schema.create",
+                "stdout":json!({"server":"pgsql:7:23","owner":null,"databases":null}).to_string()
             })).await.unwrap();
-            assert_eq!(db.query("select status from operations where lock_key is null")
-                .scalar::<String>().await.unwrap().as_deref(), Some("cancelled"));
+            assert_eq!(
+                db.query("select status from operations where lock_key is null")
+                    .scalar::<String>()
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("cancelled")
+            );
         })
         .await;
 }
