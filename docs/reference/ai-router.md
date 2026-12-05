@@ -61,6 +61,20 @@ Every minute, the collector takes Valkey lock `orbit:ai-router:lock` (120-second
 
 Each account's schedule persists in Valkey across restarts. The collector reports Claude, Codex, Grok, Kimi, and Antigravity windows by duration label (`d`/`w`, then `h`/`m`/`s`, then other labels), omitting absent windows rather than reporting zero.
 
+### A cooldown that outlives its limit
+
+CLIProxyAPI keeps an account in status `error` after a provider limit until its own cooldown ends, and a cooldown it never clears keeps the account out of the pool for hours. CLIProxyAPI has no call that clears a cooldown alone: only enabling a disabled account drops it.
+
+When an enabled account is in status `error`, the collector therefore disables and enables it through `PATCH /v0/management/auth-files/status` as soon as the quota check of that round shows every window with headroom, or the `next_retry_after` of the error has passed. It logs `Cleared the stale cooldown of account <id>` and leaves the account alone for 15 minutes after the attempt, so a limit the provider really enforces is not cleared at every round.
+
+An elapsed `next_retry_after` is only CLIProxyAPI's guess, and the collector's own evidence overrides it: a quota refused with HTTP 401 or 403, the provider's backoff, and a quota window that is used up and resets later each keep the cooldown. An error whose status message names a failed credential (`unauthorized`, `forbidden`, `payment`, `token expired`, `refresh token`, `invalid`, `revoked`, `sign in`) stays as it is, and so does an account an operator disabled.
+
+Before the disable the collector reads the account's live file again, because its list of the round is older, and writes the time of the attempt and `cooldown_reset_pending` into the account's cache entry. It reads the entry and the live file again before the enable. Orbit's own toggle clears `cooldown_reset_pending`, so a reset never enables an account that an operator disabled through Orbit after it began.
+
+A disable that fails without a 4xx answer may have applied, so the record stays. The next round reads the live file: a disabled account is enabled, an enabled one only ends the record, and either way the 15 minutes run from the attempt or from the enable. A failed clear is logged and does not end the round for the other accounts.
+
+One race stays. CLIProxyAPI's disable has no condition on the account's state, and the reset's own disable looks like an operator's. An operator who disables the account in CLIProxyAPI itself, not through Orbit, between the collector's read and its disable, or between its disable and its enable, has the disable undone by the enable. Each call follows its read at once, which keeps the window to one request.
+
 ### Model aliases
 
 Before each collection round, the collector checks `~/.config/cliproxyapi/config.yaml` and converges the `antigravity` list under `oauth.model-alias` (or root `oauth-model-alias`) with `fork: true`:

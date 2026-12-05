@@ -43,8 +43,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          'firewall_added': {'stdout_lines': added}, 'firewall_numbered': {'stdout': numbered},
                          'expected_indices': expected},
                 'tasks': [*comparison,
-                          {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                          {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices'}}],
+                          {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                          {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices"}}],
             })
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -91,8 +91,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          'firewall_added': {'stdout_lines': added}, 'firewall_numbered': {'stdout': numbered},
                          'expected_indices': expected},
                 'tasks': [*comparison,
-                          {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                          {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices'}}],
+                          {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                          {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices"}}],
             })
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -127,8 +127,8 @@ class AnsibleFirewallTest(unittest.TestCase):
                          "ufw deny in on orbit to 10.44.0.3 port 8318 proto tcp comment 'orbit:ai-router-task-guard-deny'"]},
                      'firewall_numbered': {'stdout': numbered}, 'expected_indices': [2, 1]},
             'tasks': [*comparison,
-                      {'ansible.builtin.set_fact': {'repair_indices': removal['loop']}},
-                      {'ansible.builtin.assert': {'that': 'repair_indices == expected_indices', 'fail_msg': '{{ repair_indices | to_json }}'}}],
+                      {'ansible.builtin.set_fact': {'repair_rows': removal['loop']}},
+                      {'ansible.builtin.assert': {"that": "repair_rows | map('first') | map('int') | list == expected_indices", 'fail_msg': '{{ repair_rows | to_json }}'}}],
         }]
         with tempfile.TemporaryDirectory() as directory:
             playbook = Path(directory) / 'comparison.yml'
@@ -141,6 +141,102 @@ class AnsibleFirewallTest(unittest.TestCase):
                 env={**os.environ, 'ANSIBLE_CONFIG': str(config), 'ANSIBLE_NOCOLOR': '1'},
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WRAPPER = ROOT / 'swamp/ansible/files/node-ufw.py'
+
+
+class NodeUfwTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        package = self.root / 'package'
+        package.write_text("""#!/usr/bin/python3
+import fcntl, sys
+from pathlib import Path
+root = Path(__file__).parent
+with (root / 'run' / 'lock').open() as other:
+    try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        sys.exit('UFW was started without the Node lock')
+if sys.argv[1:] == ['status', 'numbered']:
+    print('[ 1] 3773/tcp ALLOW IN Anywhere #', 'replacement' if (root / 'shifted').exists() else 'sibling')
+if '--dry-run' in sys.argv:
+    print('Rules updated' if (root / 'missing').exists() else 'Skipping adding existing rule')
+with (root / 'calls').open('a') as calls:
+    print(' '.join(sys.argv[1:]), file=calls)
+""")
+        package.chmod(0o755)
+        self.driver = self.root / 'driver.py'
+        self.driver.write_text("import runpy, sys\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
+                               f"main = runpy.run_path({str(WRAPPER)!r})['main']\n"
+                               f"main.__globals__.update(UFW={str(package)!r}, STATE=Path({str(self.root / 'run')!r}))\n"
+                               "with patch('os.getuid', return_value=0): sys.exit(main(sys.argv[1:]))")
+
+    def invoke(self, *args, **env):
+        return subprocess.run([sys.executable, self.driver, *args], capture_output=True, text=True, timeout=5, check=False, env={**os.environ, **env})
+
+    def test_every_privileged_ufw_call_and_its_readback_hold_the_same_lock(self):
+        for args in [['status'], ['route', 'allow', '22'], ['insert', '1', 'deny', '22'], ['prepend', 'reject', '23'],
+                     ['--force', 'route', 'delete', 'allow', '22'], ['--if-comment', 'sibling', '--force', 'delete', '1'],
+                     ['reload'], ['--force', 'enable'], ['--dry-run', 'allow', '22']]:
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text().splitlines()
+        for call in ['--dry-run route allow 22', '--dry-run deny 22', '--dry-run reject 23']:
+            self.assertIn(call, calls)
+
+    def test_pinned_agent_requires_its_own_observation(self):
+        agent = {'ORBIT_AGENT_SUPERVISED': '1', 'INVOCATION_ID': 'first-service'}
+        self.assertNotEqual(self.invoke('--force', 'delete', '1', **agent).returncode, 0)
+        self.assertEqual(self.invoke('status', 'numbered', **agent).returncode, 0)
+        other = {**agent, 'INVOCATION_ID': 'second-service'}
+        self.assertNotEqual(self.invoke('--force', 'delete', '1', **other).returncode, 0)
+        result = self.invoke('--force', 'delete', '1', **agent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['status numbered', 'status numbered', '--force delete 1'])
+
+    def test_pinned_agent_cannot_delete_a_number_that_changed_owner(self):
+        agent = {'ORBIT_AGENT_SUPERVISED': '1', 'INVOCATION_ID': 'one-service'}
+        self.assertEqual(self.invoke('status', 'numbered', **agent).returncode, 0)
+        (self.root / 'shifted').touch()
+        result = self.invoke('--force', 'delete', '1', **agent)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('rule number changed owner', result.stderr)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['status numbered', 'status numbered'])
+
+    def test_first_call_creates_private_lock_directory_and_rejects_an_unsafe_one(self):
+        self.assertEqual(self.invoke('status').returncode, 0)
+        directory = self.root / 'run'
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((directory / 'lock').stat().st_mode & 0o777, 0o600)
+        directory.chmod(0o777)
+        result = self.invoke('status')
+        self.assertIn('unsafe Node firewall directory', result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_only_the_lock_wrapper_invokes_the_diverted_package(self):
+        found = subprocess.check_output(['git', 'grep', '-lF', 'ufw.distrib', '--', 'apps/', 'swamp/', 'tools/', 'bin/'],
+                                        cwd=ROOT, text=True).splitlines()
+        self.assertEqual(set(found), {str(WRAPPER.relative_to(ROOT)), 'swamp/ansible/tasks/node-ufw.yml',
+                                     str(Path(__file__).resolve().relative_to(ROOT))})
+
+    def test_missing_saved_rule_fails_even_if_the_add_succeeded(self):
+        (self.root / 'missing').touch()
+        result = self.invoke('route', 'allow', '22')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('added rule missing from saved rules', result.stderr)
+
+    def test_a_shifted_rule_number_keeps_its_new_owner(self):
+        result = self.invoke('--if-comment', 'removed', '--force', 'delete', '1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / 'calls').read_text(), 'status numbered\n')
 
 
 if __name__ == '__main__':

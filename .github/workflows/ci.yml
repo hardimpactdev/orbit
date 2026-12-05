@@ -64,11 +64,14 @@ jobs:
       - uses: ./.github/actions/php
         with:
           coverage: none
-      - name: Cache Gateway analysis dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Only restore: the Gateway test cache job on main saves this vendor entry (gateway-test-dependencies). A pull
+      # request or merge queue run cannot share what it saves, and a slow 66 MB save once ran past this job's limit
+      # and cancelled it with every check passed (run 47421790027). Composer install below repairs any difference.
+      - name: Restore Gateway analysis dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/gateway/vendor
-          key: php-analysis-${{ runner.os }}-8.5-${{ hashFiles('apps/gateway/composer.lock', 'packages/php-sdk/composer.json') }}
+          key: gateway-tests-dev-${{ runner.os }}-8.5-${{ hashFiles('apps/gateway/composer.json', 'apps/gateway/composer.lock', 'packages/php-sdk/composer.json', 'packages/php-sdk/composer.lock') }}
       - name: Install Gateway analysis dependencies
         run: |
           cp apps/gateway/.env.example apps/gateway/.env
@@ -395,7 +398,7 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['docs']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -457,12 +460,13 @@ jobs:
               raise SystemExit('PR head moved; use the CI run of the new head.')
           Path(os.environ['RUNNER_TEMP'], 'docs-impact-pr-body.txt').write_text(pr['body'] or '')
           PYTHON
+          unset GITHUB_TOKEN GH_TOKEN COMPOSER_AUTH
           bin/docs-impact --gate --base "$DOCS_IMPACT_BASE" --pr-body-file "$RUNNER_TEMP/docs-impact-pr-body.txt"
       - name: Run the complete Docs Pest suite
         working-directory: apps/docs
-        env:
-          ORBIT_CHECK_PROCESSES: '2'
-        run: composer test -- --fail-on-empty-test-suite
+        run: |
+          unset GITHUB_TOKEN GH_TOKEN COMPOSER_AUTH
+          COMPOSER_HOME="$(mktemp -d)" composer test -- --fail-on-empty-test-suite
       - name: Check executor actions against the primitive catalogue
         env:
           BASE: ${{ needs.changes.outputs.delivery_base || github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
@@ -618,7 +622,7 @@ jobs:
     # Main runs no check again: the merge queue run required this job on the same commit.
     if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-26.04
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -652,6 +656,7 @@ jobs:
       gateway_release: ${{ steps.plan.outputs.gateway_release }}
       swamp_base_ref: ${{ steps.plan.outputs.swamp_base_ref }}
       proof_run: ${{ steps.plan.outputs.proof_run }}
+      proof_base: ${{ steps.plan.outputs.proof_base }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -705,6 +710,8 @@ jobs:
           args=()
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             args+=(--pull-request)
+            # The proof range starts where the planner's does: the merge base, which the Gateway requires to be an ancestor of the head.
+            echo "proof_base=$(git merge-base "$BASE" "$HEAD")" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             # The group's parent is the group ahead of it, or main. The baseline is the newest verified commit below it.
             args+=(--merge-group)
@@ -899,7 +906,7 @@ jobs:
       cancel-in-progress: true
     steps:
       # Only same-repository code supplies these scripts. The outside workflow uses its trusted base.
-      # Pass the head SHA and an idempotency key; Orbit chooses the cases.
+      # Pass the PR head, the planner's merge base and an idempotency key. Orbit chooses the cases.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -912,10 +919,13 @@ jobs:
         id: report
         env:
           PROOF_SHA: ${{ github.event.pull_request.head.sha }}
+          PROOF_BASE: ${{ needs.changes.outputs.proof_base }}
+          PROOF_PULL_REQUEST: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
           PROOF_CHECK_ELIGIBILITY: 'true'
           PROOF_RECEIPT: ${{ runner.temp }}/proof-receipt.json
-        run: python3 -I bin/ci-proof-run
+        # `exec`: GitHub signals only the step's shell on cancel, so without it the script and the CLI never learn of it.
+        run: exec python3 -I bin/ci-proof-run
       - name: Store the proof report receipt
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -959,7 +969,8 @@ jobs:
     if: always() && github.ref != 'refs/heads/main'
     needs: [ci-policy, php, gateway-static, gateway-tests, gateway-real-clients, cli, cli-static, cli-tests, sdk-static, sdk-tests, docs, api-reference, web, agent, proof, gateway-release, changes, swamp, fixtures, self-hosted-fixtures]
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}
+    # A selected proof may queue 70 minutes for its runner, then gets its own 275 minutes: within the hosted 360 maximum.
+    timeout-minutes: ${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 360 || 2 }}
     permissions:
       contents: read
       statuses: read

@@ -69,6 +69,8 @@ use Illuminate\Support\Carbon;
  * @property string|null $failed_step
  * @property bool $first_setup_pending
  * @property list<string>|null $environment_owned_keys
+ * @property array<string, string>|null $environment_written_fingerprints By key, the fingerprint of the value Orbit wrote into `.env`; see EnvironmentFingerprints.
+ * @property array{operation?: int, keys?: array<string, string>}|null $environment_staged_fingerprints What a run staged at its start for its projection.
  * @property list<string>|null $environment_pending_keys
  * @property Carbon|null $environment_runtime_pending_at
  * @property string|null $error_code
@@ -432,6 +434,8 @@ final class Instance extends Model
             'seed_selected' => 'boolean',
             'first_setup_pending' => 'boolean',
             'environment_owned_keys' => 'array',
+            'environment_written_fingerprints' => 'array',
+            'environment_staged_fingerprints' => 'array',
             'environment_pending_keys' => 'array',
             'environment_runtime_pending_at' => 'datetime',
             'status' => InstanceState::class,

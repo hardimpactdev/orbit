@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace App\Domain\Proof;
 
+use App\Actions\Operations\CancelOperationAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Actions\Tasks\CreateTaskGroupAction;
 use App\Data\Tasks\CreateTaskGroupData;
 use App\Domain\GitHub\GitHubApiException;
+use App\Domain\GitHub\GitHubComparisonStatus;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationKinds;
@@ -32,8 +34,7 @@ use App\Support\ValidatedData;
 use Closure;
 use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Support\Facades\DB;
-use Symfony\Component\Yaml\Exception\ParseException;
-use Symfony\Component\Yaml\Yaml;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 /**
@@ -45,16 +46,40 @@ use Throwable;
  */
 final readonly class ProofRunIntent
 {
-    /** Why a selected cases file that holds no case yet is listed as uncovered (docs/reference/feature-flow.md#choose-the-cases). */
-    private const string NoCaseYet = 'none: no case yet';
-
     /** The total admission budget, including capacity waits. */
     public const int WaitSeconds = 7200;
 
     public const int RetrySeconds = 20;
 
+    /**
+     * How long a queued admission job usually waits for a worker. The tasks queue alerts on a 60 s wait (config/horizon.php). A job may
+     * wait longer, for example while a release drains the workers, so a missed deadline only makes the watchdog look for the job.
+     */
+    public const int PickupSeconds = 300;
+
+    /**
+     * The state key that holds the Unix time by which the admission writes again. Past it, the watchdog ends the proof only when the
+     * queue holds no admission job of it ({@see ProofAdmissionJobs}).
+     */
+    public const string DeadlineKey = 'admission_deadline';
+
+    /**
+     * The state flag of a proof recorded under the deadline rule. Only such a proof gets a deadline; a proof that an older Gateway
+     * recorded keeps the two-hour rule of ProofRunWatch::AdmissionSeconds for its whole life, whichever worker takes it.
+     */
+    public const string DeadlinePolicyKey = 'admission_deadline_policy';
+
+    /**
+     * The idempotency key of a pull request's CI proof, as bin/ci-proof-run sends it: `ci-proof.pr-<number>.<run>.<attempt>`. Group 1 is
+     * the pull request. A manual proof, a manual CI dispatch and a proof of any other ref have no such key.
+     */
+    public const string PullRequestKey = '/\Aci-proof\.pr-([1-9][0-9]{0,9})\./D';
+
+    /** The state key that names the newer proof of the same pull request that cancelled this one. */
+    public const string SupersededByKey = 'superseded_by';
+
     public function __construct(private ProofCommitTrust $trust, private ProofCommitSource $source, private ProofSettings $settings,
-        private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups) {}
+        private OperationIdempotency $idempotency, private OperationStore $store, private ProofGroup $groups, private ProofBatchPlan $plan) {}
 
     /**
      * Records the proof and queues its admission, then answers. The request does one insert; the checks of the commit, the reads of GitHub,
@@ -76,7 +101,8 @@ final readonly class ProofRunIntent
                 'ci_pool' => $authenticatedCaller?->status === LifecycleStatus::Active && $authenticatedCaller->roles()
                     ->where('role', RoleName::CiRunner)->where('status', LifecycleStatus::Active)->exists(),
                 'runs' => []], $caller, $requestId);
-        $this->store->change($proof, ['status' => OperationStatus::Running]);
+        $this->store->change($proof, ['status' => OperationStatus::Running,
+            'state' => [...self::withDeadline([...($proof->state ?? []), self::DeadlinePolicyKey => true], self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]]);
         try {
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id));
         } catch (Throwable $exception) {
@@ -95,6 +121,12 @@ final readonly class ProofRunIntent
         if (! $proof instanceof Operation || $proof->kind !== OperationKinds::ProofRun || ! in_array($proof->status, [OperationStatus::Running, OperationStatus::Waiting], true) || $proof->input['runs'] !== []) {
             return;
         }
+        // A worker took the job: the pass writes again (a wait, its runs or its end) within the job's timeout, or the worker stopped.
+        if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null
+            : (self::enrolled($current) ? $this->store->change($current, ['state' => self::withDeadline($current->state, AdmitProofRun::TimeoutSeconds + 60)]) : null))) {
+            return;
+        }
+        $proof->refresh();
         $input = ValidatedData::object($proof->input);
         $commit = ValidatedData::string($input['commit']);
         $uncovered = [];
@@ -109,9 +141,8 @@ final readonly class ProofRunIntent
                 $this->assertExecutionEnabled();
             } else {
                 $this->trust->assert($commit);
-                $selection = isset($input['base'])
-                    ? $this->selectRange(ValidatedData::string($input['base']), $commit)
-                    : $this->select($commit, ($input['all'] ?? false) === true);
+                $this->supersedeOlder($proof);
+                $selection = $this->select($commit, ($input['all'] ?? false) === true, isset($input['base']) ? ValidatedData::string($input['base']) : null);
                 $uncovered = $selection->uncovered;
                 $intent = [...$input, 'everything_because' => $selection->everythingBecause, 'cases' => $selection->cases, 'selected_commands' => array_values(array_unique(array_column($selection->cases, 'command'))), 'uncovered' => $selection->uncovered];
                 // A proof that was cancelled or ended as lost while the job read GitHub stays as it is.
@@ -128,7 +159,7 @@ final readonly class ProofRunIntent
                 }
                 $this->assertExecutionEnabled();
                 // Record all children together, after the trust check above: only then may a copy, which holds the nested fleet's Club key, be made.
-                $batches = app(ProofBatchPlan::class)->read($commit, $selection->cases);
+                $batches = $this->plan->read($commit, $selection->cases);
                 $intent = [...$intent, 'batches' => $batches];
                 if (! $this->whileOpen($proof->id, fn (Operation $current) => $current->input['runs'] !== [] ? null : $this->store->change($current, ['input' => $intent]))) {
                     return;
@@ -153,6 +184,47 @@ final readonly class ProofRunIntent
                 report($exception);
             }
         }
+    }
+
+    /**
+     * Cancels the older open CI proofs of the same pull request once this one passed its trust check: their commits are no longer the
+     * head, and GitHub cancelled their jobs, but a job that dies without telling the Gateway leaves its proof holding or queueing for
+     * the proof place. Only a CI pool proof keyed for a pull request supersedes, and only another such proof of that pull request at
+     * another commit; a manual proof, a merge queue proof and a proof of another pull request stay as they are. The cancel is the one of
+     * `operation:cancel`: it ends the proof at once and cancels the groups of its runs, which frees their places.
+     */
+    private function supersedeOlder(Operation $proof): void
+    {
+        $pullRequest = self::pullRequest($proof);
+        if ($pullRequest === null) {
+            return;
+        }
+        $older = Operation::query()->where('kind', OperationKinds::ProofRun)->where('id', '<', $proof->id)
+            ->whereNotIn('status', OperationStatus::terminalValues())->where('idempotency_key', 'like', 'ci-proof.pr-'.$pullRequest.'.%')->orderBy('id')->get();
+        foreach ($older as $candidate) {
+            if (self::pullRequest($candidate) !== $pullRequest || ($candidate->input['commit'] ?? null) === ($proof->input['commit'] ?? null)) {
+                continue;
+            }
+            try {
+                if ($this->whileOpen($candidate->id, fn (Operation $current) => $this->store->change($current, ['state' => [...($current->state ?? []), self::SupersededByKey => $proof->id]]))) {
+                    app(CancelOperationAction::class)->execute($candidate);
+                    Log::info('proof.superseded', ['operation_id' => $candidate->id, 'superseded_by' => $proof->id, 'pull_request' => $pullRequest]);
+                }
+            } catch (Throwable $exception) {
+                // The newer proof goes on either way: an older one it could not cancel still ends by its own budget.
+                report($exception);
+            }
+        }
+    }
+
+    /** The pull request of a CI pool proof keyed for one, else null. */
+    private static function pullRequest(Operation $proof): ?int
+    {
+        if (($proof->input['ci_pool'] ?? false) !== true || ! is_string($proof->idempotency_key) || preg_match(self::PullRequestKey, $proof->idempotency_key, $match) !== 1) {
+            return null;
+        }
+
+        return (int) $match[1];
     }
 
     /**
@@ -207,7 +279,7 @@ final readonly class ProofRunIntent
     private function recordRuns(Operation $proof, Operation $current, array $intent, array $runs, array $batches): void
     {
         $state = $current->state ?? [];
-        unset($state['capacity_wait_reason']);
+        unset($state['capacity_wait_reason'], $state[self::DeadlineKey]);
         $this->store->change($proof, ['status' => OperationStatus::Running, 'input' => [...$intent, 'runs' => $runs, 'batches' => $batches], 'started_at' => now(), 'current_step' => null, 'state' => $state]);
     }
 
@@ -342,7 +414,9 @@ final readonly class ProofRunIntent
             if (! $this->whileOpen($proof->id, static fn () => null)) {
                 return false;
             }
-            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step, 'state' => [...($current->state ?? []), 'capacity_wait_reason' => $reason]]));
+            $this->whileOpen($proof->id, fn (Operation $current) => $this->store->change($current, ['status' => OperationStatus::Waiting, 'current_step' => $step,
+                'state' => [...(self::enrolled($current) ? [...self::withDeadline($current->state, self::RetrySeconds + self::PickupSeconds), ProofAdmissionJobs::IdentityKey => ProofAdmissionJobs::identity()]
+                    : ($current->state ?? [])), 'capacity_wait_reason' => $reason]]));
             app(Dispatcher::class)->dispatch(new AdmitProofRun($proof->id)->delay(self::RetrySeconds));
         } catch (Throwable $exception) {
             report($exception);
@@ -351,6 +425,32 @@ final readonly class ProofRunIntent
         }
 
         return true;
+    }
+
+    /**
+     * Whether the admission of an open proof without runs missed the time by which it promised to write again. Its job may still wait
+     * in the queue, so the watchdog then looks for it. A proof recorded before the deadline rule has no deadline.
+     */
+    public static function deadlineMissed(Operation $proof): bool
+    {
+        $deadline = $proof->state[self::DeadlineKey] ?? null;
+
+        return self::enrolled($proof) && is_int($deadline) && $deadline < now()->getTimestamp();
+    }
+
+    /** Whether the proof was recorded under the deadline rule. */
+    private static function enrolled(Operation $proof): bool
+    {
+        return ($proof->state[self::DeadlinePolicyKey] ?? null) === true;
+    }
+
+    /**
+     * @param  array<string,mixed>|null  $state
+     * @return array<string,mixed>
+     */
+    private static function withDeadline(?array $state, int $seconds): array
+    {
+        return [...($state ?? []), self::DeadlineKey => now()->addSeconds($seconds)->getTimestamp()];
     }
 
     /**
@@ -409,117 +509,46 @@ final readonly class ProofRunIntent
             ProofWarmPool::Deliverables, mode: TaskMode::Manual));
     }
 
-    /**
-     * @param  array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}  $earlier
-     * @param  array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}  $later
-     * @return array{command:string,file:string,only?:list<string>,reasons?:array<string,string>}
-     */
-    private static function unionCase(array $earlier, array $later): array
-    {
-        if (! isset($earlier['only']) || ! isset($later['only'])) {
-            return ['command' => $later['command'], 'file' => $later['file'], 'reasons' => ['*' => 'selected by an intervening commit']];
-        }
-
-        return ['command' => $later['command'], 'file' => $later['file'],
-            'only' => array_values(array_unique([...$earlier['only'], ...$later['only']])),
-            'reasons' => [...($earlier['reasons'] ?? []), ...($later['reasons'] ?? [])]];
-    }
-
-    private function selectRange(string $base, string $commit): ProofSelectionResult
+    private function select(string $commit, bool $all, ?string $base): ProofSelectionResult
     {
         try {
-            $history = $this->source->history($base, $commit)
-                ?? throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
-            $wanted = [];
-            $uncovered = [];
-            $everything = null;
-            foreach ($history as $sha => $changes) {
-                $selection = $this->select($sha, false, $changes);
-                $everything ??= $selection->everythingBecause;
-                foreach ($selection->uncovered as $row) {
-                    $uncovered[$row['path'].':'.$row['reason']] = $row;
+            $commits = [];
+            if ($base === null) {
+                $changes = $this->source->changes($commit);
+            } else {
+                $range = $this->source->range($base, $commit);
+                $history = $range === null ? null : $this->source->history($base, $commit, $range->changes->complete ? $range->changes->paths() : []);
+                if ($range === null || $history === null || ! in_array($range->status, [GitHubComparisonStatus::Ahead, GitHubComparisonStatus::Identical], true)
+                    || $range->changes->mergeBase !== $base) {
+                    throw new ResourceOperationException('proof.base_not_ancestor', 'The proof base must be an ancestor of the tested commit.', 409);
                 }
-                foreach ($selection->cases as $case) {
-                    $file = $case['file'];
-                    $wanted[$file] = isset($wanted[$file]) ? self::unionCase($wanted[$file], $case) : $case;
+                $changes = $range->changes;
+                // Each PR commit keeps what its own rules selected for a change the head still holds. Merges, such as target syncs, add nothing.
+                foreach ($history as $sha => $commitChanges) {
+                    $commits[] = ['list' => $this->source->file($sha, ProofSelectionList::Path), 'paths' => $commitChanges->paths(), 'readSpec' => $this->specAt($sha)];
                 }
             }
-            $current = ProofSelection::casesFiles($this->source->proofPaths($commit));
-            $selected = [];
-            foreach ($wanted as $file => $case) {
-                if (! in_array($file, $current, true)) {
-                    $uncovered[$file] = ['path' => $file, 'reason' => 'gone at tested SHA'];
-
-                    continue;
-                }
-                $spec = ValidatedData::object(Yaml::parse($this->source->file($commit, $file) ?? ''));
-                $case['command'] = ValidatedData::string($spec['command'] ?? null);
-                $ids = array_keys(ProofBatchPlan::population($spec));
-                if (isset($case['only'])) {
-                    foreach (array_diff($case['only'], $ids) as $gone) {
-                        $uncovered[$file.'#'.$gone] = ['path' => $file.'#'.$gone, 'reason' => 'gone at tested SHA'];
-                    }
-                    $case['only'] = array_values(array_intersect($ids, $case['only']));
-                    $case['reasons'] = array_intersect_key($case['reasons'] ?? [], array_flip($case['only']));
-                    if ($case['only'] === []) {
-                        continue;
-                    }
-                } elseif ($ids === []) {
-                    // The file is there but holds no case yet at the tested commit.
-                    $uncovered[$file] = ['path' => $file, 'reason' => self::NoCaseYet];
-
-                    continue;
-                }
-                $selected[] = $case;
-            }
-
-            return new ProofSelectionResult($selected, array_values($uncovered), $everything, $base);
-        } catch (GitHubApiException $exception) {
-            throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
-        } catch (ParseException) {
-            throw new ResourceOperationException('proof.selection_invalid', 'Malformed proof YAML.', 409);
-        }
-    }
-
-    private function select(string $commit, bool $all, ?ProofChangedFiles $changes = null): ProofSelectionResult
-    {
-        try {
-            $changes ??= $this->source->changes($commit);
             $list = $this->source->file($commit, ProofSelectionList::Path);
             $casesFiles = ProofSelection::casesFiles($this->source->proofPaths($commit));
-        } catch (GitHubApiException $exception) {
-            throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
-        }
-
-        $selection = ProofSelection::select($list, $changes, $all, $casesFiles);
-        try {
-            $batchPath = 'swamp/proof/batches.yaml';
-            $candidates = $selection->cases;
-            if (in_array($batchPath, $changes->paths(), true)) {
-                foreach (array_diff($casesFiles, $selection->files()) as $file) {
-                    $spec = Yaml::parse($this->source->file($commit, $file) ?? '');
-                    $candidates[] = ['command' => ValidatedData::string(ValidatedData::object($spec)['command'] ?? null), 'file' => $file];
-                }
-            }
-            if ($candidates === []) {
+            $specs = [];
+            $readSpec = function (string $file) use ($commit, &$specs): array {
+                return $specs[$file] ??= $this->plan->definition($commit, $file);
+            };
+            $rules = $list === null ? null : ProofSelectionList::parse($list);
+            $earlier = ProofSelection::earlier($commits, $changes->paths(), $casesFiles, $readSpec, $rules);
+            $selection = ProofSelection::select($list, $changes, $all, $casesFiles, $readSpec, $earlier);
+            if ($selection->cases === []) {
                 return $selection;
             }
-            $result = $this->source->caseSelection($changes->mergeBase, $commit);
-            $rules = $list === null ? null : ProofSelectionList::parse($list);
+            $result = $selection->everythingBecause === null ? $this->source->caseSelection($changes->mergeBase, $commit) : null;
             $selected = [];
-            $uncovered = $selection->uncovered;
-            foreach ($candidates as $candidate) {
-                // A cases file that holds no case yet selects no command, however it was selected; it is listed as uncovered.
-                if (self::holdsNoCase($this->source->file($commit, $candidate['file']))) {
-                    $uncovered[] = ['path' => $candidate['file'], 'reason' => self::NoCaseYet];
-
-                    continue;
-                }
-                $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate, $batchPath): bool {
+            foreach ($selection->cases as $candidate) {
+                $codeChanged = $selection->everythingBecause !== null || array_any($changes->paths(), static function (string $path) use ($rules, $candidate): bool {
                     $rule = $rules?->match($path);
 
-                    return $path !== $candidate['file'] && $path !== $batchPath && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
-                });
+                    return $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile && $rule?->kind === ProofRuleKind::Commands && in_array($candidate['command'], $rule->commands, true);
+                }) || array_any($earlier['files'][$candidate['file']] ?? [],
+                    static fn (string $path): bool => $path !== $candidate['file'] && $path !== ProofSelection::BatchesFile);
                 // The runner also decides code changes, including explicit execution-coverage gaps.
                 // Only an all-cases request or uncertain path inventory overrides its validated result.
                 $ids = $selection->everythingBecause !== null ? null : ProofCaseSelection::select($result, $changes->mergeBase, $commit, $candidate);
@@ -530,19 +559,25 @@ final readonly class ProofRunIntent
                 }
             }
 
-            return new ProofSelectionResult($selected, $uncovered, $selection->everythingBecause, $selection->mergeBase);
-        } catch (ParseException) {
-            throw new ResourceOperationException('proof.selection_invalid', 'Malformed proof YAML.', 409);
+            return new ProofSelectionResult($selected, $selection->uncovered, $selection->everythingBecause, $selection->mergeBase);
         } catch (GitHubApiException $exception) {
             throw ProofGitHubRefusal::from($exception, 'the cases cannot be selected');
         }
     }
 
-    /** Whether a cases file states `cases: []`: it has no case yet. Any other shape is for the batch plan to accept or refuse. */
-    private static function holdsNoCase(?string $file): bool
+    /**
+     * Reads a cases file at one commit, listing the commit's cases files only when a name needs checking.
+     *
+     * @return callable(string):?array<string,mixed> null when the commit has no such cases file
+     */
+    private function specAt(string $commit): callable
     {
-        $spec = Yaml::parse($file ?? '');
+        $files = null;
 
-        return is_array($spec) && array_key_exists('cases', $spec) && $spec['cases'] === [];
+        return function (string $file) use ($commit, &$files): ?array {
+            $files ??= ProofSelection::casesFiles($this->source->proofPaths($commit));
+
+            return in_array($file, $files, true) ? $this->plan->definition($commit, $file) : null;
+        };
     }
 }

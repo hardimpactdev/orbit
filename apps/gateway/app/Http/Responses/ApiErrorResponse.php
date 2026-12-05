@@ -10,8 +10,8 @@ use Illuminate\Http\Request;
 /** The API error envelope that the exception handler returns, with the request ID of the request. */
 final class ApiErrorResponse
 {
-    /** @param array<array-key, mixed> $details */
-    public static function make(Request $request, string $code, string $message, array $details, int $status): JsonResponse
+    /** @param array<array-key, mixed>|\stdClass $details */
+    public static function make(Request $request, string $code, string $message, array|\stdClass $details, int $status): JsonResponse
     {
         $response = response()
             ->json([

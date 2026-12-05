@@ -57,6 +57,13 @@
         "a": "uses changed fixture",
         "v[x]": "uses changed fixture",
         "v[y]": "uses changed fixture"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -66,7 +73,14 @@
       "before_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "after_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
+      }
     },
     {
       "name": "changed var runs its user",
@@ -77,6 +91,13 @@
       "code_changed": false,
       "expected": {
         "b": "uses changed var"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -86,7 +107,14 @@
       "before_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "after_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
+      }
     },
     {
       "name": "nested var runs its user",
@@ -97,6 +125,13 @@
       "code_changed": false,
       "expected": {
         "b": "uses changed var"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -123,6 +158,13 @@
         "b": "batch setup changed",
         "v[x]": "batch setup changed",
         "v[y]": "batch setup changed"
+      },
+      "planner": {
+        "a": "batch setup changed",
+        "b": "batch setup changed",
+        "c": "batch setup changed",
+        "v[x]": "batch setup changed",
+        "v[y]": "batch setup changed"
       }
     },
     {
@@ -132,7 +174,14 @@
       "before_batches": "batches:\n  fresh: {}\n  other: {}\n  unused: {}\n",
       "after_batches": "batches:\n  fresh: {}\n  other: {}\n  unused:\n    setup:\n    - ipv6_addresses:\n        nodes:\n        - gateway\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "a": "batch setup changed",
+        "b": "batch setup changed",
+        "c": "batch setup changed",
+        "v[x]": "batch setup changed",
+        "v[y]": "batch setup changed"
+      }
     },
     {
       "name": "batch summary runs nothing",
@@ -141,7 +190,14 @@
       "before_batches": "batches:\n  fresh:\n    summary: Old\n  other: {}\n",
       "after_batches": "batches:\n  fresh:\n    summary: New\n  other: {}\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "a": "batch setup changed",
+        "b": "batch setup changed",
+        "c": "batch setup changed",
+        "v[x]": "batch setup changed",
+        "v[y]": "batch setup changed"
+      }
     },
     {
       "name": "fleet settings run all users",
@@ -165,7 +221,14 @@
       "before_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "after_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
+      }
     },
     {
       "name": "reordered cases run nothing",
@@ -174,7 +237,13 @@
       "before_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "after_batches": "batches:\n  fresh: {}\n  other: {}\n",
       "code_changed": false,
-      "expected": {}
+      "expected": {},
+      "planner": {
+        "v[x]": "changed",
+        "v[y]": "changed",
+        "b": "changed",
+        "a": "changed"
+      }
     },
     {
       "name": "new cases file runs every case",
@@ -200,6 +269,13 @@
       "code_changed": false,
       "expected": {
         "b": "uses changed var"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -213,6 +289,13 @@
         "a": "uses changed fixture",
         "v[x]": "uses changed fixture",
         "v[y]": "uses changed fixture"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -224,6 +307,13 @@
       "code_changed": false,
       "expected": {
         "b": "uses changed var"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -237,6 +327,13 @@
         "a": "uses changed fixture",
         "v[x]": "uses changed fixture",
         "v[y]": "uses changed fixture"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
       }
     },
     {
@@ -247,7 +344,14 @@
         "b": "uses changed var"
       },
       "before_batches": "batches: {fresh: {}, other: {}}\n",
-      "after_batches": "batches: {fresh: {}, other: {}}\n"
+      "after_batches": "batches: {fresh: {}, other: {}}\n",
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed",
+        "c": "file settings changed",
+        "v[x]": "file settings changed",
+        "v[y]": "file settings changed"
+      }
     },
     {
       "name": "numeric YAML spelling follows runner types",
@@ -306,6 +410,10 @@
       "expected": {
         "a": "selection uncertain",
         "b": "selection uncertain"
+      },
+      "planner": {
+        "a": "file settings changed",
+        "b": "file settings changed"
       }
     }
   ]

@@ -142,9 +142,10 @@ function copyProofSource(): object
             return ['swamp/proof/firewall/allow.cases.yaml'];
         }
 
-        public ?array $history = null;
+        /** @var array<string,ProofChangedFiles>|null non-merge commit => its own diff; null when the base is not an ancestor */
+        public ?array $history = [];
 
-        public function history(string $base, string $head): ?array
+        public function history(string $base, string $head, array $present = []): ?array
         {
             return $this->history;
         }
@@ -502,6 +503,42 @@ describe('proof:run in copies: the wait for a free CI place', function (): void 
             ->and(Operation::query()->where('kind', 'proof.run')->where('status', OperationStatus::Waiting)->pluck('id')->all())->toBe([$proof->id])
             ->and(Operation::query()->where('kind', 'proof.run')->where('status', OperationStatus::Running)->exists())->toBeFalse();
         Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
+    });
+
+    it('keeps waiting for a place while its retries come, and ends within minutes once they stop', function (): void {
+        // The capacity wait keeps its two-hour budget; only a lost retry ends the proof early.
+        copyProofCiNode(Node::query()->where('name', 'beast')->firstOrFail(), 2, busy: 2);
+        $proof = copyProofAdmitted();
+        foreach (range(1, 3) as $retry) {
+            $this->travel(ProofRunIntent::PickupSeconds - 60)->seconds();
+            app(ProofRunIntent::class)->admit($proof->id);
+            expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Waiting);
+        }
+
+        // The retry job is lost: nothing renews the admission.
+        $this->travel(ProofRunIntent::RetrySeconds + ProofRunIntent::PickupSeconds + 60)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1);
+
+        $proof->refresh();
+        expect($proof->status)->toBe(OperationStatus::Failed)->and($proof->error_code)->toBe('proof.admission_interrupted')
+            ->and(copyProofRuns())->toHaveCount(0);
+    });
+
+    it('keeps the two-hour rule for a proof an older Gateway recorded, though a newer worker takes and retries it', function (): void {
+        // An older Gateway recorded no deadline and no enrolment; a newer worker must not give it a deadline that ends it early.
+        copyProofCiNode(Node::query()->where('name', 'beast')->firstOrFail(), 2, busy: 2);
+        $proof = app(ProofRunIntent::class)->start(COPY_PROOF_SHA, false, 'tester', null);
+        $proof->forceFill(['state' => array_diff_key($proof->state ?? [], ['admission_deadline' => true, 'admission_deadline_policy' => true])])->save();
+
+        app(ProofRunIntent::class)->admit($proof->id);
+        expect($proof->refresh()->status)->toBe(OperationStatus::Waiting)->and($proof->state)->not->toHaveKey(ProofRunIntent::DeadlineKey);
+
+        // Its retries stop: the old rule still holds it until the admission budget ends.
+        $this->travel(ProofRunIntent::RetrySeconds + ProofRunIntent::PickupSeconds + AdmitProofRun::TimeoutSeconds + 120)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(0)->and($proof->refresh()->status)->toBe(OperationStatus::Waiting);
+
+        $this->travel(ProofRunWatch::AdmissionSeconds)->seconds();
+        expect(app(ProofRunWatch::class)->sweep())->toBe(1)->and($proof->refresh()->error_code)->toBe('proof.admission_interrupted');
     });
 
     it('keeps the selection and the batch plan of its first pass on each retry, and reads GitHub no more', function (): void {

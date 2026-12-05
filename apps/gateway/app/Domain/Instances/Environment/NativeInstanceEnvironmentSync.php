@@ -84,7 +84,10 @@ final readonly class NativeInstanceEnvironmentSync
                 'execution_secrets' => ['environment' => $this->steps->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id, json_encode($payload, JSON_THROW_ON_ERROR))]];
         }
 
-        $secrets = ['environment' => $this->steps->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id, $files['content'])];
+        // The whole file this run writes, its content checked against admission above; the fingerprints of its values are staged for
+        // the projection, so a later move into a container knows the values Orbit wrote (EnvironmentFingerprints).
+        $secrets = ['environment' => $this->steps->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id,
+            app(EnvironmentFingerprints::class)->staging($operation, $files['content']))];
         if ($files['testing'] !== null) {
             $secrets['testing'] = $this->steps->executionCopy('orbit-control-inputs', 'instance-environment-testing-'.$operation->id, $files['testing']['content']);
         }

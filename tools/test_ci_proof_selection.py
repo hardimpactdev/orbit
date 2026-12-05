@@ -1,4 +1,4 @@
-"""The case comparison uses the same fixtures as Gateway Pest tests."""
+"""The runner's case comparison and the planner's line selection use the same fixtures as Gateway Pest tests."""
 import importlib.machinery
 import importlib.util
 import json
@@ -27,7 +27,11 @@ class ProofCaseSelectionTest(unittest.TestCase):
                     return test[('before' if ref == 'base' else 'after') + ('_batches' if path.endswith('batches.yaml') else '')]
                 paths = [file] + (['apps/demo/run.php'] if test.get('code_changed') else []) + test.get('changed_paths', [])
                 result = plan.proof_cases(paths, f'** none: shared tooling\n{file} demo:run\napps/demo/** demo:run', read, [file])
-                self.assertEqual(result, [{'command': 'demo:run', 'file': file, **chosen}])
+                # The planner selects from changed lines (bin/ci-build-plan): a change outside every case, to a shared
+                # var or fixture, or to batches.yaml selects whole files; `planner` records where it selects more.
+                planned = test.get('planner', test['expected'])
+                self.assertEqual(result, [{'command': 'demo:run', 'file': file, 'only': list(planned), 'reasons': planned}])
+                self.assertLessEqual(set(test['expected']), set(planned), 'the planner selects at least what the runner does')
 
     def test_full_planner_keeps_case_ids_and_ignores_documentation(self):
         file = 'swamp/proof/demo/run.cases.yaml'
@@ -40,6 +44,29 @@ class ProofCaseSelectionTest(unittest.TestCase):
         self.assertEqual(result, [{'command': 'demo:run', 'file': file, 'only': ['a'], 'reasons': {'a': 'changed'}}])
         self.assertEqual(plan.proof_cases(['docs/a.md'], selection, read, [file]), [])
         self.assertEqual(plan.proof_cases(['apps/demo/run.php', file], selection, read, [file])[0]['only'], ['a', 'b', 'c', 'v[x]', 'v[y]'])
+
+    def test_capped_comparison_keeps_mapped_commands_and_leaves_empty_files_unselected(self):
+        file = 'swamp/proof/demo/run.cases.yaml'
+        empty = 'swamp/proof/demo/other.cases.yaml'
+        fixture = json.loads((ROOT / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        documents = {file: fixture['after'], empty: 'command: demo:other\ncases: []\n',
+                     'swamp/proof/batches.yaml': fixture['after_batches']}
+        def read(ref, path):
+            return documents[path]
+        args = (['apps/demo/run.py'], 'apps/demo/** demo:run', read, [file, empty])
+        selected = plan.proof_cases(*args, capped=True)
+        self.assertEqual({entry['command'] for entry in selected if entry['only'] is None or entry['only']}, {'demo:run'})
+        documents[file] = documents[file].replace('command: demo:run', 'command: demo:deny')
+        with self.assertRaisesRegex(ValueError, 'proof.selection_invalid.*demo:run'):
+            plan.proof_cases(*args, capped=True)
+
+    def test_two_explicit_commands_cannot_claim_the_same_cases_file_at_the_cap(self):
+        file = 'swamp/proof/demo/release-deploy.cases.yaml'
+        rules = 'apps/demo/** demo:release-deploy demo:release:deploy'
+        def read(ref, path):
+            return 'command: demo:release:deploy\ncases: []\n'
+        with self.assertRaisesRegex(ValueError, 'proof.selection_invalid'):
+            plan.proof_cases(['apps/demo/run.py'], rules, read, [file], capped=True)
 
     def test_tooling_changes_widen_selected_commands_but_select_nothing_alone(self):
         fixture = json.loads((ROOT / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]

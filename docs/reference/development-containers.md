@@ -251,7 +251,7 @@ Each container writes its presented machine name into `/etc/hostname`, `/etc/mac
 
 ### Network
 
-Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers.
+Every container's `eth0` enforces `security.ipv4_filtering=true`, `security.mac_filtering=true`, the shared `orbitinst0-proxy` NIC ACL, and a per-container `instance-<id>` default-reject ACL. Host-level UFW rules under `orbit:instance-<id>-` expose the container's T3 proxy port over WireGuard and allow attached database servers. Clone creation verifies that UFW saved each forwarding rule before it reports success.
 
 ### Private names of the access plan
 
@@ -626,6 +626,8 @@ Refresh compares `orbit:node-converge-digest --base` digests and skips convergin
 ### The seed on each CI Node
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
+
+A seed holds the files that name its own Node's Instance bridge address: `/etc/nftables.conf`, apt's egress proxy in `/etc/apt/apt.conf.d/90orbit-egress`, and the runtime environment in `90-orbit-runtime.conf` and `90-orbit-runtime.sh`. So a copy made on another Node than its default's gets these files for its own Node's bridge before its first start. Without them, apt, the firewall and the units would use the default Node's address, which the copy's Node does not serve.
 
 ### The doctor warning
 

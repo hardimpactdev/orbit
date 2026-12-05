@@ -6,14 +6,14 @@
       "files": {
         "/etc/wireguard/wg-nested.key": "operator-private-key",
         "/run/orbit-club/swamp-club-api-key": "club-key-value-that-never-leaves-the-file",
-        "/var/lib/orbit/fleet-refresh.json": "{\"code\":\"0260324f1c5ffa66e0849bd1b30673a9f34d06989500327f22cb400fd02241a4\",\"converge_app_dev\":\"588f1a196875d49f1e64708b8feadb2806713501bd976c7fea5be1ef1b04aa14\",\"converge_app_prod\":\"41ea4f2df94ca0a9ac51f48a1d7fdd0488cfcb366befcb947f136178d42fe694\",\"converge_gateway\":\"1c99be7ca3ce86a998d0a0d561319dc3a8986a64ccc5721771aebcdf14a58738\",\"converged_app_dev\":\"@CONVERGED@\",\"converged_app_prod\":\"@CONVERGED@\",\"converged_gateway\":\"@CONVERGED@\",\"grants\":\"b5e9a012d24574b20f4e70a9ea870edeaa41c90fc7dd2f4ea2c0ee0bdb7759fa\",\"host\":\"da165d5ea0a0ac475aa8949c0c4210c244a75aab5427abad9f7b18c216ae082c\",\"rules\":\"5754a5161e518699faf8bc973b18e92189d21b25ed578a56ac10cf1a0e91f84e\",\"tokens\":\"@TOKENS@\"}"
-      },
-      "modes": {
-        "/var/lib/orbit/fleet-refresh.json": "root:root 0644"
+        "/var/lib/orbit/fleet-refresh.json": "{\"code\":\"0260324f1c5ffa66e0849bd1b30673a9f34d06989500327f22cb400fd02241a4\",\"converge_app_dev\":\"80858608972adf2940de56f9ee322b00ebc4b4721655f568ad9f161f057d72e2\",\"converge_app_prod\":\"f6da32f96a0ecec92d5f76dc9502cbc581d74840ca8c0c67597e87c68ea46d64\",\"converge_gateway\":\"99c83bd60cba2b2450d7479647cd4347dd5e316dd20a137c4f1fc49799cbb605\",\"converged_app_dev\":\"@CONVERGED@\",\"converged_app_prod\":\"@CONVERGED@\",\"converged_gateway\":\"@CONVERGED@\",\"grants\":\"b5e9a012d24574b20f4e70a9ea870edeaa41c90fc7dd2f4ea2c0ee0bdb7759fa\",\"host\":\"da165d5ea0a0ac475aa8949c0c4210c244a75aab5427abad9f7b18c216ae082c\",\"rules\":\"5754a5161e518699faf8bc973b18e92189d21b25ed578a56ac10cf1a0e91f84e\",\"tokens\":\"@TOKENS@\"}"
       },
       "tunnelBoot": {
         "script": "#!/bin/sh\n# Managed by Orbit: the operator tunnel to this Instance's nested fleet, at each boot.\nset -eu\nip link show wg-nested >/dev/null 2>&1 || ip link add wg-nested type wireguard\nwg set wg-nested private-key /etc/wireguard/wg-nested.key listen-port 51821 peer HUBKEYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= endpoint 10.232.2.11:51820 allowed-ips 10.45.0.0/24 persistent-keepalive 25\nip address replace 10.45.0.10/24 dev wg-nested\nip link set wg-nested up\nresolvectl dns wg-nested 10.45.0.1\nresolvectl domain wg-nested ~nested-dev ~nested-prod\n",
         "unit": "# Managed by Orbit: the operator tunnel to this Instance's nested fleet, at each boot.\n[Unit]\nDescription=Operator tunnel to this Instance's nested fleet\nAfter=network-online.target systemd-resolved.service\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/etc/orbit/wg-nested-up\nRemainAfterExit=yes\n[Install]\nWantedBy=multi-user.target\n"
+      },
+      "modes": {
+        "/var/lib/orbit/fleet-refresh.json": "root:root 0644"
       }
     },
     "containers": {
@@ -29,7 +29,6 @@
           "image.variant": "cloud",
           "limits.cpu": "2",
           "limits.memory": "4GiB",
-          "limits.memory.swap": "4GiB",
           "security.nesting": "true",
           "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
           "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -37,7 +36,8 @@
           "environment.http_proxy": "http://10.253.0.1:3128",
           "environment.https_proxy": "http://10.253.0.1:3128",
           "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
-          "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+          "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
+          "limits.memory.swap": "4GiB"
         },
         "devices": {
           "checkout": {
@@ -80,14 +80,14 @@
           "/etc/apt/apt.conf.d/91orbit-nested-package-files": "APT::Keep-Downloaded-Packages \"false\";\n",
           "/etc/systemd/journald.conf.d/zz-orbit-nested-journal.conf": "[Journal]\nSystemMaxUse=64M\n",
           "/etc/gitconfig": "# Managed by Orbit.\n[safe]\n\tdirectory = /home/orbit/orbit\n",
-          "/home/orbit/.orbit/ssh/known_hosts": "recorded-node-pins",
           "/usr/local/lib/orbit/nested-handshake.sh": "#!/bin/sh\n# Managed by Orbit: the hub starts the handshake with each nested Node as soon as its WireGuard is up.\npeer() { wg show orbit allowed-ips | awk -v ip=\"$1\" '{for (i = 2; i <= NF; i++) if ($i == ip) print $1}'; }\nkey=$(peer 10.45.0.2/32)\n[ -n \"$key\" ] && wg set orbit peer \"$key\" endpoint 10.232.2.12:51820 persistent-keepalive 25\nkey=$(peer 10.45.0.3/32)\n[ -n \"$key\" ] && wg set orbit peer \"$key\" endpoint 10.232.2.13:51820 persistent-keepalive 25\nexit 0\n",
           "/etc/systemd/system/wg-quick@orbit.service.d/60-nested-handshake.conf": "# Managed by Orbit: the hub starts the handshake with each nested Node.\n[Service]\nExecStartPost=/bin/sh /usr/local/lib/orbit/nested-handshake.sh\n",
           "/etc/systemd/system/systemd-udev-trigger.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
           "/etc/systemd/system/systemd-udevd.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
           "/etc/systemd/system/systemd-udevd-control.socket.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
           "/etc/systemd/system/systemd-udevd-kernel.socket.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
-          "/etc/systemd/system/e2scrub_reap.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n"
+          "/etc/systemd/system/e2scrub_reap.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
+          "/home/orbit/.orbit/ssh/known_hosts": "recorded-node-pins"
         },
         "status": "Running",
         "snapshots": {
@@ -103,7 +103,6 @@
               "image.variant": "cloud",
               "limits.cpu": "2",
               "limits.memory": "4GiB",
-              "limits.memory.swap": "4GiB",
               "security.nesting": "true",
               "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
               "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -111,7 +110,8 @@
               "environment.http_proxy": "http://10.253.0.1:3128",
               "environment.https_proxy": "http://10.253.0.1:3128",
               "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
-              "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+              "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
+              "limits.memory.swap": "4GiB"
             },
             "devices": {
               "checkout": {
@@ -154,14 +154,14 @@
               "/etc/apt/apt.conf.d/91orbit-nested-package-files": "APT::Keep-Downloaded-Packages \"false\";\n",
               "/etc/systemd/journald.conf.d/zz-orbit-nested-journal.conf": "[Journal]\nSystemMaxUse=64M\n",
               "/etc/gitconfig": "# Managed by Orbit.\n[safe]\n\tdirectory = /home/orbit/orbit\n",
-              "/home/orbit/.orbit/ssh/known_hosts": "recorded-node-pins",
               "/usr/local/lib/orbit/nested-handshake.sh": "#!/bin/sh\n# Managed by Orbit: the hub starts the handshake with each nested Node as soon as its WireGuard is up.\npeer() { wg show orbit allowed-ips | awk -v ip=\"$1\" '{for (i = 2; i <= NF; i++) if ($i == ip) print $1}'; }\nkey=$(peer 10.45.0.2/32)\n[ -n \"$key\" ] && wg set orbit peer \"$key\" endpoint 10.232.2.12:51820 persistent-keepalive 25\nkey=$(peer 10.45.0.3/32)\n[ -n \"$key\" ] && wg set orbit peer \"$key\" endpoint 10.232.2.13:51820 persistent-keepalive 25\nexit 0\n",
               "/etc/systemd/system/wg-quick@orbit.service.d/60-nested-handshake.conf": "# Managed by Orbit: the hub starts the handshake with each nested Node.\n[Service]\nExecStartPost=/bin/sh /usr/local/lib/orbit/nested-handshake.sh\n",
               "/etc/systemd/system/systemd-udev-trigger.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
               "/etc/systemd/system/systemd-udevd.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
               "/etc/systemd/system/systemd-udevd-control.socket.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
               "/etc/systemd/system/systemd-udevd-kernel.socket.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
-              "/etc/systemd/system/e2scrub_reap.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n"
+              "/etc/systemd/system/e2scrub_reap.service.d/zz-orbit-nested.conf": "# Managed by Orbit: a nested container skips this unit.\n[Unit]\nConditionVirtualization=!container\n",
+              "/home/orbit/.orbit/ssh/known_hosts": "recorded-node-pins"
             },
             "links": {
               "/home/orbit/.config/swamp/api-key": "club/swamp-club-api-key"
@@ -185,7 +185,6 @@
           "image.variant": "cloud",
           "limits.cpu": "2",
           "limits.memory": "5GiB",
-          "limits.memory.swap": "5GiB",
           "security.nesting": "true",
           "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
           "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -195,7 +194,8 @@
           "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
           "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
           "security.syscalls.intercept.mknod": "true",
-          "security.syscalls.intercept.setxattr": "true"
+          "security.syscalls.intercept.setxattr": "true",
+          "limits.memory.swap": "5GiB"
         },
         "devices": {
           "checkout": {
@@ -252,7 +252,6 @@
               "image.variant": "cloud",
               "limits.cpu": "2",
               "limits.memory": "5GiB",
-              "limits.memory.swap": "5GiB",
               "security.nesting": "true",
               "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
               "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -262,7 +261,8 @@
               "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
               "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
               "security.syscalls.intercept.mknod": "true",
-              "security.syscalls.intercept.setxattr": "true"
+              "security.syscalls.intercept.setxattr": "true",
+              "limits.memory.swap": "5GiB"
             },
             "devices": {
               "checkout": {
@@ -322,7 +322,6 @@
           "image.variant": "cloud",
           "limits.cpu": "2",
           "limits.memory": "2GiB",
-          "limits.memory.swap": "2GiB",
           "security.nesting": "true",
           "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
           "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -330,7 +329,8 @@
           "environment.http_proxy": "http://10.253.0.1:3128",
           "environment.https_proxy": "http://10.253.0.1:3128",
           "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
-          "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+          "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
+          "limits.memory.swap": "2GiB"
         },
         "devices": {
           "eth0": {
@@ -387,7 +387,6 @@
               "image.variant": "cloud",
               "limits.cpu": "2",
               "limits.memory": "2GiB",
-              "limits.memory.swap": "2GiB",
               "security.nesting": "true",
               "raw.idmap": "both 1000 1000\nuid 2750 2750\ngid 2760 2760",
               "environment.HTTP_PROXY": "http://10.253.0.1:3128",
@@ -395,7 +394,8 @@
               "environment.http_proxy": "http://10.253.0.1:3128",
               "environment.https_proxy": "http://10.253.0.1:3128",
               "environment.NO_PROXY": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
-              "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+              "environment.no_proxy": "localhost,127.0.0.1,::1,.orbit,10.45.0.1,10.45.0.0/24,10.232.2.0/24",
+              "limits.memory.swap": "2GiB"
             },
             "devices": {
               "eth0": {
@@ -526,9 +526,9 @@
     },
     "code": {
       "code": "7d8659a12b3665484999e2bec8e78ab05f8487edb8b5d1b29d49e2aef3776f1a",
-      "converge_app_dev": "588f1a196875d49f1e64708b8feadb2806713501bd976c7fea5be1ef1b04aa14",
-      "converge_app_prod": "41ea4f2df94ca0a9ac51f48a1d7fdd0488cfcb366befcb947f136178d42fe694",
-      "converge_gateway": "1c99be7ca3ce86a998d0a0d561319dc3a8986a64ccc5721771aebcdf14a58738",
+      "converge_app_dev": "80858608972adf2940de56f9ee322b00ebc4b4721655f568ad9f161f057d72e2",
+      "converge_app_prod": "f6da32f96a0ecec92d5f76dc9502cbc581d74840ca8c0c67597e87c68ea46d64",
+      "converge_gateway": "99c83bd60cba2b2450d7479647cd4347dd5e316dd20a137c4f1fc49799cbb605",
       "converged_app_dev": "@CONVERGED@",
       "converged_app_prod": "@CONVERGED@",
       "converged_gateway": "@CONVERGED@",
@@ -539,9 +539,9 @@
     },
     "swamp": {
       "code": "0260324f1c5ffa66e0849bd1b30673a9f34d06989500327f22cb400fd02241a4",
-      "converge_app_dev": "89bdfadb244073df032bed84c22acc0cfe4cd24df81b1c15e307fce307220cab",
-      "converge_app_prod": "ad6fb94e018923b42abbf6bc8db9904e7627dc9a11fb607a78e368709fd24f45",
-      "converge_gateway": "f20b8da52b92b052c623a9a7893b0b53cb36d6108183b345e7513915379ccefe",
+      "converge_app_dev": "b26288eb55b133e2bef74f8d184b5d4e5eb44c4725a03eeedbc966ba94c01599",
+      "converge_app_prod": "9c86950959c25364091b93fcf7dd6c4148424d44bf5576d901ff392bbf5ce69a",
+      "converge_gateway": "9064ce8c48bddfae3945cd4ba955d140219e8db7d02ef412628b44fa498d8287",
       "converged_app_dev": "@CONVERGED@",
       "converged_app_prod": "@CONVERGED@",
       "converged_gateway": "@CONVERGED@",
@@ -552,9 +552,9 @@
     },
     "agent": {
       "code": "85739e596b3f7e518947df628ef8e05d87f3191ad0f4154b67f5b91c8cea1533",
-      "converge_app_dev": "588f1a196875d49f1e64708b8feadb2806713501bd976c7fea5be1ef1b04aa14",
-      "converge_app_prod": "41ea4f2df94ca0a9ac51f48a1d7fdd0488cfcb366befcb947f136178d42fe694",
-      "converge_gateway": "1c99be7ca3ce86a998d0a0d561319dc3a8986a64ccc5721771aebcdf14a58738",
+      "converge_app_dev": "80858608972adf2940de56f9ee322b00ebc4b4721655f568ad9f161f057d72e2",
+      "converge_app_prod": "f6da32f96a0ecec92d5f76dc9502cbc581d74840ca8c0c67597e87c68ea46d64",
+      "converge_gateway": "99c83bd60cba2b2450d7479647cd4347dd5e316dd20a137c4f1fc49799cbb605",
       "converged_app_dev": "@CONVERGED@",
       "converged_app_prod": "@CONVERGED@",
       "converged_gateway": "@CONVERGED@",
