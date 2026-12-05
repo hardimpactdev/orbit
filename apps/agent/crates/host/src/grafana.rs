@@ -122,7 +122,11 @@ fn usable(password: &str) -> bool {
 }
 
 fn hex(value: &str) -> String {
-    Sha256::digest(value.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+    Sha256::digest(value.as_bytes()).iter().fold(String::with_capacity(64), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// Whether `address` is assigned to one of this machine's interfaces (a loopback address always is).
@@ -261,12 +265,13 @@ mod tests {
     }
 
     impl Grafana for Fixture {
-        async fn pending_login(&mut self) -> Login {
-            self.observations.pop_front().unwrap()
+        fn pending_login(&mut self) -> impl std::future::Future<Output = Login> {
+            std::future::ready(self.observations.pop_front().unwrap())
         }
 
-        async fn change_password(&mut self) {
+        fn change_password(&mut self) -> impl std::future::Future<Output = ()> {
             self.changes += 1;
+            std::future::ready(())
         }
     }
 
