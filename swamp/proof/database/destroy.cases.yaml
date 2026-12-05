@@ -1,0 +1,481 @@
+# The cases of database:destroy. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the managed server really holds after the
+# removal (each database, owner and extra user, read with the server's admin login), the connection record and the Reverb events.
+# The same cases prove the PHP or the Rust Gateway.
+#
+# Each connection a case removes is made in its setup through POST /api/v1/database-connections (database:create on the executor),
+# on the fixture servers proof-pgsql and proof-mysql of the `database` batch. `database_plant` steps are case inputs, not setup
+# shortcuts: each stands for historical data (a connection or extra user the Swamp path recorded) or outside data (someone else's
+# role, database or grant, or an outside change to a role), which no current product path makes. Removals on one server hold its
+# fence, so the cases run one at a time.
+command: database:destroy
+chart: database/destroy
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:never-created-keeps-foreign": "A connection whose Rust create failed while its row stayed (no create ever succeeded) keeps its foreign names and goes. No product path leaves such a row without fault injection in the create; the Rust worker and admission tests cover the rule (Identity::of, check_evidence)."
+  "case:fence-restored-after-failed-drop": "Needs a blocker that appears between the read and the drop (a race) or a failing DROP after the fence; the drop action restores each surviving database's journaled ALLOW_CONNECTIONS on any failure with a known outcome."
+  "case:write-outcome-unknown": "Needs fault injection between the server's DROP and the executor's receipt to prove resume-drop finishes the same identities."
+  "case:serverless-unregister": "Removing a connection without a Database server deletes the record synchronously (200) and does no Node work; database:destroy's executor path is the managed removal."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: pgsql-destroy
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: A managed PostgreSQL removal runs on the executor, drops the database and its tagged owner, removes the record and broadcasts database.deleted.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-pg, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - events_listen: {}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-pg
+          save: {data.id: op, data.input.connection_id: connection}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.destroy}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: database_server}
+              - {path: data.input.driver, equals: pgsql}
+              - {path: data.input.owner, equals: dbd_pg}
+              - {path: data.input.strict, equals: true}
+              - {path: data.input.adopt_owner, equals: false}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: kind, equals: database.destroy}
+              - {path: error_code, equals: null}
+              - {path: result.backend, equals: absent}
+              - {path: "result.dropped.databases[0]", equals: dbd_pg}
+              - {path: "result.dropped.users[0]", equals: dbd_pg}
+              - {path: "result.kept[0]", absent: true}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_pg]
+          expect:
+            - {path: names.dbd_pg.database, equals: false}
+            - {path: names.dbd_pg.owner, equals: false}
+      - database_facts:
+          slug: dbd-pg
+          expect:
+            - {path: recorded, equals: false}
+      - api: {method: GET, path: database-connections/dbd-pg, expect: {status: 404}}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: database.deleted, where: [{path: data.id, equals: "${connection}"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "database:destroy"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: mysql-destroy
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: A managed MySQL removal runs on the executor, drops the database and the owner account at '%', removes the record and broadcasts database.deleted.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-my, server: proof-mysql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - events_listen: {}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-my
+          save: {data.id: op, data.input.connection_id: connection}
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: database.destroy}, {path: data.input.driver, equals: mysql}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.backend, equals: absent}
+              - {path: "result.dropped.users[0]", equals: dbd_my}
+    expect:
+      - database_facts:
+          server: proof-mysql
+          names: [dbd_my]
+          expect:
+            - {path: names.dbd_my.database, equals: false}
+            - {path: names.dbd_my.owner, equals: false}
+      - api: {method: GET, path: database-connections/dbd-my, expect: {status: 404}}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: database.deleted, where: [{path: data.id, equals: "${connection}"}]}
+
+  - id: mcp-destroy
+    batch: database
+    covers: [main, managed, succeeded]
+    summary: The MCP tool database-destroy starts the same executor removal and answers the Operation to poll.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-mcp, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - mcp:
+          tool: database-destroy
+          arguments: {database_connection: dbd-mcp}
+          is_error: false
+          expect:
+            json:
+              - {path: operation.kind, equals: database.destroy}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.backend, equals: absent}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_mcp]
+          expect:
+            - {path: names.dbd_mcp.database, equals: false}
+            - {path: names.dbd_mcp.owner, equals: false}
+
+  - id: shared-owner-kept
+    batch: database
+    covers: [managed, succeeded]
+    summary: >-
+      Two MySQL databases of one Instance share its owner. Removing the first (the second create took over the DB attachment) drops
+      its databases and test pool and takes back the owner's grants on them, but keeps the owner, which the other connection still
+      logs in with.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-sh-one, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-sh-two, server: proof-mysql, instance_id: "${instance}", test_processes: 1}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-sh-one
+          expect:
+            status: 202
+            json: [{path: "data.input.drop[0]", absent: true}, {path: data.input.owner, equals: webtest_default}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: "result.kept[0]", equals: webtest_default}
+              - {path: "result.dropped.users[0]", absent: true}
+              - {path: "result.dropped.databases[2]", equals: dbd_sh_one_test_test_1}
+    expect:
+      - database_facts:
+          server: proof-mysql
+          names: [dbd_sh_one, dbd_sh_one_test, dbd_sh_one_test_test_1, webtest_default]
+          expect:
+            - {path: names.dbd_sh_one.database, equals: false}
+            - {path: names.dbd_sh_one_test.database, equals: false}
+            - {path: names.dbd_sh_one_test_test_1.database, equals: false}
+            - {path: names.webtest_default.owner, equals: true}
+      - database_facts:
+          slug: dbd-sh-two
+          expect:
+            - {path: username, equals: webtest_default}
+            - {path: owner.login, equals: true}
+            - {path: login.ok, equals: true}
+            - {path: databases.dbd_sh_two.owner_granted, equals: true}
+            # USAGE and dbd_sh_two's four grants stay; dbd_sh_one's four went with its databases.
+            - {path: "grants[4]", present: true}
+            - {path: "grants[5]", absent: true}
+      - api: {method: GET, path: database-connections/dbd-sh-one, expect: {status: 404}}
+
+  - id: legacy-swamp-connection
+    batch: database
+    covers: [managed, succeeded]
+    summary: >-
+      A PostgreSQL connection the Swamp path made (case input: an untagged owner and a PHP-shaped create Operation) is removed on the
+      executor: its owner is the recorded, adopted one, so the database and the owner go.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      # Case input, historical: the connection as the Swamp path recorded it.
+      - database_plant:
+          legacy: {server: proof-pgsql, slug: dbd-legacy, instance_id: "${instance}", database: dbd_legacy, test_database: dbd_legacy_test, test_processes: 1, username: dbd_legacy_owner}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-legacy
+          expect:
+            status: 202
+            json: [{path: data.input.adopt_owner, equals: true}, {path: data.input.strict, equals: true}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: "result.dropped.users[0]", equals: dbd_legacy_owner}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_legacy, dbd_legacy_owner]
+          expect:
+            - {path: names.dbd_legacy.database, equals: false}
+            - {path: names.dbd_legacy_owner.owner, equals: false}
+      - api: {method: GET, path: database-connections/dbd-legacy, expect: {status: 404}}
+
+  - id: extra-replication-user-dropped
+    batch: database
+    covers: [managed, succeeded]
+    summary: An extra user the connection records with replication=1 (case input, as the Swamp path made it) is a REPLICATION role Orbit accepts; the removal drops it with the owner.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-repl, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input, historical: an extra replication user the Swamp database_user.create made.
+      - database_plant:
+          user: {slug: dbd-repl, name: dbd_repl_reader, replication: true}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-repl
+          expect:
+            status: 202
+            json: [{path: "data.input.users[0].replication", equals: true}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: "result.dropped.users[1]", equals: dbd_repl_reader}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_repl, dbd_repl_reader]
+          expect:
+            - {path: names.dbd_repl.database, equals: false}
+            - {path: names.dbd_repl.owner, equals: false}
+            - {path: names.dbd_repl_reader.owner, equals: false}
+
+  - id: owner-made-createdb-refused
+    batch: database
+    covers: [failed, refused]
+    summary: >-
+      Someone gave a created connection's owner CREATEDB (case input, an outside change): the owner is no longer plain, so the removal
+      fails with database.ownership_unproven before any drop. The database, the owner and the record stay, and the result names them.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-cdb, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input, outside: a change to the role Orbit made.
+      - database_plant:
+          alter: {server: proof-pgsql, role: dbd_cdb, attribute: CREATEDB}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-cdb
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.ownership_unproven}
+              - {path: "result.foreign[0]", equals: dbd_cdb}
+    expect:
+      - database_facts:
+          slug: dbd-cdb
+          expect:
+            - {path: recorded, equals: true}
+            - {path: databases.dbd_cdb.owner, equals: dbd_cdb}
+            - {path: owner.login, equals: true}
+            - {path: login.ok, equals: true}
+
+  - id: unrecorded-replication-refused
+    batch: database
+    covers: [failed, refused]
+    summary: An extra user that holds REPLICATION while its record says replication=0 (case input) is foreign; the removal fails with database.ownership_unproven and drops nothing.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-urep, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input, historical with an outside change: the user holds REPLICATION its record does not grant.
+      - database_plant:
+          user: {slug: dbd-urep, name: dbd_urep_reader, replication: true, recorded_replication: false}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-urep
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.ownership_unproven}
+              - {path: "result.foreign[0]", equals: dbd_urep_reader}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_urep, dbd_urep_reader]
+          expect:
+            - {path: names.dbd_urep.database, equals: true}
+            - {path: names.dbd_urep.owner, equals: true}
+            - {path: names.dbd_urep_reader.owner, equals: true}
+      - database_facts: {slug: dbd-urep, expect: [{path: recorded, equals: true}, {path: login.ok, equals: true}]}
+
+  - id: mysql-other-host-account-refused
+    batch: database
+    covers: [failed, refused]
+    summary: >-
+      Someone else's MySQL account of the owner's name at another host (case input) makes the owner foreign: the removal fails with
+      database.ownership_unproven, and neither account nor the database is dropped.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-oh, server: proof-mysql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input, outside: someone else's account under the owner's name at localhost.
+      - database_plant:
+          role: {server: proof-mysql, name: dbd_oh, host: localhost}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-oh
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.ownership_unproven}
+    expect:
+      - database_facts:
+          slug: dbd-oh
+          expect:
+            - {path: recorded, equals: true}
+            - {path: owner.login, equals: true}
+            - {path: owner.other_hosts, equals: 1}
+            - {path: databases.dbd_oh.exists, equals: true}
+            - {path: login.ok, equals: true}
+
+  - id: in-use-then-retry
+    batch: database
+    covers: [failed, succeeded]
+    summary: >-
+      The owner is in use outside its own database (case input: someone else's database grants it CONNECT), so the removal fails with
+      database.in_use before any drop and keeps the record, database and owner. Once the grant is gone, the same request removes all.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-busy, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input, outside: someone else's database and its grant to the owner.
+      - database_plant: {server: proof-pgsql, database: dbd_busy_other}
+      - database_plant:
+          grant: {server: proof-pgsql, database: dbd_busy_other, role: dbd_busy}
+      - api:
+          method: DELETE
+          path: database-connections/dbd-busy
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: database.in_use}
+              - {path: failed_step, equals: Drop databases and users}
+      - database_facts:
+          slug: dbd-busy
+          expect:
+            - {path: recorded, equals: true}
+            - {path: databases.dbd_busy.owner, equals: dbd_busy}
+            - {path: login.ok, equals: true}
+      - database_plant:
+          revoke: {server: proof-pgsql, database: dbd_busy_other, role: dbd_busy}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-busy
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_busy, dbd_busy_other]
+          expect:
+            - {path: names.dbd_busy.database, equals: false}
+            - {path: names.dbd_busy.owner, equals: false}
+            - {path: names.dbd_busy_other.database, equals: true}
+      - api: {method: GET, path: database-connections/dbd-busy, expect: {status: 404}}
+
+  - id: attached-refused
+    batch: database
+    covers: [refused]
+    summary: A connection an Instance attaches answers 409 database.connection_attached; nothing is recorded and the database stays.
+    setup:
+      - api: {method: GET, path: instances, save: {"data[name=default].id": instance}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-attached, server: proof-pgsql, instance_id: "${instance}"}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-attached
+          expect: {status: 409, code: database.connection_attached, request: none}
+    expect:
+      - database_facts: {slug: dbd-attached, expect: [{path: recorded, equals: true}, {path: login.ok, equals: true}]}
+
+  - id: unknown-slug-refused
+    batch: database
+    covers: [refused]
+    summary: An unknown connection slug answers 404 and records nothing.
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-nowhere
+          expect: {status: 404, code: http.404, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbd-nowhere, expect: {status: 404}}
+
+  - id: executor-unavailable-refused
+    batch: database
+    covers: [refused]
+    summary: A Node whose executor reports no database removal actions answers 409 database.executor_unavailable; nothing is recorded, no Operation starts and the database stays.
+    setup:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbd-noexec, server: proof-pgsql}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - executor_families: {on: app-dev, without: [host]}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-noexec
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - database_facts:
+          server: proof-pgsql
+          names: [dbd_noexec]
+          expect:
+            - {path: names.dbd_noexec.database, equals: true}
+            - {path: names.dbd_noexec.owner, equals: true}
+      - api: {method: GET, path: database-connections/dbd-noexec, expect: {status: 200}}
+
+  - id: valkey-is-refused
+    batch: database
+    covers: [refused]
+    summary: A Valkey connection answers 409 database.executor_unavailable until the Valkey removal action exists; nothing is recorded and the record stays.
+    setup:
+      # Case input, historical: a Valkey server record and a connection the Swamp path recorded on it.
+      - database_plant:
+          record: {slug: proof-dbd-valkey, driver: redis, status: active}
+      - database_plant:
+          valkey: {server: proof-dbd-valkey, slug: dbd-valkey}
+    act:
+      - api:
+          method: DELETE
+          path: database-connections/dbd-valkey
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbd-valkey, expect: {status: 200}}
