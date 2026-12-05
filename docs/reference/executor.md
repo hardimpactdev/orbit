@@ -403,12 +403,12 @@ A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before 
 
 The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole. The rule's own record matches it in traffic, action, log and comment.
 
-ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. A delete by specification removes it whatever its comment. So another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
+ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. The next executor pin adds the ownership comment to the delete. The pinned 0.56.0 executor checks the comment at inventory time and deletes by traffic specification. Another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
 
 | Ensure | Families | Change |
 | --- | --- | --- |
 | `present` | The address's or the CIDR's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record, or places that one record at `position`: `ufw [insert <n>] [route] <spec> comment <comment>`. Refuses an inactive ufw. |
-| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec> comment <comment>`, on an active or an inactive ufw. A lone half goes alone. |
 
 ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
 

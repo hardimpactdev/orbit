@@ -577,22 +577,43 @@ it('claims local DNS before dispatch and retains cleanup after a later machine f
 })->with(['Node converge' => [false], 'role converge' => [true]])
     ->with(['later machine failure' => [false], 'process crash without receipt' => [true]]);
 
-it('bounds the roles phase of an Instance fleet Node\'s app-dev converge at 1800 s and leaves every other converge at the workflow\'s 900 s', function (): void {
-    // docs/reference/development-containers.md#instance-host-in-the-fleet: the first Instance host build includes the stock and Instance images.
+it('bounds the roles phase of a converge that runs the Instance host branch at 1800 s and leaves every other converge at the workflow\'s 900 s', function (): void {
+    // docs/reference/development-containers.md#the-roles-phase-bound: a changed image package list rebuilds the Instance and nested images.
+    $intent = fn (array $roles): array => new ReflectionMethod(NodeDesiredConvergeInput::class, 'intent')
+        ->invoke(app(NodeDesiredConvergeInput::class), $this->node->refresh(), [], $roles, false, null, [], null);
+    $this->node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    // An app-dev Node without the Incus pool builds no images (ContainerNodes).
+    expect($intent(['app-dev']))->not->toHaveKey('roles_seconds');
+
+    // A Node that hosts Instances, as the operator states it, is no nested-fleet Node.
+    Node::query()->whereKey($this->node->id)->update(['settings' => ['instance_host' => true]]);
+    expect($intent(['app-dev'])['roles_seconds'])->toBe(1800)
+        ->and($intent(['app-prod']))->not->toHaveKey('roles_seconds')
+        ->and($intent([]))->not->toHaveKey('roles_seconds');
+
+    // The nested fleet's app-dev Node needs no setting.
+    Node::query()->whereKey($this->node->id)->update(['settings' => null]);
+    expect($intent(['app-dev']))->not->toHaveKey('roles_seconds');
     $marker = sys_get_temp_dir().'/orbit-instance-fleet-converge-'.getmypid();
     config(['instances.fleet_marker' => $marker]);
     Node::query()->whereKey($this->node->id)->update(['public_ssh_host' => NestedFleetLayout::Layout['app-dev']['address']]);
-    $intent = fn (array $roles): array => new ReflectionMethod(NodeDesiredConvergeInput::class, 'intent')
-        ->invoke(app(NodeDesiredConvergeInput::class), $this->node->refresh(), [], $roles, false, null, [], null);
-    expect($intent(['app-dev']))->not->toHaveKey('roles_seconds');
     touch($marker);
     try {
-        expect($intent(['app-dev'])['roles_seconds'])->toBe(1800)
-            ->and($intent(['app-prod']))->not->toHaveKey('roles_seconds')
-            ->and($intent([]))->not->toHaveKey('roles_seconds');
+        expect($intent(['app-dev'])['roles_seconds'])->toBe(1800);
     } finally {
         unlink($marker);
     }
+});
+
+it('bounds the roles phase of a CI-only Node\'s ci-runner converge at 1800 s', function (): void {
+    // A CI-only Node builds the same images through its ci-runner role (InstanceHostIntent::role).
+    $this->node->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+    Node::query()->whereKey($this->node->id)->update(['settings' => ['ci' => ['places' => 2]]]);
+    $intent = fn (array $roles): array => new ReflectionMethod(NodeDesiredConvergeInput::class, 'intent')
+        ->invoke(app(NodeDesiredConvergeInput::class), $this->node->refresh(), [], $roles, false, null, [], null);
+
+    expect($intent(['ci-runner'])['roles_seconds'])->toBe(1800)
+        ->and($intent(['app-dev']))->not->toHaveKey('roles_seconds');
 });
 
 it('sends the recorded phase digests and clears the record', function (bool $full): void {

@@ -992,6 +992,21 @@ def take_baseline(run, steps):
                     run.baseline[provider] = snapshot(run, provider)
 
 
+def ufw_concurrency(run, args):
+    """Run the UFW concurrency guest script on a Node, with the digest of the agent the Node runs: the proof's own delivery
+    (fleet.candidate_delivery), which is the pin only when the agent source commit is the pinned one, else a build of that source.
+    The agent refuses an envelope whose agent_sha256 is not its own digest."""
+    guest = Path(__file__).resolve().parents[3] / 'tools/swamp-proof-guest/ufw_concurrency.py'
+    try:
+        manifest = fleet_module.candidate_delivery()[0]
+    except fleet_module.FleetError as error:
+        raise Infra(f'ufw_concurrency: {error}') from error
+    digest = manifest['artifacts']['linux-x86_64']['sha256']
+    done = run.fleet.sh(args['on'], f'python3 - {shlex.quote(digest)}', timeout=175, stdin_text=guest.read_text())
+    run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
+    return ['Concurrent routes failed the saved and live rule proof'] if done.returncode else []
+
+
 def ufw_delete(run, args):
     """Delete the rows of the target that match `to` and `from`, to break an effect on purpose."""
     node = args['on']
@@ -1054,12 +1069,45 @@ def remove_shim(run, node):
     run.shimmed.discard(node)
 
 
+def role_firewall_fault(run, node, *, clear=False):
+    """Fault the database add's firewall input on the disposable Gateway, after admission builds the intent."""
+    node_id = int(run.fleet.nodes[node]['node_id'])
+    trigger = f'orbit_proof_role_firewall_{node_id}'
+    if clear:
+        sql = f'DROP TRIGGER {trigger}'
+    else:
+        sql = f"""CREATE TRIGGER {trigger} AFTER UPDATE OF input ON operations
+            WHEN NEW.kind = 'node.role_add' AND NEW.node_id = {node_id}
+                AND json_extract(NEW.input, '$.native_role.role') = 'database'
+                AND json_type(OLD.input, '$.native_role') IS NULL
+                AND json_type(NEW.input, '$.native_role.firewall.desired') = 'array'
+            BEGIN
+                UPDATE operations SET input = json_insert(NEW.input, '$.native_role.firewall.desired[#]',
+                    json_array('ufw', 'allow', '65536/tcp')) WHERE id = NEW.id;
+            END"""
+    done = run.fleet.incus_exec('gateway', ['sqlite3', '-bail', '-cmd', '.timeout 3000',
+                                            '/home/orbit/.orbit/gateway.sqlite', sql])
+    if done.returncode:
+        raise Infra(f'role firewall fault on {node}: {done.stderr.strip()[-200:]}')
+    if clear:
+        run.role_firewall_faults.remove(node)
+    else:
+        run.role_firewall_faults.add(node)
+
+
 def fault(run, args):
     if args.get('clear'):
         if set(args) != {'clear'}:
             raise Infra('fault clear takes no other key')
+        for node in sorted(run.role_firewall_faults):
+            role_firewall_fault(run, node, clear=True)
         for node in sorted(run.shimmed):
             remove_shim(run, node)
+        return []
+    if 'phase' in args:
+        if set(args) != {'phase', 'on'} or args['phase'] != 'role-firewall':
+            raise Infra('a role firewall fault needs phase: role-firewall and on: NODE')
+        role_firewall_fault(run, args['on'])
         return []
     missing = {'on', 'command', 'fail_after'} - set(args)
     if missing:
@@ -1137,6 +1185,8 @@ def clone_step(method):
 def cleanup(run):
     """End what a case started on its own. The held write goes on when its lock ends, and the next case must not meet its Operation:
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
+    for node in sorted(run.role_firewall_faults):
+        role_firewall_fault(run, node, clear=True)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1155,7 +1205,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
+FUNCTIONS.update({'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
                   'executor_key': executor_key, 'executor_order': executor_order,

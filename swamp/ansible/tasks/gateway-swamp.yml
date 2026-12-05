@@ -307,6 +307,8 @@
   changed_when: true
 # The firewall of the Gateway machine starts here with the recovery SSH, the trust of the network members and the port of the hub.
 # The recovery rule is kept until the first role converge of the Gateway retires it.
+- name: Install the locked UFW frontend on the first Gateway Node
+  ansible.builtin.import_tasks: node-ufw.yml
 - name: Open the port of the hub
   ansible.builtin.command: { argv: [ufw, allow, in, proto, udp, to, any, port, "{{ control.firewall.hub_port }}", comment, orbit-hub-endpoint] }
   changed_when: true

@@ -1,8 +1,10 @@
 """The proof CI step fails unless `orbit proof:run` exits cleanly and every case passed."""
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import select
 import stat
 import subprocess
 import tempfile
@@ -19,6 +21,13 @@ proof = importlib.util.module_from_spec(spec)
 loader.exec_module(proof)
 
 SHA = 'a' * 40
+
+
+def child_of(output, returncode=0, wait=None):
+    """A started `orbit proof:run` that prints `output` and exits with `returncode`; `wait` replaces its wait."""
+    child = Mock(returncode=returncode, stdout=io.StringIO(output), stderr=io.StringIO(''))
+    child.wait.side_effect = wait or (lambda timeout=None: returncode)
+    return child
 
 
 def document(*verdicts, wrapper=None):
@@ -125,8 +134,7 @@ class TrustLossReportTest(unittest.TestCase):
                    'result': {'outcome': 'failed', 'cases': []}}
         self.assertEqual(proof.report(1, json.dumps(payload), SHA, 'key', allow_trust_skip=True)[0], 'failed')
         payload['status'] = 'failed'
-        child = Mock()
-        child.communicate.side_effect = [subprocess.TimeoutExpired('orbit', 1), (json.dumps(payload), None)]
+        child = child_of(json.dumps(payload), wait=[subprocess.TimeoutExpired('orbit', 1), 1])
         with patch.object(subprocess, 'Popen', return_value=child), patch.object(proof.signal, 'signal'):
             code, output = proof.run(SHA, 'key', 'orbit')
         self.assertEqual(code, 124)
@@ -137,8 +145,7 @@ class TrustLossReportTest(unittest.TestCase):
 class CallTest(unittest.TestCase):
     def test_proof_runs_the_cases_orbit_selects_for_one_commit(self):
         # No range and no run-everything path: those served only the removed after-merge proof.
-        child = Mock(returncode=0)
-        child.communicate.return_value = ('{}', None)
+        child = child_of('{}')
         with patch.object(proof.subprocess, 'Popen', return_value=child) as start, patch.object(proof.signal, 'signal'):
             proof.run(SHA, 'key', 'orbit')
         self.assertEqual(['orbit', 'proof:run', SHA, '--json', '--idempotency-key', 'key'], start.call_args.args[0])
@@ -196,18 +203,17 @@ class InterruptedReportTest(unittest.TestCase):
 class RunTest(unittest.TestCase):
     def test_full_admission_and_execution_budgets_fit_before_cancellation(self):
         output = document('passed')
-        child = Mock(returncode=0)
 
-        def communicate(timeout=None):
+        def wait(timeout=None):
             if timeout is not None and timeout < (120 + 120) * 60:
                 raise subprocess.TimeoutExpired('orbit', timeout)
-            return output, None
+            return 0
 
-        child.communicate.side_effect = communicate
+        child = child_of(output, wait=wait)
         with patch.object(proof.subprocess, 'Popen', return_value=child), patch.object(proof.signal, 'signal'):
             self.assertEqual(proof.run(SHA, 'key', 'orbit'), (0, output))
         child.send_signal.assert_not_called()
-        child.communicate.assert_called_once_with(timeout=270 * 60)
+        child.wait.assert_called_once_with(timeout=270 * 60)
         for file in ('ci.yml', 'proof-outside.yml'):
             workflow = yaml.safe_load((SCRIPT.parent.parent / '.github/workflows' / file).read_text())
             self.assertEqual(workflow['jobs']['proof-run']['timeout-minutes'], proof.WAIT // 60 + 5)
@@ -225,6 +231,35 @@ class RunTest(unittest.TestCase):
             self.outputs = Path(tmp, 'outputs').read_text() if Path(tmp, 'outputs').exists() else ''
             self.receipt = json.loads(Path(tmp, 'receipt.json').read_text()) if Path(tmp, 'receipt.json').exists() else None
             return done, summary.read_text() if summary.exists() else ''
+
+    def test_the_followed_operation_reaches_the_job_log_while_the_proof_runs(self):
+        # CI run 47270753367 printed "Following operation 51637" only when the proof ended, 2 h 05 min after the CLI said it.
+        with tempfile.TemporaryDirectory() as tmp:
+            orbit, release = Path(tmp, 'orbit'), Path(tmp, 'release')
+            orbit.write_text(f'#!/bin/sh\necho "Following operation 51637. Read it with: orbit operation:show 51637" >&2\n'
+                             f'while [ ! -e {release} ]; do sleep 0.1; done\n' + "cat <<'JSON'\n" + document('passed') + '\nJSON\n')
+            orbit.chmod(orbit.stat().st_mode | stat.S_IXUSR)
+            environment = {'PATH': tmp + os.pathsep + '/usr/bin:/bin', 'PROOF_SHA': SHA, 'GITHUB_RUN_ID': '7', 'GITHUB_RUN_ATTEMPT': '2'}
+            script = subprocess.Popen([str(SCRIPT)], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                ready, _, _ = select.select([script.stderr], [], [], 20)
+                line = script.stderr.readline() if ready else ''
+            finally:
+                release.touch()
+                script.communicate(timeout=60)
+            self.assertIn('Following operation 51637', line)
+            self.assertEqual(0, script.returncode)
+
+    def test_the_receipt_keeps_the_exact_last_4_kib_of_stderr_when_the_boundary_falls_inside_a_line(self):
+        # 1 MiB on stdout, then a long stderr line and a short one: the receipt keeps the end of the long line, not only the short one.
+        long_line = ''.join(chr(ord('a') + index % 26) for index in range(6000))
+        done, _ = self.run_script(f"head -c 1048576 /dev/zero | tr '\\0' x\nprintf '%s\\n' '{long_line}' >&2\nprintf 'last error\\n' >&2\nexit 17\n")
+        self.assertEqual(17, done.returncode)
+        expected = (long_line + '\nlast error\n')[-4096:]
+        self.assertEqual(expected, self.receipt['caller']['cli_stderr'])
+        self.assertEqual(4096, len(self.receipt['caller']['cli_stderr'].encode()))
+        self.assertEqual(17, self.receipt['caller']['exit_status'])
+        self.assertIn(long_line + '\nlast error\n', done.stderr)
 
     def test_passes_only_the_sha_and_the_run_key_and_writes_the_summary(self):
         done, summary = self.run_script('printf "%s\\n" "$*" >&2\ncat <<\'JSON\'\n' + document('passed') + '\nJSON\n')
@@ -252,6 +287,16 @@ JSON
                 done, _ = self.run_script(script, {'PROOF_BASE': base})
                 self.assertEqual(done.returncode, expected, done.stderr)
                 self.assertIn(f'proof:run {SHA} --json --idempotency-key ci-proof.7.2 --base {base}', done.stderr)
+                self.assertEqual(self.receipt['base'], base)
+
+    def test_pr_range_accepts_nothing_to_prove_only_for_its_head(self):
+        base = 'b' * 40
+        for commit, expected in ((SHA, 0), (base, 1)):
+            with self.subTest(commit=commit):
+                result = {'outcome': 'nothing_to_prove', 'commit': commit, 'cases': [], 'selected_commands': []}
+                done, _ = self.run_script("cat <<'JSON'\n" + json.dumps({'result': result}) + "\nJSON\n",
+                                          {'PROOF_BASE': base, 'GITHUB_EVENT_NAME': 'pull_request'})
+                self.assertEqual(expected, done.returncode, done.stderr)
                 self.assertEqual(self.receipt['base'], base)
 
     def test_a_failed_case_fails_the_job(self):
@@ -314,6 +359,74 @@ JSON
                               capture_output=True, text=True, timeout=60)
         self.assertNotEqual(0, done.returncode)
         self.assertIn('orbit CLI', done.stderr)
+
+
+class CancelTest(unittest.TestCase):
+    """A cancelled job must cancel its proof. CI runs 47301293958 and 47345588679 were cancelled, but their proofs 52333 and 52474 kept
+    the only proof place: the runner signals only the step's shell, which never passed the signal on, and then killed the orphans."""
+
+    def test_a_cancelled_step_reaches_the_cli_through_the_runner_shell(self):
+        for file in ('ci.yml', 'proof-outside.yml'):
+            workflow = yaml.safe_load((SCRIPT.parent.parent / '.github/workflows' / file).read_text())
+            command, = [step['run'] for step in workflow['jobs']['proof-run']['steps'] if 'bin/ci-proof-run' in step.get('run', '')]
+            with self.subTest(workflow=file), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / 'bin').mkdir()
+                (work / 'bin/ci-proof-run').write_text(SCRIPT.read_text())
+                orbit = work / 'orbit'
+                orbit.write_text(f"""#!/bin/sh
+trap 'echo INT > {work}/signal; echo "{{}}"; exit 130' INT
+trap 'echo TERM > {work}/signal; exit 143' TERM
+touch {work}/started
+while :; do sleep 0.1; done
+""")
+                orbit.chmod(orbit.stat().st_mode | stat.S_IXUSR)
+                step = work / 'step.sh'
+                step.write_text(command + '\n')
+                environment = {'PATH': tmp + os.pathsep + '/usr/bin:/bin', 'PROOF_SHA': SHA, 'GITHUB_RUN_ID': '7', 'GITHUB_RUN_ATTEMPT': '2'}
+                # The runner's default step shell; on cancel it sends SIGINT to that shell's process only.
+                shell = subprocess.Popen(['bash', '--noprofile', '--norc', '-eo', 'pipefail', str(step)], cwd=tmp, env=environment,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    for _ in range(200):
+                        if (work / 'started').exists():
+                            break
+                        subprocess.run(['sleep', '0.05'])
+                    self.assertTrue((work / 'started').exists())
+                    shell.send_signal(proof.signal.SIGINT)
+                    shell.wait(timeout=7.5)
+                    self.assertEqual('INT\n', (work / 'signal').read_text() if (work / 'signal').exists() else '')
+                finally:
+                    try:
+                        os.killpg(shell.pid, proof.signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_only_the_first_signal_reaches_the_cli_so_a_later_one_cannot_kill_its_cancel(self):
+        handlers = {}
+
+        def wait(timeout=None):
+            handlers[proof.signal.SIGINT](proof.signal.SIGINT, None)
+            handlers[proof.signal.SIGTERM](proof.signal.SIGTERM, None)
+            return 130
+
+        child = child_of('{}', wait=wait)
+        with patch.object(proof.subprocess, 'Popen', return_value=child), \
+                patch.object(proof.signal, 'signal', side_effect=lambda number, handler: handlers.__setitem__(number, handler)):
+            proof.run(SHA, 'key', 'orbit')
+        child.send_signal.assert_called_once_with(proof.signal.SIGINT)
+
+    def test_a_pull_request_proof_names_its_pull_request_in_the_key(self):
+        run = RunTest()
+        done, _ = run.run_script('printf "%s\\n" "$*" >&2\ncat <<\'JSON\'\n' + document('passed') + '\nJSON\n', {'PROOF_PULL_REQUEST': '4610'})
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertIn(f'proof:run {SHA} --json --idempotency-key ci-proof.pr-4610.7.2', done.stderr)
+        for value in ('0', '46a', '-1', '1' * 11):
+            with self.subTest(value=value):
+                self.assertNotEqual(0, run.run_script('exit 0\n', {'PROOF_PULL_REQUEST': value})[0].returncode)
+        for file in ('ci.yml', 'proof-outside.yml'):
+            text = (SCRIPT.parent.parent / '.github/workflows' / file).read_text()
+            self.assertIn('PROOF_PULL_REQUEST: ${{ github.event.pull_request.number }}', text)
 
 
 if __name__ == '__main__':

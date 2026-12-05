@@ -35,12 +35,14 @@ interface ProofCommitSource
     public function range(string $from, string $to): ?ProofCommitRange;
 
     /**
-     * Every intervening commit's diff against its first parent; base exclusive, head inclusive.
+     * The diff of every intervening non-merge commit against its parent; base exclusive, head inclusive.
+     * A merge brings in another line's changes, such as a sync with the target branch, so it is left out.
      * Null means the base is missing or is not an ancestor. An incomplete history throws.
      *
+     * @param  list<string>  $present  paths in the final diff to check even if GitHub caps a commit’s file list
      * @return array<string,ProofChangedFiles>|null
      */
-    public function history(string $base, string $head): ?array;
+    public function history(string $base, string $head, array $present = []): ?array;
 
     /** The text of one file at the commit, or null when the commit has no such file. */
     public function file(string $sha, string $path): ?string;

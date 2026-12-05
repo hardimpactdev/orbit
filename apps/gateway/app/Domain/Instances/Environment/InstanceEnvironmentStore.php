@@ -9,6 +9,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\WebSocket\WebSocketAppEnvProjection;
 use App\Models\Instance;
 use App\Models\InstanceEnvironmentValue;
+use App\Models\InstanceRuntime;
 use App\Models\WebSocketAppTarget;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Support\Facades\DB;
@@ -124,11 +125,15 @@ final readonly class InstanceEnvironmentStore
                     ->where('instance_id', $expected->instanceId)
                     ->whereIn('env_key', $removed)
                     ->delete();
-                // The next synchronization may remove these keys from the workload file.
-                $this->recordOwnedKeys($expected->instanceId, [
-                    ...$this->ownedKeys($expected->instanceId),
-                    ...$removed,
-                ]);
+                // A host synchronization renders the whole file, so it may remove these keys from the workload file. A container's
+                // sync edits the file in place and removes only keys a write proved Orbit's: a forgotten key adds no ownership there,
+                // so a line someone wrote before an attach survives a detach with no sync between.
+                if (! InstanceRuntime::query()->where('instance_id', $expected->instanceId)->exists()) {
+                    $this->recordOwnedKeys($expected->instanceId, [
+                        ...$this->ownedKeys($expected->instanceId),
+                        ...$removed,
+                    ]);
+                }
             }
 
             $remaining = array_diff_key($stored, array_flip($removed));

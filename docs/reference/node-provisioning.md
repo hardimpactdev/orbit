@@ -363,6 +363,14 @@ Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `064
 
 Each role assignment tracks `node_roles.node_untouched`: if an initial `node:role:add` fails at the OS check before changing the Node, `node:role:remove` deletes the record directly without contacting the Node.
 
+### Role release folders
+
+A role that installs releases keeps them beside its install path: the path is the `current` link into `<path>.releases`, and `<path>.install.lock` serializes its converges. Today only `websocket` does this (`/opt/orbit/websocket`). These folders hold the role's code and its `.env`, not role data.
+
+So when a Node loses the role, through `node:role:remove` or as the source of `node:role:relocate`, the removal deletes the link, the releases folder and the lock with the unit and the site, with or without `--purge-data`. A Node that still holds the role keeps them.
+
+The install path must name a folder directly under `/opt/orbit`, such as `/opt/orbit/websocket`, or the removal is refused with `operation.execution_forbidden` before any step runs. On the Node, the install path is removed as a link when it is one, live or dangling, and as a directory only when it is the Reverb checkout of an earlier install, which has an `artisan` file. Any other file or directory there fails the step and stays. Each part is skipped once it is gone, so a rerun finishes the removal.
+
 ### Role Ansible phases
 
 `node:role:add` and role convergence run one Swamp step per Ansible phase (`prerequisites`, `node`, `publication`, `firewall`, `exporters`, `prometheus`, `check`) from `/opt/orbit/ansible` on the Swamp Node. Tool Manager setup, certificate signing, Analytics initialization, and Swamp bootstrap run as dedicated native steps.
@@ -383,6 +391,8 @@ The workflow prepares the target, probes the Router hop and public HTTPS certifi
 The Gateway multiplexes remote commands over one shared OpenSSH connection per Node (`ORBIT_HOME/ssh/mux`, mode `0700`, 60-second idle close, 10-second dead-peer detection via `ServerAliveInterval=5` and `ServerAliveCountMax=2`). Only PHP-FPM workers open shared masters; Horizon jobs, oneshot timers, reachability probes, and `scp` transfers open direct connections so systemd cgroup cleanup never severs shared masters.
 
 ## Public SSH
+
+Linux enrollment and Node converge install the UFW frontend at `/usr/sbin/ufw` using a local dpkg diversion. Each privileged invocation takes `/run/orbit-firewall/lock` before the packaged frontend reads its rules. The first call after boot creates the root-owned directory with mode `0700` and the lock file with mode `0600`. An add verifies its exact saved rule in each applicable address family before releasing the lock. Instance removal matches both the forwarding rule and its ownership comment.
 
 Bootstrap opens `orbit:public-ssh-recovery` and enables UFW, then adds `orbit:wireguard-members` once the tunnel answers. Adding the first active role removes `orbit:public-ssh-recovery` so the Node is reachable only over WireGuard. Removing the last role restores `orbit:public-ssh-recovery` before deleting the assignment. A record-only role such as `agent` neither closes nor keeps public SSH closed, so removing the last other role restores it while `agent` stays (`node.firewall_recovery_failed` if restoration fails).
 

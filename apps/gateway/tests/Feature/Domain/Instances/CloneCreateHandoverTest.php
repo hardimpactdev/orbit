@@ -72,6 +72,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
+use Tests\Support\TimeBudget;
 
 /*
  * A container clone's create ends when its thread is usable (docs/reference/development-containers.md#create): its terminal projection
@@ -1007,6 +1008,8 @@ function handoverPublished(Operation $operation, string $publication): array
 }
 
 it('lets clone creates admitted together share the free Route Nodes: each publishes in its create, under the Node lock', function (): void {
+    // Nine container creates on one Node in one test: 1 s of processor time and 2.3 s of wall clock in a four-worker run.
+    TimeBudget::seconds(15);
     $node = containerDefaultNode();
     $default = handoverDefault($node);
 

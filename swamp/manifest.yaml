@@ -64,6 +64,8 @@ additionalFiles:
   - ansible/tasks/node-converge-cli-absent.yml
   - ansible/tasks/node-converge-base.yml
   - ansible/tasks/node-kernel-policy.yml
+  - ansible/tasks/node-ufw.yml
+  - ansible/files/node-ufw.py
   - ansible/tasks/node-update-policy.yml
   - ansible/tasks/node-executor.yml
   - ansible/operation-fleet-reboot.yml

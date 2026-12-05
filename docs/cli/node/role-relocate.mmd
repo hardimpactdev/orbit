@@ -114,6 +114,7 @@ sequenceDiagram
   SW->>S: Remove from the source<br/>child node-role-remove
   %%> What it does:
   %%> - removes the role's runtime and publications from the source and forgets its settings there; for `gateway` it does not stop Caddy or PHP-FPM, so clients on the old address keep working
+  %%> - for `websocket` it also removes the source's `current` link, releases folder and install lock
   %%> - for `metrics` it keeps the fleet exporters and the `metrics.orbit` name and certificate, which the moved role uses
   %%> - for `ingress` it rebuilds the source's Caddyfile without the public sites and closes `orbit:ingress-http` and `orbit:ingress-https`; public DNS is the operator's, pointed at the target when the run starts; the grace covers private DNS only
   SW->>N: Check the role<br/>Ansible phase: check

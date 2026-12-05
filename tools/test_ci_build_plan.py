@@ -1,6 +1,7 @@
 """Fast CI scope selection protects downstream consumers and explicit skips."""
 import contextlib
 import json
+import re
 import subprocess
 import tempfile
 import importlib.machinery
@@ -287,7 +288,8 @@ class BuildPlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual({'agent'}, self.selected([path]))
         for path in ('apps/gateway/extensions/documents/agent/src/lib.rs',
-                     'apps/gateway/extensions/ai-router/agent/Cargo.toml'):
+                     'apps/gateway/extensions/ai-router/agent/Cargo.toml',
+                     'apps/gateway/extensions/ai-router/agent/src/collector.rs'):
             self.assertIn('agent', self.selected([path]))
         for path in ('apps/web/src/main.ts', 'apps/agent/AGENTS.md'):
             self.assertNotIn('agent', self.selected([path]), path)
@@ -374,7 +376,7 @@ class BuildPlanTest(unittest.TestCase):
         self.assertTrue(self.proof_run(['docs/a.md', 'swamp/proof/firewall/x.sh'], SELECTION))
         self.assertFalse(self.proof_run(['swamp/proof/firewall/x.md'], SELECTION))
 
-    def test_an_unmapped_path_starts_the_job_so_the_gateway_refuses_it(self):
+    def test_an_unmapped_path_requires_proof_planning(self):
         self.assertTrue(plan.proof_run(['newdir/file.txt'], SELECTION))
 
     def test_no_change_or_no_list_decides_as_the_gateway_does(self):
@@ -510,6 +512,289 @@ class RegistryFastSelectionTest(unittest.TestCase):
         expected = plan.select(['swamp/ansible/tasks/example.yml'])
         self.assertEqual(self.run_plan(), expected)
 
+    def test_proof_uses_head_rules_and_counts_only_pr_files_towards_the_compare_limit(self):
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        (proof / 'demo').mkdir(parents=True)
+        for command in ('run', 'extra'):
+            (proof / 'demo' / f'{command}.cases.yaml').write_text(fixture['after'].replace('demo:run', f'demo:{command}'))
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        rules = proof / 'selection.txt'
+        rules.write_text('** skip\n')
+        docs = self.root / 'docs'
+        docs.mkdir()
+        (docs / 'old.md').write_text('rename this file\n')
+        self.commit(self.initial)
+        self.git('branch', 'target')
+        self.git('checkout', '-qb', 'topic')
+        code = self.root / 'apps/gateway/demo/run.py'
+        code.parent.mkdir(parents=True)
+        code.write_text('pass\n')
+        self.commit(self.initial)
+        rules.write_text('** skip\napps/gateway/demo/** demo:run\n')
+        self.commit(self.initial)
+        self.git('checkout', '-q', 'target')
+        for index in range(300):
+            (docs / f'target-{index}.md').touch()
+        target = self.commit(self.initial)
+        self.git('checkout', '-q', 'topic')
+        self.git('merge', '-q', '--no-edit', 'target')
+
+        def selected():
+            args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
+            result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=60))
+            self.assertTrue(result['proof_run'])
+            return {entry['command'] for entry in result['proof_cases'] if entry['only'] is None or entry['only']}
+
+        self.assertEqual(selected(), {'demo:run'})
+        (docs / 'old.md').rename(docs / 'new.md')
+        for index in range(296):
+            (docs / f'topic-{index}.md').touch()
+        self.commit(self.initial)  # 299 changed files, including one rename with two paths.
+        self.assertEqual(selected(), {'demo:run'})
+        (docs / 'at-cap.md').touch()
+        self.commit(self.initial)
+        self.assertEqual(selected(), {'demo:run', 'demo:extra'})
+
+    def real_start_edit(self, edit, base_edit=lambda text: text, batches_edit=None):
+        """Plan proof for one edit of the real process:start cases file (or of batches.yaml) between two commits."""
+        source = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+        proof = self.root / 'swamp/proof'
+        (proof / 'process').mkdir(parents=True)
+        for name in ('selection.txt', 'batches.yaml'):
+            (proof / name).write_text((source / name).read_text())
+        cases = proof / 'process/start.cases.yaml'
+        original = base_edit((source / 'process/start.cases.yaml').read_text())
+        cases.write_text(original)
+        base = self.commit(self.initial)
+        edited = edit(original)
+        self.assertNotEqual(edited, original)
+        cases.write_text(edited)
+        if batches_edit:
+            batches = (source / 'batches.yaml').read_text()
+            self.assertNotEqual(batches_edit(batches), batches)
+            (proof / 'batches.yaml').write_text(batches_edit(batches))
+        self.commit(self.initial)
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        result = json.loads(subprocess.check_output(args, cwd=self.root, text=True, timeout=120))
+        return result['proof_run'], {entry['command']: entry['only'] for entry in result['proof_cases']}
+
+    FIRST, SECOND = 'signed-and-swamp-process-control', 'production-process-stays-on-swamp'
+    ALL_START = [FIRST, SECOND]
+    PEERUNIT = '      - process_create: {name: peerunit, start: true, instance: peer}\n'
+
+    def test_proof_selects_the_case_whose_lines_change_where_symfony_and_pyyaml_disagree(self):
+        """`start: "False"` to `start: False`: Symfony reads boolean false, PyYAML the same string. The line selects its case."""
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        self.assertEqual(self.real_start_edit(lambda text: text.replace('start: "False"', 'start: False'), quoted),
+                         (True, {'process:start': [self.FIRST]}))
+
+    def test_proof_selects_the_case_of_an_edit_symfony_refuses(self):
+        """A flow mapping wrapped under the step's `-`: Symfony refuses the file once the selected case runs."""
+        wrapped = self.PEERUNIT.replace(' instance: peer}', '\n      instance: peer}')
+        self.assertEqual(self.real_start_edit(lambda text: text.replace(self.PEERUNIT, wrapped)), (True, {'process:start': [self.FIRST]}))
+
+    def test_proof_runs_every_file_when_batches_yaml_changes_beyond_comments(self):
+        batches = (Path(loader.path).resolve().parents[1] / 'swamp/proof/batches.yaml').read_text()
+        line = next(line for line in batches.split('\n') if re.fullmatch(r' +summary: [A-Za-z].*', line))
+        quoted = line.replace('summary: ', 'summary: "', 1) + '"'
+        self.assertEqual(self.real_start_edit(lambda text: text + '\n', batches_edit=lambda text: text.replace(line, quoted, 1)),
+                         (True, {'process:start': self.ALL_START}))
+
+    def test_a_comment_in_batches_yaml_selects_nothing(self):
+        self.assertEqual(self.real_start_edit(lambda text: text + '\n', batches_edit=lambda text: '# batches\n' + text),
+                         (False, {'process:start': []}))
+
+    def test_a_header_edit_selects_the_whole_file(self):
+        self.assertEqual(self.real_start_edit(lambda text: text.replace('sources: [gateway]', 'sources: [ gateway ]')),
+                         (True, {'process:start': self.ALL_START}))
+
+    def mid_pr_rule_edit(self, before, after, revert=False, command='demo:run', head_command=None):
+        """A target sync separates the code change from the final rule and declaration."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        family, name = command.split(':', 1)
+        (proof / family).mkdir(parents=True)
+        cases = proof / family / f"{name.replace(':', '-')}.cases.yaml"
+        cases.write_text(fixture['after'].replace('demo:run', command))
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        rules = proof / 'selection.txt'
+        rules.write_text(before)
+        self.commit(self.initial)
+        self.git('branch', 'target')
+        self.git('checkout', '-qb', 'topic')
+        code = self.root / 'apps/gateway/demo/run.py'
+        code.parent.mkdir(parents=True)
+        code.write_text('pass\n')
+        self.commit(self.initial)
+        self.git('checkout', '-q', 'target')
+        (self.root / 'docs').mkdir()
+        (self.root / 'docs/target.md').touch()
+        target = self.commit(self.initial)
+        self.git('checkout', '-q', 'topic')
+        self.git('merge', '-q', '--no-edit', 'target')
+        rules.write_text(after)
+        if head_command is not None:
+            cases.write_text(fixture['after'].replace('demo:run', head_command))
+        self.commit(self.initial)
+        if revert:
+            code.unlink()
+            self.commit(self.initial)
+        args = ['python3', loader.path, '--base', target, '--head', 'HEAD', '--proof-cases']
+        return json.loads(subprocess.run(args, cwd=self.root, capture_output=True, text=True, check=True, timeout=60).stdout)
+
+    def test_proof_keeps_an_earlier_mapping_that_a_later_commit_changes_to_skip(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_ignores_a_historical_command_corrected_at_head(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n',
+                                       '** skip\napps/gateway/demo/** gateway:release:deploy\n',
+                                       command='gateway:release:deploy')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('gateway:release:deploy', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_valid_historical_mapping_proves_the_renamed_command_after_skip(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n', '** skip\n',
+                                       command='gateway:release-deploy', head_command='gateway:release:deploy')
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('gateway:release:deploy', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def assert_invalid_history(self, head_rules, head_command=None):
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.mid_pr_rule_edit('** skip\napps/gateway/demo/** gateway:release-deploy\n', head_rules,
+                                  command='gateway:release:deploy', head_command=head_command)
+        self.assertIn('proof.selection_invalid', failure.exception.stderr)
+        self.assertIn('gateway:release-deploy', failure.exception.stderr)
+
+    def test_renaming_the_declaration_to_an_invalid_historical_name_does_not_validate_it(self):
+        self.assert_invalid_history('** skip\n', head_command='gateway:release-deploy')
+
+    def test_invalid_historical_mapping_without_a_correction_fails(self):
+        self.assert_invalid_history('** skip\n')
+
+    def test_correcting_another_changed_path_does_not_excuse_an_invalid_historical_mapping(self):
+        self.assert_invalid_history('** skip\nswamp/proof/selection.txt gateway:release:deploy\n')
+
+    def test_mapping_the_path_to_a_different_cases_file_does_not_correct_history(self):
+        self.assert_invalid_history('** skip\napps/gateway/demo/** gateway:other\n', head_command='gateway:other')
+
+    def test_proof_adds_a_mapping_that_a_later_commit_gives_earlier_code(self):
+        result = self.mid_pr_rule_edit('** skip\n', '** skip\napps/gateway/demo/** demo:run\n')
+        self.assertTrue(result['proof_run'])
+        self.assertEqual([(entry['command'], entry['only']) for entry in result['proof_cases']],
+                         [('demo:run', ['a', 'b', 'c', 'v[x]', 'v[y]'])])
+
+    def test_proof_drops_an_earlier_mapping_for_code_the_head_no_longer_changes(self):
+        result = self.mid_pr_rule_edit('** skip\napps/gateway/demo/** demo:run\n', '** skip\n', revert=True)
+        self.assertFalse(result['proof_run'])
+
+    def proof_commits(self, *commits, cases=None):
+        """A target with `** skip`, then one commit per (selection list, {path: text}). Returns the target, each commit and the fixture."""
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        proof = self.root / 'swamp/proof'
+        proof.mkdir(parents=True, exist_ok=True)
+        (proof / 'batches.yaml').write_text(fixture['after_batches'])
+        for file, command in (cases or {}).items():
+            (self.root / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / file).write_text(fixture['after'].replace('demo:run', command))
+        (proof / 'selection.txt').write_text('** skip\n')
+        target, shas = self.commit(self.initial), []
+        for rules, files in commits:
+            (proof / 'selection.txt').write_text(rules)
+            for path, text in files.items():
+                path = self.root / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            shas.append(self.commit(self.initial))
+        return target, shas, fixture
+
+    def plan_process(self, base):
+        args = ['python3', loader.path, '--base', base, '--head', 'HEAD', '--proof-cases']
+        return subprocess.run(args, cwd=self.root, text=True, capture_output=True, timeout=60)
+
+    def drop_object(self, spec):
+        """Make one blob unreadable, as a damaged or partial clone would."""
+        sha = self.git('rev-parse', spec)
+        (self.root / '.git/objects' / sha[:2] / sha[2:]).unlink()
+
+    def selected_commands(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return {entry['command'] for entry in json.loads(process.stdout)['proof_cases'] if entry['only'] is None or entry['only']}
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_unreadable(self):
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** demo:run\n', {'apps/gateway/demo/run.py': 'pass\n'}),
+            ('** skip\n', {}), cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'demo:run'})
+        self.drop_object(f'{shas[0]}:swamp/proof/selection.txt')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_cases_file_is_unreadable(self):
+        deploy = 'swamp/proof/gateway/release-deploy.cases.yaml'
+        fixture = json.loads((Path(loader.path).resolve().parents[1] / 'tools/fixtures/proof-case-selection.json').read_text())['tests'][0]
+        spec = lambda command, tag: fixture['after'].replace('demo:run', command) + f'# {tag}\n'
+        # Base, the earlier commit and the head each hold their own blob, so only the earlier commit's read can fail.
+        target, shas, _ = self.proof_commits(
+            ('** skip\napps/gateway/** gateway:release-deploy\n',
+             {'apps/gateway/release/deploy0.py': 'pass\n', deploy: spec('gateway:release-deploy', 'earlier')}),
+            ('** skip\napps/gateway/** gateway:release:deploy\n', {deploy: spec('gateway:release:deploy', 'head')}),
+            cases={deploy: 'gateway:release:deploy'})
+        blobs = {self.git('rev-parse', f'{rev}:{deploy}') for rev in (target, shas[0], shas[1])}
+        self.assertEqual(len(blobs), 3)
+        self.assertEqual(self.selected_commands(self.plan_process(target)), {'gateway:release:deploy'})
+        self.drop_object(f'{shas[0]}:{deploy}')
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read {deploy} at {shas[0]}', process.stderr)
+
+    def test_proof_fails_closed_when_an_earlier_selection_list_is_a_symlink(self):
+        proof = self.root / 'swamp/proof'
+        target, shas, _ = self.proof_commits(cases={'swamp/proof/demo/run.cases.yaml': 'demo:run'})
+        (proof / 'rules.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').symlink_to('rules.txt')
+        (self.root / 'apps/gateway/demo').mkdir(parents=True, exist_ok=True)
+        (self.root / 'apps/gateway/demo/run.py').write_text('pass\n')
+        earlier = self.commit(self.initial)
+        (proof / 'selection.txt').unlink()
+        (proof / 'selection.txt').write_text('** skip\napps/gateway/** demo:run\n')
+        self.commit(self.initial)
+        process = self.plan_process(target)
+        self.assertNotEqual(process.returncode, 0, process.stdout)
+        self.assertIn(f'cannot read swamp/proof/selection.txt at {earlier}', process.stderr)
+        self.assertIn('not a regular file', process.stderr)
+
+    def test_proof_planner_rejects_an_unmapped_path_even_after_300_mapped_files(self):
+        rules = self.root / plan.SELECTION
+        rules.parent.mkdir(parents=True)
+        rules.write_text('docs/** skip\n')
+        base = self.commit(self.initial)
+        docs = self.root / 'docs'
+        docs.mkdir()
+        for index in range(300):
+            (docs / f'{index}.md').touch()
+        docs_head = self.commit(self.initial)
+        worker = self.root / 'tools/worker.ts'
+        worker.parent.mkdir()
+        worker.touch()
+        self.commit(self.initial)
+
+        artifact = self.root / 'proof-selection.json'
+        for changed_files, ancestor in ((301, base), (1, docs_head)):
+            with self.subTest(changed_files=changed_files):
+                result = subprocess.run(['python3', loader.path, '--base', ancestor, '--proof-cases',
+                                         '--proof-selection-output', str(artifact)],
+                                        cwd=self.root, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('proof.path_unmapped: The path [tools/worker.ts] matches no line of swamp/proof/selection.txt.', result.stderr)
+                self.assertFalse(artifact.exists())
+
     def test_merge_base_excludes_main_only_fast_check_and_shared_rule_edits(self):
         self.git('checkout', '-qb', 'topic')
         topic = self.commit(self.initial.replace('cost = 40', 'cost = 45'))
@@ -545,6 +830,152 @@ apps/gateway/app/Actions/Firewall/**   firewall:allow
 swamp/proof/selection.txt          skip
 tools/swamp-proof-guest/**         *
 """
+
+
+class LineCaseSelectionTest(unittest.TestCase):
+    """Changed lines select the cases that hold them, on the real cases files (changed_case_selection)."""
+    PROOF = Path(loader.path).resolve().parents[1] / 'swamp/proof'
+    START = 'process/start.cases.yaml'
+    FIRST, SECOND = 'signed-and-swamp-process-control', 'production-process-stays-on-swamp'
+    PEERUNIT = '      - process_create: {name: peerunit, start: true, instance: peer}\n'
+
+    def select(self, edit, file=START, base_edit=lambda text: text):
+        before = base_edit((self.PROOF / file).read_text())
+        after = edit(before)
+        self.assertNotEqual(after, before)
+        batches = (self.PROOF / 'batches.yaml').read_text()
+        return plan.changed_case_selection(before, after, batches, batches, False, ['swamp/proof/' + file], True)
+
+    def only(self, edit, **options):
+        return self.select(edit, **options)['only']
+
+    def case_text(self, text, case_id):
+        start = text.index(f'  - id: {case_id}\n')
+        ends = [index for index in (text.find('\n  - id: ', start + 1), text.find('\nuncovered:', start)) if index != -1]
+        return text[start:min(ends) + 1]
+
+    def test_adding_removing_or_editing_a_case_selects_exactly_that_case(self):
+        second = '  - id: production-process-stays-on-swamp\n'
+        copy = lambda text: self.case_text(text, self.SECOND).replace(second, '  - id: added-case\n')
+        edits = {
+            'add a case': (lambda text: text.replace('uncovered:', copy(text) + 'uncovered:'), ['added-case'], 'added'),
+            'remove a case': (lambda text: text.replace(self.case_text(text, self.SECOND), ''), [], None),
+            'change a field': (lambda text: text.replace('timeout: 1500', 'timeout: 1600'), [self.SECOND], 'changed'),
+            'rename a step command': (lambda text: text.replace('      - prod_refused: {name: prod}\n', '      - process_refused: {name: prod, kind: process.stop}\n'),
+                                      [self.SECOND], 'changed'),
+            'rename a case': (lambda text: text.replace(second, '  - id: renamed-case\n'), ['renamed-case'], 'added'),
+            'edit and comment': (lambda text: text.replace('timeout: 1500', 'timeout: 1600  # longer').replace(self.PEERUNIT, '\n# note\n' + self.PEERUNIT),
+                                 [self.SECOND], 'changed'),
+        }
+        for name, (edit, expected, reason) in edits.items():
+            with self.subTest(name):
+                chosen = self.select(edit)
+                self.assertEqual(chosen['only'], expected)
+                self.assertEqual(chosen['reasons'], dict.fromkeys(expected, reason))
+
+    def test_each_earlier_parser_finding_selects_at_least_the_edited_case(self):
+        quoted = lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace('start: true', 'start: "False"'))
+        malformed = lambda text: text.replace(self.case_text(text, self.SECOND), '') \
+            .replace('  - id: ' + self.FIRST, self.case_text(text, self.SECOND).replace('{name: prod}', '{name:\n      prod}') + '  - id: ' + self.FIRST)
+        findings = {
+            'a quoted string becomes a plain boolean': (lambda text: text.replace('start: "False"', 'start: False'), quoted),
+            'an under-indented flow continuation': (lambda text: text.replace(self.PEERUNIT, self.PEERUNIT.replace(' instance: peer}', '\n      instance: peer}')), None),
+            'a key reorder hides a value change': (lambda text: text.replace('    exclusive: true\n    fails_on_base: true\n    timeout: 1500\n',
+                                                                             '    timeout: 1600\n    fails_on_base: true\n    exclusive: true\n'), None),
+            'a moved case hides a malformed line': (malformed, None),
+            'a duplicate key': (lambda text: text.replace('    timeout: 1500\n', '    timeout: 1500\n    timeout: 1600\n'), None),
+            'a merge key': (lambda text: text.replace('    timeout: 1500\n', '    timeout: 1500\n    <<: {timeout: 1}\n'), None),
+        }
+        edited = {'a quoted string becomes a plain boolean': self.FIRST, 'an under-indented flow continuation': self.FIRST}
+        for name, (edit, base_edit) in findings.items():
+            with self.subTest(name):
+                only = self.only(edit, base_edit=base_edit or (lambda text: text))
+                self.assertIn(edited.get(name, self.SECOND), only)
+
+    def test_a_header_command_or_trailing_section_edit_selects_the_whole_file(self):
+        everything = [self.FIRST, self.SECOND]
+        edits = {
+            'header': lambda text: text.replace('target: app-dev', 'target: app-prod'),
+            'chart': lambda text: text.replace('chart: process/engine/start', 'chart: process/engine/start2'),
+            'after the list': lambda text: text.replace('"path:engine": "Host', '"path:engine": "A host'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                chosen = self.select(edit)
+                self.assertEqual(chosen['only'], everything)
+                self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_a_command_edit_selects_the_whole_file(self):
+        """A changed `command` is outside every case; the planner then checks the mapping (proof_cases)."""
+        self.assertEqual(self.only(lambda text: text.replace('command: process:start', 'command: process:begin')),
+                         [self.FIRST, self.SECOND])
+
+    def test_comment_blank_line_and_trailing_space_edits_select_nothing(self):
+        edits = {
+            'comment line': lambda text: text.replace(self.PEERUNIT, '      # peer first\n' + self.PEERUNIT),
+            'changed comment': lambda text: text.replace(self.PEERUNIT, '# one\n' + self.PEERUNIT).replace('# one', '# two'),
+            'header comment': lambda text: '# process:start\n' + text,
+            'blank line': lambda text: text.replace(self.PEERUNIT, '\n' + self.PEERUNIT),
+            'trailing spaces': lambda text: text.replace('\n', '  \n'),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self.assertEqual(self.select(edit), {'only': [], 'reasons': {}})
+
+    def test_a_moved_case_selects_that_case(self):
+        moved = lambda text: text.replace(self.case_text(text, self.SECOND), '').replace('  - id: ' + self.FIRST, self.case_text(text, self.SECOND) + '  - id: ' + self.FIRST)
+        self.assertEqual(self.only(moved), [self.SECOND])
+
+    def test_a_deleted_item_line_selects_the_case_that_takes_its_lines(self):
+        """Without `- id: production-...`, the rest of that case joins the first case at the head."""
+        only = self.only(lambda text: text.replace(f'  - id: {self.SECOND}\n', ''))
+        self.assertEqual(only, [self.FIRST])
+
+    def test_a_case_id_the_text_does_not_show_selects_the_whole_file(self):
+        chosen = self.select(lambda text: text.replace(f'  - id: {self.FIRST}\n', f'  - <<: {{id: {self.FIRST}}}\n'))
+        self.assertEqual(set(chosen['reasons'].values()), {'selection uncertain'})
+        self.assertEqual(len(chosen['only']), 2)
+
+    def test_an_unparseable_head_selects_the_whole_file(self):
+        self.assertIsNone(self.only(lambda text: text.replace('cases:\n', 'cases: [\n')))
+
+    def test_an_anchor_another_case_uses_selects_the_whole_file(self):
+        text = (self.PROOF / 'node/metrics.cases.yaml').read_text()
+        line = next(line for line in text.split('\n') if '&capture-snapshot' in line)
+        chosen = self.select(lambda text: text.replace(line, line + '  # shared', 1).replace('    batch: fresh-fleet\n', '    batch: fresh-fleet\n    timeout: 900\n', 1),
+                             file='node/metrics.cases.yaml')
+        self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_spread_selects_the_cases_a_removed_case_moves_to_another_node(self):
+        text = (self.PROOF / 'firewall/allow.cases.yaml').read_text()
+        first = re.search(r'\n  - id: ([a-z-]+)\n', text).group(1)
+        chosen = self.select(lambda text: text.replace(self.case_text(text, first), ''), file='firewall/allow.cases.yaml')
+        self.assertNotIn(first, chosen['only'])
+        self.assertTrue(chosen['only'])
+        self.assertEqual(set(chosen['reasons'].values()), {'file settings changed'})
+
+    def test_a_case_edit_on_every_real_file_selects_only_that_case(self):
+        """Without shared anchors or `spread`, a value edit in one case selects that case and its variants alone."""
+        batches = (self.PROOF / 'batches.yaml').read_text()
+        for file in sorted(self.PROOF.glob('*/*.cases.yaml')):
+            text = file.read_text()
+            with self.subTest(file.name):
+                try:
+                    spans = plan.case_spans(text, plan.yaml_layout(text))
+                except plan.Unmapped:
+                    self.assertIn('cases: []', text)
+                    continue
+                lines = text.split('\n')
+                for first, last, case_id in spans:
+                    summary = next((k for k in range(first, last) if re.match(r' +summary: [A-Za-z]', lines[k])), None)
+                    if summary is None:
+                        continue
+                    edited = lines[:summary] + [lines[summary] + ' Edited.'] + lines[summary + 1:]
+                    chosen = plan.changed_case_selection(text, '\n'.join(edited), batches, batches, False, [str(file)], True)
+                    anchored = any('&' in line for line in lines[first:last])
+                    if chosen['only'] is None or anchored:
+                        continue
+                    self.assertEqual({key.partition('[')[0] for key in chosen['only']} - {case_id}, set(), f'{file.name} {case_id}')
 
 
 if __name__ == '__main__':

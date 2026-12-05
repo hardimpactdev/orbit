@@ -3,7 +3,7 @@
 
 `agent` runs it from `orbit-github-token.timer`, 5 seconds after boot and every 40 minutes. It asks the container's own GitHub token
 route on the Node's forwarder, with the container's GitHub key from the model environment, and sets `github-oauth.github.com` in
-`agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. It writes only inside `agent`'s home,
+`agent`'s global Composer `auth.json`, in Composer's global home. It writes only inside `agent`'s home,
 never in a Git checkout, and never through a link that leaves the home.
 
 It never overrides a credential of `agent`'s own. Composer ranks `auth.json` above `config.json`, so before every rotation, and again
@@ -13,7 +13,7 @@ credential is set. A global `auth.json` that is a link stands Orbit down as well
 itself reports the credential it would use, and the refresher writes only when there is none or it is one of Orbit's. Its state file holds only the SHA-256
 hashes and expiries of the tokens it wrote, so a token whose hash is in it is Orbit's. The state is written before the credential, and
 nothing is written when the state cannot be. Right before it writes, it asks Composer again, so an update made during the fetch wins.
-Each run first removes Orbit's expired token, even when the fetch then fails. The token never appears in an argument or the output.
+Before invoking Composer or fetching, each run removes an expired or invalid token that Orbit owns. The token never appears in an argument or the output.
 """
 
 import datetime
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import urllib.request
@@ -39,12 +40,12 @@ class Refused(Exception):
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def expiry(value):
     try:
-        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.UTC)
     except (TypeError, ValueError):
         return None
 
@@ -54,9 +55,9 @@ def digest(token):
 
 
 def valid(issued):
-    if not isinstance(issued, dict) or not isinstance(issued.get("token"), str) or not issued["token"]:
+    if not isinstance(issued, dict) or not isinstance(issued.get("token"), str):
         return False
-    if not all(c.isalnum() or c in "_.-" for c in issued["token"]):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", issued["token"]):
         return False
     expires = expiry(issued.get("expires_at"))
     return expires is not None and expires > now()
@@ -88,30 +89,36 @@ def write_private(path, content):
 
 def composer(*arguments):
     try:
-        return subprocess.run(["composer", "--no-interaction", *arguments], capture_output=True, text=True, timeout=60)
+        return subprocess.run(["composer", "--no-interaction", *arguments], capture_output=True, text=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as exception:
         raise Refused(f"composer failed: {type(exception).__name__}") from exception
 
 
 def composer_home():
-    """The global Composer home that Composer itself names."""
-    found = composer("config", "--global", "home")
-    folder = found.stdout.strip()
-    if found.returncode != 0 or not folder.startswith("/"):
-        raise Refused("no global Composer home")
-    return folder
+    """Composer Factory::getHomeDir on Linux, before Composer reads credentials."""
+    override = os.environ.get("COMPOSER_HOME")
+    if override:
+        if not os.path.isabs(override):
+            raise Refused("no absolute global Composer home")
+        return override
+    legacy = os.path.join(HOME, ".composer")
+    if os.path.isdir("/etc/xdg") or any(key.startswith("XDG_") for key in os.environ):
+        config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+        xdg = os.path.join(config, "composer")
+        if os.path.isdir(xdg) or not os.path.isdir(legacy):
+            return xdg
+    return legacy
 
 
 def destination(folder):
     """`agent`'s global `auth.json` in `folder`, resolved, or Refused when it is not inside `agent`'s own home."""
     home = os.path.realpath(HOME)
     path = os.path.realpath(os.path.join(folder, "auth.json"))
-    inside = lambda root: path.startswith(root.rstrip("/") + "/")  # noqa: E731
-    if not inside(home) or inside(os.path.realpath(WORKSPACE)):
+    parents = pathlib.Path(path).parents
+    if pathlib.Path(home) not in parents or pathlib.Path(WORKSPACE).resolve() in parents:
         raise Refused("the global Composer home is outside agent's home; nothing is written")
     # No Git checkout holds the file, the home itself and its ancestors included: a Project's files never hold Orbit's token.
-    folder = pathlib.PurePosixPath(path).parent
-    if any(os.path.lexists(os.path.join(ancestor, ".git")) for ancestor in (folder, *folder.parents)):
+    if any(os.path.lexists(ancestor / ".git") for ancestor in parents):
         raise Refused("the global Composer home is inside a Git checkout; nothing is written")
     return path
 
@@ -236,16 +243,15 @@ def refresh():
     if stand_down(folder, entries):
         return
     path = destination(folder)
+    # A bad auth.json entry can break every Composer command, even a config query.
+    stored = held_in(read_json(path))
+    mine = ours(stored, entries)
+    if mine is not None and not valid({"token": stored, "expires_at": mine.get("expires_at")}):
+        put(path, None, stored)
     held = in_use()
-    mine = ours(held, entries)
-    if held is not None and mine is None:
+    if held is not None and ours(held, entries) is None:
         print("a GitHub credential of agent's own is set; Orbit's token is not written")
         return
-    # Orbit's own token past its expiry goes first, whatever the fetch does.
-    if mine is not None and (expiry(mine.get("expires_at")) or now()) <= now():
-        if in_use() == held:
-            put(path, None, held)
-        held = None
     issued = fetch()
     if not valid(issued):
         return
