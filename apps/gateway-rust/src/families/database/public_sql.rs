@@ -397,10 +397,11 @@ pub(crate) async fn commit(
     let Some(target) = tx
         .query(
             r#"select c.driver,c.node_id as node,s.id as server,s.node_id as server_node,
-        s.status as server_status,s.host as server_host,s.port as server_port,c.host,c.port,c."database",c.username,c.password,c.path,
+        s.status as server_status,sn.wireguard_ip as server_host,s.port as server_port,c.host,c.port,c."database",c.username,c.password,c.path,
         c.owner_instance_id as owner_instance,
         p.id as process,p.name as process_name,json_extract(p.runtime_config,'$.image') as image
         from database_connections c left join database_servers s on s.id=c.database_server_id
+        left join nodes sn on sn.id=s.node_id
         left join processes p on p.id=s.process_id where c.id=? and c.slug=?"#,
         )
         .bind(connection)
