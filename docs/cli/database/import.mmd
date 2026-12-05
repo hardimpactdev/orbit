@@ -59,7 +59,7 @@ sequenceDiagram
   %%> Limits:
   %%> - 3600 s from the start, rollback and recount included
   alt the dump loads
-    N-->>GW: finished: bytes read, tables
+    N-->>GW: Finished: bytes, tables
     %%> Result:
     %%> - task #5181 succeeds with `bytes_read`, `exit_code` 0 and `tables`; no names, no data
   else a step fails
