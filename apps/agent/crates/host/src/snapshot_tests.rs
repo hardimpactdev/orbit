@@ -120,7 +120,7 @@ fn a_restore_refuses_every_identity_mismatch_before_a_session_opens() {
         let bytes = snapshot_bytes(kind);
         let order = offline_restore(dir.path(), kind, &bytes);
         let cases: [(&str, Value, String); 5] = [
-            ("digest", json!("0".repeat(64)), kind.code("digest_mismatch")),
+            ("sha256", json!("0".repeat(64)), kind.code("digest_mismatch")),
             ("source", json!("other"), kind.code("source_mismatch")),
             ("server", json!("db2"), kind.code("source_mismatch")),
             ("connection", json!("db-other"), kind.code("source_mismatch")),
