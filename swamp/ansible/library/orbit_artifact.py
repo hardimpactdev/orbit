@@ -34,10 +34,15 @@ options:
     elements: int
     required: true
   max_seconds:
-    description: The seconds this run may spend downloading, shared by its candidates. The longest of its curl attempts gets what the
-      candidates before it left, and a candidate that would get less than 30 seconds is not tried.
+    description: The seconds this run may spend downloading, shared by its candidates. A mirror leaves the last candidate, the pin, 35
+      seconds of them, so a mirror that fails never takes the pin's attempt; a candidate that would get less than 30 seconds is not tried.
     type: int
     default: 600
+  deadline:
+    description: The host's clock (epoch seconds) by which every fetch of the phase must end, so the work after the fetch still fits. A run
+      takes no more than the time left before it, starts no download with less than 30 seconds left, and a failure that leaves less than
+      that is not retryable.
+    type: float
 notes:
   - A transport failure keeps the bytes downloaded for that URL and pin beside the destination, and the next run of the task resumes them with
     `--continue-at -`. The task's own `retries`, `until` and `delay` retry it, and `retryable` in a failed result says whether a retry can pass.
@@ -56,6 +61,8 @@ RETRYABLE_HTTP = re.compile(r'error: (?:408|429|5\d\d)\b')
 MAX_FILESIZE = 536870912
 # The least a curl attempt is worth: a candidate that the run's time leaves less than this is not tried.
 MIN_ATTEMPT_SECONDS = 30
+# What a mirror leaves the pin of the run's time: an attempt and a margin for curl's own overrun, so the pin is never skipped after a mirror.
+PIN_RESERVE_SECONDS = MIN_ATTEMPT_SECONDS + 5
 
 
 class ArtifactError(Exception):
@@ -116,13 +123,26 @@ def fetch(module):
         for stale in dest.parent.glob(f'{dest.name}.*.partial'):
             if stale not in wanted:
                 stale.unlink(missing_ok=True)
+        phase_end = args.get('deadline')
+        def phase_left():
+            return math.inf if phase_end is None else math.floor(phase_end - time.time())
+        if phase_left() < MIN_ATTEMPT_SECONDS:
+            raise ArtifactError(f'Artifact download not tried: the phase has {max(phase_left(), 0)} seconds left, under the '
+                                f'{MIN_ATTEMPT_SECONDS} of an attempt')
         failures = []
         passable = False
-        deadline = time.monotonic() + max_seconds
-        for url in args['urls']:
+        deadline = time.monotonic() + min(max_seconds, phase_left())
+        last = len(args['urls']) - 1
+        for index, url in enumerate(args['urls']):
             partial = partial_of(dest, url, pin)
             remaining = math.ceil(deadline - time.monotonic())
-            if remaining < MIN_ATTEMPT_SECONDS:
+            if index < last:
+                # A mirror leaves the pin its attempt: after a mirror fails, the pin is still tried in the same run.
+                remaining = math.floor(deadline - time.monotonic()) - PIN_RESERVE_SECONDS
+                if remaining < MIN_ATTEMPT_SECONDS:
+                    failures.append(f'{url}: not tried, the run keeps its time for the pin')
+                    continue
+            elif remaining < MIN_ATTEMPT_SECONDS:
                 failures.append(f'{url}: not tried, the {max_seconds} seconds of this run were used')
                 passable = True
                 continue
@@ -162,6 +182,8 @@ def fetch(module):
                 partial.unlink()
             failures.append(f'{url}: curl exit {code}: {tail(stderr)}')
             passable = passable or can_pass
+        # A retry needs the time of an attempt before the phase ends.
+        passable = passable and phase_left() >= MIN_ATTEMPT_SECONDS
         raise ArtifactError('All artifact candidates failed in transport: ' + '; '.join(failures), retryable=passable)
     except (ArtifactError, OSError) as error:
         return {**result, 'failed': True, 'msg': str(error), 'retryable': getattr(error, 'retryable', False)}
@@ -177,6 +199,7 @@ def main():
         'sha512': {'type': 'str'},
         'transport_exit_codes': {'type': 'list', 'elements': 'int', 'required': True},
         'max_seconds': {'type': 'int', 'default': 600},
+        'deadline': {'type': 'float'},
     }, required_one_of=[['sha256', 'sha512']], mutually_exclusive=[['sha256', 'sha512']], supports_check_mode=True)
     result = fetch(module)
     if result.pop('failed', False):

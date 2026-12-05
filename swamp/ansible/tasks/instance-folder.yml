@@ -31,12 +31,20 @@
       ansible.builtin.file: { path: "{{ folder_stage }}/.install/{{ item.name }}", state: directory, owner: root, group: root, mode: "0755" }
       loop: "{{ folder.parts | selectattr('install', 'defined') | list }}"
       loop_control: { label: "{{ item.name }}" }
+    # The parts' fetches share the time left in the phase: they end by its end less `folder_fetch_reserve`, the time the unpacking,
+    # the installers and the rest of the phase keep. The phase's playbook starts the clock (tasks/phase-clock.yml); a run without one
+    # starts it here, with the 900 seconds of the shortest phase.
+    - name: Start the phase clock
+      when: orbit_phase_end is not defined
+      ansible.builtin.include_tasks: phase-clock.yml
+      vars: { phase_seconds: 900 }
     - name: Fetch the pinned artifacts
       orbit_artifact:
         # The part's mirrors first, then the pin's own URL: a transport failure falls through to the next, a wrong digest stops the part.
         urls: "{{ (item.mirrors | default([])) + [item.url] }}"
         # The part's `max_seconds` is its whole budget, which the runs of this task share: each gets an equal part, and its candidates share that.
         max_seconds: "{{ ((item.max_seconds | default(folder_fetch_seconds)) / (folder_fetch_retries + 1)) | int }}"
+        deadline: "{{ (orbit_phase_end | int) - folder_fetch_reserve }}"
         dest: "/var/cache/orbit/instance-folders/{{ item.sha256 | default(item.sha512) }}"
         sha256: "{{ item.sha256 | default(omit) }}"
         sha512: "{{ item.sha512 | default(omit) }}"
@@ -47,9 +55,11 @@
         folder_fetch_delay: 5
         # A part without `max_seconds` has this many seconds in all.
         folder_fetch_seconds: 600
+        # What the phase keeps after the last fetch: unpacking, the installers, the checks and the rest of the phase.
+        folder_fetch_reserve: 300
       # The tool's own retry (swamp/docs/swamp-shape.md, rule 6): the module keeps the bytes of a transport failure, and the next
-      # attempt resumes them. It stops at once for a failure that cannot pass, such as a 404, a wrong digest or a full disk. The worst
-      # case of a part is its budget and the delays between its attempts, which the roles phase (1800 seconds on an Instance host) must hold.
+      # attempt resumes them. It stops at once for a failure that cannot pass, such as a 404, a wrong digest or a full disk, and when the
+      # phase's fetch time is used: a part gets its budget only while the phase still has it, so every part together ends by `deadline`.
       retries: "{{ folder_fetch_retries }}"
       delay: "{{ folder_fetch_delay }}"
       until: folder_fetched is not failed or not (folder_fetched.retryable | default(false))

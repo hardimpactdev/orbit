@@ -162,6 +162,7 @@ function writeTasks(folder: string) {
             "instance-egress.yml",
             "apt-missing.yml",
             "instance-folder.yml",
+            "phase-clock.yml",
             "instance-container-files.yml",
             "instance-vite-plus-home.yml",
             "instance-image.yml",

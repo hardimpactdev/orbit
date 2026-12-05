@@ -88,9 +88,10 @@ class ArtifactTest(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o022))
         # The run's clock, which a curl that takes time moves on.
         self.clock = [1000.0]
-        patcher = patch.object(artifact.time, 'monotonic', side_effect=lambda: self.clock[0])
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name in ['monotonic', 'time']:
+            patcher = patch.object(artifact.time, name, side_effect=lambda: self.clock[0])
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_mirror_success_does_not_fetch_upstream(self):
         run = Run(self)
@@ -234,10 +235,11 @@ class ArtifactTest(unittest.TestCase):
         run = Run(self)
         run.fetch(serve())
         argv = run.calls[0]
-        self.assertEqual(argv[argv.index('--max-time') + 1], '600')
+        # The mirror has the run's 600 seconds less the 35 it leaves the pin.
+        self.assertEqual(argv[argv.index('--max-time') + 1], '565')
         self.assertEqual(argv[argv.index('--speed-limit') + 1], '10240')
         self.assertEqual(argv[argv.index('--speed-time') + 1], '60')
-        run = Run(self, max_seconds=400)
+        run = Run(self, urls=[UPSTREAM], max_seconds=400)
         run.fetch(serve())
         self.assertEqual(run.calls[0][run.calls[0].index('--max-time') + 1], '400')
 
@@ -259,8 +261,62 @@ class ArtifactTest(unittest.TestCase):
             return serve()(argv, partial)
         result = run.fetch(slow_mirror)
         self.assertTrue(result['published'])
-        # The mirror had the 600 seconds, and the pin what it left.
-        self.assertEqual([argv[argv.index('--max-time') + 1] for argv in run.calls], ['600', '500'])
+        # The mirror had the 600 seconds less what it leaves the pin, and the pin what the mirror left.
+        self.assertEqual([argv[argv.index('--max-time') + 1] for argv in run.calls], ['565', '500'])
+
+    def test_a_failing_mirror_never_takes_the_pins_attempt_and_the_tasks_retries_reach_a_healthy_pin(self):
+        # The supported floor: 120 seconds over four runs is 30 a run. The mirror fails in transport after 2 seconds each time it is asked.
+        run = Run(self, max_seconds=120 // 4)
+        def mirror_down(argv, partial):
+            if argv[-1] == MIRROR:
+                self.clock[0] += 2
+                return 7, 'curl: (7) Failed to connect to mirror.test port 443'
+            return serve()(argv, partial)
+        results = []
+        for _ in range(4):
+            results.append(run.fetch(mirror_down))
+            if not results[-1].get('failed') or not results[-1]['retryable']:
+                break
+            self.clock[0] += 5
+        self.assertTrue(results[-1]['published'], results)
+        self.assertIn(UPSTREAM, run.urls_called)
+        self.assertEqual(run.content, b'pinned')
+        # A run with room for both: the mirror fails, and the pin still has an attempt in the same run, within the run's time.
+        run = Run(self, max_seconds=100)
+        started = self.clock[0]
+        def mirror_hangs(argv, partial):
+            if argv[-1] == MIRROR:
+                self.clock[0] += int(argv[argv.index('--max-time') + 1])
+                return 28, 'curl: (28) Operation timed out'
+            self.clock[0] += 1
+            return serve()(argv, partial)
+        result = run.fetch(mirror_hangs)
+        self.assertTrue(result['published'], result)
+        self.assertEqual(run.urls_called, [MIRROR, UPSTREAM])
+        self.assertEqual([argv[argv.index('--max-time') + 1] for argv in run.calls], ['65', '35'])
+        self.assertLessEqual(self.clock[0] - started, 100)
+
+    def test_a_run_takes_no_more_than_the_phase_has_left_and_none_starts_without_an_attempts_time(self):
+        run = Run(self, urls=[UPSTREAM], max_seconds=400, deadline=self.clock[0] + 100)
+        result = run.fetch(fails(28, stderr='curl: (28) Operation timed out'))
+        self.assertEqual(run.calls[0][run.calls[0].index('--max-time') + 1], '100')
+        self.assertTrue(result['retryable'])
+        # The phase has 20 seconds left: no download starts, and the task does not retry.
+        run = Run(self, urls=[UPSTREAM], max_seconds=400, deadline=self.clock[0] + 20)
+        result = run.fetch(serve())
+        self.assertTrue(result['failed'])
+        self.assertFalse(result['retryable'])
+        self.assertEqual(run.calls, [])
+        self.assertEqual(result['msg'], 'Artifact download not tried: the phase has 20 seconds left, under the 30 of an attempt')
+        # A failure that uses what the phase had left is not retryable either.
+        run = Run(self, urls=[UPSTREAM], max_seconds=400, deadline=self.clock[0] + 50)
+        def uses_it(argv, partial):
+            self.clock[0] += 50
+            return 28, 'curl: (28) Operation timed out'
+        self.assertFalse(run.fetch(uses_it)['retryable'])
+        # A cached artifact is published whatever the phase has left.
+        run = Run(self, existing=b'pinned', deadline=self.clock[0] - 1)
+        self.assertFalse(run.fetch(serve()).get('failed'))
 
     def test_a_candidate_that_the_runs_time_leaves_under_thirty_seconds_is_not_tried(self):
         run = Run(self, max_seconds=600)
@@ -408,7 +464,7 @@ class FolderFetchTaskTest(unittest.TestCase):
         task = self.task()
         self.assertEqual('{{ folder_fetch_retries }}', task['retries'])
         self.assertEqual('{{ folder_fetch_delay }}', task['delay'])
-        self.assertEqual({'folder_fetch_retries': 3, 'folder_fetch_delay': 5, 'folder_fetch_seconds': 600}, task['vars'])
+        self.assertEqual({'folder_fetch_retries': 3, 'folder_fetch_delay': 5, 'folder_fetch_seconds': 600, 'folder_fetch_reserve': 300}, task['vars'])
         self.assertEqual('folder_fetched is not failed or not (folder_fetched.retryable | default(false))', task['until'])
         self.assertEqual('folder_fetched', task['register'])
 
@@ -416,6 +472,7 @@ class FolderFetchTaskTest(unittest.TestCase):
         module = self.task()['orbit_artifact']
         self.assertEqual("{{ (item.mirrors | default([])) + [item.url] }}", module['urls'])
         self.assertEqual("{{ ((item.max_seconds | default(folder_fetch_seconds)) / (folder_fetch_retries + 1)) | int }}", module['max_seconds'])
+        self.assertEqual("{{ (orbit_phase_end | int) - folder_fetch_reserve }}", module['deadline'])
 
     def budgets(self):
         recipe = json.loads((ROOT.parent / 'apps/gateway/resources/machine-software/core.yaml').read_text())
@@ -442,6 +499,52 @@ class FolderFetchTaskTest(unittest.TestCase):
             with self.subTest(part=name):
                 self.assertTrue(floor <= seconds <= ceiling)
                 self.assertLessEqual(runs * (seconds // runs) + delays, phase)
+
+    def test_a_cold_hosts_parts_together_fit_the_roles_phase_and_leave_room_for_what_follows(self):
+        # A cold host: no part is cached, and every attempt of every part hangs until curl's `--max-time`, the worst case. The roles
+        # phase already spent 300 seconds before the shared folders (images, packages). Each part runs as the task runs it: four runs at
+        # most, five seconds apart, while the module says a retry can pass.
+        vars = self.task()['vars']
+        recipe = json.loads((ROOT.parent / 'apps/gateway/resources/machine-software/core.yaml').read_text())
+        parts = [part for folder in ['runtime', 'agent'] for part in recipe['instances'][folder].values()]
+        clock = [0.0]
+        phase_end = clock[0] + self.ROLES_PHASE_SECONDS
+        clock[0] += 300
+        # The room the phase keeps after the fetches (the task's own value is checked above).
+        reserve = vars.get('folder_fetch_reserve', 300)
+        deadline = phase_end - reserve
+        with patch.object(artifact.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(artifact.time, 'time', side_effect=lambda: clock[0]):
+            for index, part in enumerate(parts):
+                with tempfile.TemporaryDirectory() as folder:
+                    def hangs(argv):
+                        clock[0] += int(argv[argv.index('--max-time') + 1])
+                        return 28, '', 'curl: (28) Operation timed out'
+                    module = SimpleNamespace(check_mode=False, run_command=hangs, params={
+                        'urls': (part.get('mirrors') or []) + [f'https://example.test/{index}'], 'dest': f'{folder}/part', 'sha256': '0' * 64,
+                        'transport_exit_codes': CODES, 'deadline': deadline,
+                        'max_seconds': int(part.get('max_seconds', vars['folder_fetch_seconds']) / (vars['folder_fetch_retries'] + 1))})
+                    for attempt in range(vars['folder_fetch_retries'] + 1):
+                        result = artifact.fetch(module)
+                        if not result.get('failed') or not result['retryable']:
+                            break
+                        if attempt < vars['folder_fetch_retries']:
+                            clock[0] += vars['folder_fetch_delay']
+        # The fetches end by the deadline, give or take one delay, and leave the unpacking and installers their reserve inside the phase.
+        self.assertLessEqual(clock[0], deadline + vars['folder_fetch_delay'])
+        self.assertGreaterEqual(phase_end - clock[0], reserve - vars['folder_fetch_delay'])
+
+    def test_the_phase_clock_starts_before_the_roles_and_in_the_role_adds_node_step(self):
+        converge = yaml.safe_load((ROOT / 'ansible/operation-node-converge.yml').read_text())
+        tasks = next(play for play in converge if play.get('name') == 'Reconcile recorded Node state')['tasks']
+        names = [task['name'] for task in tasks]
+        clock = tasks[names.index('Start the clock of the roles phase')]
+        self.assertLess(names.index('Start the clock of the roles phase'), names.index('Reconcile selected recorded roles'))
+        self.assertEqual('tasks/phase-clock.yml', clock['ansible.builtin.include_tasks']['file'])
+        self.assertEqual('{{ intent.roles_seconds | default(900) }}', clock['vars']['phase_seconds'])
+        role_add = yaml.safe_load((ROOT / 'ansible/operation-node-role-add.yml').read_text())
+        node = next(play for play in role_add if play.get('tags') == ['node'] and play.get('hosts') == 'role_node')
+        self.assertEqual('tasks/phase-clock.yml', node['tasks'][0]['ansible.builtin.import_tasks'])
+        self.assertEqual({'phase_seconds': 900}, node['tasks'][0]['vars'])
 
     def test_the_rust_toolchain_has_a_budget_whose_runs_still_have_time_to_move_the_tarball(self):
         budget = self.budgets()['rust']

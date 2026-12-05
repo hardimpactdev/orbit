@@ -26,6 +26,8 @@
     - name: Reload units
       ansible.builtin.systemd: { daemon_reload: true }
   tasks:
+    # The node step's `timeout 900` (workflow-operation-node-role-add.yaml), which the shared folders' fetch must leave room in.
+    - { name: Start the clock of the node step, ansible.builtin.import_tasks: tasks/phase-clock.yml, vars: { phase_seconds: 900 } }
     - { name: Reconcile the role runtime, ansible.builtin.import_tasks: tasks/node-role-runtime.yml }
 - name: ClickHouse configuration
   hosts: clickhouse_node

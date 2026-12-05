@@ -514,7 +514,8 @@ final readonly class RecipeLoader
     /**
      * The whole fetch budget of a part, in seconds: every attempt, every URL and the delays between attempts. The fetch task gives each of its
      * four runs a quarter of it and adds three delays of five seconds, so a part at the ceiling takes at most 1,615 seconds, which the roles
-     * phase of an Instance host holds (NodeDesiredConvergeInput::InstanceHostRolesSeconds, 1,800) with the rest of its work. The floor is the
+     * phase of an Instance host holds (NodeDesiredConvergeInput::InstanceHostRolesSeconds, 1,800). All parts together also stay within the
+     * time left in the phase, less what the unpacking and installers keep (swamp/ansible/tasks/instance-folder.yml). The floor is the
      * 30 seconds that a run must have to try a URL, four times over.
      */
     public const int MinFetchSeconds = 120;

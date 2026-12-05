@@ -55,7 +55,7 @@ exit 1
 const calls = (f: { folder: string }) => Deno.readTextFileSync(`${f.folder}/curl.log`).trim().split("\n");
 
 Deno.test({
-    name: "a part's mirror is tried before its pin, each attempt has a run's share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code",
+    name: "a part's mirror is tried before its pin and leaves it time, each run has a share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code",
     ignore: !hasAnsible,
     async fn() {
         const f = await fetchFixture();
@@ -68,15 +68,15 @@ Deno.test({
             // A 404 will repeat: the task did not retry it.
             assertStringIncludes(result.output, '"attempts": 1');
             assert(!f.has("opt/orbit-runtime/777777777771"));
-            // A 404 will repeat, so each URL is asked once, the mirror first. Both attempts carry a run's share, 400 of the part's 1600 seconds, and resume from what is there.
+            // A 404 will repeat, so each URL is asked once, the mirror first. The pin has a run's share, 400 of the part's 1600 seconds; the mirror
+            // has that less the 35 seconds it leaves the pin. Both resume from what is there.
             const lines = calls(f);
             assertEquals(lines.length, 2, lines.join("\n"));
             assertStringIncludes(lines[0], MIRROR);
             assertStringIncludes(lines[1], PIN);
-            for (const line of lines) {
-                assertStringIncludes(line, "--max-time 400");
-                assertStringIncludes(line, "--continue-at -");
-            }
+            assertStringIncludes(lines[0], "--max-time 365");
+            assertStringIncludes(lines[1], "--max-time 400");
+            for (const line of lines) assertStringIncludes(line, "--continue-at -");
         } finally {
             f.cleanup();
         }

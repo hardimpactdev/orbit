@@ -15,6 +15,8 @@ cases = [
   "test_the_time_limit_is_the_parts_and_a_stalled_transfer_ends_early",
   "test_a_time_limit_out_of_range_is_refused",
   "test_the_candidates_of_a_run_share_its_time",
+  "test_a_failing_mirror_never_takes_the_pins_attempt_and_the_tasks_retries_reach_a_healthy_pin",
+  "test_a_run_takes_no_more_than_the_phase_has_left_and_none_starts_without_an_attempts_time",
   "test_a_candidate_that_the_runs_time_leaves_under_thirty_seconds_is_not_tried",
   "test_a_download_is_never_more_than_the_size_limit_however_many_runs_resume_it",
   "test_the_size_limit_is_the_real_one_in_the_curl_options",
@@ -30,6 +32,8 @@ cases = [
   "test_the_task_retries_a_failure_that_can_pass_and_waits_between_attempts",
   "test_the_task_hands_the_module_the_mirrors_then_the_pin_and_a_share_of_the_parts_budget",
   "test_the_worst_case_of_a_part_fits_the_roles_phase_of_an_instance_host",
+  "test_a_cold_hosts_parts_together_fit_the_roles_phase_and_leave_room_for_what_follows",
+  "test_the_phase_clock_starts_before_the_roles_and_in_the_role_adds_node_step",
   "test_the_rust_toolchain_has_a_budget_whose_runs_still_have_time_to_move_the_tarball",
 ]
 file = "swamp/tests/ansible_artifact_test.py"
@@ -40,10 +44,13 @@ inputs = [
   "apps/gateway/resources/machine-software/core.yaml",
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
+  "swamp/ansible/operation-node-converge.yml",
+  "swamp/ansible/operation-node-role-add.yml",
   "swamp/ansible/library/orbit_artifact.py",
   "swamp/ansible/requirements.txt",
   "swamp/ansible/requirements.yml",
   "swamp/ansible/shape-gate-requirements.txt",
   "swamp/ansible/tasks/instance-folder.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/ansible/transport-exit-codes.json",
 ]

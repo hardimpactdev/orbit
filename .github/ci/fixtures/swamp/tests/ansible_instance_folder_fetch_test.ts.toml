@@ -1,6 +1,6 @@
 order = 86
 cases = [
-  "a part's mirror is tried before its pin, each attempt has a run's share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code",
+  "a part's mirror is tried before its pin and leaves it time, each run has a share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code",
 ]
 file = "swamp/tests/ansible_instance_folder_fetch_test.ts"
 # One run of the install: 3 s locally. Estimate ceil(seconds * 3.5) + 1.
@@ -23,6 +23,7 @@ inputs = [
   "swamp/ansible/tasks/instance-egress.yml",
   "swamp/ansible/tasks/instance-container-files.yml",
   "swamp/ansible/tasks/instance-folder.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/ansible/tasks/instance-host.yml",
   "swamp/ansible/tasks/instance-image.yml",
   "swamp/ansible/tasks/instance-network-*.yml",
@@ -38,4 +39,4 @@ inputs = [
 ]
 
 [case_costs]
-"a part's mirror is tried before its pin, each attempt has a run's share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code" = 12
+"a part's mirror is tried before its pin and leaves it time, each run has a share of the part's budget, and a fetch that fails on every candidate names each URL and curl's exit code" = 12
