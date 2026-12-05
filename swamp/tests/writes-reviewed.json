@@ -380,10 +380,6 @@
    "Remove the copied archive": "unreviewed",
    "Remove the source archive": "unreviewed"
   },
-  "operation-metrics-credentials-reset": {
-   "Check the pending one": "read-only",
-   "Confirm the new login": "unreviewed"
-  },
   "operation-metrics-disable": {
    "Check it is gone": "read-only"
   },

@@ -91,9 +91,13 @@ Before every request, Gateway Caddy calls `GET /api/v1/metrics/grafana/authorize
 
 All Metrics API routes require exactly one active Gateway Node and an access grant to that Gateway Node (`node_access.required`, 403, otherwise).
 
-The Grafana user is `admin` with a random password generated on first enable and stored encrypted on the Metrics Node. `orbit metrics:credentials` (`GET /api/v1/metrics/credentials`, `Cache-Control: no-store`) reads the stored password without contacting the Node. `orbit metrics:credentials --reset` (`POST /api/v1/metrics/credentials/reset`) starts an Operation (202) that updates the password via Grafana's API, verifies login, and promotes the new password only on HTTP 200. Enable, removal, and credential reset share an admission lock. A competing mutation returns `operation.target_busy` while the first Operation owns the role.
+The Grafana user is `admin` with a random password generated on first enable and stored encrypted on the Metrics Node. `orbit metrics:credentials` (`GET /api/v1/metrics/credentials`, `Cache-Control: no-store`) reads the stored password without contacting the Node. `orbit metrics:credentials --reset` (`POST /api/v1/metrics/credentials/reset`) starts an Operation (202) that updates the password via Grafana's API, verifies login, and promotes the new password only when the new login works. Enable, removal, and credential reset share an admission lock. A competing mutation returns `operation.target_busy` while the first Operation owns the role.
 
-Credential reset uses Swamp with the `metrics` family off. The Rust reset worker in a Gateway release container reaches Grafana through the release bridge and the host’s WireGuard source translation.
+The Rust Gateway runs the reset on the Metrics Node's executor as one [`grafana.admin_password.rotate`](/reference/executor#grafana-administrator-password) order. The order carries the active and the pending password sealed to the recipient key on the Node record (`nodes.executor_database_recipient`, which a converge reports), so neither password reaches argv, a log, the Operation input or its result. The executor talks to Grafana over loopback only. A Node without a WireGuard address, without a recorded recipient key, or whose executor does not report the action gets `metrics.executor_unavailable` (409) before anything is recorded. There is no Swamp path, and PHP refuses a reset that does not reach the Rust `metrics` family the same way.
+
+A failed, cancelled or timed-out reset keeps the active and the pending password. The next reset reuses the pending one and checks it before any change, so a change that landed after the deadline is settled then.
+
+Grafana reads its password file (`/etc/orbit/metrics/grafana/admin-password`, mounted as `GF_SECURITY_ADMIN_PASSWORD__FILE`) only on first run, when it creates the administrator in an empty data volume. A reset changes the password in Grafana's database and in the Gateway's record, not in that file, so the file keeps the password from enable.
 
 ## Disable and purge
 
@@ -118,6 +122,7 @@ Metrics endpoints return these error codes:
 | `metrics.node_ineligible`, `metrics.node_inactive` | 409 | Target Node is inactive or ineligible for Metrics. |
 | `metrics.exporter_node_inactive`, `metrics.exporter_node_ineligible` | 409 | Target exporter Node is inactive or ineligible. |
 | `metrics.credentials_missing` | 409 / 422 | Stored Grafana credentials are missing (422 on read, 409 on reset). |
+| `metrics.executor_unavailable` | 409 | The Metrics Node cannot run the credential reset on its executor: no WireGuard address, no recorded recipient key, or no report of `grafana.admin_password.rotate`. Nothing is recorded. |
 | `node.role_conflict` | 409 / 422 | Metrics role is already assigned, or attempted to disable the Metrics Node's own exporter. |
 | `metrics.platform_unsupported` | 422 | Target Node is not Linux. |
 | `metrics.force_required` | 422 | `--force` was omitted on `metrics:disable`. |

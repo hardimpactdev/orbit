@@ -80,7 +80,7 @@ final readonly class RustLocalOperation
 
         $valid = match ($engine['local_plan'] ?? null) {
             self::MetricsExporter => self::ownsMetricsExporter($operation, $engine['observed_preference'] ?? null),
-            self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation, $engine['source'] ?? null),
+            self::MetricsCredentialReset => self::ownsMetricsCredentialReset($operation),
             'tasks.pr_ready.r1', 'tasks.pr_merge.r1', 'tasks.dependency_merge.r1' => TaskRustForge::binds($operation, $engine),
             'vault.setup.r1', 'vault.sync.r1' => self::ownsVault($operation, $engine),
             default => false,
@@ -103,7 +103,8 @@ final readonly class RustLocalOperation
             && ($receiptPlan['fence'] ?? null) === $fence;
     }
 
-    private static function ownsMetricsCredentialReset(Operation $operation, mixed $source): bool
+    /** The Rust worker runs the reset as one executor step on the Metrics Node; no Gateway source address is bound. */
+    private static function ownsMetricsCredentialReset(Operation $operation): bool
     {
         $target = $operation->input['address'] ?? null;
         $fingerprint = $operation->input['pending_fingerprint'] ?? null;
@@ -112,7 +113,6 @@ final readonly class RustLocalOperation
             && $operation->operation_version === 1 && $operation->parent_operation_id === null
             && $operation->target_type === 'metrics' && $operation->node_id !== null && $operation->target_id === $operation->node_id
             && ($operation->status->terminal() || $operation->lock_key === MetricsMutationFence::LockKey)
-            && is_string($source) && filter_var($source, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
             && is_string($target) && filter_var($target, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
             && is_string($fingerprint) && preg_match('/\A[a-f0-9]{64}\z/', $fingerprint) === 1;
     }

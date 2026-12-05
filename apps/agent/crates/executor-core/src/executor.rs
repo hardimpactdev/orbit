@@ -421,8 +421,9 @@ impl<R: Run> Executor<R> {
             return Ok(reply(&key, outcome, Source::Ran));
         }
         let mut input = order.input().clone();
-        if matches!(key.action, Action::ConnGuestThreadRead | Action::ConnGuestThreadSend) {
-            // Neither action is replayed after its open record. Only the live verified order can open its envelope.
+        if matches!(key.action, Action::ConnGuestThreadRead | Action::ConnGuestThreadSend | Action::GrafanaAdminPasswordRotate) {
+            // None of these actions is replayed after its open record. Only the live verified order can open its envelope,
+            // so the journal never holds a ciphertext beside the key that opens it.
             if let Some(input) = input.as_object_mut() {
                 input.remove("sealed");
             }
@@ -623,7 +624,8 @@ mod tests {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
             "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.guest_session.issue" | "conn.session.issue"
-            | "conn.pairing.issue" | "conn.guest_project.inspect" | "conn.guest_thread.send" | "conn.guest_thread.read" | "ufw.ensure_rule" => "7",
+            | "conn.pairing.issue" | "conn.guest_project.inspect" | "conn.guest_thread.send" | "conn.guest_thread.read" | "ufw.ensure_rule"
+            | "grafana.admin_password.rotate" => "7",
             _ => "12",
         }
         .into();
@@ -636,6 +638,7 @@ mod tests {
                 "port":"any", "protocol":"any", "comment":"acme:members", "ensure":"absent"
             }),
             "conn.guest_thread.send" | "conn.guest_thread.read" => serde_json::json!({"sealed": "ciphertext-fixture", "incarnation": "witness.fixture"}),
+            "grafana.admin_password.rotate" => serde_json::json!({"sealed": "ciphertext-fixture", "pending_sha256": "witness.fixture"}),
             _ => serde_json::json!({}),
         };
         let keys = pinned(1);
@@ -1282,7 +1285,7 @@ mod tests {
 
     #[test]
     fn conn_guest_thread_journal_omits_the_sealed_envelope_and_keeps_the_first_result() {
-        for action in ["conn.guest_thread.send", "conn.guest_thread.read"] {
+        for action in ["conn.guest_thread.send", "conn.guest_thread.read", "grafana.admin_password.rotate"] {
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let runs = Arc::new(AtomicUsize::new(0));

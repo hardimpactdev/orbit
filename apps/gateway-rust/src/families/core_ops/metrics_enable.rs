@@ -254,7 +254,6 @@ async fn prepare_site(
     }
     let mut grafana = GatewayGrafana {
         target: SocketAddr::new(publication.address, 3000),
-        active: secret,
         pending: secret,
     };
     if !matches!(grafana.pending_login().await, Login::Admin) {

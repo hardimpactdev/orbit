@@ -284,43 +284,24 @@ it('blocks generic Metrics role mutations during credential reset', function (st
     Bus::assertNotDispatched(StartAdmittedSwampRun::class);
 })->with(['add', 'converge', 'remove', 'relocate']);
 
-it('persists Rust credential reset ownership only for the selected family and matching worker store', function (string $families, bool $matching): void {
+it('refuses a credential reset that reaches PHP instead of the Rust metrics family, recording nothing', function (string $families): void {
     config(['orbit.rust_families' => $families, 'orbit.rust_socket' => '']);
-    $rust = $families === 'metrics' && $matching;
     $this->target->roles()->create(['role' => RoleName::Metrics, 'status' => 'active']);
     $scope = new SettingScope(SettingScopeType::Node, $this->target->id);
     $settings = app(SettingRepository::class);
     $settings->put($scope, NativeMetricsCredentialManager::ActivePasswordKey, 'credential-fixture', SettingValueProtection::Secret);
-    $worker = $this->worker;
-    $worker['plans'] = [RustLocalOperation::MetricsCredentialReset];
-    if (! $matching) {
-        $worker['store']['inode']++;
-    }
-    Http::fake(['*/engine/local-plans' => function () use ($worker) {
-        expect(DB::transactionLevel())->toBe(0);
+    Http::fake();
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->never();
 
-        return Http::response($worker);
-    }]);
-    $this->mock(MachineBus::class)->shouldReceive('publishStart')->times($rust ? 1 : 0);
-    $id = $this->call('POST', '/api/v1/metrics/credentials/reset', server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
-        ->assertAccepted()->json('data.id');
-    $operation = Operation::query()->findOrFail($id);
-    $pending = $settings->get($scope, NativeMetricsCredentialManager::PendingPasswordKey);
+    $this->call('POST', '/api/v1/metrics/credentials/reset', server: ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], content: '{}')
+        ->assertConflict()->assertJsonPath('error.code', 'metrics.executor_unavailable');
 
-    expect(RustLocalOperation::owns($operation))->toBe($rust)
-        ->and($operation->lock_key)->toBe(MetricsMutationFence::LockKey)
-        ->and($operation->input['pending_fingerprint'])->toBe(hash('sha256', $pending))
-        ->and($operation->state['engine']['source'] ?? null)->toBe($rust ? $this->gateway->wireguard_ip : null)
-        ->and($operation->state['swamp_start']['workflow'] ?? null)->toBe($rust ? null : 'operation-metrics-credentials-reset');
+    expect($settings->get($scope, NativeMetricsCredentialManager::PendingPasswordKey))->toBeNull();
+    $this->assertDatabaseCount('operations', 0);
     $this->assertDatabaseCount('operation_engine_steps', 0);
-    if ($rust) {
-        Bus::assertNotDispatched(StartAdmittedSwampRun::class);
-    } else {
-        Bus::assertDispatched(StartAdmittedSwampRun::class, fn ($job): bool => $job->operationId === $id);
-    }
-    Http::assertSentCount($families === 'metrics' ? 1 : 0);
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+    Http::assertNothingSent();
 })->with([
-    'selected family and matching worker store' => ['metrics', true],
-    'selected family and different worker store' => ['metrics', false],
-    'all families off and matching worker store' => ['', true],
+    'metrics family selected' => ['metrics'],
+    'all families off' => [''],
 ]);

@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Domain\Metrics\MetricsCredentialResetProjection;
 use App\Domain\Metrics\MetricsExporterOperationProjection;
 use App\Domain\Metrics\MetricsRoleProjection;
 
@@ -16,15 +15,7 @@ foreach (['metrics.exporter_enable' => 'operation-metrics-exporter-enable', 'met
     ];
 }
 
-$credentials = ['metrics.credentials_reset' => [
-    'workflow' => 'operation-metrics-credentials-reset',
-    'projection' => MetricsCredentialResetProjection::class,
-    'workflow_inputs' => true,
-    'terminal_result' => ['job' => 'credentials', 'step' => 'Assert the new login', 'native' => true],
-    'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^metrics-credentials-operation-[1-9][0-9]*-(probe|apply|confirm)$']],
-]];
-
-return $credentials + $exporters + ['metrics.enable' => [
+return $exporters + ['metrics.enable' => [
     'workflow' => 'operation-metrics-enable',
     'projection' => MetricsRoleProjection::class,
     'workflow_inputs' => true,

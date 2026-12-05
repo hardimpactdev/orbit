@@ -1,18 +1,16 @@
-//! Admission for the Metrics credential rotation on the key-holding worker.
+//! Admission for the Metrics credential rotation, run on the Metrics Node's executor.
 use laravel::axum::http::StatusCode;
 use laravel::db::AnyTransaction;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::net::Ipv4Addr;
 
-use super::metrics_credentials_worker::{ACTIVE_KEY, PENDING_KEY, protected_setting};
+use super::metrics_credentials_worker::{
+    ACTION, ACTIVE_KEY, FENCE, KIND, PENDING_KEY, admit_step, protected_setting, recipient,
+};
 use crate::activity_http::{Answer, error, gateway_db};
 use crate::credential_admission::Replay;
 use crate::engine;
 use crate::public_http::{operation_receipt, operation_replay_receipt};
-
-pub(super) const KIND: &str = "metrics.credentials_reset";
-const LOCK: &str = "metrics:role";
 
 #[derive(laravel::db::FromRow)]
 struct MetricNode {
@@ -20,23 +18,31 @@ struct MetricNode {
     status: String,
     platform: String,
     wireguard_ip: Option<String>,
-    ssh_host_fingerprint: Option<String>,
 }
 
 fn reject(status: StatusCode, code: &'static str, message: &str) -> Answer {
     error(status, code, message, json!({}))
 }
 
+/// The Metrics Node cannot run the rotation on its executor: no WireGuard address for Grafana, no recorded recipient key,
+/// or no report of `grafana.admin_password.rotate`. Nothing is recorded.
+fn executor_unavailable() -> Answer {
+    reject(
+        StatusCode::CONFLICT,
+        "metrics.executor_unavailable",
+        "The Metrics Node cannot run the credential reset on its executor.",
+    )
+}
+
 struct Target {
     node: i64,
     address: String,
-    local_source: Option<Ipv4Addr>,
 }
 
 async fn target(tx: &mut AnyTransaction<'_>) -> laravel::Result<Result<Target, Answer>> {
     let metrics = tx
         .query(
-            "select n.id, n.status, n.platform, n.wireguard_ip, n.ssh_host_fingerprint
+            "select n.id, n.status, n.platform, n.wireguard_ip
                 from node_roles r join nodes n on n.id = r.node_id
                 where r.role = 'metrics' and r.status = 'active' limit 2",
         )
@@ -56,40 +62,37 @@ async fn target(tx: &mut AnyTransaction<'_>) -> laravel::Result<Result<Target, A
             "Reset requires its active Linux Metrics Node.",
         )));
     }
-    let gateways = tx
-        .query("select n.wireguard_ip from nodes n where n.status = 'active' and exists
-                (select 1 from node_roles r where r.node_id = n.id and r.role = 'gateway' and r.status = 'active') limit 2")
-        .select_as::<GatewayAddress>()
-        .await?;
-    let [gateway] = gateways.as_slice() else {
-        return Ok(Err(reject(
-            StatusCode::CONFLICT,
-            "metrics.gateway_ambiguous",
-            "Metrics publication requires exactly one active Gateway.",
-        )));
-    };
-    let address = node.wireguard_ip.clone().unwrap_or_default();
-    let local_source = gateway
-        .wireguard_ip
-        .as_deref()
-        .and_then(|v| v.parse().ok())
-        .filter(|_| {
-            address.parse::<Ipv4Addr>().is_ok()
-                && node
-                    .ssh_host_fingerprint
-                    .as_ref()
-                    .is_some_and(|v| !v.is_empty())
-        });
     Ok(Ok(Target {
         node: node.id,
-        address,
-        local_source,
+        address: node.wireguard_ip.clone().unwrap_or_default(),
     }))
 }
 
-#[derive(laravel::db::FromRow)]
-struct GatewayAddress {
-    wireguard_ip: Option<String>,
+/// Whether the Node can run the rotation: Grafana's address, the recorded recipient key, and the reported action.
+async fn executor_ready(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+    address: &str,
+) -> laravel::Result<bool> {
+    if address.parse::<std::net::Ipv4Addr>().is_err() || recipient(tx, node).await?.is_none() {
+        return Ok(false);
+    }
+    let report = tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|report| {
+            serde_json::from_value::<orbit_nats::machine::NodeCapabilities>(report).ok()
+        });
+    Ok(reports(report.as_ref()))
+}
+
+fn reports(report: Option<&orbit_nats::machine::NodeCapabilities>) -> bool {
+    let name = ACTION.name();
+    report.is_some_and(|report| {
+        report.actions.iter().any(|action| action == name)
+            && report.node_targets.iter().any(|target| target == name)
+    })
 }
 
 async fn pending_fingerprint(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<String> {
@@ -131,15 +134,11 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         (status in ('queued','running','waiting') and
          (kind in ('metrics.enable','metrics.disable','metrics.credentials_reset') or
           (kind in ('node.role_add','node.role_converge','node.role_remove','node.role_relocate') and json_extract(input,'$.role') = 'metrics'))) limit 1")
-        .bind(LOCK).scalar::<i64>().await?.is_some()
+        .bind(FENCE).scalar::<i64>().await?.is_some()
     {
         return Ok(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Metrics Operation holds the role or its credential."));
     }
-    let Target {
-        node,
-        address,
-        local_source,
-    } = match target(&mut tx).await? {
+    let Target { node, address } = match target(&mut tx).await? {
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
@@ -153,14 +152,10 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
             "The stored Grafana credential is missing.",
         ));
     }
-    let ssh = if local_source.is_none() {
-        match crate::swamp_start::ssh_input(&mut tx, node).await? {
-            Ok(ssh) => Some(ssh),
-            Err(answer) => return Ok(answer),
-        }
-    } else {
-        None
-    };
+    // Checked before the pending generation exists, so a refusal records nothing.
+    if !executor_ready(&mut tx, node, &address).await? {
+        return Ok(executor_unavailable());
+    }
     let fingerprint = pending_fingerprint(&mut tx, node).await?;
     let now = engine::now();
     let longest = tx
@@ -172,11 +167,8 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         .bind(KIND)
         .scalar::<i64>()
         .await?;
-    let budget = longest.map_or(1800, |seconds| 900.max(((seconds + 39) / 40) * 60));
-    let mut input = json!({"address":address,"pending_fingerprint":fingerprint});
-    if let Some(ssh) = ssh {
-        input["ssh_execution"] = ssh;
-    }
+    let budget = longest.map_or(900, |seconds| 900.max(((seconds + 39) / 40) * 60));
+    let input = json!({"address":address,"pending_fingerprint":fingerprint});
     let id = tx
         .query("insert into operations
              (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
@@ -185,35 +177,24 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
         .bind(KIND).bind(node).bind(node).bind(input.to_string()).bind(request_id)
         .bind(identity.as_ref().map(|r| r.key.as_str()))
         .bind(identity.as_ref().map(|r| r.fingerprint.as_str()))
-        .bind(LOCK).bind(&now).bind(&now)
+        .bind(FENCE).bind(&now).bind(&now)
         .insert_returning_id().await?.ok_or_else(|| engine::fail("missing Metrics operation ID"))?;
-    if let Some(source) = local_source {
-        let state = json!({
-            "engine":{"source":source,"owner":"rust","local_plan":KIND,"deadline_ms":engine::now_ms()+budget*1000,
-                      "budget_seconds":budget,"start_pending":true},
-            "swamp_run_id":format!("engine-{id}")
-        });
-        tx.query("update operations set state = ? where id = ?")
-            .bind(state.to_string())
-            .bind(id)
-            .statement()
-            .await?;
-    } else {
-        crate::swamp_start::start(
-            &mut tx,
-            id,
-            node,
-            Some("operation-metrics-credentials-reset"),
-        )
+    let state = json!({
+        "engine":{"owner":"rust","local_plan":KIND,"deadline_ms":engine::now_ms()+budget*1000,
+                  "budget_seconds":budget,"start_pending":true},
+        "swamp_run_id":format!("engine-{id}")
+    });
+    tx.query("update operations set state = ? where id = ?")
+        .bind(state.to_string())
+        .bind(id)
+        .statement()
         .await?;
-    }
+    admit_step(&mut tx, id, node).await?;
     crate::firewall_notices::operation(&mut tx, id, true, true).await?;
     let answer = operation_receipt(&mut tx, id, request_id).await?;
     tx.commit().await?;
     drop(writer);
-    if local_source.is_some()
-        && let Err(error) = engine::publish_start(id).await
-    {
+    if let Err(error) = engine::publish_start(id).await {
         tracing::warn!(operation = id, %error, "Metrics start remains pending");
     }
     Ok(answer)
@@ -223,6 +204,22 @@ pub(crate) async fn commit(request_id: &str, identity: Option<Replay>) -> larave
 mod tests {
     use super::*;
     use laravel::crypt::{Cipher, Encrypter};
+
+    #[test]
+    fn the_node_must_report_the_rotation_as_a_node_target() {
+        let report = |actions: &[&str], targets: &[&str]| orbit_nats::machine::NodeCapabilities {
+            actions: actions.iter().map(|name| (*name).to_owned()).collect(),
+            node_targets: targets.iter().map(|name| (*name).to_owned()).collect(),
+            features: vec![],
+            version: "0.0.0".into(),
+            clock_synchronized: None,
+        };
+        let name = ACTION.name();
+        assert!(reports(Some(&report(&[name], &[name]))));
+        assert!(!reports(Some(&report(&[name], &[]))));
+        assert!(!reports(Some(&report(&[], &[name]))));
+        assert!(!reports(None));
+    }
 
     #[tokio::test]
     async fn pending_generation_is_encrypted_and_reused_until_settlement() {

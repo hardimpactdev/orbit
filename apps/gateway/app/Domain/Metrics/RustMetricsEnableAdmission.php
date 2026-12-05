@@ -11,6 +11,7 @@ use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\MetricsFootprint;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
+use App\Models\Node;
 use App\Models\NodeRole;
 use App\Support\ValidatedData;
 use SensitiveParameter;
@@ -35,8 +36,7 @@ final readonly class RustMetricsEnableAdmission
         $caddy = ValidatedData::object($input['caddy']);
         $publication = ValidatedData::object($caddy['caddy']);
         $leaves = RouteExecutionProof::objects(ValidatedData::object($input['certificates'])['leaves']);
-        $recipient = config('metrics.executor_recipients.'.$node->id);
-        $public = is_string($recipient) ? base64_decode($recipient, true) : false;
+        $public = self::recipient($node) ?? false;
         if ($node->architecture !== 'x86_64' || $caddy['node_id'] !== $node->id || $publication['unserved']
             || count($fleet) !== 1 || $fleet[0]['exporter_node_id'] !== $node->id || $fleet[0]['enabled'] !== true
             || data_get($fleet[0], 'service.pools') !== [] || data_get($fleet[0], 'service.caddy') !== null
@@ -200,6 +200,18 @@ final readonly class RustMetricsEnableAdmission
     }
 
     /** @return array<string,mixed> */
+    /**
+     * The Node's recorded executor recipient key, which its converge reported (docs/reference/executor.md#the-database-recipient-key),
+     * as raw public key bytes, or null when the Node has none.
+     */
+    public static function recipient(Node $node): ?string
+    {
+        $recipient = $node->executor_database_recipient;
+        $public = is_string($recipient) ? base64_decode($recipient, true) : false;
+
+        return is_string($public) && strlen($public) === SODIUM_CRYPTO_BOX_PUBLICKEYBYTES ? $public : null;
+    }
+
     private static function package(string $package, string $version): array
     {
         return self::step('package.ensure', ['package' => $package, 'state' => 'present', 'version' => $version, 'verify_only' => true]);

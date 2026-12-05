@@ -151,6 +151,7 @@ impl Run for Families {
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitTreeRead => git(order, orbit_executor_git::tree_read),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
+            Action::GrafanaAdminPasswordRotate => database(order, |key| orbit_executor_host::grafana_admin_password_rotate(order, key)),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
             Action::HttpLocalBearerRead => host(order, orbit_executor_host::local_bearer_read, json),
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
