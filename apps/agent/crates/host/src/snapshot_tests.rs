@@ -102,6 +102,24 @@ fn snapshot_bytes(kind: Kind) -> Vec<u8> {
     encode_snapshot(&origin, &shot, 63, type_ok).expect("a valid snapshot")
 }
 
+/// A snapshot of `app` whose one column is `bigint`, a type both engines admit, so only the engine line tells them apart.
+fn bigint_snapshot(kind: Kind) -> Vec<u8> {
+    let (collation, type_ok): (&str, fn(&str) -> bool) = match kind {
+        Kind::Mysql => ("utf8mb4_0900_ai_ci", mysql_type),
+        Kind::Postgres => ("", postgres_type),
+    };
+    let shot = Shot {
+        tables: vec![ShotTable {
+            name: "widgets".to_owned(),
+            collation: collation.to_owned(),
+            columns: vec![ShotColumn { name: "id".to_owned(), kind: "bigint".to_owned(), collation: String::new() }],
+            rows: vec![vec![Some("1".to_owned())]],
+        }],
+    };
+    let origin = Origin { engine: kind.engine(), server: "db", connection: "db-app", database: "app" };
+    encode_snapshot(&origin, &shot, 63, type_ok).expect("a valid snapshot")
+}
+
 /// A restore of `app` (from `db`/`db-app`) into `copy`, through a closed port.
 fn offline_restore(dir: &Path, kind: Kind, bytes: &[u8]) -> Value {
     let path = dir.join("app.snap");
@@ -132,10 +150,10 @@ fn a_restore_refuses_every_identity_mismatch_before_a_session_opens() {
             let error = kind.restore(&changed).expect_err(field);
             assert_eq!(error.code, code, "{} {field}", kind.engine());
         }
-        // The other engine's snapshot, with its own digest.
+        // The other engine's snapshot, of a type both engines read, with its own digest.
         let other = match kind {
-            Kind::Mysql => snapshot_bytes(Kind::Postgres),
-            Kind::Postgres => snapshot_bytes(Kind::Mysql),
+            Kind::Mysql => bigint_snapshot(Kind::Postgres),
+            Kind::Postgres => bigint_snapshot(Kind::Mysql),
         };
         let crossed = offline_restore(dir.path(), kind, &other);
         let error = kind.restore(&crossed).expect_err("engine");
@@ -333,14 +351,15 @@ impl Live {
     }
 
     fn tables(&self, database: &str) -> Vec<Vec<Option<String>>> {
-        let schema = match self.kind {
-            Kind::Mysql => database,
-            Kind::Postgres => "public",
+        // MySQL's CAST(... AS CHAR) is text; PostgreSQL's would be char(1).
+        let (schema, name) = match self.kind {
+            Kind::Mysql => (database, "CAST(table_name AS CHAR)"),
+            Kind::Postgres => ("public", "table_name::text"),
         };
         self.sql(
             database,
             &[&format!(
-                "SELECT CAST(table_name AS CHAR) FROM information_schema.tables WHERE table_schema = '{schema}' AND table_type = 'BASE TABLE' ORDER BY 1"
+                "SELECT {name} FROM information_schema.tables WHERE table_schema = '{schema}' AND table_type = 'BASE TABLE' ORDER BY 1"
             )],
         )
     }
