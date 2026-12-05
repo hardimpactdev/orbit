@@ -1,18 +1,15 @@
-//! Snapshot file, private publication, and one client session shared by `mysql` and `psql`.
+//! Snapshot file, private publication, and one sqlx session shared by `mysql.dump`/`restore` and `postgres.dump`/`restore`.
 //!
-//! The file records the engine, the source server, the source connection and the source database. The client is one
-//! process: a statement, then `SELECT '.snap-end.'`, so an empty answer is not an empty line. A failure reports a status
-//! or a SQLSTATE from the client error header, and not the client's text.
+//! The file records the engine, the source server, the source connection and the source database. The session runs in the
+//! executor's own process: no client program starts. A failure reports what failed and the server's SQLSTATE, never the
+//! server's text, which can quote a row.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Read as _, Write};
+use std::io::{Read as _, Write};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
 
 use serde::Serialize;
 
@@ -22,7 +19,6 @@ const MAX_SNAPSHOT: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TABLES: usize = 128;
 pub(crate) const MAX_COLUMNS: usize = 32;
 pub(crate) const MAX_ROWS: usize = 10_000;
-const SENTINEL: &str = ".snap-end.";
 /// `O_NONBLOCK`: a FIFO swapped in for the file never holds the open.
 const NONBLOCK: i32 = 0o4000;
 /// `ELOOP`: an `O_NOFOLLOW` open met a link.
@@ -485,37 +481,6 @@ pub(crate) fn parse_flagged_row(
     Ok(values)
 }
 
-/// Splits one batch line on real tabs and unescapes a field. A tab written as the two bytes `\t` stays inside the field.
-pub(crate) fn split_batch(line: &str) -> Result<Vec<String>, ()> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut chars = line.chars();
-    while let Some(char) = chars.next() {
-        if char == '\\' {
-            match chars.next() {
-                Some('\\') => field.push('\\'),
-                Some('t') => field.push('\t'),
-                Some('n') => field.push('\n'),
-                Some('r') => field.push('\r'),
-                Some('0') => field.push('\0'),
-                Some('b') => field.push('\u{8}'),
-                Some('Z') => field.push('\u{1a}'),
-                Some(other) => {
-                    field.push('\\');
-                    field.push(other);
-                }
-                None => return Err(()),
-            }
-        } else if char == '\t' {
-            fields.push(std::mem::take(&mut field));
-        } else {
-            field.push(char);
-        }
-    }
-    fields.push(field);
-    Ok(fields)
-}
-
 fn rename_paths(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
@@ -735,242 +700,227 @@ pub(crate) fn unreadable(code: &'static str) -> Failure {
     Failure::new(code, "the client answer cannot be read")
 }
 
-/// The detail of a client failure: the exit status and, when the error header has one, the SQLSTATE. The client's own
-/// text stays out.
-pub(crate) fn status_detail(program: &str, status: &str, stderr: &str) -> String {
-    match sqlstate(stderr) {
-        Some(state) => format!("{program} exited {status} SQLSTATE {state}"),
-        None => format!("{program} exited {status}"),
-    }
+/// The engine of one snapshot session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Mysql,
+    Postgres,
 }
 
-/// A client error header, either with a SQLSTATE or with none.
-enum Header {
-    Code(String),
-    Bare,
-}
-
-/// A SQLSTATE from a `psql` or `mysql` error header, and nothing from a later detail or row line.
-fn sqlstate(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let line = line.trim();
-        let header = postgres_header(line).or_else(|| mysql_header(line));
-        if let Some(header) = header {
-            return match header {
-                Header::Code(code) => Some(code),
-                Header::Bare => None,
-            };
+impl Engine {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mysql => "mysql",
+            Self::Postgres => "postgres",
         }
     }
-    None
 }
 
-/// `ERROR:  23502: message` carries the code. `ERROR:  message` is a header with none.
-fn postgres_header(line: &str) -> Option<Header> {
-    let rest = line.strip_prefix("ERROR:")?.trim_start();
-    let code: String = rest
-        .chars()
-        .take_while(|char| char.is_ascii_digit() || char.is_ascii_uppercase())
-        .collect();
-    if code.len() == 5 && rest[code.len()..].starts_with(':') {
-        Some(Header::Code(code))
-    } else {
-        Some(Header::Bare)
+/// How long one session may take, as the client's own bound did before (`timeout 30`).
+const SESSION_SECONDS: u64 = 30;
+
+/// The detail of a session failure: what failed and, when the server answered with one, the SQLSTATE. The server's own
+/// text, which can quote a row or the statement, stays out.
+pub(crate) fn session_detail(engine: Engine, what: &str, error: &sqlx::Error) -> String {
+    match error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+    {
+        Some(state) if sqlstate_shaped(&state) => {
+            format!("{} {what} SQLSTATE {state}", engine.name())
+        }
+        _ => format!("{} {what}", engine.name()),
     }
 }
 
-/// `ERROR 1364 (HY000): message` carries the code. `ERROR 1364: message` is a header with none.
-fn mysql_header(line: &str) -> Option<Header> {
-    let rest = line.strip_prefix("ERROR ")?;
-    let (errno, after) = rest.split_once(' ').unwrap_or((rest, ""));
-    if errno.is_empty() || !errno.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let after = after.trim_start();
-    let Some(inside) = after.strip_prefix('(') else {
-        return Some(Header::Bare);
-    };
-    let Some((code, _)) = inside.split_once(')') else {
-        return Some(Header::Bare);
-    };
-    if code.len() == 5
-        && code
+/// Five digits or upper-case letters, as a SQLSTATE is.
+fn sqlstate_shaped(state: &str) -> bool {
+    state.len() == 5
+        && state
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
-    {
-        Some(Header::Code(code.to_owned()))
-    } else {
-        Some(Header::Bare)
-    }
 }
 
-/// One `mysql` or `psql` process. Each statement's answer ends at the sentinel line.
+enum Connection {
+    My(sqlx::mysql::MySqlConnection),
+    Pg(sqlx::postgres::PgConnection),
+}
+
+/// One database session over sqlx, in the executor's own process. Each statement is sent as text through the simple query
+/// protocol, and each answer comes back as rows of text fields, as the server renders them. A failed statement ends the
+/// session, as the client's `ON_ERROR_STOP` and batch mode did: every later statement fails, and dropping the session
+/// closes the connection, so the server rolls back an open transaction.
 pub(crate) struct Client {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<std::process::ChildStdout>>,
-    stderr: Option<Receiver<Vec<u8>>>,
-    program: &'static str,
+    // Declared before the runtime: the connection drops first, inside it.
+    connection: Option<Connection>,
+    runtime: tokio::runtime::Runtime,
+    deadline: tokio::time::Instant,
+    engine: Engine,
     code: &'static str,
 }
 
 impl Client {
+    /// Opens one session as `user` on `database` at `host`:`port`. TLS is used when the server offers it, as the clients'
+    /// defaults did (`--ssl-mode=PREFERRED`, `sslmode=prefer`). The password stays in this process.
     pub(crate) fn open(
-        program: &'static str,
-        password_var: &str,
-        args: &[String],
+        engine: Engine,
+        host: &str,
+        port: u16,
+        user: &str,
         password: &str,
+        database: &str,
         code: &'static str,
     ) -> Result<Self, Failure> {
-        let path = std::env::var("PATH").unwrap_or_else(|_| crate::CLEAN_PATH.to_owned());
-        let mut command = Command::new(crate::TIMEOUT);
-        command
-            .arg("30")
-            .arg("/usr/bin/stdbuf")
-            .arg("-oL")
-            .arg("-eL")
-            .arg(program)
-            .args(args);
-        command
-            .env_clear()
-            .env("PATH", path)
-            .env(password_var, password)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|_| Failure::new(code, format!("{program} cannot start")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Failure::new(code, format!("{program} cannot start")))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Failure::new(code, format!("{program} cannot start")))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| Failure::new(code, format!("{program} cannot start")))?;
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let mut reader = stderr;
-            let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
-            let _ = sender.send(buf);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Failure::new(code, format!("{} session cannot start", engine.name())))?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(SESSION_SECONDS);
+        let connected = runtime.block_on(async {
+            tokio::time::timeout_at(deadline, connect(engine, host, port, user, password, database)).await
         });
+        let connection = match connected {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                return Err(Failure::new(code, session_detail(engine, "login failed", &error)))
+            }
+            Err(_) => {
+                return Err(Failure::new(code, format!("{} login timed out", engine.name())))
+            }
+        };
         Ok(Self {
-            child: Some(child),
-            stdin: Some(stdin),
-            stdout: Some(BufReader::new(stdout)),
-            stderr: Some(receiver),
-            program,
+            connection: Some(connection),
+            runtime,
+            deadline,
+            engine,
             code,
         })
     }
 
+    /// Runs one statement and answers its rows, each a list of text fields. A NULL field reads as the clients printed it:
+    /// `NULL` for MySQL, the empty string for PostgreSQL.
     pub(crate) fn exec(&mut self, sql: &str) -> Result<Vec<Vec<String>>, Failure> {
-        self.write_statement(sql)?;
-        self.write_statement(&format!("SELECT '{SENTINEL}'"))?;
-        let mut rows = Vec::new();
-        loop {
-            let mut line = String::new();
-            let read = self
-                .stdout
-                .as_mut()
-                .ok_or_else(|| unreadable(self.code))?
-                .read_line(&mut line);
-            let Ok(read) = read else {
-                return Err(self.died());
-            };
-            if read == 0 {
-                return Err(self.died());
+        let Some(mut connection) = self.connection.take() else {
+            return Err(Failure::new(self.code, format!("{} session ended", self.engine.name())));
+        };
+        let engine = self.engine;
+        let answered = self.runtime.block_on(async {
+            tokio::time::timeout_at(self.deadline, run(&mut connection, sql)).await
+        });
+        match answered {
+            Ok(Ok(rows)) => {
+                self.connection = Some(connection);
+                rows.ok_or_else(|| unreadable(self.code))
             }
-            if line.ends_with('\n') {
-                line.pop();
-                if line.ends_with('\r') {
-                    line.pop();
-                }
+            Ok(Err(error)) => {
+                self.discard(connection);
+                Err(Failure::new(self.code, session_detail(engine, "statement failed", &error)))
             }
-            if line == SENTINEL {
-                break;
+            Err(_) => {
+                self.discard(connection);
+                Err(Failure::new(self.code, format!("{} session timed out", engine.name())))
             }
-            rows.push(split_batch(&line).map_err(|()| unreadable(self.code))?);
         }
-        Ok(rows)
     }
 
+    /// Ends the session. A session a failed statement ended has nothing left to close.
     pub(crate) fn close(&mut self) -> Result<(), Failure> {
-        self.stdin.take();
-        let Some(mut child) = self.child.take() else {
+        let Some(connection) = self.connection.take() else {
             return Ok(());
         };
-        let status = child
-            .wait()
-            .map_err(|_| Failure::new(self.code, format!("{} cannot start", self.program)))?;
-        let stderr = self.take_stderr();
-        if status.success() {
-            Ok(())
-        } else {
-            let code = status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |exit| exit.to_string());
-            Err(Failure::new(
-                self.code,
-                status_detail(self.program, &code, &String::from_utf8_lossy(&stderr)),
-            ))
+        let closed = self.runtime.block_on(async {
+            tokio::time::timeout_at(self.deadline, async {
+                match connection {
+                    Connection::My(connection) => sqlx::Connection::close(connection).await,
+                    Connection::Pg(connection) => sqlx::Connection::close(connection).await,
+                }
+            })
+            .await
+        });
+        match closed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(Failure::new(self.code, session_detail(self.engine, "close failed", &error))),
+            Err(_) => Err(Failure::new(self.code, format!("{} session timed out", self.engine.name()))),
         }
     }
 
-    fn write_statement(&mut self, sql: &str) -> Result<(), Failure> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(self.died());
-        };
-        let written = writeln!(stdin, "{sql};");
-        if written.is_err() {
-            return Err(self.died());
-        }
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(self.died());
-        };
-        if stdin.flush().is_err() {
-            return Err(self.died());
-        }
-        Ok(())
-    }
-
-    fn died(&mut self) -> Failure {
-        let status = self.child.take().and_then(|mut child| child.wait().ok());
-        let stderr = self.take_stderr();
-        let code = status.map_or_else(
-            || "signal".to_owned(),
-            |exit| {
-                exit.code()
-                    .map_or_else(|| "signal".to_owned(), |value| value.to_string())
-            },
-        );
-        Failure::new(
-            self.code,
-            status_detail(self.program, &code, &String::from_utf8_lossy(&stderr)),
-        )
-    }
-
-    fn take_stderr(&mut self) -> Vec<u8> {
-        self.stderr
-            .take()
-            .and_then(|receiver| receiver.recv().ok())
-            .unwrap_or_default()
+    /// Drops a connection without a goodbye, inside the runtime that owns its socket.
+    fn discard(&self, connection: Connection) {
+        let _entered = self.runtime.enter();
+        drop(connection);
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(connection) = self.connection.take() {
+            self.discard(connection);
         }
     }
+}
+
+async fn connect(
+    engine: Engine,
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> Result<Connection, sqlx::Error> {
+    use sqlx::ConnectOptions as _;
+    Ok(match engine {
+        Engine::Mysql => Connection::My(
+            sqlx::mysql::MySqlConnectOptions::new()
+                .host(host)
+                .port(port)
+                .username(user)
+                .password(password)
+                .database(database)
+                .ssl_mode(sqlx::mysql::MySqlSslMode::Preferred)
+                .disable_statement_logging()
+                .connect()
+                .await?,
+        ),
+        Engine::Postgres => Connection::Pg(
+            sqlx::postgres::PgConnectOptions::new()
+                .host(host)
+                .port(port)
+                .username(user)
+                .password(password)
+                .database(database)
+                .ssl_mode(sqlx::postgres::PgSslMode::Prefer)
+                .disable_statement_logging()
+                .connect()
+                .await?,
+        ),
+    })
+}
+
+/// One statement through the simple query protocol. `None` when a field is not UTF-8 text.
+async fn run(connection: &mut Connection, sql: &str) -> Result<Option<Vec<Vec<String>>>, sqlx::Error> {
+    let statement = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()));
+    Ok(match connection {
+        Connection::My(connection) => text_rows(&statement.fetch_all(connection).await?, "NULL"),
+        Connection::Pg(connection) => text_rows(&statement.fetch_all(connection).await?, ""),
+    })
+}
+
+fn text_rows<R: sqlx::Row>(rows: &[R], null: &str) -> Option<Vec<Vec<String>>>
+where
+    usize: sqlx::ColumnIndex<R>,
+    for<'r> Option<String>: sqlx::Decode<'r, R::Database>,
+{
+    rows.iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|index| {
+                    row.try_get_unchecked::<Option<String>, _>(index)
+                        .ok()
+                        .map(|field| field.unwrap_or_else(|| null.to_owned()))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -979,7 +929,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Barrier, Mutex};
 
-    use super::{publish_with, split_batch, status_detail};
+    use super::{publish_with, sqlstate_shaped};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("snap-pub-{}-{name}", std::process::id()));
@@ -989,39 +939,15 @@ mod tests {
     }
 
     #[test]
-    fn split_batch_keeps_an_escaped_tab_inside_a_field() {
-        let fields = split_batch("V\t\\\\t\tV\t").expect("line");
-        assert_eq!(fields, vec!["V", "\\t", "V", ""]);
-        let fields = split_batch("V\t\\t\tV\t").expect("escaped");
-        assert_eq!(fields, vec!["V", "\t", "V", ""]);
+    fn only_a_sqlstate_shaped_code_reaches_a_detail() {
+        assert!(sqlstate_shaped("23502"));
+        assert!(sqlstate_shaped("HY000"));
+        assert!(sqlstate_shaped("28P01"));
+        assert!(!sqlstate_shaped("2350"));
+        assert!(!sqlstate_shaped("hy000"));
+        assert!(!sqlstate_shaped("ROWMARKER9f3a"));
     }
 
-    #[test]
-    fn status_detail_reports_sqlstate_and_drops_the_row() {
-        let stderr = "ERROR:  45000: Failing row contains (ROWMARKER9f3a) SQL INSERT INTO t VALUES ('ROWMARKER9f3a')";
-        let detail = status_detail("psql", "1", stderr);
-        assert_eq!(detail, "psql exited 1 SQLSTATE 45000");
-        assert!(!detail.contains("ROWMARKER9f3a"));
-        assert!(!detail.contains("INSERT"));
-    }
-
-    #[test]
-    fn status_detail_reads_the_header_and_ignores_row_context() {
-        let stderr = "ERROR:  23502: null value in column \"note\"\nDETAIL:  Failing row contains (AB123).\nCONTEXT:  SQLSTATE ZZ999\n";
-        let detail = status_detail("psql", "1", stderr);
-        assert_eq!(detail, "psql exited 1 SQLSTATE 23502");
-        assert!(!detail.contains("AB123"));
-        assert!(!detail.contains("ZZ999"));
-        let bare =
-            "ERROR:  null value in column \"note\"\nDETAIL:  Failing row contains (AB123).\n";
-        let detail = status_detail("psql", "1", bare);
-        assert_eq!(detail, "psql exited 1");
-        assert!(!detail.contains("AB123"));
-        let mysql = "ERROR 1364 (HY000) at line 1: Field 'id' doesn't have a default value\nDETAIL:  row (AB123)\n";
-        let detail = status_detail("mysql", "1", mysql);
-        assert_eq!(detail, "mysql exited 1 SQLSTATE HY000");
-        assert!(!detail.contains("AB123"));
-    }
 
     #[test]
     fn a_failed_rename_removes_the_private_temp_file() {
