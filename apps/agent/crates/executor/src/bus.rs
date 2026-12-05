@@ -849,6 +849,7 @@ mod tests {
             "file.ensure_metadata",
             "file.ensure.path_guard",
             "file.sealed.ensure_numeric_owner",
+            "file.sealed.ensure_recipient_base64",
             "file.private.match_numeric_owner",
             "postgres.role.create_attempt",
             "postgres.database.create_attempt",
