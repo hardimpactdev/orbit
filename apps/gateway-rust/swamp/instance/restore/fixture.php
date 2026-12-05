@@ -252,7 +252,8 @@ switch ($phase) {
         file_put_contents("$base/keys/executor-public", base64_encode(sodium_crypto_sign_publickey($signing))."\n");
         file_put_contents("$base/keys/nats-account", NatsCredentials::newSeed());
         file_put_contents("$base/keys/database.key", base64_encode(sodium_crypto_box_secretkey($recipient))."\n");
-        file_put_contents("$base/keys/database-recipients", json_encode(['2' => base64_encode(sodium_crypto_box_publickey($recipient))], JSON_THROW_ON_ERROR));
+        // The stand-in executor's key: a converge records its public half on the Node (docs/reference/executor.md#the-database-recipient-key).
+        DB::table('nodes')->where('id', 2)->update(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey($recipient))]);
         break;
 
     case 'nats':

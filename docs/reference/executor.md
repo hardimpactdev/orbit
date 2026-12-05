@@ -9,6 +9,7 @@ covers:
   - apps/gateway-rust/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
+  - apps/gateway/database/migrations/2027_04_06_000000_add_executor_database_recipient_to_nodes.php
 ---
 
 # Executor
@@ -27,6 +28,7 @@ Convergence installs the executor on active Linux Nodes with a WireGuard address
 | `/etc/orbit/executor/enabled` | Enabled action families, one per line |
 | `/etc/orbit/executor/nats.json` and `bus-guard.nft` | [Machine bus](#the-machine-bus) URL and root-only nftables guard (when NATS is enabled) |
 | `/etc/orbit/executor/restore-threads` | Restore pool thread count (`32`; executor requires `16`–`256`) |
+| `/etc/orbit/executor/database.key` | The [database recipient key](#the-database-recipient-key): an X25519 private key, made on the Node, root `0600` |
 | `/etc/systemd/system/orbit-executor.service` | Runs `orbit-executor serve` with `Restart=always` |
 | `/etc/sudoers.d/orbit-executor-relay` | Allows the Node user to run `orbit-executor relay` as `orbit-executor-relay` |
 
@@ -1095,7 +1097,15 @@ Restore loads staging tables and checks the admitted schema before it replaces t
 
 Send these actions on the durable order stream. Each input names a `run` object with the full Docker `id`, its exact `started_at`, the container loopback `port` and the login `user`. The executor verifies the running container through the local Docker socket and connects from its network namespace. The executor needs access to the Docker socket and permission to enter the namespace. Host networking and joining another container's network namespace are refused. Each attempt has a 30-second budget.
 
-The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, a root-owned file with mode `0600`. Store the 32 key bytes in standard base64. Seal the order's credentials with libsodium using the corresponding public key. Send the resulting box in `sealed`, encoded in standard base64. The box opens to JSON holding `binding` and `secret`. The binding contains the exact signed `action`, `operation`, `node`, `nonce` and `input` with `sealed` omitted. Node key provisioning and public-key enrollment are prerequisites for sending these orders.
+The executor reads its X25519 secret from `/etc/orbit/executor/database.key`, the [database recipient key](#the-database-recipient-key). Seal the order's credentials with libsodium to the public key the Gateway records on the Node. Send the resulting box in `sealed`, encoded in standard base64. The box opens to JSON holding `binding` and `secret`. The binding contains the exact signed `action`, `operation`, `node`, `nonce` and `input` with `sealed` omitted.
+
+###### The database recipient key
+
+The Node's converge makes the key pair and enrolls it. The executor install in the agent phase (`swamp/ansible/tasks/node-executor.yml`) makes `/etc/orbit/executor/database.key` once: an X25519 private key, stored as its 32 raw bytes in standard base64, owned by root with mode `0600`. A file that does not decode to 32 bytes is made again. The private key never leaves the Node. It moves only through pipes, never in a command argument, a log or the Operation result.
+
+The converge reports the public half in its result. The Gateway records it on the Node (`nodes.executor_database_recipient`) and leaves it out of the public Operation result. The Node holds the private key, so its report wins: a changed key replaces the record. The executor intent carries the recorded key, so a Node without one never skips the agent phase by its digest.
+
+Every database operation that seals a secret for the executor reads the recipient from the Node record. A Node with no record answers `409 database.executor_unavailable` before anything is recorded. Run `orbit node:converge <node> --base` to enroll a Node. If the key file on a Node is lost while the record stays, sealed orders fail on the Node. Run `orbit node:converge <node> --base --full`, which makes a new key and records it.
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |

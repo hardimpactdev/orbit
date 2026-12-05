@@ -19,6 +19,7 @@ use App\Models\Operation;
 use App\Models\Tool;
 use App\Models\ToolManagerRecord;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Str;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -374,6 +375,39 @@ it('records the phase digests after a succeeded converge and none after a failed
 })->with([
     'succeeded' => [null, ['agent' => str_repeat('a', 64), 'roles' => str_repeat('b', 64)]],
     'failed' => ['network', null],
+]);
+
+it('records the executor database recipient a passed agent phase reports, keeps it out of the Operation result, and replaces a changed one', function (): void {
+    $first = str_repeat('A', 43).'=';
+    $second = str_repeat('B', 43).'=';
+    $converge = function (array $result): Operation {
+        $operation = $this->operation->replicate()->fill(['lock_key' => 'converge-test-'.Str::random(8)]);
+        $operation->save();
+        app(NodeConvergeProjection::class)->apply($operation, [...$this->native, 'status' => $result['outcome'], 'result' => $result]);
+
+        return $operation->refresh();
+    };
+
+    // The agent phase passed, though a later phase failed: the key is on the Node.
+    $operation = $converge([...converge_receipt('roles'), 'executor_database_recipient' => $first]);
+    expect($this->node->refresh()->executor_database_recipient)->toBe($first)
+        ->and($operation->result)->not->toHaveKey('executor_database_recipient');
+
+    $converge([...converge_receipt(null, [], ['tools']), 'executor_database_recipient' => $second]);
+    expect($this->node->refresh()->executor_database_recipient)->toBe($second);
+
+    // No executor on the Node: null keeps the record.
+    $converge([...converge_receipt(null, [], ['tools']), 'executor_database_recipient' => null]);
+    expect($this->node->refresh()->executor_database_recipient)->toBe($second);
+});
+
+it('refuses an executor database recipient from an agent phase that did not pass, or one that is no public key', function (array $receipt): void {
+    expect(fn () => NodeConvergeResult::parse($receipt))->toThrow(ResourceOperationException::class, 'terminal result is invalid');
+})->with([
+    'unchanged agent phase' => [[...converge_receipt(null, [], ['agent']), 'executor_database_recipient' => str_repeat('A', 43).'=']],
+    'failed agent phase' => [[...converge_receipt('agent'), 'executor_database_recipient' => str_repeat('A', 43).'=']],
+    'not base64' => [[...converge_receipt(), 'executor_database_recipient' => str_repeat('!', 43).'=']],
+    'private length' => [[...converge_receipt(), 'executor_database_recipient' => str_repeat('A', 86).'==']],
 ]);
 
 it('keeps the full-scope digests across a scoped converge and drops each phase it changed', function (int $agentChanges, ?array $network, array $unchanged, array $kept): void {

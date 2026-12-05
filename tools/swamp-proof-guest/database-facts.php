@@ -22,6 +22,9 @@ declare(strict_types=1);
 //   {"server": "<slug>", "role_login": "<name>"}                   whether that planted login still works with its own password
 //   {"plant": {"record": {"slug", "driver", "status"}}}             a Database server record on app-dev with no Process, in the
 //                                                                   given status (a refusal's target; nothing runs on it)
+//   {"recipient": {"node": "<name>"}}                               the executor database recipient key recorded on that Node
+//   {"recipient": {"node": "<name>", "set": <key or null>}}         replaces it (a case without the key, and its cleanup), and
+//                                                                   answers the key it held before
 //
 // One JSON line on stdout. No password leaves this program: it prints facts only.
 use Illuminate\Contracts\Console\Kernel;
@@ -38,6 +41,7 @@ const WRONG_PASSWORD = 'orbit-proof-wrong-password';
 $result = match (true) {
     isset($input['plant']) => plant($input['plant']),
     isset($input['role_login']) => roleLogin((string) $input['server'], (string) $input['role_login']),
+    isset($input['recipient']) => recipient($input['recipient']),
     isset($input['slug']) => connection((string) $input['slug']),
     default => names((string) $input['server'], $input['names']),
 };
@@ -140,6 +144,24 @@ function roleLogin(string $slug, string $name): array
     $database = $server->driver === 'pgsql' ? 'postgres' : '';
 
     return ['role_login' => login($server, $name, $password, $database)];
+}
+
+/** The public half only: the private half never leaves its Node. */
+function recipient(array $request): array
+{
+    $node = DB::table('nodes')->where('name', (string) $request['node'])->first(['id', 'executor_database_recipient']);
+    if ($node === null) {
+        throw new RuntimeException("no Node {$request['node']}");
+    }
+    if (array_key_exists('set', $request)) {
+        $set = $request['set'];
+        if ($set !== null && (! is_string($set) || preg_match('/\A[A-Za-z0-9+\/]{43}=\z/D', $set) !== 1)) {
+            throw new InvalidArgumentException('a recipient is a base64 X25519 public key or null');
+        }
+        DB::table('nodes')->where('id', $node->id)->update(['executor_database_recipient' => $set]);
+    }
+
+    return ['recipient' => $node->executor_database_recipient];
 }
 
 function server(string $slug): object
