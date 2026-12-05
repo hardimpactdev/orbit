@@ -6,6 +6,7 @@ use App\Domain\Certificates\GatewayCertificateIssuer;
 use App\Domain\Certificates\GatewayCertificatePaths;
 use App\Domain\Gateway\GatewayControlPlan;
 use App\Domain\Nodes\GatewayRuntimeFiles;
+use App\Domain\Nodes\NodeAgentPendingKey;
 use App\Domain\Nodes\SwampRoleUnits;
 use App\Domain\Routes\RouteKind;
 use App\Domain\Routes\RouteProvenance;
@@ -14,6 +15,7 @@ use App\Domain\Routes\RouteStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\Support\SwampNodeFixture;
 use Tests\Support\TestOrbitHome;
 
@@ -106,6 +108,19 @@ it('records the verifier of the agent key the machine made, and refuses anything
     $this->artisan("orbit:bootstrap-control-plan --agent-secret-hash={$verifier}")->assertSuccessful();
 
     expect($node->fresh()->agent_secret_hash)->toBe($verifier);
+});
+
+it('voids a pending rekey key when it records the machine key', function (): void {
+    $node = SwampNodeFixture::ensure();
+    $pending = hash('sha256', 'pending-key');
+    $node->forceFill(['agent_secret_hash' => hash('sha256', 'old-key'), 'agent_secret_pending_hash' => $pending])->save();
+    DB::table(NodeAgentPendingKey::Transfers)->insert(['node_id' => $node->id, 'verifier_hash' => $pending, 'sealed' => 'sealed-fixture']);
+    $verifier = hash('sha256', 'agent-key');
+
+    $this->artisan("orbit:bootstrap-control-plan --agent-secret-hash={$verifier}")->assertSuccessful();
+
+    expect($node->fresh()->agent_secret_hash)->toBe($verifier)->and($node->fresh()->agent_secret_pending_hash)->toBeNull()
+        ->and(DB::table(NodeAgentPendingKey::Transfers)->count())->toBe(0);
 });
 
 it('marks the swamp role active once the machine serves Swamp', function (): void {
