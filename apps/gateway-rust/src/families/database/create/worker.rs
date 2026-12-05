@@ -380,7 +380,8 @@ pub(in crate::families::database) async fn order_secret(
 }
 
 /// The admin password of the admitted server, while the server, its Process and the connection are those admitted.
-async fn admin(intent: &Value) -> laravel::Result<String> {
+/// database.destroy's orders use it too.
+pub(in crate::families::database) async fn admin(intent: &Value) -> laravel::Result<String> {
     let id = |value: &Value| value.as_i64().ok_or_else(read::intent_invalid);
     let sealed = gateway_db()?
         .query(

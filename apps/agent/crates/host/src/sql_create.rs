@@ -6,6 +6,7 @@
 //! The run is checked again after the work. Secrets come only from the sealed order input; they never reach argv, a log or
 //! an answer, and a failure carries a code only. PostgreSQL gets a SCRAM verifier, so the plaintext never reaches its SQL.
 //! The owner is created locked (`NOLOGIN` or `ACCOUNT LOCK`) and opened only after its credential is installed.
+//! `database.destroy`'s removal actions live in the child module `sql_destroy.rs`.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1090,8 +1091,16 @@ fn identifier(value: &str, max: usize) -> bool {
 }
 
 fn validate_owner(driver: Driver, owner: &str) -> Result<(), Failure> {
-    let lower = owner.to_ascii_lowercase();
-    let reserved = match driver {
+    if !identifier(owner, driver.owner_max()) || reserved(driver, owner) {
+        return Err(invalid("the owner is not a plain, unreserved identifier"));
+    }
+    Ok(())
+}
+
+/// The server's admin login, a system role, or a name the server keeps for itself.
+fn reserved(driver: Driver, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match driver {
         Driver::Pgsql => {
             lower.starts_with("pg_")
                 || matches!(
@@ -1106,11 +1115,7 @@ fn validate_owner(driver: Driver, owner: &str) -> Result<(), Failure> {
                 )
         }
         Driver::Mysql => lower.starts_with("mysql") || matches!(lower.as_str(), "root" | "public"),
-    };
-    if !identifier(owner, driver.owner_max()) || reserved {
-        return Err(invalid("the owner is not a plain, unreserved identifier"));
     }
-    Ok(())
 }
 
 fn system_database(name: &str) -> bool {
@@ -1214,6 +1219,11 @@ fn run_unavailable() -> Failure {
         "the named container run or its published port could not be verified",
     )
 }
+
+// database.destroy reuses this module's exact-run session, identity and owner reads.
+#[path = "sql_destroy.rs"]
+mod destroy;
+pub use destroy::{database_removal_drop, database_removal_read};
 
 #[cfg(test)]
 #[path = "sql_create_tests.rs"]

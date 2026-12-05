@@ -19,7 +19,17 @@ declare(strict_types=1);
 //                                                                   database.create Operation in PHP's shape
 //   {"plant": {"role": {"server", "name"}}}                         someone else's plain login of that name, with a password this
 //                                                                   program keeps in a private temporary file
+//   {"plant": {"role": {"server", "name", "host"}}}                 the same, as a MySQL account at another host than '%'
 //   {"server": "<slug>", "role_login": "<name>"}                   whether that planted login still works with its own password
+//   {"plant": {"alter": {"server", "role", "attribute"}}}           an outside change to a role Orbit made: PostgreSQL CREATEDB
+//   {"plant": {"grant": {"server", "database", "role"}}}            someone else's database that grants CONNECT to a role: a use
+//                                                                   of the role outside its own databases
+//   {"plant": {"revoke": {"server", "database", "role"}}}           takes that grant back
+//   {"plant": {"user": {"slug", "name", "replication",              an extra user of a recorded PostgreSQL connection as the Swamp
+//                       "recorded_replication"}}}                   path made it: a login role (REPLICATION when asked) with CONNECT,
+//                                                                   and its database_users row (replication as recorded)
+//   {"plant": {"valkey": {"server", "slug"}}}                       a Valkey connection record on a Valkey server record, as the
+//                                                                   Swamp path recorded it (no Node work)
 //   {"plant": {"record": {"slug", "driver", "status"}}}             a Database server record on app-dev with no Process, in the
 //                                                                   given status (a refusal's target; nothing runs on it)
 //   {"recipient": {"node": "<name>"}}                               the executor database recipient key recorded on that Node
@@ -68,7 +78,19 @@ function plant(array $plant): array
         return legacy($plant['legacy']);
     }
     if (isset($plant['role'])) {
-        return plantRole((string) $plant['role']['server'], (string) $plant['role']['name']);
+        return plantRole((string) $plant['role']['server'], (string) $plant['role']['name'], $plant['role']['host'] ?? null);
+    }
+    if (isset($plant['alter'])) {
+        return alterRole($plant['alter']);
+    }
+    if (isset($plant['grant']) || isset($plant['revoke'])) {
+        return grantConnect($plant['grant'] ?? $plant['revoke'], isset($plant['grant']));
+    }
+    if (isset($plant['user'])) {
+        return extraUser($plant['user']);
+    }
+    if (isset($plant['valkey'])) {
+        return valkeyConnection($plant['valkey']);
     }
     if (preg_match('/\A[a-z0-9_]{1,63}\z/D', (string) $plant['database']) !== 1) {
         throw new InvalidArgumentException('a planted database is one lower-case identifier');
@@ -122,19 +144,98 @@ function roleFile(string $server, string $name): string
     return sys_get_temp_dir()."/orbit-proof-role-{$server}-{$name}";
 }
 
-/** Someone else's plain login: Orbit did not make it, so no create may take it over. */
-function plantRole(string $slug, string $name): array
+/** Someone else's plain login: Orbit did not make it, so no create may take it over. MySQL takes another host on request. */
+function plantRole(string $slug, string $name, ?string $host = null): array
 {
     $server = server($slug);
+    if ($host !== null && ($server->driver !== 'mysql' || preg_match('/\A[a-z0-9.]{1,60}\z/D', $host) !== 1 || $host === '%')) {
+        throw new InvalidArgumentException('a planted role host is a plain MySQL host other than %');
+    }
     $password = bin2hex(random_bytes(20));
     admin($server)->exec($server->driver === 'pgsql'
         ? "CREATE ROLE \"{$name}\" LOGIN PASSWORD '{$password}'"
-        : "CREATE USER '{$name}'@'%' IDENTIFIED BY '{$password}'");
+        : "CREATE USER '{$name}'@'".($host ?? '%')."' IDENTIFIED BY '{$password}'");
+    if ($host !== null) {
+        return ['planted' => 'role', 'name' => $name, 'host' => $host];
+    }
     $file = roleFile($slug, $name);
     file_put_contents($file, $password);
     chmod($file, 0600);
 
     return ['planted' => 'role', 'name' => $name];
+}
+
+function identifier(mixed $value, string $what): string
+{
+    if (! is_string($value) || preg_match('/\A[a-z0-9_]{1,63}\z/D', $value) !== 1) {
+        throw new InvalidArgumentException("a planted {$what} is one lower-case identifier");
+    }
+
+    return $value;
+}
+
+/** An outside change to a role: someone gave it a right Orbit never grants. */
+function alterRole(array $alter): array
+{
+    $server = server((string) $alter['server']);
+    $role = identifier($alter['role'], 'role');
+    if ($server->driver !== 'pgsql' || ! in_array($alter['attribute'], ['CREATEDB', 'REPLICATION'], true)) {
+        throw new InvalidArgumentException('a planted role change is CREATEDB or REPLICATION on PostgreSQL');
+    }
+    admin($server)->exec("ALTER ROLE \"{$role}\" {$alter['attribute']}");
+
+    return ['planted' => 'alter', 'role' => $role];
+}
+
+/** Someone else's database grants CONNECT to a role (or takes it back): the role is in use outside its own databases. */
+function grantConnect(array $grant, bool $give): array
+{
+    $server = server((string) $grant['server']);
+    $database = identifier($grant['database'], 'database');
+    $role = identifier($grant['role'], 'role');
+    if ($server->driver !== 'pgsql') {
+        throw new InvalidArgumentException('a planted grant is on PostgreSQL');
+    }
+    admin($server)->exec($give ? "GRANT CONNECT ON DATABASE \"{$database}\" TO \"{$role}\""
+        : "REVOKE CONNECT ON DATABASE \"{$database}\" FROM \"{$role}\"");
+
+    return ['planted' => $give ? 'grant' : 'revoke', 'role' => $role];
+}
+
+/** An extra user of a recorded PostgreSQL connection, as the Swamp database_user.create made it. */
+function extraUser(array $user): array
+{
+    $name = identifier($user['name'], 'user');
+    $record = DB::table('database_connections')->where('slug', (string) $user['slug'])->first();
+    if ($record === null || $record->driver !== 'pgsql') {
+        throw new InvalidArgumentException('a planted extra user belongs to a recorded PostgreSQL connection');
+    }
+    $server = server((string) DB::table('database_servers')->where('id', $record->database_server_id)->value('slug'));
+    $password = bin2hex(random_bytes(20));
+    $replication = ($user['replication'] ?? false) === true ? 'REPLICATION' : 'NOREPLICATION';
+    $admin = admin($server);
+    $admin->exec("CREATE ROLE \"{$name}\" LOGIN {$replication} PASSWORD '{$password}'");
+    $admin->exec("GRANT CONNECT ON DATABASE \"{$record->database}\" TO \"{$name}\"");
+    DB::table('database_users')->insert(['database_connection_id' => $record->id, 'username' => $name,
+        'password' => Crypt::encryptString($password), 'privileges' => "READ ON \"{$record->database}\"",
+        'replication' => ($user['recorded_replication'] ?? $user['replication'] ?? false) === true ? 1 : 0,
+        'created_by' => 'gateway', 'created_at' => now(), 'updated_at' => now()]);
+
+    return ['planted' => 'user', 'name' => $name];
+}
+
+/** A Valkey connection as the Swamp path recorded it, on a Valkey server record. No Node work. */
+function valkeyConnection(array $valkey): array
+{
+    $server = DB::table('database_servers')->where('slug', (string) $valkey['server'])->first(['id', 'node_id', 'driver', 'port']);
+    if ($server === null || $server->driver !== 'redis' || preg_match('/\A[a-z0-9-]{1,40}\z/D', (string) $valkey['slug']) !== 1) {
+        throw new InvalidArgumentException('a planted Valkey connection is a slug on a Valkey server record');
+    }
+    $id = DB::table('database_connections')->insertGetId(['slug' => $valkey['slug'], 'driver' => 'redis', 'node_id' => $server->node_id,
+        'database_server_id' => $server->id, 'port' => $server->port, 'database' => '0', 'username' => $valkey['slug'],
+        'password' => Crypt::encryptString(bin2hex(random_bytes(16))), 'created_at' => now(), 'updated_at' => now()]);
+
+    return ['planted' => 'valkey', 'id' => $id];
 }
 
 function roleLogin(string $slug, string $name): array

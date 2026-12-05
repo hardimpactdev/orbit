@@ -235,14 +235,13 @@ async fn load(
     }
     for (index, spec) in plan.iter().enumerate() {
         let original = step(tx, id, spec.name).await?;
-        let (spec, step) =
-            if original.status == "skipped" && def.kind == super::create::worker::KIND {
-                let recovery = super::create::worker::recovery(spec)
-                    .ok_or_else(|| invalid("engine.step_state_invalid"))?;
-                (recovery, step(tx, id, recovery.name).await?)
-            } else {
-                (*spec, original)
-            };
+        let (spec, step) = if original.status == "skipped" && recovers(def) {
+            let recovery =
+                recovery_of(def, spec).ok_or_else(|| invalid("engine.step_state_invalid"))?;
+            (recovery, step(tx, id, recovery.name).await?)
+        } else {
+            (*spec, original)
+        };
         if step.node_id != op.node_id
             || step.action != spec.action.name()
             || step.target != node.as_str()
@@ -292,20 +291,48 @@ fn within_replay_window(first: i64, expiry: i64) -> bool {
     expiry < first - MAX_EXPIRY_AHEAD_MS as i64 + DONE_RETENTION_MS as i64
 }
 
-fn is_create_recovery(run: &Run) -> bool {
-    run.op.kind == super::create::worker::KIND && run.spec.name.starts_with("resume-")
+/// The kinds whose mutating step resumes under a recovery name when its outcome is unknown: database.create (same attempt)
+/// and database.destroy (same identities).
+fn recovers(def: &Definition) -> bool {
+    def.kind == super::create::worker::KIND || def.kind == super::destroy::KIND
+}
+
+fn recovery_of(def: &Definition, spec: &StepDefinition) -> Option<StepDefinition> {
+    if def.kind == super::create::worker::KIND {
+        super::create::worker::recovery(spec)
+    } else if def.kind == super::destroy::KIND {
+        super::destroy::worker::recovery(spec)
+    } else {
+        None
+    }
+}
+
+fn mutates(kind: &str, action: Action) -> bool {
+    (kind == super::create::worker::KIND && super::create::worker::mutates(action))
+        || (kind == super::destroy::KIND && super::destroy::worker::mutates(action))
+}
+
+/// Whether the Operation's status also broadcasts on private-orbit, as PHP does for these endpoints.
+fn fleet_broadcast(kind: &str) -> bool {
+    kind == super::create::worker::KIND || kind == super::destroy::KIND
+}
+
+fn is_recovery(run: &Run) -> bool {
+    (run.op.kind == super::create::worker::KIND || run.op.kind == super::destroy::KIND)
+        && run.spec.name.starts_with("resume-")
 }
 
 fn can_stop_before_send(run: &Run) -> bool {
     // Role cleanup and create recovery finish an effect already issued.
-    run.spec.action != Action::PostgresRoleDrop && !is_create_recovery(run)
+    run.spec.action != Action::PostgresRoleDrop && !is_recovery(run)
 }
 
 fn next(run: &Run, now: i64, deadline: bool) -> Next {
     let published = run.step.first_order_expires_ms;
-    let create_read = run.op.kind == super::create::worker::KIND
-        && !super::create::worker::mutates(run.spec.action);
-    if (published.is_none() || create_read) && can_stop_before_send(run) {
+    let stoppable_read = (run.op.kind == super::create::worker::KIND
+        || run.op.kind == super::destroy::KIND)
+        && !mutates(&run.op.kind, run.spec.action);
+    if (published.is_none() || stoppable_read) && can_stop_before_send(run) {
         if run.op.cancel_requested_at.is_some() {
             return Next::Cancel;
         }
@@ -378,7 +405,7 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
             bus::change(
                 &mut tx,
                 id,
-                run.op.kind == super::create::worker::KIND,
+                fleet_broadcast(&run.op.kind),
                 "status='running',started_at=coalesce(started_at,?),current_step=?,state=?",
                 vec![json!(bus::now()), json!(run.spec.name), run.state.clone()],
             )
@@ -401,6 +428,9 @@ pub(super) async fn advance(def: &Definition, id: i64, deadline: bool) -> larave
     let secret = match run.spec.action {
         _ if def.kind == super::create::worker::KIND => {
             super::create::worker::order_secret(run.spec.action, &run.intent).await?
+        }
+        _ if def.kind == super::destroy::KIND => {
+            super::destroy::worker::order_secret(run.spec.action, &run.intent).await?
         }
         _ if def.kind == super::user_create::KIND => {
             super::user_create::order_secret(run.spec.action, &run.intent).await?
@@ -494,7 +524,7 @@ async fn finish(
     );
     let lock = (run.state["engine"]["hold_resource"] == true).then_some(run.fence.as_str());
     // A database create broadcasts its status on private-orbit too, as PHP does for the endpoint.
-    let fleet = run.op.kind == super::create::worker::KIND;
+    let fleet = fleet_broadcast(&run.op.kind);
     bus::change(tx, id, fleet,
         "status=?,finished_at=?,lock_key=?,current_step=null,failed_step=?,error_code=?,result=?,state=?",
         vec![json!(status),json!(bus::now()),json!(lock),json!(failed),json!(code),result,run.state.clone()]).await
@@ -507,6 +537,19 @@ async fn fail_run(
     run: &mut Run,
     status: &str,
     code: &str,
+) -> laravel::Result<()> {
+    fail_run_with(tx, id, def, run, status, code, None).await
+}
+
+/// Fails the run; `detail` joins the Operation result next to the error code.
+async fn fail_run_with(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    def: &Definition,
+    run: &mut Run,
+    status: &str,
+    code: &str,
+    detail: Option<Value>,
 ) -> laravel::Result<()> {
     settle_step(tx, run, None, Some(code)).await?;
     let public_step = match def.project_failure {
@@ -522,7 +565,10 @@ async fn fail_run(
         run.state["engine"]["hold_resource"] = json!(true);
     }
     let failed = (status == "failed").then_some(public_step);
-    let result = failed.map_or_else(|| json!([]), |_| json!({"error_code":code}));
+    let mut result = failed.map_or_else(|| json!([]), |_| json!({"error_code":code}));
+    if let (Some(result), Some(Value::Object(detail))) = (result.as_object_mut(), detail) {
+        result.extend(detail);
+    }
     finish(tx, id, run, status, Some(code), failed, result).await
 }
 
@@ -553,10 +599,12 @@ async fn begin_create_recovery(
     def: &Definition,
     run: &Run,
 ) -> laravel::Result<bool> {
-    if def.kind != super::create::worker::KIND || !run.intent["create_attempt"].is_string() {
+    if !recovers(def)
+        || (def.kind == super::create::worker::KIND && !run.intent["create_attempt"].is_string())
+    {
         return Ok(false);
     }
-    let Some(recovery) = super::create::worker::recovery(&run.spec) else {
+    let Some(recovery) = recovery_of(def, &run.spec) else {
         return Ok(false);
     };
     tx.query(
@@ -616,9 +664,9 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
                 }
                 if (matches!(
                     def.kind,
-                    super::user_create::KIND | super::create::worker::KIND
+                    super::user_create::KIND | super::create::worker::KIND | super::destroy::KIND
                 ) && ambiguous)
-                    || is_create_recovery(&run)
+                    || is_recovery(&run)
                 {
                     run.state["engine"]["hold_resource"] = json!(true);
                 }
@@ -629,9 +677,7 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             outcome => (run.spec.evidence)(&run.intent, run.previous.as_ref(), outcome),
         };
         let Some(proof) = proof else {
-            if def.kind == super::create::worker::KIND
-                && super::create::worker::mutates(run.spec.action)
-            {
+            if mutates(def.kind, run.spec.action) {
                 if begin_create_recovery(&mut tx, id, def, &run).await? {
                     tx.commit().await?;
                     drop(_writer);
@@ -664,6 +710,12 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
                 "database.name_conflict",
             )
             .await?;
+            return tx.commit().await;
+        }
+        if def.kind == super::destroy::KIND
+            && let Some((code, detail)) = super::destroy::worker::refusal(&proof)
+        {
+            fail_run_with(&mut tx, id, def, &mut run, "failed", code, Some(detail)).await?;
             return tx.commit().await;
         }
         if run.spec.action == Action::ValkeyConfigRead && proof["index_valid"] == false {

@@ -768,33 +768,52 @@ fn as_retry(mut public: Value) -> Value {
 /// What the executor needs before anything is recorded: a driver with create actions (Valkey has none yet), the server's
 /// running Docker Process, the Node's recipient key and its report of the create actions, and a usable admin credential.
 /// Any gap is `409 database.executor_unavailable`.
-struct ExecutorTarget {
-    admin: &'static str,
-    container_port: i64,
-    recipient: String,
-    server_revision: Option<String>,
-    process_revision: Option<String>,
+pub(super) struct ExecutorTarget {
+    pub(super) admin: &'static str,
+    pub(super) container_port: i64,
+    pub(super) recipient: String,
+    pub(super) server_revision: Option<String>,
+    pub(super) process_revision: Option<String>,
 }
 
 async fn executor_target(
     tx: &mut AnyTransaction<'_>,
     server: &Server,
 ) -> laravel::Result<Result<ExecutorTarget, Answer>> {
-    let (admin, container_port) = match server.driver.as_str() {
+    Ok(executor_target_for(
+        tx,
+        (server.id, server.node, &server.driver),
+        create::worker::REQUIRED,
+        create::worker::FEATURES,
+    )
+    .await?
+    .ok_or_else(create::executor_unavailable))
+}
+
+/// The executor check for one server's SQL operation: its running Docker Process, its admin credential, the Node's
+/// recipient key and the Node's report of `required` with `features`. `None` is any gap; the caller refuses with its own
+/// `409 database.executor_unavailable` before anything is recorded. database.destroy shares it.
+pub(super) async fn executor_target_for(
+    tx: &mut AnyTransaction<'_>,
+    (server_id, node, driver): (i64, i64, &str),
+    required: &[orbit_executor_core::action::Action],
+    features: &[&str],
+) -> laravel::Result<Option<ExecutorTarget>> {
+    let (admin, container_port) = match driver {
         "pgsql" => ("postgres", 5432),
         "mysql" => ("root", 3306),
-        _ => return Ok(Err(create::executor_unavailable())),
+        _ => return Ok(None),
     };
     let row = tx
         .query(
             r"select s.root_password,s.updated_at,p.updated_at,p.runtime,p.status,p.desired_state from database_servers s
             left join processes p on p.id=s.process_id and p.owner_id=s.node_id and p.owner_type='App\Models\Node' where s.id=?",
         )
-        .bind(server.id)
+        .bind(server_id)
         .select_one_as::<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>()
         .await?;
     let Some((root, server_revision, process_revision, runtime, status, desired)) = row else {
-        return Ok(Err(create::executor_unavailable()));
+        return Ok(None);
     };
     let process_ready = runtime.as_deref() == Some("docker")
         && status.as_deref() == Some("active")
@@ -802,31 +821,28 @@ async fn executor_target(
     let admin_ready = laravel::crypt::decrypt_string(&root).is_ok_and(|password| {
         !password.is_empty() && password.len() <= 1024 && !password.contains('\0')
     });
-    let Some(recipient) = super::credentials::recipient_in(tx, server.node)
+    let Some(recipient) = super::credentials::recipient_in(tx, node)
         .await?
         .filter(|_| process_ready && admin_ready)
     else {
-        return Ok(Err(create::executor_unavailable()));
+        return Ok(None);
     };
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        engine::node_report(server.node),
-    )
-    .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|report| {
-        serde_json::from_value::<orbit_nats::machine::NodeCapabilities>(report).ok()
-    });
+    let report = tokio::time::timeout(std::time::Duration::from_secs(2), engine::node_report(node))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|report| {
+            serde_json::from_value::<orbit_nats::machine::NodeCapabilities>(report).ok()
+        });
     let featured = report.as_ref().is_some_and(|report| {
-        create::worker::FEATURES
+        features
             .iter()
             .all(|feature| report.features.iter().any(|entry| entry == feature))
     });
-    if !featured || !create::reports_actions(report.as_ref(), create::worker::REQUIRED) {
-        return Ok(Err(create::executor_unavailable()));
+    if !featured || !create::reports_actions(report.as_ref(), required) {
+        return Ok(None);
     }
-    Ok(Ok(ExecutorTarget {
+    Ok(Some(ExecutorTarget {
         admin,
         container_port,
         recipient,

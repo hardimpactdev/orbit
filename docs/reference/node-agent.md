@@ -28,7 +28,7 @@ Fresh Valkey provisioning requires the Docker and host actions for a dedicated v
 
 The opt-in Instance restore uses the enrolled database executor for an availability read and a separate journal update. The seed copy uses the Incus executor on the sending and receiving Nodes. [Database and Incus executor contracts](/reference/executor#action-primitives)
 
-Managed PostgreSQL removal requires `postgres.database.guard`, `postgres.database.drop` and `postgres.role.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
+Managed MySQL and PostgreSQL removal requires `database.removal.read` and `database.removal.drop` from the host family, and a Docker family report that supports journaled container inspection with labels. Provision the executor recipient key before selecting the Rust handler. The host family reports `postgres.role.read` for preflight of a named role in the inspected PostgreSQL run.
 
 For PostgreSQL reader creation, the host family also reports guarded role creation, credential assignment, ACL reads and grants, and fresh SCRAM login attestation. The executor checks the container PID and start time around these calls and suppresses PostgreSQL statement and parameter logging during credential assignment. [Database actions bound to a container run](/reference/executor#database-actions-bound-to-a-container-run)
 
