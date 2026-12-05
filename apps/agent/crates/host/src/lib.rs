@@ -972,6 +972,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
         (5, "file.sealed.ensure", &["file.sealed.ensure_numeric_owner"]),
+        // `file.sealed.ensure` opens a recipient file in base64 text, as converge writes it, beside the raw 32 bytes.
+        (5, "file.sealed.ensure", &["file.sealed.ensure_recipient_base64"]),
         (5, "file.private.match", &["file.private.match_numeric_owner"]),
         (5, "postgres.role.create", &["postgres.role.create_attempt"]),
         (5, "postgres.database.create", &["postgres.database.create_attempt"]),
