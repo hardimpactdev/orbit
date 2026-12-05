@@ -757,9 +757,9 @@ def database_fixture(fleet, phases=None):
     if database_environment(fleet.nodes[DATABASE_NODE]['node_id'], recipient):
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
                    'cannot restart the nested Gateway after selecting the database family')
-        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c',
-                    'for i in $(seq 60); do systemctl is-active --quiet "$@" && exit 0; sleep 1; done; exit 1', 'sh', *RUST_UNITS],
-                   'the nested Rust Gateway did not come back after selecting the database family', timeout=90)
+        # systemctl restart returns once the units report started; one read confirms both run.
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
+                   'the nested Rust Gateway did not come back after selecting the database family')
     if phases:
         phases.lap('database_family')
     database_servers(fleet)
