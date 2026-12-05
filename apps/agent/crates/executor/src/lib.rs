@@ -135,6 +135,11 @@ impl Run for Families {
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::FileSealedEnsure => host(order, orbit_executor_host::sealed_file_ensure, applied),
             Action::FileStat => host(order, orbit_executor_host::file_stat, json),
+            Action::FirewallPolicyApply => firewall(order, |store, input| store.apply(input).map(applied)),
+            Action::FirewallPolicyConfirm => firewall(order, |store, input| store.confirm(input).map(applied)),
+            Action::FirewallPolicyRead => firewall(order, |store, _| {
+                store.read().map(|answer| bounded_output(answer.to_string()).unwrap_or_else(|_| Outcome::failed("firewall.output_too_large")))
+            }),
             Action::GitBlobRead => git(order, orbit_executor_git::blob_read),
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
@@ -472,6 +477,7 @@ pub fn main(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["serve"] => serve(),
+        ["firewall-restore", table, interface, port] => firewall_restore(table, interface, port),
         ["git-guarded-branch-rename", input] => orbit_executor_git::guarded_branch_rename(input)
             .map_err(str::to_owned)
             .and_then(|changed| {
@@ -484,7 +490,7 @@ pub fn main(args: &[String]) -> i32 {
             io::stdout().lock(),
         )
         .map_err(|error| error.to_string()),
-        _ => Err("usage: orbit-agent execute serve | relay | git-guarded-branch-rename".to_owned()),
+        _ => Err("usage: orbit-agent execute serve | relay | firewall-restore <table> <interface> <port> | git-guarded-branch-rename".to_owned()),
     };
     match result {
         Ok(()) => 0,
@@ -576,13 +582,85 @@ fn serve() -> Result<(), String> {
         .map_err(|error| format!("bind {SOCKET_PATH}: {error}"))?;
     log(&format!("serving {SOCKET_PATH}"));
     // Orders also arrive over NATS when the converge wrote the bus's settings (ADR 0271).
+    firewall_start();
     bus::start(Arc::clone(&settings), Arc::clone(&executor), log);
     server::serve(&listener, &settings, &executor, log);
     Ok(())
 }
 
+type FirewallStore = orbit_executor_firewall::store::Store<orbit_executor_firewall::kernel::NodeNetfilter, orbit_executor_firewall::store::SystemClock>;
+
+/// The firewall's state directory, beside the journal, and the Node's backend flag, beside the executor's own
+/// configuration directory (docs/reference/executor.md#the-nftables-policy).
+fn firewall_paths() -> (PathBuf, PathBuf) {
+    let state = Path::new(JOURNAL_PATH).with_file_name("firewall");
+    let config = Path::new(ENABLED_PATH).parent().and_then(Path::parent).unwrap_or_else(|| Path::new("/"));
+    (state, config.join("firewall-backend"))
+}
+
+/// The Node's firewall store: its table over netlink, its state files and the system clock.
+fn firewall_store() -> FirewallStore {
+    let (state, flag) = firewall_paths();
+    orbit_executor_firewall::store::Store::new(
+        state,
+        flag,
+        orbit_executor_firewall::kernel::NodeNetfilter,
+        orbit_executor_firewall::store::SystemClock,
+    )
+}
+
+/// One `firewall.policy.*` order. A failure's code goes to the Gateway, its detail only to the log.
+fn firewall(
+    order: &VerifiedOrder,
+    run: impl FnOnce(&FirewallStore, &serde_json::Value) -> Result<Outcome, orbit_executor_firewall::Failure>,
+) -> Outcome {
+    run(&firewall_store(), order.input()).unwrap_or_else(|failure| {
+        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+        Outcome::failed(failure.code)
+    })
+}
+
+/// At executor start: a pending firewall policy is rolled back and a drifted table reloaded; then one thread rolls back
+/// a pending policy at its deadline (every second) and refreshes the `firewall` status file (every 30 s).
+fn firewall_start() {
+    let store = firewall_store();
+    if let Err(failure) = store.recover() {
+        log(&format!("firewall recovery failed: {} {}", failure.code, failure.detail));
+    }
+    std::thread::spawn(move || {
+        let mut tick: u32 = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if store.expire() {
+                log("firewall: a pending policy was not confirmed in time; the applied one is restored");
+            }
+            tick = tick.wrapping_add(1);
+            if tick.is_multiple_of(30) {
+                store.refresh();
+            }
+        }
+    });
+}
+
+/// `orbit-agent execute firewall-restore <table> <interface> <port>`, run by the boot unit before the network: loads the
+/// applied policy, or on an `nft` Node without one the fallback floor of that table, with SSH on that interface and that
+/// `WireGuard` port open.
+fn firewall_restore(table: &str, interface: &str, port: &str) -> Result<(), String> {
+    let port: u16 = port.parse().map_err(|_| format!("firewall-restore: port {port:?} is not a port"))?;
+    if !orbit_executor_firewall::policy::table_name(table) || interface.is_empty() || port == 0 {
+        return Err("firewall-restore: usage <table> <interface> <port>".to_owned());
+    }
+    let unit = orbit_executor_firewall::store::Floor { table: table.to_owned(), interface: interface.to_owned(), ports: vec![port] };
+    let state = firewall_store().boot(&unit).map_err(|failure| format!("{} {}", failure.code, failure.detail))?;
+    writeln!(io::stdout().lock(), "{state}").map_err(|error| error.to_string())
+}
+
 /// `ufw.ensure_rule`: one ufw rule converged. A failure's code goes to the Gateway, its detail only to the log.
 fn ufw(order: &VerifiedOrder) -> Outcome {
+        // Once Orbit's nftables table governs the Node, ufw is retired: a rule written now would never take effect.
+        if firewall_store().backend_is_nft() {
+            return Outcome::failed("firewall.backend_nft");
+        }
         match orbit_executor_firewall::ensure_rule(&orbit_executor_firewall::NodeUfw, order.input()) {
             Ok(changes) => Outcome::Applied { changes },
             Err(failure) => {

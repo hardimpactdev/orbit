@@ -197,6 +197,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
 | `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
+| `firewall.policy.apply` | A Node's whole firewall policy as one `inet` nftables table, loaded in one atomic netlink batch behind a fixed lockout floor; enforce or shadow; optionally pending until confirmed | Built; [its contract](#the-nftables-policy) | `ufw.ensure_rule` and the ufw writes of roles, Instances and converge, once the Gateway sends whole policies (phase 1, PR 1b and 2) |
+| `firewall.policy.confirm` | One pending policy generation, promoted to applied | Built; [its contract](#the-nftables-policy) | |
+| `firewall.policy.read` | That table read back: its identity, rule comments, would-drop flows and lifecycle state, read only | Built; [its contract](#the-nftables-policy) | `ufw.rule.list` and the agent's `ufw` fact |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
@@ -414,6 +417,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | --- | --- | --- |
 | `proof.noop` | `proof` | No-op diagnostic targeting the Node |
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
+| `firewall.policy.apply`, `firewall.policy.confirm`, `firewall.policy.read` | `firewall` | A Node's whole policy as one nftables table over netlink; pending, confirm and rollback; read-back |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
@@ -475,6 +479,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 | --- | --- |
 | `ufw.ensure_rule` | `0.16.0` |
 | `ufw.rule.list` | `0.53.0` |
+| `firewall.policy.apply`, `firewall.policy.confirm`, `firewall.policy.read` | The first release after `0.56.0` (phase 1 branch) |
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
@@ -509,6 +514,95 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
 
 The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `protocol: "any"` together on an exact inbound rule with a named interface and a specific IPv4 destination address. The source can be `any`, a canonical IPv4 address or a canonical IPv4 CIDR. The primitive omits the `port` and `proto` clauses and checks ownership against the stored IPv4 record. `ufw.rule.list` returns the record as an exact tuple. Require this capability on the serving Node before signing an order with these values.
+
+#### The nftables policy
+
+Phase 1 moves the Node firewall from ufw to one nftables table that the Gateway owns whole ([decision](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats)). The executor talks to `nf_tables` over raw netlink, from its own small encoder in `crates/firewall/src/{nl,nft,kernel}.rs`, written from the kernel UAPI headers. No `nft`, `ufw` or Python program runs on this path. Until a Node is migrated, these actions change nothing on it.
+
+`firewall.policy.apply` takes the whole policy. Every field is required unless the table says otherwise, and `null` is refused like an unknown field (`firewall.input_invalid`).
+
+| Field | Value |
+| --- | --- |
+| `table` | The `inet` table the policy owns, such as `orbit_firewall`: a lower-case letter, then lower-case letters, digits and `_`, at most 32 bytes. Another name than the Node's refuses `firewall.table_conflict`. |
+| `generation` | A positive number that grows with every policy the Gateway computes for the Node ([generations](#policy-generations)) |
+| `mode` | `enforce` or `shadow` (below) |
+| `confirm_seconds` | Optional, 5 to 900. The policy is pending until `firewall.policy.confirm` names its generation within that time. |
+| `wireguard_interface` | The interface SSH is allowed on, and whose kernel listen port is opened |
+| `wireguard_ports` | Optional, up to 8 more `WireGuard` ports to open, such as the hub's |
+| `input`, `forward` | The Gateway's rules for each hook, in their final order, at most 1024 each |
+
+A rule has a `comment` (1 to 96 printable bytes, no `"` or `\`; `nft list` shows it), an `action` (`accept` or `drop`), and optional matches; a match left out matches anything:
+
+| Match | Value |
+| --- | --- |
+| `iifname`, `oifname` | An interface, 1 to 15 bytes of letters, digits, `_`, `.` and `-`; a trailing `*` matches a prefix such as `br-*`. `oifname` only in `forward`. |
+| `not_iifname`, `not_oifname` | Interfaces the rule does not match, such as Docker's bridges for hairpin traffic; at most 8 together |
+| `saddr`, `daddr` | One address or a canonical CIDR; both of one family |
+| `protocol` | `tcp` or `udp`; needed for ports |
+| `sport`, `dport` | A port or a range `first:last` |
+| `original` | `forward` only: `{protocol, dport, saddr?}` of the connection before DNAT. It matches only DNATed connections, so a deny names a container's published port as the client used it. |
+
+##### Policy generations
+
+| Generation compared with the Node's newest | Answer |
+| --- | --- |
+| Older | `firewall.generation_stale` |
+| The same, another policy | `firewall.generation_conflict` |
+| The same, the same policy, already live | `0`, nothing changes |
+| Newer | The table is replaced (`1`) |
+
+The executor renders one table:
+
+| | Enforce | Shadow |
+| --- | --- | --- |
+| `input` chain | Priority `filter` (0), policy drop | Priority `filter + 5`, policy accept |
+| `forward` chain | Priority `filter - 1`, policy drop. It runs before Docker's iptables chains and incus: a drop is final, an accept only passes the packet on. | Priority `filter + 5`, policy accept |
+| A `drop` rule | Drops | Jumps to `would_drop_<chain>`, which counts the packet, records `iifname . saddr . l4proto . dport` in a dynamic set (4096 entries, one day each), logs it at most 10 a minute with the prefix `firewall would-drop: `, and accepts |
+| The end of a chain | The policy drops | The same would-drop record |
+
+Before the Gateway's rules, the executor puts a lockout floor that no rule can precede. It is a floor, not a policy: everything else, `WireGuard` member trust included, is the Gateway's.
+
+| Chain | Floor, in order (comment `floor:<name>`) |
+| --- | --- |
+| `input` | Loopback, established and related, invalid dropped, the ICMP and `ICMPv6` types below, the DHCP and `DHCPv6` clients, SSH on `wireguard_interface`, the `WireGuard` ports |
+| `forward` | Established and related, invalid dropped |
+
+In detail:
+
+- ICMP types 3, 8, 11 and 12.
+- `ICMPv6` types 1 to 4, 128, 130 to 137 (MLD, neighbour discovery, redirect) and 143.
+- The DHCP client: UDP from port 67 to 68.
+- The `DHCPv6` client: UDP from port 547 to 546, from `fe80::/10`.
+- SSH: TCP 22 on `wireguard_interface` only, never on another interface.
+- Each `WireGuard` port: UDP.
+
+The `WireGuard` ports are the interface's listen port, which the executor reads from the kernel over generic netlink, with `wireguard_ports` added.
+
+The batch is atomic: begin, add the table (a no-op when it exists), delete it, add it with its sets, chains and rules, end. The kernel applies all of it or none, and a refused batch leaves the old table as it was (`firewall.apply_failed`). Established connections survive a replace. The table's comment, `generation=<n> mode=<mode> sha256=<hash of the policy>`, is how the executor reads the policy back (`firewall.verify_failed` when it differs after a load); rule comments name each rule. It never decodes expressions.
+
+Files in `/var/lib/orbit/executor/firewall` (beside the journal):
+
+| File | Holds |
+| --- | --- |
+| `applied.json` | The last policy applied without a confirm, or confirmed, and the ports it was rendered with |
+| `pending.json` | A policy applied with `confirm_seconds` and its deadline |
+| `rolled-back.json` | The last rollback: the generation, the generation restored (0 when the table was removed), `confirm_expired`, `executor_restart` or `boot`, and when |
+| `floor.json` | The table, interface and ports of the last apply, for the boot fallback |
+| `status.json` | The state the agent reports: `absent`, `applied`, `pending`, `rolled_back`, `fallback` or `drift`, the generations, the would-drop count and whether ufw's chains are loaded |
+
+A pending policy rolls back to `applied.json`, or the table is removed when there is none:
+
+- at its deadline, checked every second by the executor;
+- when the executor starts and finds it pending, because the confirm was sent to the old process;
+- at boot.
+
+`firewall.policy.confirm` takes `{"generation": n}`. It answers `1` when it promotes the pending policy, `0` when that generation is already applied, `firewall.confirm_expired` when it was rolled back, and `firewall.confirm_unknown` otherwise. The Gateway confirms only after a new connection works: a fresh TCP connection to SSH over `WireGuard` and a new executor connection (phase 1, PR 1b).
+
+At executor start, a table that differs from `applied.json` is reloaded. At boot, a unit that the Gateway installs with the migration runs `orbit-agent execute firewall-restore <table> <interface> <port>` after `nftables.service` (whose `/etc/nftables.conf` flushes the ruleset) and before the network. It drops a pending policy and loads `applied.json`. On an `nft` Node without one, it loads the floor alone with both chains' policy drop, so forwarding stops but SSH over `WireGuard` stays open.
+
+`firewall.policy.read` answers `{"status": {...}, "live": {"mode", "hash", "rules": {"input": [...], "forward": [...]}}, "would_drop": {"packets", "flow_count", "flows": [...]}}`, with at most 256 flows, each `{chain, iifname, saddr, protocol, dport}` (`dport` 0 for a protocol without ports).
+
+The Node's backend flag is `/etc/orbit/firewall-backend`. The migration writes `nft` there after it disables ufw. Then the executor refuses `ufw.ensure_rule` with `firewall.backend_nft`, the locked ufw frontend (`swamp/ansible/files/node-ufw.py`) refuses every command but a read, `enable` included, and the Gateway's bootstrap (`gateway-swamp.yml`) neither adds ufw rules nor enables ufw. Until then ufw stays the Node's firewall and these actions are inert.
 
 #### Placing one rule
 
