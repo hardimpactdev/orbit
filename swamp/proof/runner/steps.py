@@ -1370,12 +1370,18 @@ def events(run, args):
     seconds = int(args.get('seconds', EVENT_SECONDS))
     wanted = args['has']
     names = ' '.join(shlex.quote(item['event']) for item in wanted)
-    # Wait on the Node until every wanted event name was seen once; the matching itself happens below.
+    # Wait on the Node until every wanted event name was seen once, then read again until every wanted entry matches or the
+    # time is up: a name can arrive before the matching event (a running update before the terminal one).
     script = f'for e in {names}; do until grep -q "\\"event\\":\\"$e\\"" {capture} 2>/dev/null; do sleep 0.5; done; done'
+    started = time.monotonic()
     run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)}', timeout=seconds + 10)
-    text = run.fleet.sh('gateway', f'cat {capture}').stdout
+    while True:
+        text = run.fleet.sh('gateway', f'cat {capture}').stdout
+        frames = [json_line(line) for line in text.splitlines() if line.strip()]
+        if all(any(event_matches(frame, item) for frame in frames) for item in wanted) or time.monotonic() - started >= seconds:
+            break
+        time.sleep(0.5)
     run.evidence_text(f'events-{run.calls}.jsonl', text)
-    frames = [json_line(line) for line in text.splitlines() if line.strip()]
     failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
     failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []
                  if any(event_matches(frame, item) for frame in frames)]
