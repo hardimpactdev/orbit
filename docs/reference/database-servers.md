@@ -232,16 +232,22 @@ The Rust Gateway admits the same MySQL and PostgreSQL plain or gzip imports. It 
 
 A managed removal on MySQL or PostgreSQL runs on the server Node's executor, with no Swamp path. The Node must be able to run it: the server's Docker Process is running, the Node's database recipient is enrolled and its executor reports the removal actions. Otherwise Orbit answers `database.executor_unavailable` (409) before it records anything. Valkey has no executor removal action yet, so removing a connection on a `redis` server gets the same answer. [Managed database removal](/reference/gateway-engine#managed-database-removal)
 
-Before dropping anything, Orbit reads what the server holds under each name:
+Before dropping anything, Orbit reads what the server holds under each name. A user is Orbit's when it is a plain login:
 
-- **Orbit's user:** a plain login (no superuser, create-database, create-role or row-security bypass rights, and on MySQL only the `'%'` account with no account of the name at another host). The owner must also carry this connection's create attempt, unless Orbit adopted it: an Instance's shared owner, a repaired connection, or one the Swamp path made. A recorded extra user may have REPLICATION only when its record says so.
-- **Orbit's database:** one that Orbit's owner holds: the PostgreSQL database owner, or the MySQL grant on it or on its test prefix.
-- **Foreign:** anything else. Orbit never drops a foreign name. For a connection that was ever created, a foreign name fails the Operation with `database.ownership_unproven` before any drop, and the Operation result names it; the record stays. Only a connection whose create never succeeded keeps its foreign names and goes. For example, `ALTER ROLE shop CREATEDB` for parallel tests makes the owner foreign, so the removal keeps `shop` and its data.
+- It has no superuser, create-database, create-role or row-security bypass rights.
+- On MySQL, it is the `'%'` account, and no account of the name exists at another host.
+- The owner carries this connection's create attempt, unless Orbit adopted it.
+- Orbit adopts an Instance's shared owner, the owner of a repaired connection, and an owner that the Swamp path made.
+- A recorded extra user may have REPLICATION only when its record says so.
+
+A database is Orbit's when Orbit's owner holds it. On PostgreSQL that owner owns the database. On MySQL the owner has the grant on it or on its test prefix.
+
+Any other name is foreign, and Orbit never drops it. A foreign name on a connection that was ever created fails the Operation with `database.ownership_unproven` before any drop. The Operation result names it, and the record stays. Only a connection whose create never succeeded keeps its foreign names and goes. For example, `ALTER ROLE shop CREATEDB` for parallel tests makes the owner foreign, so the removal keeps `shop` and its data.
 
 Orbit then checks what still uses the names it would drop:
 
 - **PostgreSQL:** active sessions, replication slots (including inactive logical slots), prepared transactions, subscriptions, and dependencies of a user to drop outside the dropped databases.
-- **MySQL:** connected clients, metadata locks on planned schemas, stored objects outside the dropped schemas whose definer is a user to drop, and cross-schema foreign keys.
+- **MySQL:** connected clients and metadata locks on the dropped schemas. Also stored objects in other schemas whose definer is a user to drop, and foreign keys from other schemas.
 
 Any blocker fails the Operation with `database.in_use` without dropping anything; Orbit never force-disconnects clients. Stop clients or remove blocking dependencies and retry. [`instance:destroy`](/reference/instance-removal#replication-slots) also checks PostgreSQL replication slots before admission and refuses with `instance.database_replication_slot`.
 

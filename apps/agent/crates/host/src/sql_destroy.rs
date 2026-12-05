@@ -97,11 +97,9 @@ struct DropInput {
 struct Account {
     oid: Option<i64>,
     tag: Option<String>,
-    superuser: bool,
-    createdb: bool,
-    createrole: bool,
+    /// Superuser, create-database, create-role or row-security bypass rights (MySQL: SUPER, CREATE USER or GRANT OPTION).
+    elevated: bool,
     replication: bool,
-    bypassrls: bool,
     /// MySQL: an account of the name at a host other than `%`.
     elsewhere: bool,
 }
@@ -133,10 +131,7 @@ impl State {
 /// Whether an existing account is Orbit's under `rule`.
 fn accepted(driver: Driver, name: &str, account: &Account, rule: Rule<'_>) -> bool {
     let plain = !reserved(driver, name)
-        && !account.superuser
-        && !account.createdb
-        && !account.createrole
-        && !account.bypassrls
+        && !account.elevated
         && !account.elsewhere;
     match rule {
         Rule::Owner { attempts, claim } => {
@@ -173,11 +168,8 @@ impl Session {
                 row.map(|(oid, tag, superuser, createdb, createrole, replication, bypassrls)| Account {
                     oid: Some(oid),
                     tag,
-                    superuser,
-                    createdb,
-                    createrole,
+                    elevated: superuser || createdb || createrole || bypassrls,
                     replication,
-                    bypassrls,
                     elsewhere: false,
                 })
             })
@@ -207,11 +199,8 @@ impl Session {
                 Ok(Some(Account {
                     oid: None,
                     tag,
-                    superuser: superuser == 1,
-                    createdb: false,
-                    createrole: createrole == 1,
+                    elevated: superuser == 1 || createrole == 1,
                     replication: replication == 1,
-                    bypassrls: false,
                     elsewhere,
                 }))
             }

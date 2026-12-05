@@ -40,11 +40,8 @@ fn an_owner_with_any_extra_right_is_foreign() {
     let none: Vec<String> = Vec::new();
     let rule = Rule::Owner { attempts: &none, claim: Claim::Adopted };
     for change in [
-        |a: &mut Account| a.superuser = true,
-        |a: &mut Account| a.createdb = true,
-        |a: &mut Account| a.createrole = true,
+        |a: &mut Account| a.elevated = true,
         |a: &mut Account| a.replication = true,
-        |a: &mut Account| a.bypassrls = true,
         |a: &mut Account| a.elsewhere = true,
     ] {
         let mut account = plain(None);
@@ -70,7 +67,7 @@ fn an_extra_user_may_replicate_only_when_its_record_says_so() {
     assert!(accepted(Driver::Pgsql, "reader", &account, Rule::Extra { replication: true }));
     assert!(!accepted(Driver::Pgsql, "reader", &account, Rule::Extra { replication: false }));
     assert!(accepted(Driver::Pgsql, "reader", &plain(None), Rule::Extra { replication: false }));
-    account.createdb = true;
+    account.elevated = true;
     assert!(!accepted(Driver::Pgsql, "reader", &account, Rule::Extra { replication: true }));
 }
 
@@ -108,7 +105,7 @@ fn mysql_blockers_cover_sessions_locks_keys_and_definers_outside_the_names() {
     assert!(users_only.contains("DEFINER IN ('shop@%')"));
     assert!(!users_only.contains("NOT IN ()"));
     assert!(!users_only.contains("PROCESSLIST"));
-    assert!(mysql_blockers(&[], &[]).is_empty());
+    assert_eq!(mysql_blockers(&[], &[]), "");
 }
 
 #[test]
