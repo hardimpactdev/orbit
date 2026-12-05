@@ -42,6 +42,8 @@ final readonly class ExecutorOrderSigner
         'conn.pairing.issue',
         'conn.project.ensure',
         'conn.session.issue',
+        'database.dump.load.read',
+        'database.dump.load.start',
         'database.login.read',
         'database.owner.create',
         'database.owner.read',

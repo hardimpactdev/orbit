@@ -26,12 +26,13 @@ STEPS = {
     'busy_node': (('setup',), {'on'}, {'command', 'seconds'}),
     'ipv6_addresses': (('setup',), {'nodes'}, set()),
     'cli': (('setup', 'act'), {'run'}, {'forms', 'tty', 'expect', 'as', 'save'}),
-    'api': (('setup', 'act', 'expect'), {'method', 'path'}, {'body', 'key', 'expect', 'save'}),
+    'api': (('setup', 'act', 'expect'), {'method', 'path'}, {'body', 'key', 'expect', 'save', 'as'}),
     'mcp': (('act',), {'tool'}, {'arguments', 'expect', 'save', 'is_error'}),
     'events_listen': (('setup',), set(), set()),
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
-    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'expect'}),
+    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
+    'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
@@ -336,6 +337,8 @@ def bound_names(steps, extra):
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
         if step.name in ('cli', 'api', 'mcp'):
             names.update((step.args.get('save') or {}).values())
+        if step.name == 'dump_file' and step.args.get('save'):
+            names.add(step.args['save'])
         if step.name == 'listener':
             names.update(step.args.get('ports') or [])
             if step.args.get('block'):

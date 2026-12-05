@@ -28,14 +28,14 @@ The API is `POST /api/v1/database-connections/{slug}/import` with JSON `{"file":
 
 ## Which file Orbit reads
 
-The file is on the server's Node. Orbit reads it as the Node's SSH user, the `user` that `node:show` shows, without sudo. A file passes when all of these hold:
+The file is on the server's Node. Orbit reads it as the Node's SSH user, the `user` that `node:show` shows, with that user's own ids and no other group. A file passes when all of these hold:
 
 - the path is absolute, ends in `.sql` or `.sql.gz`, has only letters, digits, `.`, `_`, `-` and `/`, and has no `.` or `..` part;
-- the path has no symbolic link: the file Orbit opens has exactly this path;
-- it is a regular file, not a named pipe;
-- the Node's SSH user owns it.
+- no part of the path is a symbolic link;
+- it is a regular file, not a named pipe or a folder;
+- the Node's SSH user owns it, and that user is not `root`.
 
-The Gateway checks the first rule and answers `database.import_path_invalid`. The Node checks the rest on the open file and answers `database.import_file_refused`. So Orbit reads only a file that the Node's SSH user owns; it never reads a file of root or of another user.
+The Gateway checks the first rule and answers `database.import_path_invalid`. The Node checks the rest on the open file and answers `database.import_file_refused`. So Orbit reads only a file that the Node's SSH user owns. It never reads a file of root or of another user.
 
 As every database command, the call needs an access grant to the Gateway Node, which gives access to every Node, the server's Node included.
 
@@ -43,30 +43,40 @@ To import a dump, copy it as the Node's SSH user to any folder of that user, for
 
 ## What the import does
 
-1. It logs in as the owner and counts the tables. A database with tables is refused with `database.not_empty`, and nothing is loaded.
-2. It streams the file into the client. The first failed statement stops the import.
-3. It counts the tables again.
+The import runs on the server Node's executor. When that Node cannot run it, the Gateway answers `database.executor_unavailable` (409) and records nothing: the server's Docker Process is not running, the Node's database recipient is not enrolled, or its executor does not report the import actions. There is no other path.
 
-The client runs in a throwaway container of the server's image, on the server's Docker network, read-only, with no capabilities. It logs in as the owner over TCP at the server container's own address, never through the server's loopback. A PostgreSQL server made before the [SCRAM rule](/reference/database-servers) trusts that loopback without a password. The owner's password comes from the Gateway through the Swamp vault as the first line of standard input. It is never in an argument, a file on the Node, the Operation's input or result, or a log.
+1. The executor checks the exact container run of the server and logs in as the database's owner over TCP at the server's published port: PostgreSQL with SCRAM, MySQL over TLS. The owner's password comes from the Gateway sealed to the Node's database recipient. It is never in an argument, a file, the Operation's input or result, or a log.
+2. It proves the database is the one Orbit recorded: the owner owns it, has no wider right (no superuser, role, create or replication right on PostgreSQL, no global privilege or role on MySQL) and is a member of no other role.
+3. It counts the tables. A database with tables is refused with `database.not_empty`, and nothing is loaded.
+4. It streams the file (gunzipped for `.sql.gz`) and runs it statement by statement. The first failed statement stops the import.
+5. It counts the tables again.
 
-Because the owner runs the dump, the server's own permissions hold it to the owner's grants: the named database and, for an Instance's owner, its test databases. A dump with `USE other`, `CREATE DATABASE other` or `\connect other` for any other database fails with the server's permission error, and the import stops there. A client command in a dump, such as `\!` or `system`, fails the import: psql reads Orbit's own `\restrict` first, and mysql runs with its commands off. A plain `pg_dump` dump still loads, because its own `\restrict` and `\unrestrict` lines are dropped. Dump a single database without `CREATE DATABASE` or `USE` lines. For PostgreSQL, use `pg_dump --no-owner --no-acl` in plain format.
+The owner runs the dump, so the server's own permissions hold it to the owner's grants: the named database and, for an Instance's owner, its test databases. A statement for any other database fails with the server's permission error, and the import stops there. A MySQL `USE` of another database stops it before it runs.
 
-The step has 3600 seconds. That covers a dump of about 2 GB at 1 MB/s.
+No client program runs, so no client command in a dump can run either. Orbit splits the dump into statements by the client's own rules and refuses the rest:
+
+- **PostgreSQL:** the whole dump runs in one transaction. `COPY … FROM stdin` data loads as it is. A plain `pg_dump` dump loads, its own `\restrict` and `\unrestrict` lines included. Any other psql meta-command, such as `\!` or `\connect`, stops the import, and so do `BEGIN`, `COMMIT` and `ROLLBACK`, a `COPY` that is not from `stdin`, and a client encoding other than UTF-8.
+- **MySQL:** the client's `DELIMITER` lines work, for triggers and procedures, and so do versioned comments such as `/*!40101 … */`. A change of `sql_mode` in the dump, such as `NO_BACKSLASH_ESCAPES`, changes how the rest is read, as in the client. A client command, such as `\!`, `system` or `source`, stops the import. `LOAD DATA LOCAL INFILE` cannot read a file of the Node.
+- A dump must be UTF-8 text. A MySQL `_binary '…'` value with other bytes loads as the same bytes.
+
+Dump a single database without `CREATE DATABASE` lines. For PostgreSQL, use `pg_dump --no-owner --no-acl` in plain format. A MySQL trigger or routine with a `DEFINER` of another account fails, because the owner may not act as that account. A MySQL server with binary logging on, as Orbit's servers run, also refuses a trigger or stored function from the owner (`ERROR 1419`); stored procedures load.
+
+The import has 3600 seconds, its rollback and recount included. That covers a dump of about 2 GB at 1 MB/s.
 
 ## Result
 
-A successful import returns `bytes_read` (the bytes read from the file), `exit_code` 0 and `tables` (the table count after). It returns no table names and no data.
+A successful import returns `bytes_read` (the bytes read from the file, before gunzip), `exit_code` 0 and `tables` (the table count after). It returns no table names and no data.
 
 | `error_code` | `database_state` | Next |
 | --- | --- | --- |
 | `database.import_file_refused` | `unchanged` | Fix the file: owner, symbolic link or type. |
 | `database.not_empty` | `unchanged` | Import only into an empty database. |
-| `database.import_login_failed` | `unchanged` | The client could not start or the owner could not log in: the server container is stopped, its image is missing on the Node, or the login was refused. Check the server with `database:server:show`. |
+| `database.import_login_failed` | `unchanged` | The owner could not log in, or the database is not the one Orbit recorded: the server container is stopped or replaced, or the login was refused. Check the server with `database:server:show`. |
 | `database.import_failed` | `empty` | Fix the dump, then import again. PostgreSQL loads in one transaction, so it always ends here. |
-| `database.import_failed` | `unknown` | The run ended without its result, for example after the 3600 seconds. Count the tables with `database:tables`. |
+| `database.import_failed` | `unknown` | The run ended without its result, for example when the Node's executor restarted during the load. Count the tables with `database:tables`. |
 | `database.import_failed` | `partial` | MySQL commits each table, so the database holds the tables loaded before the error. Empty it, then import again. |
 
-A failed import also returns `bytes_read`, `exit_code`, `tables` and `error`, the client's error code and line, such as `ERROR 1044 (42000) at line 23`. The message text is left out, because it can hold data.
+A failed import also returns `bytes_read`, `exit_code` (1), `tables` and `error`: the server's error code and line, such as `ERROR 1044 (42000) at line 23` (MySQL) or `ERROR 42P01 at line 3` (PostgreSQL), or the reason Orbit stopped, such as `meta command at line 2`. The message text is left out, because it can hold data.
 
 To empty a `partial` database, drop its tables. For a Laravel application, run `php artisan db:wipe --force` in its Instance. Otherwise remove the database and create it again: `instance:database:remove`, `database:destroy`, then `database:create --server=SERVER --instance=ID`.
 
@@ -82,7 +92,9 @@ To empty a `partial` database, drop its tables. For a Laravel application, run `
 | `database.import_unsupported` | 422 | The connection is not a MySQL or PostgreSQL database on an active Database server. |
 | `database.import_path_invalid` | 422 | The path is not absolute, has a `.` or `..` part or another character, or does not end in `.sql` or `.sql.gz`. |
 | `node_access.required` | 403 | Your Node has no access grant to the Gateway Node. |
-| `database.import_file_refused` | Operation | The file is a symbolic link, a named pipe, not a regular file, missing, or not owned by the Node's SSH user. |
+| `database.executor_unavailable` | 409 | The server's Node cannot run the import on its executor. Nothing is recorded. |
+| `operation.target_busy` | 409 | Another Operation holds the Database server. |
+| `database.import_file_refused` | Operation | The path has a symbolic link, or the file is a named pipe, not a regular file, missing, or not owned by the Node's SSH user. |
 | `database.not_empty` | Operation | The database already has tables. |
-| `database.import_login_failed` | Operation | The client could not start, or the owner could not log in. |
-| `database.import_failed` | Operation | A statement failed or the client stopped. See `database_state`. |
+| `database.import_login_failed` | Operation | The owner could not log in, or the database is not the one Orbit recorded. |
+| `database.import_failed` | Operation | A statement failed, Orbit refused a line of the dump, or the run ended without its result. See `database_state`. |

@@ -22,7 +22,9 @@ pub(super) fn outcome(line: &Value, run: &Run) -> Option<Outcome> {
             if code == ORDER_EXPIRED
                 || (code == RUN_INTERRUPTED
                     && !(run.op.kind == super::super::create::worker::KIND
-                        && super::super::create::worker::mutates(run.spec.action)))
+                        && super::super::create::worker::mutates(run.spec.action))
+                    // An import's interrupted start ends the run, its state unknown.
+                    && run.op.kind != super::super::import::KIND)
                 || code.starts_with("blob.") =>
         {
             None

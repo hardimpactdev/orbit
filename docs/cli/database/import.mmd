@@ -1,17 +1,16 @@
 sequenceDiagram
-  %% Target design: main orchestrator 2026-11-13 (load a dump as the owner, no password shown). Secret shape of database.create (Q-DBAUTH, R3); client in a throwaway container on the server's network.
+  %% Target design: main orchestrator 2026-11-13 (load a dump as the owner, no password shown); docs/reference/executor.md#managed-database-import.
+  %% Engine flow (phase 1): an import runs on the server Node's executor through sqlx, with no client program. Admission requires the server's running Docker Process, the Node's enrolled database recipient and a current executor report of the import actions; otherwise 409 database.executor_unavailable before anything is recorded. No Swamp path.
   %% status: draft
   %% command: database:import
   %% kind: database.import
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>workflow execution
-  participant N as Server Node<br/>reached over ssh
+  participant GW as Gateway<br/>state machine
+  participant N as Node 12<br/>agent executor
   CLI->>GW: database:import shop<br/>--file=/home/USER/shop.sql.gz
   %%> Command:
   %%> - `orbit database:import shop --file=/home/USER/shop.sql.gz`
@@ -19,58 +18,57 @@ sequenceDiagram
   %%> Input:
   %%> - the slug of a MySQL or PostgreSQL connection on a Database server
   %%> - the absolute path of a `.sql` or `.sql.gz` file on the server's Node
-  Note over GW: Validate, record import<br/>task #5181 · lock on shop
+  Note over GW: Validate, record import<br/>task #5181 · fence on the server
   %%> Requirements:
   %%> - the connection is on an active MySQL or PostgreSQL Database server (`database.import_unsupported`)
-  %%> - your Node has an access grant to the Gateway Node, which reaches NODE (`node_access.required`)
+  %%> - your Node has an access grant to the Gateway Node, which reaches Node 12 (`node_access.required`)
   %%> - the path is absolute, ends in `.sql` or `.sql.gz`, has no `.` or `..` part (`database.import_path_invalid`)
+  %%> - Node 12 can run the import: the server's Docker Process is running, the Node's database recipient is enrolled and its executor reports the import actions; otherwise `database.executor_unavailable` (HTTP 409) before anything is recorded, with no Swamp fallback
+  %%> - no other Operation holds the server (`operation.target_busy`)
   %%> Result:
   %%> - task #5181 with the path; the owner password stays encrypted in the connection
-  GW->>SW: Store the owner password<br/>database-import-intent-5181
-  %%> What it does:
-  %%> - puts the owner password line into the Swamp vault after the task is committed (R3)
-  %%> Why:
-  %%> - the password never sits in argv, a file on the Node, the task input or result, or a log
-  GW->>SW: Start run, full intent<br/>operation-database-import
-  %%> Inputs:
-  %%> - the client argv the Gateway built, the server's address and SSH host keys
-  %%> - the vault key name, never the value
   GW-->>CLI: 202 Accepted<br/>task #5181
   %%> Next:
   %%> - the CLI follows the task with `operation:show`
-  SW->>N: Load the dump<br/>as the Node's SSH user
-  %%> Runs as:
-  %%> - the Node's SSH user, without sudo; the dump is read only when that user owns it
+  GW->>N: Inspect the server's run<br/>docker.container.read
+  %%> What it does:
+  %%> - reads the server container's exact run: its id and start
+  %%> - a stopped or replaced container fails with `database.import_login_failed`, `database_state` unchanged
+  GW->>N: Start the load<br/>database.dump.load.start
+  %%> Sealed:
+  %%> - the owner's password, sealed to Node 12's database recipient; never in the Operation's input or a log
   %%> The file:
-  %%> - opened once; its real path must equal the given path (no symlink), a regular file
+  %%> - opened as the Node's SSH user, with no symbolic link in its path; a regular file that user owns
   %%> - otherwise `database.import_file_refused`, and nothing is loaded
-  %%> The client:
-  %%> - a throwaway container of the server's image on the server's Docker network, read-only, no capabilities
-  %%> - it logs in as the owner over TCP at the server container's address, never its trusted loopback
-  %%> - the password is the first stdin line
-  %%> - no client command from the dump runs: psql reads Orbit's own `\restrict <random key>` first (the dump's own pg_dump pair is dropped); mysql runs with `--skip-commands --skip-system-command`
-  %%> What it does, in order:
-  %%> - counts the tables; more than 0 refuses with `database.not_empty`
-  %%> - streams the file (gunzip for `.sql.gz`) into the client; the first error stops it
-  %%> - counts the tables again
+  %%> The login:
+  %%> - as the owner over TCP at the server's published port, on the exact run: PostgreSQL with SCRAM, MySQL over TLS
+  %%> - the database is the recorded one and the owner has no wider right; otherwise `database.import_login_failed`
+  %%> - a database with tables refuses with `database.not_empty`
+  %%> Then:
+  %%> - the load goes on on its own; the start answers at once
+  loop every 2 s until the load ends
+    GW->>N: Read the load<br/>database.dump.load.read
+    %%> What it does:
+    %%> - answers running, the final counts, or lost after an executor restart
+  end
+  %%> The load:
+  %%> - streams the file (gunzip for `.sql.gz`) through Orbit's statement splitter into sqlx; no client program runs
+  %%> - PostgreSQL in one transaction, `COPY … FROM stdin` data as it is; meta-commands other than pg_dump's restrict pair stop it
+  %%> - MySQL statement by statement, with the dump's `DELIMITER` and `sql_mode`; client commands and a `USE` of another database stop it
+  %%> - the first failed statement stops it; then it counts the tables again
   %%> Limits:
-  %%> - 3600 s for the step
+  %%> - 3600 s from the start, rollback and recount included
   alt the dump loads
-    N-->>SW: bytes read, tables
-    %%> Returns:
-    %%> - bytes read from the file, the client's exit code, the table count; no names, no data
-    SW-->>GW: Run succeeded<br/>terminal event
+    N-->>GW: Finished: bytes, tables
     %%> Result:
-    %%> - task #5181 succeeds with `bytes_read`, `exit_code` and `tables`
+    %%> - task #5181 succeeds with `bytes_read`, `exit_code` 0 and `tables`; no names, no data
   else a step fails
-    N--xSW: refused or SQL error
-    %%> When:
-    %%> - the file or the database is refused, the owner cannot log in, or a statement fails
-    SW--xGW: Run failed<br/>error_code, database_state
+    N--xGW: refused, SQL error or lost
     %%> Result:
     %%> - `database_state` is `unchanged`, `empty`, `partial`, or `unknown` when the run ends without its result
     %%> - PostgreSQL loads in one transaction, so a failed load leaves it empty
     %%> - MySQL commits each table, so a failed load can leave it partly filled
+    %%> - every failure ends the task and releases the server
     %%> Retry:
     %%> - from `partial`: empty the database first, then import again
   end

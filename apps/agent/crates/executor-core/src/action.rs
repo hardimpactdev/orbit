@@ -210,6 +210,11 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Read one dump load that `database.dump.load.start` began: running, its final counts, or lost (database.import).
+    DatabaseDumpLoadRead = "database.dump.load.read", Host, Node, read_only;
+    /// Open a caller's dump as the Node's SSH user and start loading it as the owner into one empty managed PostgreSQL or
+    /// MySQL database on its exact run (database.import). The load runs on its own; the read answers it.
+    DatabaseDumpLoadStart = "database.dump.load.start", Host, Node, fenced, at_most_once;
     /// Prove the new owner's password login over TCP on one exact PostgreSQL or MySQL run (database.create).
     DatabaseLoginRead = "database.login.read", Host, Node, fenced, once_per_order;
     /// Create the owner locked, install its credential and open it, on one exact PostgreSQL or MySQL run (database.create).
@@ -767,7 +772,9 @@ mod tests {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }
+        assert!(Action::DatabaseDumpLoadRead.outside_journal(&input));
         for action in [
+            Action::DatabaseDumpLoadStart,
             Action::DatabaseOwnerCreate,
             Action::DatabaseRemovalDrop,
             Action::DatabaseSchemaCreate,

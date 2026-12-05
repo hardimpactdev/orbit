@@ -133,6 +133,14 @@ The worker holds the server fence and inspects the exact Docker run. It then run
 
 A definitive failure releases the server fence. An uncertain write keeps the fence and resumes under the same Operation with the admitted attempt, which tags the owner the executor made. A rerun of a failed create within 24 hours reuses that attempt.
 
+## Managed database import
+
+The `database_import` entry in `ORBIT_RUST_FAMILIES` routes `POST /api/v1/database-connections/{slug}/import` to Rust, where it runs on the engine with no Swamp path, for MySQL and PostgreSQL. Admission requires the server's running Docker Process, the Node's recorded database recipient key and a current executor report of `docker.container.read`, `database.dump.load.start` and `database.dump.load.read`. Otherwise it answers `409 database.executor_unavailable` before it records anything.
+
+The worker holds the server fence. It inspects the exact Docker run, then sends `database.dump.load.start` with the owner's password sealed to the Node. The start opens the dump, logs in and checks the database, and answers at once. The load runs on its own, so a long load never holds the executor's target lock.
+
+The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
+
 ## Managed database removal
 
 The `database` entry in `ORBIT_RUST_FAMILIES` routes `DELETE /api/v1/database-connections/{database_connection}` to the Rust handler. Removing a connection without a server deletes the record at once. A managed removal on a MySQL or PostgreSQL server runs on the engine with no Swamp path. Admission requires the server's running Docker Process, an enrolled recipient and a current executor report of `database.removal.read` and `database.removal.drop`. Otherwise it answers `409 database.executor_unavailable` before it records anything. A Valkey removal gets the same refusal until Valkey has a removal action.
@@ -143,9 +151,9 @@ The worker holds the server fence and inspects the exact Docker run. `database.r
 
 ## SQL query and database import
 
-The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint. The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. For a query, the private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
 
-The existing database workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports stream plain or gzip dumps on the Database server's Node through the existing MySQL or PostgreSQL client. Operation progress and Activity use the same public channels and payloads throughout settlement.
+The existing query workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
 
 The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
 
