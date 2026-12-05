@@ -40,10 +40,10 @@ final readonly class ConnDirectOperations implements DirectOperationContribution
             'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^conn-session-hold-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$'],
                 ['vault' => 'orbit-control-inputs', 'key_pattern' => '^nckrtl-conn-session-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}-(?:link-link-pairing-[1-9][0-9]*-credential|hold-held-pairing-[1-9][0-9]*-access_token)$']]];
 
-        // A renewal reports through its own last step, so a refusal keeps its `conn.*` code.
+        // A renewal runs only on the executor (no Swamp run is started); the entry names its projection, which settles the
+        // executor's sealed receipt (RustReceiptSettlement). The workflow name stays the kind's registry identity.
         $kinds['conn.environment_renew'] = ['workflow' => 'operation-conn-environment-renew', 'projection' => ConnRenewalProjection::class,
-            'workflow_inputs' => true, 'terminal_result' => ['job' => 'cleanup', 'step' => 'Report the renewal'],
-            'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => ConnRenewalProjection::SessionKey]]];
+            'workflow_inputs' => true, 'terminal_result' => ['job' => 'cleanup', 'step' => 'Report the renewal']];
 
         // A restart for the machine name reports through its own result step; the run takes no secret.
         $kinds[AdmitConnEnvironmentRestartAction::Kind] = ['workflow' => 'operation-conn-environment-restart', 'projection' => ConnEnvironmentRestartProjection::class,

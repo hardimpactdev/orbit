@@ -178,6 +178,7 @@ pub fn guest_session_issue(system: &impl System, input: &Value) -> Result<Issued
         server.verify_session(port, &token, &expires_at, &request.session.scopes)?;
     }
     let sealed = seal(&request.session.seal_to, &serde_json::json!({"token": token, "expires_at": expires_at}), "conn.issue_outcome_unknown")?;
+    drop(server);
     Ok(IssuedSession { session_id, scopes: request.session.scopes, sealed })
 }
 

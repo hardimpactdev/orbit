@@ -194,6 +194,11 @@ impl NodeSystem {
         Ok(raw)
     }
 
+    /// One connection to the server within the time left, for a websocket of an operation ([`crate::local`]).
+    pub(crate) fn stream(&self) -> std::io::Result<UnixStream> {
+        self.connect()
+    }
+
     /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
     /// which ends with the connect.
     fn connect(&self) -> std::io::Result<UnixStream> {

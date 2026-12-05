@@ -25,7 +25,7 @@ use Symfony\Component\Process\Process;
 
 try {
     $command = $argv[1] ?? '';
-    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read', 'conn-renewal-binary'], true)) {
+    if (! in_array($command, ['serve', 'listener-config', 'engine:worker', 'check-release', 'broadcast-config', 'caddy-contributions', 'dns-contributions', 'node-work-waits', 'agent-instructions-digest', 'refresh-agent-instructions', 'conn-work-state', 'check-replication-slots', 'repository-read'], true)) {
         throw new RuntimeException('Invalid Rust Gateway service command.');
     }
 
@@ -41,32 +41,6 @@ try {
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
-
-    if ($command === 'conn-renewal-binary') {
-        $nodeId = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
-        $agentVersion = $argv[3] ?? '';
-        $serverBin = $argv[4] ?? '';
-        if (count($argv) !== 5 || $nodeId === false || ! in_array($serverBin, ['t3', 'conn-server'], true)) {
-            throw new RuntimeException('Node ID, agent version and server binary are required.');
-        }
-
-        $node = Node::query()->findOrFail($nodeId);
-        $folders = $app->make(CurrentRecipe::class)->currentRecipe()->instances;
-        $binary = null;
-        if ($folders !== null) {
-            $agent = InstanceFolderPlan::for($folders, InstanceFolderPlan::shift($node))['agent'];
-            if ($agent['version'] === $agentVersion) {
-                foreach ($folders->agent as $part => $pin) {
-                    if (! $pin->nodeOnly && isset($pin->bin[$serverBin])) {
-                        $binary = $agent['path'].'/'.$agent['version'].'/agent/'.$part.'/'.$pin->bin[$serverBin];
-                        break;
-                    }
-                }
-            }
-        }
-        echo json_encode(['binary' => $binary], JSON_THROW_ON_ERROR);
-        exit(0);
-    }
 
     if ($command === 'conn-work-state') {
         $id = filter_var($argv[2] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);

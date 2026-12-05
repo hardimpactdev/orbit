@@ -42,7 +42,7 @@ Include `tasks.publish` in `ORBIT_RUST_RECEIPT_PLANS` to qualify stable-base pub
 
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
-Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.
+Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans). The switch accepts comma-separated Operation kinds and defaults to empty. `conn.environment_renew` always runs its plan and needs only `ORBIT_RUST_ENGINE_SOCKET`.
 
 Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and its local writer to enable [record-only Router removal](/reference/gateway-engine#record-only-router-removal). The setting defaults to empty.
 
