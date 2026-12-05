@@ -4,7 +4,7 @@ use std::{
 };
 
 use laravel::db::AnyTransaction;
-use orbit_executor_core::{action::Action, seal};
+use orbit_executor_core::action::Action;
 use orbit_nats::machine::{NodeCapabilities, Outcome};
 use serde_json::{Value, json};
 
