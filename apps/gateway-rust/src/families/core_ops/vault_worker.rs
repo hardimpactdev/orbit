@@ -216,6 +216,9 @@ impl Run {
             Outcome::Pending => unreachable!(),
         };
         let now = engine::now_ms();
+        if self.kind == "vault.setup" {
+            return self.settle(status, error, result, now).await;
+        }
         self.save(
             |state| {
                 let engine = &mut state["engine"];
@@ -231,6 +234,80 @@ impl Run {
         )
         .await?;
         Ok(())
+    }
+
+    /// The terminal of a setup, written by Rust in one transaction with its projection (VaultOperationCompletion): the
+    /// encrypted configuration and a cleared verification time on success, the last error on failure, and the snapshots no
+    /// unfinished Vault Operation still needs.
+    async fn settle(
+        &mut self,
+        status: &str,
+        error: Option<&str>,
+        result: Value,
+        now: i64,
+    ) -> laravel::Result<()> {
+        let _writer = engine::WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        engine::claim(&mut tx, self.id).await?;
+        let row = engine::operation(&mut tx, self.id)
+            .await?
+            .ok_or_else(invalid)?;
+        if engine::TERMINAL.contains(&row.status.as_str()) {
+            return Ok(());
+        }
+        if row.lock_key.as_deref() != Some(&self.lock) || engine::state_of(&row) != self.state {
+            return Err(invalid());
+        }
+        let engine = &mut self.state["engine"];
+        if engine["started_ms"].is_null() {
+            engine["started_ms"] = json!(now);
+        }
+        engine["finished_ms"] = json!(now);
+        engine["start_pending"] = json!(false);
+        engine["receipt_outcome"] = json!({"status":status,"error_code":error});
+        let started = engine["started_ms"].as_i64().unwrap_or(now);
+        match (status, error) {
+            ("succeeded", _) => {
+                let stored = stored_configuration(&self.configuration, &result, self.effects())
+                    .ok_or_else(|| engine::fail("operation.completion_unproven"))?;
+                let sealed =
+                    laravel::crypt::encrypt_string(&crate::php_json::encode(&stored))?;
+                put_setting(&mut tx, "vault.configuration", &sealed, true).await?;
+                tx.query("delete from settings where scope_type='gateway' and scope_id=0 and key='vault.last_verified_at'")
+                    .statement()
+                    .await?;
+            }
+            ("failed", Some(code)) => {
+                let message = format!("The Vault Operation failed. Read Operation {}.", self.id);
+                let error = crate::php_json::encode(&json!({"code": code, "message": message}));
+                put_setting(&mut tx, "vault.last_error", &error, false).await?;
+            }
+            _ => {}
+        }
+        tx.query(
+            "delete from settings where scope_type='gateway' and scope_id=0 and key like 'vault.operation.%'
+            and key not in (select 'vault.operation.' || id from operations where kind like 'vault.%' and id != ?
+              and status not in ('succeeded','failed','cancelled'))",
+        )
+        .bind(self.id)
+        .statement()
+        .await?;
+        engine::change(
+            &mut tx,
+            self.id,
+            true,
+            "status=?,started_at=coalesce(started_at,?),finished_at=?,lock_key=null,current_step=null,error_code=?,result=?,state=?",
+            vec![
+                json!(status),
+                json!(database_time(started)),
+                json!(database_time(now)),
+                json!(error),
+                result,
+                self.state.clone(),
+            ],
+        )
+        .await?;
+        tx.commit().await
     }
 
     async fn reserve_workspace(&mut self) -> laravel::Result<()> {
@@ -264,6 +341,62 @@ impl Run {
         .await?;
         Ok(())
     }
+}
+
+fn database_time(ms: i64) -> String {
+    laravel::time::Timestamp::from_millisecond(ms).map_or_else(
+        |_| engine::now(),
+        |at| at.strftime("%Y-%m-%d %H:%M:%S").to_string(),
+    )
+}
+
+async fn put_setting(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    key: &str,
+    value: &str,
+    secret: bool,
+) -> laravel::Result<()> {
+    let now = engine::now();
+    tx.query(
+        "insert into settings (scope_type,scope_id,key,is_secret,value,created_at,updated_at)
+        values ('gateway',0,?,?,?,?,?) on conflict (scope_type,scope_id,key)
+        do update set is_secret=excluded.is_secret, value=excluded.value, updated_at=excluded.updated_at",
+    )
+    .bind(key)
+    .bind(i64::from(secret))
+    .bind(value)
+    .bind(&now)
+    .bind(&now)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// VaultConfiguration::toStoredArray from the admitted snapshot and the verified metadata, once the probe's create and its
+/// delete are both confirmed on the same cipher in the configured scope (VaultRustResultProjection::assertSucceeded).
+fn stored_configuration(snapshot: &Value, result: &Value, effects: &Value) -> Option<Value> {
+    let data = &result["data"];
+    let create = &effects["probe-create"];
+    if data["backend"] != "configured"
+        || create["phase"] != "confirmed"
+        || effects["probe-delete"]["phase"] != "confirmed"
+        || !create["cipher"].is_string()
+        || create["cipher"] != effects["probe-delete"]["cipher"]
+        || create["organization"] != data["organization_id"]
+        || create["collection"] != data["collection_id"]
+    {
+        return None;
+    }
+    let from_snapshot = ["url", "client_id", "client_secret", "master_password", "device_identifier"];
+    let from_result = ["email", "organization_id", "organization_name", "collection_id", "collection_name"];
+    let mut stored = serde_json::Map::new();
+    for (source, keys) in [(snapshot, &from_snapshot), (data, &from_result)] {
+        for key in keys {
+            let value = source[*key].as_str().filter(|value| !value.is_empty())?;
+            stored.insert((*key).to_owned(), json!(value));
+        }
+    }
+    Some(Value::Object(stored))
 }
 
 enum Outcome {
@@ -1058,6 +1191,39 @@ async fn advance_one(id: i64, deadline: bool) -> laravel::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_stores_the_snapshot_credentials_with_the_verified_scope_only_after_a_confirmed_cleanup() {
+        let snapshot = json!({"url":"https://vault.orbit","client_id":"user.fixture","client_secret":"secret",
+            "master_password":"password","device_identifier":"device","organization":"Orbit","collection":"Databases"});
+        let result = json!({"outcome":"succeeded","data":{"backend":"configured","email":"fixture@example.test",
+            "organization_id":"org","organization_name":"Orbit","collection_id":"col","collection_name":"Databases"}});
+        let claim = json!({"phase":"confirmed","organization":"org","collection":"col","cipher":"cipher"});
+        let effects = json!({"probe-create": claim, "probe-delete": claim});
+        let stored = stored_configuration(&snapshot, &result, &effects).unwrap();
+        assert_eq!(stored.as_object().unwrap().len(), 10);
+        assert_eq!(stored["client_secret"], "secret");
+        assert_eq!(stored["collection_id"], "col");
+        assert!(stored.get("organization").is_none());
+
+        let mut pending = effects.clone();
+        pending["probe-delete"]["phase"] = json!("issued");
+        let mut other_scope = effects.clone();
+        other_scope["probe-create"]["collection"] = json!("other");
+        let mut missing = snapshot.clone();
+        missing["master_password"] = json!("");
+        let mut unconfigured = result.clone();
+        unconfigured["data"]["backend"] = json!("synced");
+        for (snapshot, result, effects) in [
+            (&snapshot, &result, &pending),
+            (&snapshot, &result, &other_scope),
+            (&snapshot, &result, &json!({})),
+            (&missing, &result, &effects),
+            (&snapshot, &unconfigured, &effects),
+        ] {
+            assert!(stored_configuration(snapshot, result, effects).is_none());
+        }
+    }
 
     #[test]
     fn existing_cipher_is_selected_by_id_and_refuses_a_shared_collection() {
