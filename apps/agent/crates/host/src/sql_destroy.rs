@@ -8,7 +8,7 @@
 //! (`database.ownership_unproven`), and a connection whose create never succeeded keeps the foreign names and goes.
 //!
 //! The drop binds each PostgreSQL database and role to the OID the read saw. Each database is closed to new clients first,
-//! with its original `ALLOW_CONNECTIONS` journaled by OID in `orbit_admin.database_removal_fences`; any failure with a
+//! with its original `ALLOW_CONNECTIONS` journaled by OID in the table the order names; any failure with a
 //! known outcome, a timeout included, gives each surviving database its journaled value back. MySQL has no OIDs, so the drop
 //! repeats the whole classification in its own session right before each `DROP`.
 
@@ -20,8 +20,33 @@ use super::*;
 const DROP_EXTRA: Duration = Duration::from_secs(30);
 /// The time the restore of the connection fence may take after a failed drop.
 const RESTORE_BUDGET: Duration = Duration::from_secs(15);
-/// The journal that keeps each fenced database's original `ALLOW_CONNECTIONS`, keyed by OID (shared with Swamp's removal).
-const JOURNAL: &str = "orbit_admin.database_removal_fences";
+/// The table, named by the order, that keeps each fenced database's original `ALLOW_CONNECTIONS` by OID.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    schema: String,
+    table: String,
+}
+
+impl Journal {
+    fn validate(&self) -> Result<(), Failure> {
+        if identifier(&self.schema, 63) && identifier(&self.table, 63) {
+            Ok(())
+        } else {
+            Err(invalid("the fence journal is not two plain identifiers"))
+        }
+    }
+
+    /// The quoted table, from validated identifiers.
+    fn table(&self) -> String {
+        format!("\"{}\".\"{}\"", self.schema, self.table)
+    }
+
+    /// `to_regclass`'s argument for the table.
+    fn regclass(&self) -> String {
+        format!("'\"{}\".\"{}\"'", self.schema, self.table)
+    }
+}
 
 /// One recorded extra user of the connection.
 #[derive(Debug, Deserialize, Clone)]
@@ -51,6 +76,7 @@ struct ReadInput {
     claim: Claim,
     /// The connection was created once: a foreign name refuses the removal instead of being kept.
     strict: bool,
+    journal: Journal,
     #[serde(rename = "sealed")]
     _sealed: String,
 }
@@ -82,6 +108,7 @@ struct DropInput {
     /// Orbit's users that stay (a shared owner): MySQL takes back their grants on the dropped names.
     #[serde(default)]
     keep: Vec<String>,
+    journal: Journal,
     #[serde(default)]
     test_prefix: Option<String>,
     #[serde(default)]
@@ -222,22 +249,21 @@ impl Session {
     }
 
     /// PostgreSQL: whether the removal journal holds a row for this database OID.
-    async fn journaled(&mut self, oid: i64) -> Result<bool, Failure> {
+    async fn journaled(&mut self, journal: &Journal, oid: i64) -> Result<bool, Failure> {
         let Self::Pg(connection) = self else {
             return Err(query_failed());
         };
-        let exists: bool = sqlx::query_scalar(
-            "SELECT to_regclass('orbit_admin.database_removal_fences') IS NOT NULL",
-        )
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|_| query_failed())?;
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT to_regclass({}) IS NOT NULL", journal.regclass())))
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(|_| query_failed())?;
         if !exists {
             return Ok(false);
         }
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM orbit_admin.database_removal_fences WHERE oid = $1::bigint::oid",
-        )
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
+            "SELECT count(*) FROM {} WHERE oid = $1::bigint::oid",
+            journal.table()
+        )))
         .bind(oid)
         .fetch_one(connection)
         .await
@@ -458,6 +484,7 @@ pub fn database_removal_read(order: &VerifiedOrder, key: &Path) -> Result<Value,
     validate_databases(input.driver, &input.databases)?;
     validate_attempts(&input.attempts)?;
     let prefix = input.test_prefix.as_deref().map(|prefix| validate_prefix(input.driver, prefix)).transpose()?;
+    input.journal.validate()?;
     let known: BTreeSet<&str> =
         std::iter::once(input.owner.as_str()).chain(input.users.iter().map(|user| user.name.as_str())).collect();
     if input.drop.iter().any(|name| !known.contains(name.as_str())) {
@@ -494,7 +521,7 @@ pub fn database_removal_read(order: &VerifiedOrder, key: &Path) -> Result<Value,
             if *state == State::Own {
                 entry["oid"] = json!(oid);
                 if let Some(oid) = oid {
-                    entry["fenced"] = json!(session.journaled(*oid).await?);
+                    entry["fenced"] = json!(session.journaled(&input.journal, *oid).await?);
                 }
             }
             databases.push(entry);
@@ -536,6 +563,7 @@ pub fn database_removal_drop(order: &VerifiedOrder, key: &Path) -> Result<Value,
     let names: Vec<String> = input.databases.iter().map(|database| database.name.clone()).collect();
     validate_databases(input.driver, &names)?;
     validate_attempts(&input.attempts)?;
+    input.journal.validate()?;
     let prefix = input.test_prefix.as_deref().map(|prefix| validate_prefix(input.driver, prefix)).transpose()?;
     if input.driver == Driver::Pgsql
         && (input.databases.iter().chain(&input.drop).any(|bound| bound.oid.is_none_or(|oid| oid <= 0))
@@ -563,7 +591,7 @@ pub fn database_removal_drop(order: &VerifiedOrder, key: &Path) -> Result<Value,
         Err(failure) => {
             let deadline = Instant::now() + RESTORE_BUDGET;
             let restored = runtime.block_on(async {
-                tokio::time::timeout_at(deadline.into(), restore(&exact, &admin.password, &fenced))
+                tokio::time::timeout_at(deadline.into(), restore(&exact, &admin.password, &input.journal, &fenced))
                     .await
                     .unwrap_or_else(|_| Err(unknown()))
             });
@@ -613,7 +641,7 @@ async fn drop_pg(session: &mut Session, input: &DropInput, fenced: &mut Vec<(Str
         }
         // Listed before the fence runs: a timeout right after its commit still restores this database.
         fenced.push((database.name.clone(), oid));
-        session.execute(pg_fence_sql(&database.name, oid)).await?;
+        session.execute(pg_fence_sql(&input.journal, &database.name, oid)).await?;
         if session.blocked(std::slice::from_ref(&database.name), &[]).await? {
             return Err(in_use());
         }
@@ -621,7 +649,7 @@ async fn drop_pg(session: &mut Session, input: &DropInput, fenced: &mut Vec<(Str
         if session.pg_database(&database.name).await?.is_some_and(|(found, ..)| found == oid) {
             return Err(incomplete());
         }
-        session.execute(format!("DELETE FROM {JOURNAL} WHERE oid = {oid}")).await?;
+        session.execute(format!("DELETE FROM {} WHERE oid = {oid}", input.journal.table())).await?;
         fenced.retain(|(_, fenced)| *fenced != oid);
     }
     for user in &input.drop {
@@ -655,27 +683,28 @@ fn rule_for<'a>(input: &'a DropInput, name: &str) -> Rule<'a> {
 }
 
 /// Journals the database's original `ALLOW_CONNECTIONS` by OID, once, and closes it to new clients, in one transaction.
-fn pg_fence_sql(name: &str, oid: i64) -> String {
+fn pg_fence_sql(journal: &Journal, name: &str, oid: i64) -> String {
+    let (schema, table) = (&journal.schema, journal.table());
     format!(
-        "BEGIN; CREATE SCHEMA IF NOT EXISTS orbit_admin;
-         CREATE TABLE IF NOT EXISTS {JOURNAL} (oid oid PRIMARY KEY, datname name NOT NULL, allow_connections boolean NOT NULL);
-         INSERT INTO {JOURNAL} SELECT oid, datname, datallowconn FROM pg_catalog.pg_database WHERE oid = {oid}
+        "BEGIN; CREATE SCHEMA IF NOT EXISTS \"{schema}\";
+         CREATE TABLE IF NOT EXISTS {table} (oid oid PRIMARY KEY, datname name NOT NULL, allow_connections boolean NOT NULL);
+         INSERT INTO {table} SELECT oid, datname, datallowconn FROM pg_catalog.pg_database WHERE oid = {oid}
              ON CONFLICT (oid) DO NOTHING;
          ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS false; COMMIT"
     )
 }
 
 /// Gives each fenced database that survives its journaled `ALLOW_CONNECTIONS` back, then clears its journal row.
-async fn restore(exact: &Exact<'_>, password: &str, fenced: &[(String, i64)]) -> Result<(), Failure> {
+async fn restore(exact: &Exact<'_>, password: &str, journal: &Journal, fenced: &[(String, i64)]) -> Result<(), Failure> {
     let mut session = Session::admin(exact, Driver::Pgsql, password, None).await?;
     let Session::Pg(connection) = &mut session else {
         return Err(query_failed());
     };
-    let journal: bool = sqlx::query_scalar("SELECT to_regclass('orbit_admin.database_removal_fences') IS NOT NULL")
+    let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!("SELECT to_regclass({}) IS NOT NULL", journal.regclass())))
         .fetch_one(&mut *connection)
         .await
         .map_err(|_| query_failed())?;
-    if !journal {
+    if !exists {
         session.close().await;
         return Ok(());
     }
@@ -683,10 +712,11 @@ async fn restore(exact: &Exact<'_>, password: &str, fenced: &[(String, i64)]) ->
         let Session::Pg(connection) = &mut session else {
             return Err(query_failed());
         };
-        let original: Option<bool> = sqlx::query_scalar(
-            "SELECT j.allow_connections FROM orbit_admin.database_removal_fences j
+        let original: Option<bool> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT j.allow_connections FROM {} j
              JOIN pg_catalog.pg_database d ON d.oid = j.oid WHERE j.oid = $1::bigint::oid AND d.datname = $2::name",
-        )
+            journal.table()
+        )))
         .bind(oid)
         .bind(name)
         .fetch_optional(connection)
@@ -695,7 +725,7 @@ async fn restore(exact: &Exact<'_>, password: &str, fenced: &[(String, i64)]) ->
         if let Some(original) = original {
             session.execute(format!("ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {original}")).await?;
         }
-        session.execute(format!("DELETE FROM {JOURNAL} WHERE oid = {oid}")).await?;
+        session.execute(format!("DELETE FROM {} WHERE oid = {oid}", journal.table())).await?;
     }
     session.close().await;
     Ok(())

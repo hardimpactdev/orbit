@@ -30,6 +30,12 @@ pub(in crate::families::database) const FEATURES: &[&str] = &[
     "docker.container.read_replay",
 ];
 
+/// The table that journals each fenced PostgreSQL database's original `ALLOW_CONNECTIONS`, shared with the Swamp removal
+/// that instance.destroy still runs, so either path restores what the other fenced.
+fn journal() -> Value {
+    json!({"schema":"orbit_admin", "table":"database_removal_fences"})
+}
+
 /// The step names the Operation reports, as the Swamp workflow named them.
 const CHECK: &str = "Check the names";
 const DROP: &str = "Drop databases and users";
@@ -103,7 +109,8 @@ pub(in crate::families::database) static ENGINE: engine::Definition = engine::De
                     json!({"run":run(intent, previous)?, "driver":intent["driver"], "owner":intent["owner"],
                     "users":intent["users"], "drop":intent["drop"], "databases":intent["databases"],
                     "test_prefix":intent["test_prefix"], "attempts":intent["attempts"],
-                    "adopt_owner":intent["adopt_owner"] == true, "strict":intent["strict"] == true}),
+                    "adopt_owner":intent["adopt_owner"] == true, "strict":intent["strict"] == true,
+                    "journal":journal()}),
                 )
             },
             check_evidence,
@@ -238,7 +245,8 @@ fn drop_input(intent: &Value, previous: Option<&Value>) -> laravel::Result<Value
     let owner = users.first().ok_or_else(read::intent_invalid)?;
     let mut input = json!({"run":run(intent, Some(proof))?, "driver":intent["driver"], "server":proof["server"],
         "owner":intent["owner"], "users":intent["users"], "databases":databases, "drop":drop, "keep":keep,
-        "test_prefix":intent["test_prefix"], "attempts":intent["attempts"], "adopt_owner":intent["adopt_owner"] == true});
+        "test_prefix":intent["test_prefix"], "attempts":intent["attempts"], "adopt_owner":intent["adopt_owner"] == true,
+        "journal":journal()});
     if intent["driver"] == "pgsql" && owner["state"] == "own" {
         input["owner_oid"] = owner["oid"].clone();
     }

@@ -82,7 +82,12 @@ fn classification_reads_absent_own_and_foreign() {
 
 #[test]
 fn the_fence_journals_the_original_value_once_by_oid() {
-    let sql = pg_fence_sql("shop", 16_401);
+    let journal = Journal { schema: "fences".into(), table: "removal".into() };
+    assert!(journal.validate().is_ok());
+    assert!(Journal { schema: "bad\"name".into(), table: "t".into() }.validate().is_err());
+    let sql = pg_fence_sql(&journal, "shop", 16_401);
+    assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS \"fences\""));
+    assert!(sql.contains("INSERT INTO \"fences\".\"removal\""));
     assert!(sql.starts_with("BEGIN;"));
     assert!(sql.contains("WHERE oid = 16401"));
     assert!(sql.contains("ON CONFLICT (oid) DO NOTHING"));
@@ -111,7 +116,8 @@ fn mysql_blockers_cover_sessions_locks_keys_and_definers_outside_the_names() {
 #[test]
 fn inputs_refuse_unknown_fields() {
     let read = json!({"run":{"id":"a","started_at":"b","container_port":5432,"host":"10.0.0.2","port":5432,"user":"postgres"},
-        "driver":"pgsql","owner":"shop","drop":["shop"],"databases":["shop"],"strict":true,"sealed":"x"});
+        "driver":"pgsql","owner":"shop","drop":["shop"],"databases":["shop"],"strict":true,"sealed":"x",
+        "journal":{"schema":"fences","table":"removal"}});
     assert!(serde_json::from_value::<ReadInput>(read.clone()).is_ok());
     let mut extra = read;
     extra["force"] = json!(true);
