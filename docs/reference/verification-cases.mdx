@@ -46,8 +46,19 @@ After each reset, the job's setup computes the inputs again and reads each guest
 - Each stamp's state equals the guest's state now.
 - The Gateway's delivery manifest names this delivery.
 - The nested Gateway has the reports of the pinned observers.
+- The nested Gateway lists both [database fixture](#the-database-fixture) servers, active on app-dev.
 
 Then it does only the batch's own work. It writes the checkout's `REVISION` when HEAD moved and restarts the Gateway's application services, as `proof-gateway-release.yml` does. Then it discovers the fleet. Anything else runs the whole preparation. The stamp is never trusted alone, so a stale or forged stamp cannot pass. The job's `prepare` names the outcome: `base: used`, or `base: miss: <why>` with the times of both attempts. Only `runner.py job` uses the stamps, right after its reset. `batch`, `case` and `setup` always run the whole preparation.
+
+### The database fixture
+
+The whole preparation ends with the managed database fixture (`database_fixture` in `fleet.py`). Each step changes nothing when the fleet already holds it:
+
+1. It enrolls app-dev's executor as the database recipient: a raw X25519 key at `/etc/orbit/executor/database.key` (root, mode `0600`).
+2. It adds `database` to the nested Gateway's `ORBIT_RUST_FAMILIES` and sets `SPIKE_DATABASE_RECIPIENT_<app-dev id>` to the public key. It restarts the Rust Gateway when the `.env` changed.
+3. It makes the servers `proof-pgsql` and `proof-mysql` on app-dev through `POST /api/v1/database-servers` and follows each Operation to its end.
+
+The servers still ride `database_server.create`'s Swamp workflow until that operation migrates. The stamps cover the key and the `.env`; the job's base check also requires both servers.
 
 ## Outer machine and nested Nodes
 
@@ -113,10 +124,12 @@ The runner supports a closed set of steps (`swamp/proof/runner/spec.py`). JSON a
 | `node_fixture`, `recorded_request` | `setup`, `act` | Seed a recorded Node fixture or send a request through the candidate Gateway HTTP kernel. Runs alone. A `managed` fixture runs no executor, so it has no capability report; `consumer` grants that Node access to it, and `rule` records one active firewall rule on it. |
 | `executor_key`, `executor_order`, `executor_publish`, `executor_round_trip`, `executor_power`, `executor_lost_result` | `setup`, `act`, `expect` | Provision the proof-only executor key (`executor_key`, runs alone) and exercise signed orders, WebSocket delivery, power ops, and lost-result recovery. |
 | `cli` | `setup`, `act` | Run candidate `orbit` (`run`, `forms: [json, human]`, `tty`, `save`, `as`, and `expect`: `exit`, `status`, `code`, `skipped`, `steps`, `request: none`, `human`, `json`). |
-| `api` | `setup`, `act` | Send one public HTTP request as the fleet operator, without the CLI (`method`, `path` under `/api/v1/`, `body`, `key` for `Idempotency-Key`, `save`). `expect` checks `status`, `code` (`error.code`), `json` assertions on the body, `operation` assertions on the Operation the reply names, followed to its end, and `request: none` (no new Operation). |
+| `api` | `setup`, `act`, `expect` | Send one public HTTP request as the fleet operator, without the CLI (`method`, `path` under `/api/v1/`, `body`, `key` for `Idempotency-Key`, `save`). `expect` checks `status`, `code` (`error.code`), `json` assertions on the body, `operation` assertions on the Operation the reply names, followed to its end, and `request: none` (no new Operation). |
 | `mcp` | `act` | Call one MCP tool (`tool`, `arguments`) through `/mcp`. `is_error` checks the tool's `isError`; `expect` reads the API document the tool answered with, as `api` does. |
 | `events_listen`, `events` | `setup`, `expect` | Join the nested fleet's Reverb as the Gateway's Node and keep every `private-orbit` event from setup on (`tools/swamp-proof-guest/reverb-capture.php`). `events` requires each `has` entry (an `event` name and `where` assertions on the frame's `data`) to match at least one kept event within `seconds` (default 20), and each `none` entry to match none. Match the case's own ids: cases run side by side. |
-| `executor_families` | `setup` | Restart a Node's executor without some of its families (`on`, `without`) and wait until the Gateway reads its report without `ufw.ensure_rule` when `firewall` is among them. The case's cleanup puts the families back and waits for the action again. |
+| `executor_families` | `setup` | Restart a Node's executor without some of its families (`on`, `without`) and wait until the Gateway reads its report without `ufw.ensure_rule` (`firewall`) or `database.owner.read` (`host`) when that family is among them. The case's cleanup puts the families back and waits for the actions again. |
+| `database_facts` | `setup`, `expect` | Read what a managed database server really holds, with the credentials the Gateway stores (`tools/swamp-proof-guest/database-facts.php` on the nested Gateway). With `slug`: the connection's owner, databases and grants, and the owner's own login, which must refuse a wrong password. With `server` and `names`: whether a database or owner of each name exists. `expect` takes `json` assertions on those facts. No credential leaves the guest. |
+| `database_plant` | `setup` | Plant someone else's database on a fixture server (`server`, `database`), or a Database server record on app-dev with no Process (`record`: `slug`, `driver`, `status`), for a refusal case. |
 | `probe`, `ufw`, `record`, `doctor`, `unchanged` | `expect` (or any for `probe`) | Check TCP/UDP reachability, numbered UFW rows, list counts (`record`, through the CLI or with `via: api` through the public API), Doctor drift, and baseline stability. |
 | `service`, `package`, `ansible_changes` | `setup`, `act`, `expect` | Check or stop a systemd unit (`service`), verify an installed package (`package`), or assert zero Ansible changes from saved Operation step artifacts (`ansible_changes`). |
 

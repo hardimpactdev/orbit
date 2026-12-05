@@ -53,6 +53,8 @@ The Gateway answers `validation.failed` when a mysql, pgsql, or redis record inc
 
 Query, tables, schema, and describe refuse a redis connection with `database.driver_unsupported`. An Instance gets the stored `--host` and `--port` unchanged, also on the `--node` Node. Use an address that every Instance can reach, such as the database Node's WireGuard address.
 
+A managed create runs on the server Node's executor. When that Node cannot run it, the Gateway answers `database.executor_unavailable` (409) and records nothing: the server's Docker Process is not running, the Node's database recipient is not enrolled, or its executor does not report the create actions. A Valkey server gets the same answer until Valkey has a create action. A name the server holds for someone else fails the Operation with `database.name_conflict`, and an owner that cannot log in with its password fails it with `database.owner_login_failed`.
+
 With `database:create --server=<pgsql-server>`, `--locale=C.UTF-8` or `--locale=C` selects the builtin PostgreSQL locale provider with UTF8 encoding and template0. The response records `locale`. Omit it to inherit the image default. The option is refused for other drivers and registration.
 
 ## How it works

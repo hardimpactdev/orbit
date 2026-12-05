@@ -157,6 +157,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `database.login.read` | The password login of one owner over TCP on one exact PostgreSQL or MySQL run, which must refuse a wrong password first | Built ([contract](#managed-database-creation)) | The owner check of the `operation-database-create` workflow |
+| `database.owner.create` | One locked-then-opened PostgreSQL role or MySQL account with its credential, tagged with the create attempt | Built ([contract](#managed-database-creation)) | The owner part of the `operation-database-create` batch |
+| `database.owner.read` | The server identity and whether one owner and its planned databases are free on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The name guard of the `operation-database-create` batch |
+| `database.schema.create` | The planned databases of one owner and their grants on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The database and grant part of the `operation-database-create` batch |
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
 | `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
@@ -1148,6 +1152,34 @@ The fenced `valkey.acl_file.create` order takes a dedicated `volume` identity, a
 The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields as `valkey.endpoint.read` in an `endpoint` object, plus a sealed default-user password. It checks the published binding before and after authentication and requires PONG on the authenticated socket. The receipt returns the exact run and address with `authenticated: true`.
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
+
+##### Managed database creation
+
+`database:create` runs four driver-neutral actions on one exact PostgreSQL or MySQL container run. They log in with sqlx at the server's published endpoint, not through a client program. Send them on the durable order stream, sealed to the Node's database recipient as above. Each attempt has a 30-second budget.
+
+Each input names `driver` (`pgsql` or `mysql`) and a `run` object: the full Docker `id`, its exact `started_at`, the `container_port` (5432 or 3306), the published `host` (an IPv4 literal) and `port`, and the login `user`. Before any SQL, the executor reads the container from the local Docker socket. It refuses unless that run publishes `container_port` at exactly `host:port`, and it reads the run again after the work.
+
+| Action | Additional input | Box's `secret` | JSON receipt output |
+| --- | --- | --- | --- |
+| `database.owner.read` | `owner`, `databases` (up to 34 distinct names: the primary, its test database and 32 workers), optional `attempt`, optional `test_prefix` (MySQL), optional `adopt_owner` | Administrative `password` | `server`, `owner` (`absent` or `own`), and `databases` in input order, each with `name` and `state` (`absent` or `own`). |
+| `database.owner.create` | `server`, `owner`, `attempt`, optional `adopt_owner` | Administrative `password` and `credential`: the owner's SCRAM verifier for PostgreSQL, its password for MySQL | `server`, `owner`, and `open: true`. |
+| `database.schema.create` | `server`, `owner`, `attempt`, `databases`, `test_prefix` (MySQL only, or null), `locale` (PostgreSQL `C` or `C.UTF-8`, or null), optional `adopt_owner` | Administrative `password` | `server`, `owner`, and `databases`. |
+| `database.login.read` | `database`. `run.user` is the owner. | The owner's `password` | `authenticated: true`, `password_required: true`, `user` and `database` of the session. |
+
+`server` is the server identity the read returns: `pgsql:<system id>:<postmaster start in microseconds>` or `mysql:<server UUID>`. The writes refuse another server with `database.identity_mismatch`. A name that the server holds for someone else fails with `database.name_conflict`.
+
+The owner create makes the account locked and opens it only after its credential reads back installed. On PostgreSQL that is one transaction: `NOLOGIN`, the verifier through a session setting with statement logging off, then `LOGIN`. On MySQL the account starts with `ACCOUNT LOCK` and gets its password over TLS before it is unlocked.
+
+The 32-character lowercase hex `attempt` tags the owner: a PostgreSQL role comment or a MySQL user attribute. A repeat with the same attempt answers the owner and databases it made. That lets the Gateway resume an unknown outcome (`database.write_outcome_unknown`).
+
+`adopt_owner: true` marks an owner the Gateway recorded before: an Instance's shared owner, or a repair's. The read and the writes then accept any plain owner of that name, whatever attempt tagged it. The owner create installs the recorded credential again: an open owner stays open, so the Instance's other databases keep working, and a closed one opens only after the credential reads back.
+
+On MySQL the test prefix grant covers every database under the prefix. The read and the schema create refuse with `database.name_conflict` when the server holds a database under the prefix that the order did not plan.
+
+The schema create makes each database for the owner and reads its grants back. On PostgreSQL it sets the owner and locale, revokes `PUBLIC` and grants the public schema to the owner. On MySQL it grants the owner each database and the test prefix first, then creates the databases.
+
+The login read first offers a wrong password and requires the server to refuse it (`database.login_unverified` otherwise), then logs in as the owner on its first database. Capability features `database.owner.create_attempt` and `database.schema.create_attempt` report attempt tagging. Failures carry a code only: `database.connect_failed`, `database.query_failed`, `database.run_unavailable` or `database.owner_login_failed`.
+
 
 #### One nftables table
 

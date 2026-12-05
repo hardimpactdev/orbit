@@ -50,7 +50,7 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 ### Project worker
 
-Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server, keeps credentials in the protected Gateway store and admits managed changes to their native Swamp workflows.
+Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server and keeps credentials in the protected Gateway store. Managed creates run on the executor: set `SPIKE_DATABASE_RECIPIENT_<node-id>` to each server Node's enrolled executor X25519 public key, or creates there answer `database.executor_unavailable`. Other managed changes keep their native Swamp workflows. [Managed database creation](/reference/gateway-engine#managed-database-creation)
 
 Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. The private Rust worker prepares the protected execution intent. The Operations run through the existing Swamp workflows.
 

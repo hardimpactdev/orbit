@@ -655,11 +655,116 @@ def prepare_observers():
     phases.lap('discover')
     # Before any case: the delivery's executor, installed and configured as a converge does, and verified on disk and running.
     install_executors(fleet, candidate, controller, collections, phases)
+    database_fixture(fleet, phases)
     executor = built['artifacts'][EXECUTOR_KEY]
     fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': source, 'executor_sha256': executor['sha256']}
     fleet.executor = {'file': str(folder / executor['path']), 'sha256': executor['sha256']}
     fleet.setup = {'phases': phases.secs}
     return fleet
+
+
+# The managed database fixture (docs/reference/verification-cases.mdx#the-database-fixture): the database family served by the Rust
+# Gateway, app-dev's executor enrolled as the database recipient, and one managed PostgreSQL and one MySQL server on app-dev, made through
+# the Gateway's own database_server.create over HTTP. The servers still ride database_server.create's Swamp workflow until that
+# operation migrates. Every step is idempotent: a base that already holds the fixture changes nothing.
+DATABASE_NODE = 'app-dev'
+DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
+DATABASE_FAMILY = 'database'
+DATABASE_KEY = '/etc/orbit/executor/database.key'
+DATABASE_SECONDS = 420
+# The PKCS#8 DER prefix of a raw X25519 private key, so openssl derives the public key from the 32 bytes the executor reads.
+X25519_PREFIX = '302e020100300506032b656e04220420'
+RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
+
+
+def database_recipient(fleet):
+    """app-dev's executor recipient: the base64 X25519 public key of DATABASE_KEY, made once (root, 0600, raw key in base64)."""
+    script = f"""set -eu
+umask 077
+key={DATABASE_KEY}
+if [ ! -s "$key" ]; then
+  openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 -w0 > "$key.next"
+  chown root:root "$key.next"; chmod 0600 "$key.next"; mv -f "$key.next" "$key"
+fi
+{{ python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' {X25519_PREFIX}; base64 -d "$key"; }} | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0
+"""
+    done = fleet.sh(DATABASE_NODE, script)
+    public = done.stdout.strip()
+    if done.returncode or len(public) != 44:
+        raise FleetError(f'{DATABASE_NODE}: cannot enroll the database recipient: {(done.stderr or done.stdout).strip()[-200:]}')
+    return public
+
+
+def database_environment(node_id, recipient):
+    """The nested Gateway's `.env` with the database family on the Rust Gateway and the app-dev recipient. True when it changed."""
+    env = NODE_CHECKOUT + '/apps/gateway/.env'
+    script = r"""set -eu
+env=$1; family=$2; name=$3; value=$4
+current=$(sed -n 's/^ORBIT_RUST_FAMILIES=//p' "$env" | tail -1)
+case ",$current," in *",$family,"*) families=$current ;; *) families=${current:+$current,}$family ;; esac
+held=$(sed -n "s/^$name=//p" "$env" | tail -1)
+[ "$families" = "$current" ] && [ "$held" = "$value" ] && exit 3
+grep -v -e '^ORBIT_RUST_FAMILIES=' -e "^$name=" "$env" > "$env.next" || :
+printf 'ORBIT_RUST_FAMILIES=%s\n%s=%s\n' "$families" "$name" "$value" >> "$env.next"
+chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
+cat "$env.next" > "$env"; rm -f "$env.next"
+"""
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, DATABASE_FAMILY,
+                           f'SPIKE_DATABASE_RECIPIENT_{node_id}', recipient], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if done.returncode == 3:
+        return False
+    if done.returncode:
+        raise FleetError(f'cannot select the database family on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
+    return True
+
+
+def database_servers(fleet):
+    """The fixture servers on app-dev, each made through POST /api/v1/database-servers and followed to its Operation's end."""
+    listed = fleet.api({'method': 'GET', 'path': '/api/v1/database-servers', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    rows = (listed.get('body') or {}).get('data') if listed.get('status') == 200 else None
+    if not isinstance(rows, list):
+        raise FleetError(f"cannot list the nested Gateway's database servers: HTTP {listed.get('status')}")
+    node_id = fleet.nodes[DATABASE_NODE]['node_id']
+    held = {row.get('slug'): row for row in rows if isinstance(row, dict)}
+    for slug, driver in DATABASE_SERVERS:
+        row = held.get(slug)
+        if row is not None:
+            if row.get('driver') != driver or row.get('node_id') != node_id or row.get('status') != 'active':
+                raise FleetError(f'the database fixture server {slug} is not an active {driver} server on {DATABASE_NODE}: {row!r:.200}')
+            continue
+        made = fleet.api({'method': 'POST', 'path': '/api/v1/database-servers', 'body': {'slug': slug, 'node_id': node_id, 'driver': driver},
+                          'headers': {}, 'follow': 'data.id', 'seconds': DATABASE_SECONDS}, timeout=DATABASE_SECONDS + 30)
+        operation = made.get('operation') or {}
+        if made.get('status') != 202 or operation.get('status') != 'succeeded':
+            raise FleetError(f"cannot make the database fixture server {slug}: HTTP {made.get('status')}, Operation "
+                             f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
+
+
+def database_fixture_ready(fleet):
+    """Whether the base holds both fixture servers, active on app-dev (one read; the stamps cover the key and the `.env`)."""
+    try:
+        listed = fleet.api({'method': 'GET', 'path': '/api/v1/database-servers', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    except FleetError:
+        return False
+    rows = (listed.get('body') or {}).get('data') if listed.get('status') == 200 else None
+    node_id = fleet.nodes[DATABASE_NODE]['node_id']
+    held = {(row.get('slug'), row.get('driver'), row.get('node_id'), row.get('status')) for row in rows or [] if isinstance(row, dict)}
+    return all((slug, driver, node_id, 'active') in held for slug, driver in DATABASE_SERVERS)
+
+
+def database_fixture(fleet, phases=None):
+    recipient = database_recipient(fleet)
+    if database_environment(fleet.nodes[DATABASE_NODE]['node_id'], recipient):
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
+                   'cannot restart the nested Gateway after selecting the database family')
+        # systemctl restart returns once the units report started; one read confirms both run.
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
+                   'the nested Rust Gateway did not come back after selecting the database family')
+    if phases:
+        phases.lap('database_family')
+    database_servers(fleet)
+    if phases:
+        phases.lap('database_servers')
 
 
 # The proof-ready base (docs/reference/verification-cases.mdx#the-proof-ready-base). `runner.py prepare-base` runs the whole batch setup
@@ -806,6 +911,8 @@ def verify_base(phases, batch=True):
             raise BaseMiss(f'{guest} changed after its setup')
     if not ready:
         raise BaseMiss('the nested Gateway has no report of the pinned observers')
+    if not database_fixture_ready(fleet):
+        raise BaseMiss('the nested Gateway has no active database fixture servers on app-dev')
     if batch and sync_revision():
         phases.lap('revision')
     executor = built['artifacts'][EXECUTOR_KEY]

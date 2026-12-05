@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 
 use laravel::{
     axum::{
-        Extension,
         body::Bytes,
         extract::ConnectInfo,
         http::{HeaderMap, StatusCode, Uri},
@@ -24,8 +23,6 @@ use crate::{
     activity_http::{self, Answer, gateway_db},
     credential_admission::{self, Operation, Replay, Request},
     engine, firewall,
-    firewall_ingress::PhpIngress,
-    firewall_notices,
     public_http::{CommandAudit, PublicInput},
     swamp_start,
 };
@@ -52,14 +49,10 @@ const FIELDS: &[&str] = &[
 
 pub(super) async fn dispatch(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    ingress: Option<Extension<PhpIngress>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(ingress) = ingress {
-        return create::create(ConnectInfo(peer), ingress, headers, body).await;
-    }
     let id = activity_http::request_id(&headers);
     let response_id = id.clone();
     laravel::task::spawn(async move {
@@ -487,7 +480,11 @@ pub(crate) async fn commit(
             ));
         };
         match admit_managed(&mut tx, id, replay.as_ref(), &actor.name, &input, &server).await? {
-            Ok(data) => accepted(data, id),
+            Ok((data, operation)) => {
+                tx.commit().await?;
+                create::worker::publish(operation).await;
+                return Ok(accepted(data, id));
+            }
             Err(answer) => return Ok(answer),
         }
     } else {
@@ -570,7 +567,7 @@ async fn admit_managed(
     actor: &str,
     input: &Managed<'_>,
     server: &Server,
-) -> laravel::Result<Result<Value, Answer>> {
+) -> laravel::Result<Result<(Value, i64), Answer>> {
     let instance = if let Some(instance) = input.instance_id {
         let found = tx.query("select p.slug as project,i.name from instances i join projects p on p.id=i.project_id where i.id=?")
             .bind(instance).select_one_as::<Instance>().await?;
@@ -597,16 +594,15 @@ async fn admit_managed(
     if let Some(answer) = server_guard(tx, server.id).await? {
         return Ok(Err(answer));
     }
-    if let Err(answer) = swamp_start::ssh_input(tx, server.node).await? {
-        return Ok(Err(answer));
-    }
     let existing = stored(tx, input.slug).await?;
     if let Some(connection) = &existing
         && let Some(public) = retry(tx, input, connection).await?
     {
-        return native_operation(tx, id, replay, server, public)
-            .await
-            .map(Ok);
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        return start(tx, id, replay, server, &target, as_retry(public)).await;
     }
     if instance.is_some() && server.driver == "redis" {
         return Ok(Err(reject(
@@ -626,7 +622,9 @@ async fn admit_managed(
         Ok(names) => names,
         Err(answer) => return Ok(Err(answer)),
     };
-    let (connection, repair) = if let Some(connection) = existing {
+    // The executor check follows the request's own refusals (slug, driver, names), as PHP orders them, and precedes the
+    // first record. `adopt` marks an owner the Gateway already recorded: the Instance's shared owner, or a repair's.
+    let (connection, repair, adopt, target) = if let Some(connection) = existing {
         let data: Value = serde_json::from_str(&connection.attributes)?;
         if server.driver != "pgsql"
             || instance.is_none()
@@ -639,7 +637,11 @@ async fn admit_managed(
         {
             return Ok(Err(slug_conflict(input.slug)));
         }
-        (connection, true)
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
+        (connection, true, true, target)
     } else {
         let (user, password, new) =
             credentials(tx, input, server, instance.as_ref(), database.as_deref()).await?;
@@ -657,6 +659,10 @@ async fn admit_managed(
         {
             return Ok(Err(answer));
         }
+        let target = match executor_target(tx, server).await? {
+            Ok(target) => target,
+            Err(answer) => return Ok(Err(answer)),
+        };
         let now = engine::now();
         let password = laravel::crypt::encrypt_string(&password)?;
         let connection = tx.query(r#"insert into database_connections
@@ -680,6 +686,8 @@ async fn admit_managed(
                 .await?
                 .ok_or_else(|| std::io::Error::other("reserved database connection disappeared"))?,
             false,
+            !new,
+            target,
         )
     };
     let Some((process, name)) = server
@@ -712,6 +720,11 @@ async fn admit_managed(
         "host":server.host,"port":server.port,"container":format!("orbit-process-{process}-{name}"),
         "index":input.database,"patterns":input.patterns,"allow":input.allow,
         "payload":{"password":password,"salt":base64::engine::general_purpose::STANDARD.encode(salt)}});
+    let planned = (
+        safe["username"].clone(),
+        safe["databases"].clone(),
+        safe["test_prefix"].clone(),
+    );
     let now = engine::now();
     let mut public =
         json!({"connection_id":connection.id,"server_id":server.id,"driver":server.driver});
@@ -723,9 +736,156 @@ async fn admit_managed(
         values ('database_server',?,?,?,?,?) returning id").bind(server.id).bind(server.node).bind(sealed)
         .bind(&now).bind(&now).insert_returning_id().await?.ok_or_else(||std::io::Error::other("no database create intent id"))?;
     public["intent_id"] = json!(intent);
-    native_operation(tx, id, replay, server, public)
-        .await
-        .map(Ok)
+    // A repair runs the same create again: the attempt of the connection's last create tags what it made.
+    let attempt = tx
+        .query("select json_extract(input,'$.create_attempt') from operations where kind=? and json_extract(input,'$.connection_id')=?
+            and json_type(input,'$.create_attempt')='text' order by id desc limit 1")
+        .bind(KIND)
+        .bind(connection.id)
+        .scalar::<String>()
+        .await?
+        .filter(|_| repair)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let extra = json!({"node_id":server.node, "process_id":process, "container":format!("orbit-process-{process}-{name}"),
+        "owner":planned.0, "databases":planned.1, "test_prefix":planned.2, "locale":input.locale,
+        "host":server.host, "port":server.port, "container_port":target.container_port, "user":target.admin,
+        "attach_instance":input.instance_id, "create_attempt":attempt, "adopt_owner":adopt,
+        "reserved_connection":!repair});
+    public
+        .as_object_mut()
+        .ok_or_else(|| std::io::Error::other("database create input is not an object"))?
+        .extend(extra.as_object().cloned().unwrap_or_default());
+    start(tx, id, replay, server, &target, public).await
+}
+
+/// A retry follows a run that kept its connection: check-names passed, so the owner and maybe databases exist. The retry
+/// never gives the connection back, whatever step it fails at.
+fn as_retry(mut public: Value) -> Value {
+    public["reserved_connection"] = json!(false);
+    public
+}
+
+/// What the executor needs before anything is recorded: a driver with create actions (Valkey has none yet), the server's
+/// running Docker Process, the Node's recipient key and its report of the create actions, and a usable admin credential.
+/// Any gap is `409 database.executor_unavailable`.
+struct ExecutorTarget {
+    admin: &'static str,
+    container_port: i64,
+    recipient: String,
+    server_revision: Option<String>,
+    process_revision: Option<String>,
+}
+
+async fn executor_target(
+    tx: &mut AnyTransaction<'_>,
+    server: &Server,
+) -> laravel::Result<Result<ExecutorTarget, Answer>> {
+    let (admin, container_port) = match server.driver.as_str() {
+        "pgsql" => ("postgres", 5432),
+        "mysql" => ("root", 3306),
+        _ => return Ok(Err(create::executor_unavailable())),
+    };
+    let row = tx
+        .query(
+            r"select s.root_password,s.updated_at,p.updated_at,p.runtime,p.status,p.desired_state from database_servers s
+            left join processes p on p.id=s.process_id and p.owner_id=s.node_id and p.owner_type='App\Models\Node' where s.id=?",
+        )
+        .bind(server.id)
+        .select_one_as::<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>()
+        .await?;
+    let Some((root, server_revision, process_revision, runtime, status, desired)) = row else {
+        return Ok(Err(create::executor_unavailable()));
+    };
+    let process_ready = runtime.as_deref() == Some("docker")
+        && status.as_deref() == Some("active")
+        && desired.as_deref() == Some("running");
+    let admin_ready = laravel::crypt::decrypt_string(&root).is_ok_and(|password| {
+        !password.is_empty() && password.len() <= 1024 && !password.contains('\0')
+    });
+    let Some(recipient) =
+        super::read::recipient(server.node).filter(|_| process_ready && admin_ready)
+    else {
+        return Ok(Err(create::executor_unavailable()));
+    };
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        engine::node_report(server.node),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|report| {
+        serde_json::from_value::<orbit_nats::machine::NodeCapabilities>(report).ok()
+    });
+    let featured = report.as_ref().is_some_and(|report| {
+        create::worker::FEATURES
+            .iter()
+            .all(|feature| report.features.iter().any(|entry| entry == feature))
+    });
+    if !featured || !create::reports_actions(report.as_ref(), create::worker::REQUIRED) {
+        return Ok(Err(create::executor_unavailable()));
+    }
+    Ok(Ok(ExecutorTarget {
+        admin,
+        container_port,
+        recipient,
+        server_revision,
+        process_revision,
+    }))
+}
+
+/// Records the engine-run Operation under the server fence and admits its first step; the caller publishes the start
+/// after its commit. Another Operation on the server or its Process refuses before anything is recorded.
+async fn start(
+    tx: &mut AnyTransaction<'_>,
+    id: &str,
+    replay: Option<&Replay>,
+    server: &Server,
+    target: &ExecutorTarget,
+    mut input: Value,
+) -> laravel::Result<Result<(Value, i64), Answer>> {
+    let fence = format!("database_server:{}", server.id);
+    input["server_revision"] = json!(target.server_revision);
+    input["process_revision"] = json!(target.process_revision);
+    input["recipient"] = json!(target.recipient);
+    let process = input["process_id"].as_i64();
+    if tx
+        .query("select id from operations where lock_key=? or (status in ('queued','running','waiting')
+            and (lock_key in (?,?) or (target_type='database_server' and target_id=?))) limit 1")
+        .bind(&fence)
+        .bind(format!("database_user:{}", server.id))
+        .bind(process.map(|process| format!("process:{process}")))
+        .bind(server.id)
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    {
+        return Ok(Err(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.")));
+    }
+    let now = engine::now();
+    let operation = tx
+        .query(
+            "insert into operations
+        (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
+         triggered_by,request_id,idempotency_key,idempotency_fingerprint,lock_key,created_at,updated_at)
+        values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id",
+        )
+        .bind(KIND)
+        .bind(server.id)
+        .bind(server.node)
+        .bind(input.to_string())
+        .bind(id)
+        .bind(replay.map(|value| value.key.as_str()))
+        .bind(replay.map(|value| value.fingerprint.as_str()))
+        .bind(&fence)
+        .bind(&now)
+        .bind(&now)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| std::io::Error::other("no database create Operation"))?;
+    create::worker::admit(tx, operation).await?;
+    let data = firewall::operation_data(tx, operation, false).await?;
+    Ok(Ok((data, operation)))
 }
 
 pub(super) async fn server_guard(
@@ -976,6 +1136,12 @@ async fn retry(
         return Ok(None);
     }
     let public: Value = serde_json::from_str(&public)?;
+    // Operations are found by the connection's id: a reservation a refused create deleted leaves none, so its request
+    // is admitted fresh and checked again. A create the Swamp path admitted has no attempt or engine fields; the request
+    // runs as a repair instead.
+    if !public["create_attempt"].is_string() {
+        return Ok(None);
+    }
     let Some(intent) = public["intent_id"].as_i64() else {
         return Ok(None);
     };
@@ -1519,40 +1685,27 @@ fn clone_valkey_allow(privileges: &str) -> Result<Vec<String>, Answer> {
     Ok(deduped)
 }
 
-async fn native_operation(
-    tx: &mut AnyTransaction<'_>,
-    id: &str,
-    replay: Option<&Replay>,
-    server: &Server,
-    public: Value,
-) -> laravel::Result<Value> {
-    let now = engine::now();
-    let operation = tx
-        .query(
-            "insert into operations
-        (operation_version,kind,target_type,target_id,node_id,input,state,status,sequence,attempts,
-         triggered_by,request_id,idempotency_key,idempotency_fingerprint,created_at,updated_at)
-        values (1,?,'database_server',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?) returning id",
-        )
-        .bind(KIND)
-        .bind(server.id)
-        .bind(server.node)
-        .bind(public.to_string())
-        .bind(id)
-        .bind(replay.map(|value| value.key.as_str()))
-        .bind(replay.map(|value| value.fingerprint.as_str()))
-        .bind(&now)
-        .bind(&now)
-        .insert_returning_id()
-        .await?
-        .ok_or_else(|| std::io::Error::other("no database create Operation"))?;
-    swamp_start::start(
-        tx,
-        operation,
-        server.node,
-        Some("operation-database-create"),
-    )
-    .await?;
-    firewall_notices::operation(tx, operation, true, true).await?;
-    firewall::operation_data(tx, operation, false).await
+#[cfg(test)]
+mod retry_tests {
+    use super::as_retry;
+    use serde_json::json;
+
+    #[test]
+    fn a_retried_input_never_owns_a_reservation() {
+        let retried =
+            as_retry(json!({"connection_id":4,"reserved_connection":true,"create_attempt":"a"}));
+        assert_eq!(retried["reserved_connection"], false);
+        assert_eq!(
+            retried["create_attempt"], "a",
+            "the retry keeps its attempt"
+        );
+        assert!(
+            !super::super::create::releases_reservation_for_test(
+                &retried,
+                "check-names",
+                "database.name_conflict"
+            ),
+            "a retried run that fails at check-names keeps the connection"
+        );
+    }
 }

@@ -210,6 +210,14 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Prove the new owner's password login over TCP on one exact PostgreSQL or MySQL run (database.create).
+    DatabaseLoginRead = "database.login.read", Host, Node, fenced, once_per_order;
+    /// Create the owner locked, install its credential and open it, on one exact PostgreSQL or MySQL run (database.create).
+    DatabaseOwnerCreate = "database.owner.create", Host, Node, fenced, at_most_once;
+    /// Read the server identity and whether the owner and planned databases are free on one exact PostgreSQL or MySQL run.
+    DatabaseOwnerRead = "database.owner.read", Host, Node, fenced, once_per_order;
+    /// Create the planned databases for their owner and restrict their grants on one exact PostgreSQL or MySQL run.
+    DatabaseSchemaCreate = "database.schema.create", Host, Node, fenced, at_most_once;
     /// Create a vacant private directory and return its filesystem identity. Its target is the Node.
     DirectoryCreatePrivate = "directory.create.private", Host, Node, fenced, at_most_once;
     /// Remove one directory after matching its filesystem identity. Its target is the Node.
@@ -728,6 +736,8 @@ mod tests {
     fn managed_database_actions_take_the_durable_order_stream() {
         let input = serde_json::json!({});
         for action in [
+            Action::DatabaseLoginRead,
+            Action::DatabaseOwnerRead,
             Action::PostgresAclEnsure,
             Action::PostgresAclRead,
             Action::PostgresAclRestrict,
@@ -749,6 +759,10 @@ mod tests {
             Action::ValkeyEndpointRead,
         ] {
             assert_eq!(action.replay(&input), Replay::OncePerOrder, "{action}");
+            assert!(!action.outside_journal(&input), "{action}");
+        }
+        for action in [Action::DatabaseOwnerCreate, Action::DatabaseSchemaCreate] {
+            assert_eq!(action.replay(&input), Replay::AtMostOnce, "{action}");
             assert!(!action.outside_journal(&input), "{action}");
         }
         assert_eq!(Action::PostgresDatabaseCreate.replay(&input), Replay::AtMostOnce);
