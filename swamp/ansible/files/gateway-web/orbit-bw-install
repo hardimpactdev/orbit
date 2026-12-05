@@ -29,11 +29,12 @@ mkdir "$work/next" "$work/next/node"
 tar -xJf "$work/node.tar.xz" -C "$work/next/node" --strip-components=1 --no-same-owner
 install -m 0644 "$assets/orbit-bw/package.json" "$assets/orbit-bw/package-lock.json" "$work/next/"
 (cd "$work/next" && HOME=$work npm_config_cache=$work/npm-cache PATH=$work/next/node/bin:/usr/bin:/bin \
-    npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error >/dev/null)
+    npm ci --ignore-scripts --omit=dev --no-audit --no-fund --update-notifier=false --loglevel=error >/dev/null)
 printf '%s\n' "$stamp" >"$work/next/stamp"
 chown -R root:root "$work/next"
 chmod -R u=rwX,go=rX "$work/next"
-[[ $("$work/next/node/bin/node" "$work/next/node_modules/@bitwarden/cli/build/bw.js" --version) == 2026.6.0 ]]
+[[ $(HOME=$work BITWARDENCLI_APPDATA_DIR=$work/bw BW_NOINTERACTION=true \
+    "$work/next/node/bin/node" "$work/next/node_modules/@bitwarden/cli/build/bw.js" --version 2>/dev/null) == 2026.6.0 ]]
 
 rm -rf -- "$root.next" "$root.old"
 cp -a "$work/next" "$root.next"
