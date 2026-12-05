@@ -248,7 +248,9 @@ pub(super) async fn order_secret(
     }
     let node = intent["node_id"].as_i64().ok_or_else(intent_invalid)?;
     let server = intent["server_id"].as_i64().ok_or_else(intent_invalid)?;
-    let recipient = super::credentials::recipient(node).await?.ok_or_else(intent_invalid)?;
+    let recipient = super::credentials::recipient(node)
+        .await?
+        .ok_or_else(intent_invalid)?;
     let ciphertext = gateway_db()?
         .query("select root_password from database_servers where id=? and node_id=? and default_open=1")
         .bind(server).bind(node).scalar::<String>().await?.ok_or_else(intent_invalid)?;

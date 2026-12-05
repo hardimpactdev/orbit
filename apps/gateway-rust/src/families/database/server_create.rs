@@ -700,7 +700,9 @@ async fn executor_ready(node: i64) -> bool {
 pub(super) async fn order_secret(intent: &Value) -> laravel::Result<Option<(String, Value)>> {
     let node = intent["node_id"].as_i64().ok_or_else(intent_invalid)?;
     let server = intent["server_id"].as_i64().ok_or_else(intent_invalid)?;
-    let recipient = super::credentials::recipient(node).await?.ok_or_else(intent_invalid)?;
+    let recipient = super::credentials::recipient(node)
+        .await?
+        .ok_or_else(intent_invalid)?;
     let ciphertext = gateway_db()?
         .query("select root_password from database_servers where id=? and node_id=? and driver='redis' and default_open=0 and status='provisioning'")
         .bind(server).bind(node).scalar::<String>().await?.ok_or_else(intent_invalid)?;
