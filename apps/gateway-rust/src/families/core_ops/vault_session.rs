@@ -371,10 +371,16 @@ mod tests {
         ] {
             assert_eq!(cli_at(configured).await, Err("vault.cli_unavailable"));
         }
-        assert_eq!(cli_at(Some(pinned.clone().into_os_string())).await, Ok(pinned.clone()));
+        assert_eq!(
+            cli_at(Some(pinned.clone().into_os_string())).await,
+            Ok(pinned.clone())
+        );
         // The cache is per binary: a replaced CLI is checked again.
         std::fs::write(&pinned, "#!/bin/sh\necho 2025.1.0 version\n").unwrap();
-        assert_eq!(cli_at(Some(pinned.into_os_string())).await, Err("vault.cli_unavailable"));
+        assert_eq!(
+            cli_at(Some(pinned.into_os_string())).await,
+            Err("vault.cli_unavailable")
+        );
     }
 
     #[test]

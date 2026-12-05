@@ -270,8 +270,7 @@ impl Run {
             ("succeeded", _) => {
                 let stored = stored_configuration(&self.configuration, &result, self.effects())
                     .ok_or_else(|| engine::fail("operation.completion_unproven"))?;
-                let sealed =
-                    laravel::crypt::encrypt_string(&crate::php_json::encode(&stored))?;
+                let sealed = laravel::crypt::encrypt_string(&crate::php_json::encode(&stored))?;
                 put_setting(&mut tx, "vault.configuration", &sealed, true).await?;
                 tx.query("delete from settings where scope_type='gateway' and scope_id=0 and key='vault.last_verified_at'")
                     .statement()
@@ -387,8 +386,20 @@ fn stored_configuration(snapshot: &Value, result: &Value, effects: &Value) -> Op
     {
         return None;
     }
-    let from_snapshot = ["url", "client_id", "client_secret", "master_password", "device_identifier"];
-    let from_result = ["email", "organization_id", "organization_name", "collection_id", "collection_name"];
+    let from_snapshot = [
+        "url",
+        "client_id",
+        "client_secret",
+        "master_password",
+        "device_identifier",
+    ];
+    let from_result = [
+        "email",
+        "organization_id",
+        "organization_name",
+        "collection_id",
+        "collection_name",
+    ];
     let mut stored = serde_json::Map::new();
     for (source, keys) in [(snapshot, &from_snapshot), (data, &from_result)] {
         for key in keys {
@@ -1193,12 +1204,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn setup_stores_the_snapshot_credentials_with_the_verified_scope_only_after_a_confirmed_cleanup() {
+    fn setup_stores_the_snapshot_credentials_with_the_verified_scope_only_after_a_confirmed_cleanup()
+     {
         let snapshot = json!({"url":"https://vault.orbit","client_id":"user.fixture","client_secret":"secret",
             "master_password":"password","device_identifier":"device","organization":"Orbit","collection":"Databases"});
         let result = json!({"outcome":"succeeded","data":{"backend":"configured","email":"fixture@example.test",
             "organization_id":"org","organization_name":"Orbit","collection_id":"col","collection_name":"Databases"}});
-        let claim = json!({"phase":"confirmed","organization":"org","collection":"col","cipher":"cipher"});
+        let claim =
+            json!({"phase":"confirmed","organization":"org","collection":"col","cipher":"cipher"});
         let effects = json!({"probe-create": claim, "probe-delete": claim});
         let stored = stored_configuration(&snapshot, &result, &effects).unwrap();
         assert_eq!(stored.as_object().unwrap().len(), 10);
