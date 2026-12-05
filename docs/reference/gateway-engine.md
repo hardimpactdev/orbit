@@ -939,6 +939,8 @@ With the `websocket` family enabled, PHP relays app creation, rotation, destruct
 
 An authorized keyed create or rotate retry returns HTTP 202 with the original Operation when the caller, target, and input match, even if the private worker is unavailable. A fresh create or rotate returns HTTP 503 `websocket.gateway_unavailable` if the worker cannot answer.
 
+Before a fresh create reaches the worker, Rust checks that a Reverb process serves the registry: the `websocket` role exists and a required runtime reported in the last 15 seconds. Otherwise it returns HTTP 409 `websocket.runtime_unavailable` with `error.details.reason` `no_runtime` and stores nothing. A create's Operation starts with `state.engine.owner = rust`; no engine loop claims it, and the Reverb reports close it as before. With the family off, PHP's own `WebSocketAppsController::store` serves the create; it has no Swamp path.
+
 The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 
 With direct Rust broadcasting enabled, Rust stages `route.created` on Route reservation and `route.updated` on target-set admission. The withdrawal worker snapshots `route.deleted` before deleting the row. The shared outbox publishes these snapshots after the transaction commits.

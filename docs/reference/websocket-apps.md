@@ -156,6 +156,7 @@ During convergence, the agent stages a new release, activates it, waits up to 30
 
 `websocket.sync`, `websocket.app_create`, `websocket.app_destroy`, and `websocket.app_rotate` save a registry revision, record an Operation, and return HTTP 202 without restarting Reverb. Each serving Reverb process pulls the snapshot on its 30-second reconciliation loop and reports its applied revision and boot identity.
 
+- `websocket.app_create` is refused at once with HTTP 409 `websocket.runtime_unavailable` (`error.details.reason` `no_runtime`) when no Reverb process serves the registry: the `websocket` role is missing, or no required runtime reported in the last 15 seconds. Nothing is stored: no app, no registry revision and no Operation. The check runs after validation, the access checks and the idempotency replay, so a wrong request still gets its own 422 and a retry with an earlier key still gets its first Operation. Repeat the create when Reverb runs.
 - A task succeeds once every required Reverb boot serves its revision or a later one (within a 15-second report freshness window).
 - A later change that supersedes the app identity or credential generation before confirmation fails the Operation with `websocket.registry_superseded`.
 - A task still pending after five minutes fails with `websocket.registry_pending`; the saved registry stays intact, so run `websocket:sync` after fixing the process.
@@ -183,6 +184,7 @@ Reverb app endpoints and Operations return these error codes:
 | `websocket.attachments_changed` | 409 | Instance attachments changed concurrently; retry. |
 | `websocket.idempotency_conflict` | 409 | The idempotency key was reused with different parameters. |
 | `websocket.gateway_missing` | 409 | The Gateway Node record is missing. |
+| `websocket.runtime_unavailable` | 409 | No Reverb process serves the registry (`error.details.reason` `no_runtime`). Nothing was stored; repeat when Reverb runs. |
 | `websocket.route_inspection_failed` | 409 | Laravel route collision inspection failed or timed out after 60 seconds. |
 | `websocket.registry_superseded` | Operation | A later registry revision replaced this change before confirmation. |
 | `websocket.registry_pending` | Operation | Required Reverb processes did not confirm the revision within five minutes. |

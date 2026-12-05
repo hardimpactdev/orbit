@@ -31,16 +31,16 @@ $app->make(Kernel::class)->bootstrap();
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 
 $result = match (true) {
-    isset($input['registry']) => registry(),
-    isset($input['app']) => app((string) $input['app']),
-    isset($input['operation']) => operation((int) $input['operation']),
-    array_key_exists('serving', $input) => serving((bool) $input['serving'], (int) ($input['seconds'] ?? 30)),
-    isset($input['reverb']) => reverb($input),
+    isset($input['registry']) => factsRegistry(),
+    isset($input['app']) => factsApp((string) $input['app']),
+    isset($input['operation']) => factsOperation((int) $input['operation']),
+    array_key_exists('serving', $input) => factsServing((bool) $input['serving'], (int) ($input['seconds'] ?? 30)),
+    isset($input['reverb']) => factsReverb($input),
     default => throw new InvalidArgumentException('name registry, app, operation, serving or reverb'),
 };
 echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
 
-function registry(): array
+function factsRegistry(): array
 {
     return [
         'revision' => (int) DB::table('websocket_registry')->where('id', 1)->value('revision'),
@@ -50,7 +50,7 @@ function registry(): array
     ];
 }
 
-function app(string $name): array
+function factsApp(string $name): array
 {
     $row = DB::table('websocket_apps')->where('name', $name)->first();
     if ($row === null) {
@@ -69,7 +69,7 @@ function app(string $name): array
         'instance_ids' => DB::table('websocket_app_targets')->where('websocket_app_id', $row->id)->orderBy('instance_id')->pluck('instance_id')->all()];
 }
 
-function operation(int $id): array
+function factsOperation(int $id): array
 {
     $row = DB::table('operations')->where('id', $id)->first(['kind', 'status', 'state', 'error_code']);
     if ($row === null) {
@@ -81,18 +81,18 @@ function operation(int $id): array
         'engine_owner' => $state['engine']['owner'] ?? null, 'swamp_run' => isset($state['swamp_run_id'])];
 }
 
-function servingNow(): bool
+function factsServingNow(): bool
 {
     return DB::table('node_roles')->where('role', 'websocket')->exists()
         && DB::table('websocket_runtimes')->where('required', true)
             ->where('reported_at', '>=', DB::raw("datetime('now', '-15 seconds')"))->exists();
 }
 
-function serving(bool $wanted, int $seconds): array
+function factsServing(bool $wanted, int $seconds): array
 {
     $deadline = microtime(true) + $seconds;
     do {
-        $now = servingNow();
+        $now = factsServingNow();
         if ($now === $wanted) {
             break;
         }
@@ -102,7 +102,7 @@ function serving(bool $wanted, int $seconds): array
     return ['serving' => $now];
 }
 
-function realtimeHost(string $gateway, string $peer, string $ca): string
+function factsRealtimeHost(string $gateway, string $peer, string $ca): string
 {
     $curl = curl_init($gateway.'/api/v1/realtime');
     curl_setopt_array($curl, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CAINFO => $ca, CURLOPT_PROXY => '', CURLOPT_INTERFACE => $peer,
@@ -115,14 +115,14 @@ function realtimeHost(string $gateway, string $peer, string $ca): string
     return (string) parse_url(json_decode($reply, true, flags: JSON_THROW_ON_ERROR)['data']['url'], PHP_URL_HOST);
 }
 
-function reverb(array $input): array
+function factsReverb(array $input): array
 {
     $row = DB::table('websocket_apps')->where('name', (string) $input['reverb'])->first();
     if ($row === null) {
         return ['recorded' => false, 'connected' => false, 'subscribed' => false];
     }
     $secret = Crypt::decryptString((string) $row->secret);
-    $host = realtimeHost((string) $input['gateway'], (string) $input['peer'], (string) $input['ca']);
+    $host = factsRealtimeHost((string) $input['gateway'], (string) $input['peer'], (string) $input['ca']);
     $channel = 'private-orbit-proof';
     $ws = new StreamWebSocketClient;
     $ws->connect(new WebSocketEndpoint((string) $input['reverb_address'], 443, $host,
