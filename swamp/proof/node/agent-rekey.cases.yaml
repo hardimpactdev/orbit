@@ -164,7 +164,7 @@ cases:
             operation:
               - {path: status, equals: failed}
               - {path: error_code, equals: operation.native_failed}
-              - {path: failure.failed_step, equals: Write the new agent key}
+              - {path: failed_step, equals: Write the new agent key}
     expect:
       - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
       - agent_key:
@@ -181,7 +181,7 @@ cases:
       - artisan:
           run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=2]
           save: {operation: op}
-          expect: {exit: 0, operation: [{path: status, equals: failed}, {path: failure.failed_step, equals: Write the new agent key}]}
+          expect: {exit: 0, operation: [{path: status, equals: failed}, {path: failed_step, equals: Write the new agent key}]}
     expect:
       - agent_key:
           on: app-dev

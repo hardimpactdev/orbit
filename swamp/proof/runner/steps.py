@@ -1663,8 +1663,10 @@ def agent_key_once(run, args):
 
 # Case inputs no product path makes, labelled in the cases file: an outside change to the agent unit, and someone else's key.
 AGENT_PLANTS = {
-    # The unit's start command fails from the next start on. The running agent keeps running; a converge writes the unit again.
-    'broken_unit': "sed -i 's|^ExecStart=.*|ExecStart=/bin/false|' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
+    # Every start of the unit fails from the next start on: a failing ExecStartPre fails the start job itself. The running agent
+    # keeps running; a converge writes the unit again.
+    'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
+                   "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
     # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
     'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
                    '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
