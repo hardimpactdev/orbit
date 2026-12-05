@@ -130,9 +130,39 @@ fn local_address(address: IpAddr) -> bool {
     if address.is_loopback() {
         return true;
     }
-    // Binding to an address succeeds only where the kernel holds it locally.
-    let any = SocketAddr::new(address, 0);
-    std::net::TcpListener::bind(any).is_ok()
+    // A bind is no proof: `ip_nonlocal_bind` lets it succeed for any address. Read the interfaces' addresses instead.
+    interface_addresses().contains(&address)
+}
+
+fn interface_addresses() -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list that freeifaddrs releases below; nothing outlives it.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
+        return addresses;
+    }
+    let mut entry = head;
+    while !entry.is_null() {
+        // SAFETY: `entry` is a node of the list getifaddrs returned, still alive until freeifaddrs.
+        let ifaddr = unsafe { &*entry };
+        if !ifaddr.ifa_addr.is_null() {
+            // SAFETY: a non-null ifa_addr points at a sockaddr whose family says which layout it has.
+            let family = i32::from(unsafe { (*ifaddr.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                // SAFETY: AF_INET means the sockaddr is a sockaddr_in.
+                let raw = unsafe { &*ifaddr.ifa_addr.cast::<libc::sockaddr_in>() };
+                addresses.push(IpAddr::from(u32::from_be(raw.sin_addr.s_addr).to_be_bytes()));
+            } else if family == libc::AF_INET6 {
+                // SAFETY: AF_INET6 means the sockaddr is a sockaddr_in6.
+                let raw = unsafe { &*ifaddr.ifa_addr.cast::<libc::sockaddr_in6>() };
+                addresses.push(IpAddr::from(raw.sin6_addr.s6_addr));
+            }
+        }
+        entry = ifaddr.ifa_next;
+    }
+    // SAFETY: `head` came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    addresses
 }
 
 fn exchange(target: SocketAddr, user: &str, active: &str, pending: &str) -> Result<bool, Failure> {
