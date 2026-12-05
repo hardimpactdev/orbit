@@ -95,13 +95,20 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: succeeded}
               - {path: error_code, equals: null}
               - {path: result.exit_code, equals: 0}
               - {path: result.bytes_read, equals: "${size}"}
               - {path: result.tables, equals: 3}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-pg
           expect:
@@ -117,7 +124,7 @@ cases:
   - id: mysql-import-gzip
     batch: database
     covers: [main, succeeded, gzip]
-    summary: A gzipped mysqldump (versioned comments, LOCK TABLES, a trigger under DELIMITER ;; and NO_BACKSLASH_ESCAPES) loads; bytes_read counts the compressed file.
+    summary: A gzipped mysqldump (versioned comments, LOCK TABLES, a literal under NO_BACKSLASH_ESCAPES, a procedure under DELIMITER ;;) loads; bytes_read counts the compressed file.
     setup:
       - api:
           method: POST
@@ -148,10 +155,12 @@ cases:
             INSERT INTO `orders` VALUES (1,1);
             /*!50003 SET @saved_sql_mode       = @@sql_mode */ ;
             /*!50003 SET sql_mode              = 'NO_BACKSLASH_ESCAPES' */ ;
+            INSERT INTO `items` VALUES (3,'ends; with \',NULL);
             DELIMITER ;;
-            /*!50003 CREATE*/ /*!50003 TRIGGER `items_note` BEFORE INSERT ON `items` FOR EACH ROW BEGIN
-              IF NEW.note IS NULL THEN SET NEW.note = 'none; \'; END IF;
-            END */;;
+            CREATE PROCEDURE `item_count`(OUT n int)
+            BEGIN
+              SELECT COUNT(*) INTO n FROM `items`; -- a ; inside
+            END ;;
             DELIMITER ;
             /*!50003 SET sql_mode              = @saved_sql_mode */ ;
             /*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
@@ -174,7 +183,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: succeeded}
               - {path: result.exit_code, equals: 0}
               - {path: result.bytes_read, equals: "${size}"}
@@ -184,8 +192,16 @@ cases:
           tables: dbi-my
           expect:
             - {path: tables, equals: [items, orders]}
-            - {path: rows.items, equals: 2}
+            - {path: rows.items, equals: 3}
             - {path: rows.orders, equals: 1}
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
@@ -337,7 +353,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: succeeded}
     act:
       - api:
@@ -355,13 +370,20 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.not_empty}
               - {path: result.error_code, equals: database.not_empty}
               - {path: result.database_state, equals: unchanged}
               - {path: result.tables, equals: 3}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-twice
           expect:
@@ -402,7 +424,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_failed}
               - {path: result.database_state, equals: partial}
@@ -410,6 +431,14 @@ cases:
               - {path: result.tables, equals: 1}
               - {path: result.error, equals: "ERROR 1146 (42S02) at line 3"}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-my-bad
           expect:
@@ -449,7 +478,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_failed}
               - {path: result.database_state, equals: empty}
@@ -457,6 +485,14 @@ cases:
               - {path: result.tables, equals: 0}
               - {path: result.error, equals: "ERROR 42P01 at line 3"}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-pg-bad
           expect:
@@ -506,7 +542,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_failed}
               - {path: result.database_state, equals: empty}
@@ -526,12 +561,19 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_failed}
               - {path: result.database_state, equals: partial}
               - {path: result.tables, equals: 1}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-local
           expect:
@@ -613,7 +655,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_file_refused}
               - {path: result.database_state, equals: unchanged}
@@ -632,7 +673,6 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_file_refused}
       - api:
@@ -650,10 +690,17 @@ cases:
               - {path: data.input.password, absent: true}
             operation:
               - {path: kind, equals: database.import}
-              - {path: state.engine.owner, equals: rust}
               - {path: status, equals: failed}
               - {path: error_code, equals: database.import_file_refused}
     expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: database.import}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: actions, equals: [docker.container.read, database.dump.load.start, database.dump.load.read]}
+            - {path: lock_key, equals: null}
       - database_facts:
           tables: dbi-file
           expect:

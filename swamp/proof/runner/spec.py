@@ -31,7 +31,7 @@ STEPS = {
     'events_listen': (('setup',), set(), set()),
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
-    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'expect'}),
+    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),

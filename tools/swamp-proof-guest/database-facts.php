@@ -10,6 +10,9 @@ declare(strict_types=1);
 //   {"slug": "<connection slug>"}                                   a recorded connection: its owner, databases and grants, and
 //                                                                   the owner's own login with its stored credential
 //   {"server": "<server slug>", "names": ["<name>", ...]}          whether a database or owner of each name exists
+//   {"operation": <id>}                                             who ran one Operation: its kind, status, engine owner, the
+//                                                                   actions of its engine steps and its lock key, read from the
+//                                                                   Gateway's own record (the API reply has no state)
 //   {"tables": "<connection slug>"}                                 the tables and views in the connection's database (PostgreSQL:
 //                                                                   outside the system schemas, schema-qualified unless public) and the row
 //                                                                   count of each table, read with the server's admin login
@@ -45,6 +48,7 @@ $result = match (true) {
     isset($input['plant']) => plant($input['plant']),
     isset($input['role_login']) => roleLogin((string) $input['server'], (string) $input['role_login']),
     isset($input['recipient']) => recipient($input['recipient']),
+    isset($input['operation']) => operation((int) $input['operation']),
     isset($input['tables']) => tables((string) $input['tables']),
     isset($input['slug']) => connection((string) $input['slug']),
     default => names((string) $input['server'], $input['names']),
@@ -339,6 +343,20 @@ function attachment(object $record, string $password): array
     }
 
     return ['targets' => $targets, 'env' => $env];
+}
+
+function operation(int $id): array
+{
+    $row = DB::table('operations')->where('id', $id)->first(['kind', 'status', 'state', 'lock_key']);
+    if ($row === null) {
+        return ['recorded' => false];
+    }
+    $state = json_decode((string) $row->state, true) ?: [];
+    $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->orderBy('id')->pluck('action')->all();
+
+    return ['recorded' => true, 'kind' => $row->kind, 'status' => $row->status,
+        'engine_owner' => $state['engine']['owner'] ?? null, 'swamp_run' => isset($state['swamp_run_id']) && ! str_starts_with((string) $state['swamp_run_id'], 'engine-'),
+        'actions' => array_values(array_unique($steps)), 'lock_key' => $row->lock_key];
 }
 
 function tables(string $slug): array

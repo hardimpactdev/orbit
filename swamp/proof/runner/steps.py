@@ -1430,7 +1430,9 @@ def database_facts(run, args):
     (tools/swamp-proof-guest/database-facts.php on the nested Gateway): with `slug`, the connection's owner, databases, grants and
     the owner's own password login; with `server` and `names`, whether a database or owner of each name exists. `expect` checks paths
     of those facts. No credential leaves the guest."""
-    if 'tables' in args:
+    if 'operation' in args:
+        request = {'operation': args['operation']}
+    elif 'tables' in args:
         request = {'tables': args['tables']}
     elif 'role_login' in args:
         request = {'server': args['server'], 'role_login': args['role_login']}
