@@ -132,3 +132,17 @@ fn a_user_name_is_one_identifier_within_the_driver_limit() {
     assert!(validate_attempts(&[ATTEMPT.to_owned()]).is_ok());
     assert!(validate_attempts(&["nothex".to_owned()]).is_err());
 }
+
+#[test]
+fn a_kept_user_with_nothing_dropped_and_no_prefix_reads_no_grants() {
+    // A retry after the databases went: no dropped name and no test prefix, so no `IN ()` query is built.
+    assert_eq!(keep_grants(&[], None), Vec::<String>::new());
+    assert_eq!(keep_grants_sql(keep_grants(&[], None).len()), None);
+    let grants = keep_grants(&["shop_one".into()], Some("shop_one_test"));
+    assert_eq!(grants, ["shop\\_one", "shop\\_one\\_test%"]);
+    assert_eq!(
+        keep_grants_sql(grants.len()).as_deref(),
+        Some("SELECT Db FROM mysql.db WHERE User = ? AND Host = '%' AND Db IN (?,?)")
+    );
+    assert_eq!(keep_grants(&[], Some("shop_test")), ["shop\\_test%"]);
+}

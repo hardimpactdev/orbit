@@ -18,6 +18,7 @@ parallel: 1
 uncovered:
   "case:never-created-keeps-foreign": "A connection whose Rust create failed while its row stayed (no create ever succeeded) keeps its foreign names and goes. No product path leaves such a row without fault injection in the create; the Rust worker and admission tests cover the rule (Identity::of, check_evidence)."
   "case:fence-restored-after-failed-drop": "Needs a blocker that appears between the read and the drop (a race) or a failing DROP after the fence; the drop action restores each surviving database's journaled ALLOW_CONNECTIONS on any failure with a known outcome."
+  "case:mysql-kept-user-nothing-to-revoke": "A MySQL removal that keeps an Orbit user while it drops no database and records no test prefix (a retry after the databases went outside Orbit). Only a shared user of a connection without a test pool reaches it, which no product path makes; sql_destroy_tests covers that no empty grant read is built."
   "case:write-outcome-unknown": "Needs fault injection between the server's DROP and the executor's receipt to prove resume-drop finishes the same identities."
   "case:serverless-unregister": "Removing a connection without a Database server deletes the record synchronously (200) and does no Node work; database:destroy's executor path is the managed removal."
   "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."

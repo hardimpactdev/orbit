@@ -758,19 +758,16 @@ async fn drop_mysql(session: &mut Session, input: &DropInput, prefix: Option<&st
             return Err(incomplete());
         }
     }
+    let grants = keep_grants(&names, prefix);
     for user in &input.keep {
+        // Nothing was dropped and no prefix is recorded (a retry after the databases went): no grant to take back.
+        let Some(sql) = keep_grants_sql(grants.len()) else {
+            break;
+        };
         let Session::My(connection) = &mut *session else {
             return Err(query_failed());
         };
-        let mut grants: Vec<String> = names.iter().map(|name| crate::mysql::escape_grant_database(name)).collect();
-        if let Some(prefix) = prefix {
-            grants.push(format!("{}%", crate::mysql::escape_grant_database(prefix)));
-        }
-        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
-            "SELECT Db FROM mysql.db WHERE User = ? AND Host = '%' AND Db IN ({})",
-            grants.iter().map(|_| "?").collect::<Vec<_>>().join(",")
-        )))
-        .bind(user);
+        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)).bind(user);
         for grant in &grants {
             query = query.bind(grant);
         }
@@ -801,6 +798,25 @@ async fn drop_mysql(session: &mut Session, input: &DropInput, prefix: Option<&st
         }
     }
     Ok(())
+}
+
+/// The MySQL grant names a kept user may hold on what the removal drops: each dropped database and the test prefix.
+fn keep_grants(names: &[String], prefix: Option<&str>) -> Vec<String> {
+    let mut grants: Vec<String> = names.iter().map(|name| crate::mysql::escape_grant_database(name)).collect();
+    if let Some(prefix) = prefix {
+        grants.push(format!("{}%", crate::mysql::escape_grant_database(prefix)));
+    }
+    grants
+}
+
+/// The read of a kept user's grants among `count` grant names; none for an empty list, which MySQL cannot take as `IN ()`.
+fn keep_grants_sql(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "SELECT Db FROM mysql.db WHERE User = ? AND Host = '%' AND Db IN ({})",
+            vec!["?"; count].join(",")
+        )
+    })
 }
 
 fn in_use() -> Failure {
