@@ -59,7 +59,7 @@ No client program runs, so no client command in a dump can run either. Orbit spl
 - **MySQL:** the client's `DELIMITER` lines work, for triggers and procedures, and so do versioned comments such as `/*!40101 … */`. A change of `sql_mode` in the dump, such as `NO_BACKSLASH_ESCAPES`, changes how the rest is read, as in the client. A client command, such as `\!`, `system` or `source`, stops the import. `LOAD DATA LOCAL INFILE` cannot read a file of the Node.
 - A dump must be UTF-8 text. A MySQL `_binary '…'` value with other bytes loads as the same bytes.
 
-Dump a single database without `CREATE DATABASE` lines. For PostgreSQL, use `pg_dump --no-owner --no-acl` in plain format. A MySQL trigger or routine with a `DEFINER` of another account fails, because the owner may not act as that account.
+Dump a single database without `CREATE DATABASE` lines. For PostgreSQL, use `pg_dump --no-owner --no-acl` in plain format. A MySQL trigger or routine with a `DEFINER` of another account fails, because the owner may not act as that account. A MySQL server with binary logging on, as Orbit's servers run, also refuses a trigger or stored function from the owner (`ERROR 1419`); stored procedures load.
 
 The import has 3600 seconds, its rollback and recount included. That covers a dump of about 2 GB at 1 MB/s.
 
