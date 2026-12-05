@@ -6,6 +6,9 @@ covers:
   - apps/gateway/extensions/vault/**
   - apps/gateway-rust/swamp/vault/teardown/**
   - swamp/extensions/behaviors/operations/vault-sync/**
+  - apps/gateway-rust/src/families/core_ops/vault_*.rs
+  - swamp/ansible/files/gateway-web/orbit-bw-install
+  - swamp/ansible/files/gateway-web/orbit-bw/**
   - apps/gateway/database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php
 ---
 
@@ -29,6 +32,8 @@ Vaultwarden must run behind an Orbit Route such as `https://vault.orbit`. Setup 
 Run [`vault:setup`](/cli/vault/setup) with the origin, API key, master password, organization, and collection (each by name or ID). Field limits: `url` up to 2,048 characters, `client_id`, `organization`, and `collection` up to 255 characters, and `client_secret` and `master_password` up to 1,024 characters.
 
 Setup starts an [Operation](/reference/operations) that logs in with the pinned Bitwarden CLI, unlocks the account, verifies write access to the collection by creating and deleting a temporary probe item, logs out, and removes its private scratch directory. The Gateway stores the configuration only after verification and cleanup both succeed. You can re-run setup to rotate the API key or master password; changing the organization or collection while items are published fails with `vault.items_published` (run [`vault:destroy`](#tear-down) first).
+
+Setup runs on the Gateway itself: its Rust engine worker runs the pinned CLI, with no Swamp run and no order to any Node ([How setup keeps the secrets](#how-setup-keeps-the-secrets)). When the worker cannot run it, setup is refused with `vault.worker_unavailable` (409) before anything is recorded.
 
 No response or Activity entry exposes the API key or master password. Because the MCP `vault-setup` tool receives them as arguments, prefer the CLI (which reads them from files) when keeping secrets out of an agent transcript matters.
 
@@ -131,6 +136,7 @@ The API returns these errors synchronously before admitting an Operation:
 | `vault.not_configured` | 409 | Sync or teardown called before setup. |
 | `vault.sync_busy` | 409 | Another setup, sync, or teardown Operation is running. |
 | `vault.gateway_missing` | 409 | The Gateway Node record is missing. |
+| `vault.worker_unavailable` | 409 | Setup only. The Gateway's engine worker cannot run it: `error.details.reason` is `plan_unavailable` (the worker does not advertise `vault.setup.r1`) or `cli_unavailable` (`ORBIT_RUST_VAULT_CLI` is unset, not an executable file, or not the pinned 2026.6.0). Nothing is recorded and no Swamp run starts. |
 | `validation.failed` | 422 | Invalid field length, or `url` is not an HTTPS origin on a `.orbit` host. |
 
 ### Operation errors
@@ -150,6 +156,8 @@ These codes appear on failed Vault Operations:
 | `vault.sync_failed` | Sync could not complete one or more remote changes. |
 | `vault.result_invalid` | The sync or setup result exceeded size limits or failed validation. |
 | `vault.intent_changed` | The vault intent changed while the Operation was running. |
+| `vault.effect_ambiguous` | Setup found an item with its probe's name that it did not create, and touched nothing. |
+| `vault.setup_cleanup_failed` | Setup could not confirm that its probe item was deleted. |
 
 ## Why it works this way
 
@@ -164,6 +172,41 @@ Managed Database servers listen on WireGuard without TLS, so Orbit records `tls`
 ### Items are matched by their source
 
 Because Vaultwarden assigns cipher IDs after creation, a timed-out create can still succeed remotely. Recording `orbit.source` lets the next sync find and adopt that item instead of duplicating it.
+
+### How setup keeps the secrets
+
+The Gateway's serving process holds no application key. The key-holding Rust engine worker admits the setup over its local admission socket and records:
+
+- the Operation, with the intent but neither secret;
+- a snapshot of the request, encrypted with the application key, whose SHA-256 binds it to the run;
+- the Activity row, with `client_secret` and `master_password` as `[REDACTED]`. The Idempotency-Key fingerprint leaves both out.
+
+The worker then runs the CLI in a private 0700 workspace under `$ORBIT_HOME/vault-workspaces`:
+
+- The API key, the master password and the session reach the CLI only in its own cleared environment. Item data goes over stdin. No secret is ever a command-line argument.
+- The CLI is pinned to the admitted origin and the Orbit root CA, with redirects refused. Its stderr is discarded, and its stdout is parsed, never logged. Failures become fixed error codes.
+- The result holds only the account email and the organization and collection IDs and names. A result that contains a secret is refused (`vault.result_invalid`).
+- Logout and workspace removal end every run. A retry removes only its own Operation's stale workspace.
+
+The probe item is the only thing setup creates in Vaultwarden. Its name carries the task's ID, and the worker journals each claim before the write and reads it back after. Setup never deletes an item it did not create. It never creates or changes an account, organization or collection.
+
+The worker writes the end in one transaction:
+
+- on success, the configuration (encrypted) and a cleared verification time;
+- on failure, the last error, which names the task;
+- in both cases, the deleted snapshot.
+
+A failed setup keeps the earlier configuration.
+
+### The pinned CLI on the Gateway
+
+The Rust Gateway's install (`orbit-gateway-rust-install`) runs `orbit-bw-install`:
+
+- Node.js, checked against its published SHA-256;
+- `@bitwarden/cli@2026.6.0`, from the committed lockfile with `npm ci`, which checks every package's integrity;
+- both under `/opt/orbit-bw`, run through `/usr/local/libexec/orbit-bw`.
+
+The engine worker unit names that path in `ORBIT_RUST_VAULT_CLI`, and the worker checks its version once per installed binary. The worker keeps the stock CLI because no maintained native Rust Bitwarden client exists. A native client would mean writing the account's key derivation and the organization's RSA and cipher-string encryption in Orbit.
 
 ### Scheduled sync with the official CLI
 
