@@ -34,6 +34,22 @@
       ansible.builtin.command: { argv: [systemctl, stop, "{{ apt_unit }}.service"] }
       changed_when: false
       failed_when: false
+    # Ending a left-behind unit can take up to the stop grace, so the unit's bound is counted again here, right before it starts.
+    - name: Count the seconds left after ending a left-behind unit
+      ansible.builtin.set_fact:
+        apt_left: "{{ ((apt_run_deadline | float) - now().timestamp() - (apt_stop_grace_seconds | int)) | int }}"
+    - name: Stop retrying when ending a left-behind unit used the time a retry needed
+      when: (apt_attempt | int) > 1 and (apt_left | int) < (apt_min_call_seconds | int)
+      ansible.builtin.set_fact:
+        apt_run_stopped: true
+    - name: Require time for the first attempt after ending a left-behind unit
+      when: (apt_attempt | int) == 1
+      ansible.builtin.assert:
+        that: (apt_left | int) >= (apt_min_call_seconds | int)
+        fail_msg: >-
+          {{ apt_run_name }} has no time left after ending a left-behind unit: {{ apt_left }} s before its deadline,
+          {{ apt_min_call_seconds }} s needed.
+        quiet: true
     - name: Run the apt command in its own unit
       vars:
         apt_run_setenv: >-

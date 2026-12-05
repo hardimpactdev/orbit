@@ -43,9 +43,11 @@ cases = [
   "a hand converge selects the recorded CLI release",
   "each apt attempt gets the seconds left before its deadline, and no more attempts than the deadline holds",
   "an interrupted dpkg configuration is recovered before apt runs so the next converge succeeds",
+  "both package groups and their dependencies are fetched before either install, so a long install leaves no download past its deadline",
+  "an attempt counts the seconds left again after ending a left-behind unit, so its unit ends by the deadline",
 ]
 file = "swamp/tests/node_converge_ansible_test.ts"
-cost = 200 # ESTIMATE: previous 135s plus 65s for the apt attempt budget and interrupted dpkg recovery cases (about 40s locally x 2.1, 19 and 20 s each).
+cost = 245 # ESTIMATE: previous 200s plus 45s for the fetch-before-install and post-stop recount cases (about 21s locally x 2.1); before that, previous 135s plus 65s for the apt attempt budget and interrupted dpkg recovery cases (about 40s locally x 2.1, 19 and 20 s each).
 inputs = [
   "apps/gateway/resources/machine-software/core.yaml",
   "bin/swamp-shape-gate",
