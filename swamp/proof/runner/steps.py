@@ -1366,13 +1366,15 @@ def events(run, args):
     return failures
 
 
-def capabilities_wait(run, node, has):
-    found = executor_guest(run, {'mode': 'capabilities', 'node': run.fleet.nodes[node]['node_id'], 'action': ACTION, 'has': has,
+def capabilities_wait(run, node, has, action=None):
+    found = executor_guest(run, {'mode': 'capabilities', 'node': run.fleet.nodes[node]['node_id'], 'action': action or ACTION, 'has': has,
                                  'seconds': EXECUTOR_REPORT_SECONDS})
     return found['matched']
 
 
 ACTION = 'ufw.ensure_rule'
+# The action whose report a family's removal must take away, so the Gateway refuses before it records anything.
+FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read'}
 
 
 def executor_families(run, args):
@@ -1391,17 +1393,55 @@ def executor_families(run, args):
     done = run.fleet.sh(node, f'cat > {path} && systemctl restart orbit-executor', stdin_text=body)
     if done.returncode:
         raise Infra(f'executor_families {node}: {done.stderr.strip()[-200:]}')
-    if 'firewall' in args['without'] and not capabilities_wait(run, node, has=False):
-        raise Infra(f'executor_families {node}: the Gateway still reads ufw.ensure_rule')
+    for family in args['without']:
+        action = FAMILY_ACTION.get(family)
+        if action and not capabilities_wait(run, node, has=False, action=action):
+            raise Infra(f'executor_families {node}: the Gateway still reads {action}')
     return []
 
 
 def restore_executor_families(run):
     for node, body in sorted(run.executor_families.items()):
         done = run.fleet.sh(node, 'cat > /etc/orbit/executor/enabled && systemctl restart orbit-executor', stdin_text=body)
-        if done.returncode or not capabilities_wait(run, node, has=True):
-            raise Infra(f'executor_families cleanup {node}: the executor did not report ufw.ensure_rule again')
+        wanted = [action for family, action in FAMILY_ACTION.items() if family in body.split()]
+        if done.returncode or not all(capabilities_wait(run, node, has=True, action=action) for action in wanted):
+            raise Infra(f'executor_families cleanup {node}: the executor did not report {", ".join(wanted)} again')
     run.executor_families.clear()
+
+
+def database_facts(run, args):
+    """What a managed database server really holds, read over its WireGuard endpoint with the credentials the Gateway stores
+    (tools/swamp-proof-guest/database-facts.php on the nested Gateway): with `slug`, the connection's owner, databases, grants and
+    the owner's own password login; with `server` and `names`, whether a database or owner of each name exists. `expect` checks paths
+    of those facts. No credential leaves the guest."""
+    request = {'slug': args['slug']} if 'slug' in args else {'server': args['server'], 'names': args['names']}
+    if ('slug' in args) == ('server' in args) or ('server' in args) != ('names' in args):
+        raise Infra('database_facts needs slug, or server and names')
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    run.calls += 1
+    run.evidence_text(f'database-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
+    if done.returncode or not facts:
+        raise Infra(f'database_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return check_json(facts, args.get('expect') or [])
+
+
+def database_plant(run, args):
+    """Setup only: someone else's database on a fixture server (`server`, `database`), or a Database server record on app-dev with no
+    Process (`record`: slug, driver, status), through the same guest program as database_facts."""
+    if ('record' in args) == ('database' in args) or ('database' in args) != ('server' in args):
+        raise Infra('database_plant needs server and database, or record')
+    request = {'plant': {'record': args['record']} if 'record' in args else {'server': args['server'], 'database': args['database']}}
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines or not json_line(lines[-1]).get('planted'):
+        raise Infra(f'database_plant: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return []
 
 
 def unbuilt(name):
@@ -1411,7 +1451,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'mcp': mcp, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

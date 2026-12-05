@@ -852,6 +852,8 @@ mod tests {
             "file.private.match_numeric_owner",
             "postgres.role.create_attempt",
             "postgres.database.create_attempt",
+            "database.owner.create_attempt",
+            "database.schema.create_attempt",
             "postgres.database.guard_create_binding",
             "postgres.role.drop_create_binding",
             "file.ensure.guest_move",

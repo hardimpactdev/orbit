@@ -1149,6 +1149,30 @@ The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields a
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
 
+##### Managed database creation
+
+`database:create` runs four driver-neutral actions on one exact PostgreSQL or MySQL container run. They log in with sqlx at the server's published endpoint, not through a client program. Send them on the durable order stream, sealed to the Node's database recipient as above. Each attempt has a 30-second budget.
+
+Each input names `driver` (`pgsql` or `mysql`) and a `run` object: the full Docker `id`, its exact `started_at`, the `container_port` (5432 or 3306), the published `host` (an IPv4 literal) and `port`, and the login `user`. Before any SQL, the executor reads the container from the local Docker socket. It refuses unless that run publishes `container_port` at exactly `host:port`, and it reads the run again after the work.
+
+| Action | Additional input | Box's `secret` | JSON receipt output |
+| --- | --- | --- | --- |
+| `database.owner.read` | `owner`, `databases` (up to 33 distinct names), optional `attempt` | Administrative `password` | `server`, `owner` (`absent` or `own`), and `databases` in input order, each with `name` and `state` (`absent` or `own`). |
+| `database.owner.create` | `server`, `owner`, `attempt` | Administrative `password` and `credential`: the owner's SCRAM verifier for PostgreSQL, its password for MySQL | `server`, `owner`, and `open: true`. |
+| `database.schema.create` | `server`, `owner`, `attempt`, `databases`, `test_prefix` (MySQL only, or null), `locale` (PostgreSQL `C` or `C.UTF-8`, or null) | Administrative `password` | `server`, `owner`, and `databases`. |
+| `database.login.read` | `database`. `run.user` is the owner. | The owner's `password` | `authenticated: true`, `password_required: true`, `user` and `database` of the session. |
+
+`server` is the server identity the read returns: `pgsql:<system id>:<postmaster start in microseconds>` or `mysql:<server UUID>`. The writes refuse another server with `database.identity_mismatch`. A name that the server holds for someone else fails with `database.name_conflict`.
+
+The owner create makes the account locked and opens it only after its credential reads back installed. On PostgreSQL that is one transaction: `NOLOGIN`, the verifier through a session setting with statement logging off, then `LOGIN`. On MySQL the account starts with `ACCOUNT LOCK` and gets its password over TLS before it is unlocked.
+
+The 32-character lowercase hex `attempt` tags the owner: a PostgreSQL role comment or a MySQL user attribute. A repeat with the same attempt answers the owner and databases it made. That lets the Gateway resume an unknown outcome (`database.write_outcome_unknown`).
+
+The schema create makes each database for the owner and reads its grants back. On PostgreSQL it sets the owner and locale, revokes `PUBLIC` and grants the public schema to the owner. On MySQL it grants the owner each database and the test prefix first, then creates the databases.
+
+The login read first offers a wrong password and requires the server to refuse it (`database.login_unverified` otherwise), then logs in as the owner on its first database. Capability features `database.owner.create_attempt` and `database.schema.create_attempt` report attempt tagging. Failures carry a code only: `database.connect_failed`, `database.query_failed`, `database.run_unavailable` or `database.owner_login_failed`.
+
+
 #### One nftables table
 
 `nft.table.ensure` converges one nftables table in the `inet` family, or deletes it. `nft.counter.read` reads the anonymous counters on the rules of that same table and changes nothing. The order names the table. Neither action reads or writes ufw, and neither changes any other table.

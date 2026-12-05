@@ -32,3 +32,7 @@ batches:
     summary: As fresh-fleet, and app-prod has no access grant to app-dev.
     setup:
       - node_access_remove: {consumer: app-prod, serving: app-dev}
+  database:
+    summary: >-
+      As fresh-fleet, with the managed database fixture the base preparation makes: the database family on the Rust Gateway, app-dev's
+      executor enrolled as the database recipient, and the servers proof-pgsql and proof-mysql on app-dev.
