@@ -54,11 +54,11 @@ Then it does only the batch's own work. It writes the checkout's `REVISION` when
 
 The whole preparation ends with the managed database fixture (`database_fixture` in `fleet.py`). Each step changes nothing when the fleet already holds it:
 
-1. It enrolls app-dev's executor as the database recipient: a raw X25519 key at `/etc/orbit/executor/database.key` (root, mode `0600`).
-2. It adds `database` to the nested Gateway's `ORBIT_RUST_FAMILIES` and sets `SPIKE_DATABASE_RECIPIENT_<app-dev id>` to the public key. It restarts the Rust Gateway when the `.env` changed.
+1. It enrolls app-dev's executor as the database recipient through Orbit's own path: when the nested Gateway records no [database recipient key](/reference/executor#the-database-recipient-key) for app-dev, it runs `orbit node:converge <app-dev> --base`. The converge makes the key on the Node and the Gateway records its public half. The setup never writes the key or the record.
+2. It adds `database` to the nested Gateway's `ORBIT_RUST_FAMILIES`. It restarts the Rust Gateway when the `.env` changed.
 3. It makes the servers `proof-pgsql` and `proof-mysql` on app-dev through `POST /api/v1/database-servers` and follows each Operation to its end.
 
-The servers still ride `database_server.create`'s Swamp workflow until that operation migrates. The stamps cover the key and the `.env`; the job's base check also requires both servers.
+The servers still ride `database_server.create`'s Swamp workflow until that operation migrates. The stamps cover the `.env`; the job's base check also requires app-dev's recorded recipient and both servers.
 
 ## Outer machine and nested Nodes
 

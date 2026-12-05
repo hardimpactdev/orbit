@@ -102,8 +102,11 @@ final readonly class NodeExecutorInput
         // processes join with the Gateway's key; any other user there stays out.
         $guard = NodeBusAccess::guard(in_array(RoleName::Gateway, $roles, true) ? $node->user : null);
 
+        // The recorded public half of the Node's database recipient key, or null before its first converge reported one. It is part
+        // of the agent phase's digest, so a converge of a Node without a recorded key never skips the phase that makes and reports it.
         return [...$intent, 'unit' => self::unit($guard !== null), 'bus_url' => NodeBusAccess::url(),
-            'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath];
+            'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath,
+            'database_recipient' => $node->executor_database_recipient];
     }
 
     /**

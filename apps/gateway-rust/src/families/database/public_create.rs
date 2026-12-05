@@ -796,8 +796,9 @@ async fn executor_target(
     let admin_ready = laravel::crypt::decrypt_string(&root).is_ok_and(|password| {
         !password.is_empty() && password.len() <= 1024 && !password.contains('\0')
     });
-    let Some(recipient) =
-        super::read::recipient(server.node).filter(|_| process_ready && admin_ready)
+    let Some(recipient) = super::credentials::recipient_in(tx, server.node)
+        .await?
+        .filter(|_| process_ready && admin_ready)
     else {
         return Ok(Err(create::executor_unavailable()));
     };

@@ -1,4 +1,5 @@
-"""The managed database fixture of the base preparation (fleet.py `database_fixture`): servers made only when missing, through the API."""
+"""The managed database fixture of the base preparation (fleet.py `database_fixture`): app-dev enrolled by its own converge, servers made
+only when missing, through the API."""
 import sys
 import unittest
 from pathlib import Path
@@ -12,11 +13,17 @@ NODES = {'gateway': {'instance': 'nested-gateway', 'node_id': 1}, 'app-dev': {'i
 
 
 class FakeApi(fleet_module.Fleet):
-    def __init__(self, rows, made_status='succeeded'):
+    def __init__(self, rows, made_status='succeeded', converge=None):
         super().__init__(NODES)
         self.rows = rows
         self.made_status = made_status
         self.requests = []
+        self.converge = converge or {'rc': 0, 'json': {'status': 'succeeded'}, 'stdout': '', 'stderr': ''}
+        self.calls = []
+
+    def cli(self, args, timeout=None, form='json', node=None):
+        self.calls.append(list(args))
+        return self.converge
 
     def api(self, request, timeout=240):
         self.requests.append(request)
@@ -44,22 +51,42 @@ class DatabaseFixtureTest(unittest.TestCase):
             with self.subTest(rows=rows, status=status), self.assertRaises(fleet_module.FleetError):
                 fleet_module.database_servers(FakeApi(rows, status))
 
-    def test_the_base_is_ready_only_with_both_servers_active_on_app_dev(self):
+    def test_the_base_is_ready_only_with_the_recipient_and_both_servers_active_on_app_dev(self):
         both = [server('proof-pgsql', 'pgsql'), server('proof-mysql', 'mysql')]
-        self.assertTrue(fleet_module.database_fixture_ready(FakeApi(both)))
-        for rows in (both[:1], [both[0], server('proof-mysql', 'mysql', node_id=4)], [both[0], server('proof-mysql', 'mysql', 'provisioning')]):
-            with self.subTest(rows=rows):
-                self.assertFalse(fleet_module.database_fixture_ready(FakeApi(rows)))
+        with patch.object(fleet_module, 'database_recipient', return_value='k' * 44):
+            self.assertTrue(fleet_module.database_fixture_ready(FakeApi(both)))
+            for rows in (both[:1], [both[0], server('proof-mysql', 'mysql', node_id=4)], [both[0], server('proof-mysql', 'mysql', 'provisioning')]):
+                with self.subTest(rows=rows):
+                    self.assertFalse(fleet_module.database_fixture_ready(FakeApi(rows)))
+        with patch.object(fleet_module, 'database_recipient', return_value=None):
+            self.assertFalse(fleet_module.database_fixture_ready(FakeApi(both)))
+
+    def test_enrollment_is_a_base_converge_of_app_dev_only_when_no_recipient_is_recorded(self):
+        fleet = FakeApi([])
+        with patch.object(fleet_module, 'database_recipient', return_value='k' * 44):
+            fleet_module.database_enroll(fleet)
+        self.assertEqual(fleet.calls, [])
+        with patch.object(fleet_module, 'database_recipient', side_effect=[None, 'k' * 44]):
+            fleet_module.database_enroll(fleet)
+        self.assertEqual(fleet.calls, [['node:converge', '3', '--base']])
+
+    def test_a_failed_converge_or_one_that_records_no_recipient_stops_the_setup(self):
+        failed = {'rc': 1, 'json': {'status': 'failed'}, 'stdout': '', 'stderr': 'boom'}
+        for converge, recorded in ((failed, [None, None]), (None, [None, None])):
+            with self.subTest(converge=converge), self.assertRaises(fleet_module.FleetError), \
+                    patch.object(fleet_module, 'database_recipient', side_effect=recorded):
+                fleet_module.database_enroll(FakeApi([], converge=converge))
 
     def test_the_rust_gateway_restarts_only_when_the_env_changed(self):
         fleet = FakeApi([server('proof-pgsql', 'pgsql'), server('proof-mysql', 'mysql')])
         for changed, restarts in ((True, 2), (False, 0)):
             with self.subTest(changed=changed), \
-                    patch.object(fleet_module, 'database_recipient', return_value='k' * 44), \
+                    patch.object(fleet_module, 'database_enroll') as enroll, \
                     patch.object(fleet_module, 'database_environment', return_value=changed) as environment, \
                     patch.object(fleet_module.Fleet, 'must') as must:
                 fleet_module.database_fixture(fleet)
-                environment.assert_called_once_with(3, 'k' * 44)
+                enroll.assert_called_once_with(fleet)
+                environment.assert_called_once_with()
                 self.assertEqual(must.call_count, restarts)
 
 

@@ -389,6 +389,27 @@ cases:
             - {path: names.dbc_noexec.database, equals: false}
             - {path: names.dbc_noexec.owner, equals: false}
 
+  - id: recipient-missing-refused
+    batch: database
+    covers: [refused]
+    summary: A Node with no recorded executor database recipient (no converge enrolled its key) answers 409 database.executor_unavailable; nothing is recorded, no Operation starts and the server holds no new name.
+    setup:
+      - database_recipient_clear: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: dbc-nokey, server: proof-pgsql}
+          expect: {status: 409, code: database.executor_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: database-connections/dbc-nokey, expect: {status: 404}}
+      - database_facts:
+          server: proof-pgsql
+          names: [dbc_nokey]
+          expect:
+            - {path: names.dbc_nokey.database, equals: false}
+            - {path: names.dbc_nokey.owner, equals: false}
+
   - id: valkey-is-refused
     batch: database
     covers: [refused]

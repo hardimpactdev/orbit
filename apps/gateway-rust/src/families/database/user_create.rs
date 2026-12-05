@@ -189,7 +189,7 @@ pub(super) async fn admit(
             .bind(server).scalar::<i64>().await?.is_some() {
             return Ok(reject(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target."));
         }
-        let Some(recipient) = read::recipient(node) else {
+        let Some(recipient) = super::credentials::recipient_in(&mut tx, node).await? else {
             return Ok(outside_scope());
         };
         if !ready(node).await {

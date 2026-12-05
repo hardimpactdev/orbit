@@ -50,13 +50,13 @@ For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `OR
 
 ### Project worker
 
-Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server and keeps credentials in the protected Gateway store. Managed creates run on the executor: set `SPIKE_DATABASE_RECIPIENT_<node-id>` to each server Node's enrolled executor X25519 public key, or creates there answer `database.executor_unavailable`. Other managed changes keep their native Swamp workflows. [Managed database creation](/reference/gateway-engine#managed-database-creation)
+Include `database` in `ORBIT_RUST_FAMILIES` to route Database connection creation, registration, updates and removal to Rust. The private worker looks up the named Database Server and keeps credentials in the protected Gateway store. Managed creates run on the executor and seal to the server Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. A Node without one answers `database.executor_unavailable`; no variable sets it. Other managed changes keep their native Swamp workflows. [Managed database creation](/reference/gateway-engine#managed-database-creation)
 
 Include `database` in `ORBIT_RUST_FAMILIES` to route SQL query Operations through Rust. Include `database_import` to route MySQL and PostgreSQL imports, including gzip dumps. The private Rust worker prepares the protected execution intent. The Operations run through the existing Swamp workflows.
 
 Include `database_server` in `ORBIT_RUST_FAMILIES` to route Database Server creation, close and destroy through the Rust Gateway. The worker admits native Swamp execution. PHP serves Database Server lists and details.
 
-Include `database_user_create` in `ORBIT_RUST_FAMILIES` to select creation of fresh read-only PostgreSQL users. This selection is independent of `database_user`. Set `SPIKE_DATABASE_RECIPIENT_<node-id>` on the Rust listener and worker to the enrolled executor X25519 public key for that Node. [PostgreSQL reader creation](/reference/gateway-engine#postgresql-reader-creation-in-the-development-spike)
+Include `database_user_create` in `ORBIT_RUST_FAMILIES` to select creation of fresh read-only PostgreSQL users. This selection is independent of `database_user`. The Rust listener and worker seal to the Node's recorded [database recipient key](/reference/executor#the-database-recipient-key). [PostgreSQL reader creation](/reference/gateway-engine#postgresql-reader-creation-in-the-development-spike)
 
 Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Add `process.start`, `process.stop`, `process.restart` or `schedule.enable` to `ORBIT_ENGINE_KINDS` for the controls you want to enable. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 

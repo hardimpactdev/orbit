@@ -1213,6 +1213,7 @@ def cleanup(run):
     for node in sorted(run.role_firewall_faults):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
+    restore_database_recipients(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1453,6 +1454,33 @@ def database_plant(run, args):
     return []
 
 
+def database_recipient_call(run, request, what):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'recipient': request}))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return json_line(lines[-1]).get('recipient')
+
+
+def database_recipient_clear(run, args):
+    """Setup only: the nested Gateway forgets the executor database recipient it records on a Node, as on a Node no converge enrolled
+    (docs/reference/executor.md#the-database-recipient-key). The key on the Node stays. The case's cleanup puts the record back."""
+    node = nodes_of(run, 'database_recipient_clear', args['on'])[0]
+    held = database_recipient_call(run, {'node': node, 'set': None}, f'database_recipient_clear {node}')
+    if not held:
+        raise Infra(f'database_recipient_clear {node}: the Gateway records no database recipient to take away')
+    run.database_recipients.setdefault(node, held)
+    return []
+
+
+def restore_database_recipients(run):
+    for node, key in sorted(run.database_recipients.items()):
+        database_recipient_call(run, {'node': node, 'set': key}, f'database_recipient_clear cleanup {node}')
+    run.database_recipients.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -1460,7 +1488,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'database_plant': database_plant, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

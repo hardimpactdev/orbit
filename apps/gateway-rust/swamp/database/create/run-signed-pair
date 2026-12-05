@@ -181,12 +181,11 @@ remote bash -ec '
     source "$stage/encryption.env"
     rm "$stage/encryption.env"
     node=$(cat "$stage/node")
-    recipient=$(cat "$stage/recipient.pub")
-    export ORBIT_DATABASE_RECIPIENTS="{\"$node\":\"$recipient\"}"
+    # The stand-in executor key: a converge records its public half on the Node (docs/reference/executor.md#the-database-recipient-key).
+    php -r '\''$db = new PDO("sqlite:".getenv("DB_DATABASE")); $db->prepare("update nodes set executor_database_recipient=? where id=?")->execute([trim(file_get_contents($argv[1])), (int) $argv[2]]);'\'' "$stage/recipient.pub" "$node"
     set -a
     source "$stage/machine.env"
     set +a
-    export "SPIKE_DATABASE_RECIPIENT_$node=$recipient"
     export SPIKE_NATIVE_DB="$stage/native.sqlite" SPIKE_FIREWALL_SOCKET="$stage/rust.sock"
     export ORBIT_RUST_BROADCAST_PROJECTOR="$stage/broadcast-projector.php" ORBIT_RUST_BROADCAST_PHP=php ORBIT_HOME="$HOME/.orbit"
     nohup env RUST_LOG=info "$stage/rust-gateway" engine:consume >"$stage/worker.log" 2>&1 </dev/null &

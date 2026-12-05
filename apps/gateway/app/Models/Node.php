@@ -34,6 +34,7 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
  * @property bool $primary_agent
  * @property string|null $lan_ip
  * @property string|null $wireguard_public_key
+ * @property string|null $executor_database_recipient
  * @property string|null $dns_server_override
  * @property string|null $instance_bridge
  * @property string|null $ci_bridge
