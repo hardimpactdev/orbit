@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Actions\Nodes;
 
-use App\Actions\Operations\StartOperationAction;
 use App\Domain\Analytics\AnalyticsRoleSettingsRepository;
 use App\Domain\Analytics\PlausibleProcess;
 use App\Domain\Nodes\ManagedNodeEligibility;
@@ -17,8 +16,6 @@ use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Processes\DockerProcessRenderer;
-use App\Infrastructure\Swamp\SwampCommandStep;
-use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -26,24 +23,45 @@ use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
+/**
+ * Admits node.base_inventory to the Rust engine (docs/reference/rollout-base-inventory.md). The profile follows the Node's
+ * active roles, in this order: a database, websocket or analytics role makes it `services`, a router role `router`, a
+ * swamp role `swamp`. Only `services` runs on the executor so far; the other profiles answer node.executor_unavailable.
+ */
 final readonly class AdmitNodeBaseInventoryAction
 {
+    /** @var list<array{0: string, 1: list<RoleName>}> */
+    private const array Profiles = [
+        ['services', [RoleName::Database, RoleName::WebSocket, RoleName::Analytics]],
+        ['router', [RoleName::Router]],
+        ['swamp', [RoleName::Swamp]],
+    ];
+
     public function __construct(
-        private StartOperationAction $operations,
         private OperationIdempotency $idempotency,
         private ManagedNodeEligibility $eligibility,
-        private SwampSshExecutionInput $ssh,
-        private SwampCommandStep $swamp,
+        private RustNodeSshPlan $rust,
     ) {}
+
+    /** The profile of a Node's active roles in the documented order, or null when it has none of them. */
+    public static function profile(Node $node): ?string
+    {
+        $roles = [];
+        foreach ($node->roles()->where('status', LifecycleStatus::Active)->get() as $assignment) {
+            $roles[] = $assignment->role;
+        }
+        foreach (self::Profiles as [$profile, $names]) {
+            if (array_any($names, static fn (RoleName $name): bool => in_array($name, $roles, true))) {
+                return $profile;
+            }
+        }
+
+        return null;
+    }
 
     public function execute(Node $node, string $requestId): Operation
     {
-        $profile = match ($node->id) {
-            4 => 'router',
-            17 => 'services',
-            209 => 'swamp',
-            default => null,
-        };
+        $profile = self::profile($node);
         if ($profile === null || ! $this->eligibility->allows($node)) {
             throw new ResourceOperationException('node.base_inventory_unsupported', 'Base inventory is unavailable for this Node.', 422);
         }
@@ -51,39 +69,27 @@ final readonly class AdmitNodeBaseInventoryAction
             return $replay;
         }
 
-        $ssh = $this->ssh->forNode($node);
         $verifier = $node->agent_secret_hash;
-        if ($ssh['target']['host_keys'] === null || ! is_string($verifier) || preg_match('/\A[a-f0-9]{64}\z/D', $verifier) !== 1) {
-            throw new ResourceOperationException('node.base_inventory_unavailable', 'Base inventory requires a pinned target and an agent verifier.', 503);
+        $pending = $node->agent_secret_pending_hash;
+        if (! is_string($verifier) || preg_match('/\A[a-f0-9]{64}\z/D', $verifier) !== 1
+            || ($pending !== null && preg_match('/\A[a-f0-9]{64}\z/D', $pending) !== 1)) {
+            throw new ResourceOperationException('node.base_inventory_unavailable', 'Base inventory requires an agent verifier.', 503);
         }
-        $expected = $this->expectedDigests($node, $profile);
         $port = $profile === 'services' ? config('orbit.websocket.port') : 0;
         if (! is_int($port) || $port < 0 || $port > 65535) {
             throw new ResourceOperationException('node.base_inventory_unavailable', 'The recorded WebSocket port is unavailable.', 503);
         }
+        if ($profile !== 'services' || ! $this->rust->inventoryAvailable($node->id)) {
+            throw new ResourceOperationException('node.executor_unavailable',
+                'The Node executor cannot read this base inventory profile. Run orbit node:converge <node> --base.', 409);
+        }
         $bound = [
-            'node_id' => $node->id, 'profile' => $profile, 'target' => $ssh['target'], 'expected' => $expected,
-            'websocket_port' => $port, 'backing_containers' => $profile === 'services' ? $this->backingContainers($node) : [],
+            'node_id' => $node->id, 'profile' => $profile, 'expected' => (object) $this->expectedDigests($node, $profile),
+            'websocket_port' => $port, 'backing_containers' => $this->backingContainers($node),
         ];
 
-        return DB::transaction(function () use ($node, $requestId, $ssh, $verifier, $bound): Operation {
-            $input = [
-                'participant_node_ids' => array_values(array_unique([$node->id, $ssh['control_node_id']])),
-                'profile' => $bound['profile'],
-            ];
-            $rust = app(RustNodeSshPlan::class)->admit(RustNodeSshPlan::Inventory, $node, $input, $ssh, $requestId, $bound, $verifier);
-            if ($rust !== null) {
-                return $rust;
-            }
-            $operation = $this->operations->execute('node.base_inventory', 'node', $node->id, $node->id, $input, 'operator', $requestId);
-            if ($operation->wasRecentlyCreated) {
-                $value = json_encode(['admission' => [...$bound, 'operation_id' => $operation->id], 'verifier' => $verifier], JSON_THROW_ON_ERROR);
-                $copy = $this->swamp->executionCopy('orbit-control-inputs', 'node-base-inventory-'.$operation->id.'-verifier', $value);
-                $operation->update(['input' => [...$operation->input, 'execution_secrets' => ['verifier' => $copy]]]);
-            }
-
-            return $operation;
-        });
+        return DB::transaction(fn (): Operation => $this->rust->admitInventory($node,
+            ['participant_node_ids' => [$node->id], 'profile' => $profile], $bound, $requestId, [$verifier, $pending]));
     }
 
     /** @return list<string> */

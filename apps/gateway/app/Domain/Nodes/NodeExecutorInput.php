@@ -53,6 +53,20 @@ final readonly class NodeExecutorInput
             'dns',
             'host',
         ],
+        // A services Node (a database, websocket or analytics role) answers the base inventory's typed reads: files, units and
+        // probes (`host`) and its Docker containers (`docker`).
+        RoleName::Database->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::WebSocket->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::Analytics->value => [
+            'docker',
+            'host',
+        ],
     ];
 
     /**
