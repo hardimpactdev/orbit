@@ -550,10 +550,10 @@ impl Cutover<'_> {
                 return Ok(next);
             }
             // Traffic is back on the live release; its restored units must keep their restart counts.
-            match restore_stability(&self.input["rollback"], steps, &previous_at, policy, web)? {
-                None | Some(Stability::Stable) => {}
-                Some(Stability::Read(next)) => return Ok(next),
-                Some(Stability::Restarted) => return Ok(Next::Fail(RESTORE_UNSTABLE)),
+            let checked =
+                restore_stability(&self.input["rollback"], steps, &previous_at, policy, web)?;
+            if let Some(next) = restore_verdict(checked, steps, self.retained) {
+                return Ok(next);
             }
         }
         if !done(steps, "restore-park-retained") {
@@ -1109,6 +1109,19 @@ fn restore_stability(
     stability::pair(steps, "restore-live", at, &restored).map(Some)
 }
 
+/// What the restore does after its stability pair: the next read, or on a restart the parked retained release and then
+/// `deployment.restore_unstable`. The retained guest is stopped either way, so a later rollback can select it again.
+fn restore_verdict(checked: Option<Stability>, steps: &[StepRow], retained: &str) -> Option<Next> {
+    match checked {
+        None | Some(Stability::Stable) => None,
+        Some(Stability::Read(next)) => Some(next),
+        Some(Stability::Restarted) if !done(steps, "restore-park-retained") => {
+            Some(stop_guest("restore-park-retained", retained))
+        }
+        Some(Stability::Restarted) => Some(Next::Fail(RESTORE_UNSTABLE)),
+    }
+}
+
 /// The retained web and its running workers must keep their restart counts before the switch. Rollbacks admitted before the
 /// stability pair carry no `stability` marker and keep their single reads.
 fn retained_stability(
@@ -1599,6 +1612,28 @@ mod tests {
         };
         assert_eq!(spec["input"]["unit"], "orbit-process-1-worker.service");
         assert!(RESTORE_UNSTABLE.starts_with("deployment."));
+    }
+
+    #[test]
+    fn an_unstable_restore_parks_the_retained_release_before_it_fails() {
+        let retained = "instance-17-aaaaaaaaaaaa";
+        let Some(Next::Step { name, spec }) =
+            restore_verdict(Some(Stability::Restarted), &[], retained)
+        else {
+            panic!("expected the retained release to be parked first");
+        };
+        assert_eq!(name, "restore-park-retained");
+        assert_eq!(
+            (&spec["input"]["name"], &spec["input"]["state"]),
+            (&json!(retained), &json!("stopped"))
+        );
+        let parked = [observed("restore-park-retained", json!({}))];
+        assert!(matches!(
+            restore_verdict(Some(Stability::Restarted), &parked, retained),
+            Some(Next::Fail(RESTORE_UNSTABLE))
+        ));
+        assert!(restore_verdict(Some(Stability::Stable), &[], retained).is_none());
+        assert!(restore_verdict(None, &[], retained).is_none());
     }
 
     #[test]
