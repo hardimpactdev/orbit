@@ -1,12 +1,10 @@
-//! `account.read`: the canonical name, uid, primary group and home of one account, read only through the host's NSS. On a
-//! Node it asks NSS in-process (`getpwnam_r`, `getpwuid_r`, `getgrnam_r`, `getgrgid_r`), so every source `nsswitch.conf`
-//! names answers in its order (files, systemd, sss, ldap), and no `getent` process runs. It never answers a password or
-//! shadow data. Only the enumeration of every account ([`primaries`]) still runs `getent`: `getpwent` walks one process-wide
-//! cursor that concurrent orders would share.
+//! `account.read`: the canonical name, uid, primary group and home of one account, read only through the host's NSS. It runs
+//! the host's `getent` with a fixed argv, so every source `nsswitch.conf` names answers in its order (files, systemd, sss,
+//! ldap). It never answers a password or shadow data.
 //!
-//! NSS answers no entry both for a user it does not hold and for a source that fails without saying so, such as an
-//! `/etc/passwd` it cannot read. So absent means "not resolvable now", and a flow must refuse on it, never remove or
-//! replace anything.
+//! `getent` exits 2 both for a user NSS does not hold and for a source that fails without saying so, such as an
+//! `/etc/passwd` it cannot read: it writes nothing to standard error, and glibc's own lookups report the same. So absent
+//! means "not resolvable now", and a flow must refuse on it, never remove or replace anything.
 //!
 //! With `at`, it reads the account files of one Incus instance on the Node instead, `/etc/passwd` and `/etc/group` through
 //! `incus file pull`, and runs nothing inside it ([`crate::at`]). Only these files are its source there.
@@ -194,14 +192,9 @@ pub(crate) fn getent_argv(database: &str, key: &str) -> Vec<String> {
     strings(&[GETENT, "--", database, key])
 }
 
-/// The one line NSS answers for `key` in `database`, or `None` for no entry ([`System::nss`]).
-fn getent<S: System + ?Sized>(system: &S, database: &str, key: &str) -> Result<Option<String>, String> {
-    system.nss(database, key)
-}
-
 /// The one line `getent -- <database> <key>` answers, or `None` when it exits 2. Output that is not UTF-8 fails rather than
 /// change a byte.
-pub(crate) fn getent_command<S: System + ?Sized>(system: &S, database: &str, key: &str) -> Result<Option<String>, String> {
+fn getent(system: &impl System, database: &str, key: &str) -> Result<Option<String>, String> {
     let (code, out) = system.status(10, &getent_argv(database, key))?;
     match code {
         Some(0) => String::from_utf8(out).map(Some).map_err(|_| format!("getent {database} answered bytes that are not UTF-8")),
@@ -232,103 +225,4 @@ fn group(out: &str) -> Option<(String, u32)> {
 fn only_line(out: &str) -> Option<&str> {
     let line = out.strip_suffix('\n').unwrap_or(out);
     (!line.is_empty() && !line.contains('\n')).then_some(line)
-}
-
-/// The line `getent -- <database> <key>` would print, asked of NSS in-process: `name:x:uid:gid:gecos:home:shell` for
-/// `passwd`, `name:x:gid:members` for `group`, each with its line break. A key of digits only is a numeric id, as for
-/// `getent`. `None` for no entry; a lookup error or a field that is not UTF-8 fails.
-pub(crate) fn nss_line(database: &str, key: &str) -> Result<Option<String>, String> {
-    use std::ffi::{CStr, CString};
-
-    let numeric = !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit());
-    let id: Option<u32> = if numeric { Some(key.parse().map_err(|_| format!("{database} id {key} is out of range"))?) } else { None };
-    let name = CString::new(key).map_err(|_| format!("{database} key holds a NUL byte"))?;
-    let text = |field: *const libc::c_char| -> Result<String, String> {
-        if field.is_null() {
-            return Ok(String::new());
-        }
-        // SAFETY: NSS fills the field with a NUL-terminated string inside the buffer this call owns.
-        unsafe { CStr::from_ptr(field) }.to_str().map(str::to_owned).map_err(|_| format!("{database} answered bytes that are not UTF-8"))
-    };
-    let mut buffer = vec![0_u8; 4096];
-    loop {
-        let code = match database {
-            "passwd" => {
-                // SAFETY: an all-zero passwd is valid storage for the call to fill.
-                let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-                let mut found: *mut libc::passwd = std::ptr::null_mut();
-                // SAFETY: every pointer names storage this frame owns for the call's length, and `buffer.len()` is its size.
-                let code = unsafe {
-                    match id {
-                        Some(uid) => libc::getpwuid_r(uid, &raw mut entry, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut found),
-                        None => libc::getpwnam_r(name.as_ptr(), &raw mut entry, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut found),
-                    }
-                };
-                if code == 0 {
-                    if found.is_null() {
-                        return Ok(None);
-                    }
-                    return Ok(Some(format!("{}:x:{}:{}:{}:{}:{}\n", text(entry.pw_name)?, entry.pw_uid, entry.pw_gid,
-                        text(entry.pw_gecos)?, text(entry.pw_dir)?, text(entry.pw_shell)?)));
-                }
-                code
-            }
-            "group" => {
-                // SAFETY: an all-zero group is valid storage for the call to fill.
-                let mut entry: libc::group = unsafe { std::mem::zeroed() };
-                let mut found: *mut libc::group = std::ptr::null_mut();
-                // SAFETY: as above.
-                let code = unsafe {
-                    match id {
-                        Some(gid) => libc::getgrgid_r(gid, &raw mut entry, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut found),
-                        None => libc::getgrnam_r(name.as_ptr(), &raw mut entry, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut found),
-                    }
-                };
-                if code == 0 {
-                    if found.is_null() {
-                        return Ok(None);
-                    }
-                    let mut members = Vec::new();
-                    let mut cursor = entry.gr_mem;
-                    // SAFETY: `gr_mem` is a NULL-terminated array of NUL-terminated strings inside the buffer.
-                    while !cursor.is_null() && !unsafe { *cursor }.is_null() {
-                        members.push(text(unsafe { *cursor })?);
-                        cursor = unsafe { cursor.add(1) };
-                    }
-                    return Ok(Some(format!("{}:x:{}:{}\n", text(entry.gr_name)?, entry.gr_gid, members.join(","))));
-                }
-                code
-            }
-            other => return Err(format!("no NSS database {other}")),
-        };
-        // ERANGE: the entry does not fit; try again with a larger buffer, up to 1 MiB.
-        if code == libc::ERANGE && buffer.len() < (1 << 20) {
-            buffer.resize(buffer.len() * 4, 0);
-            continue;
-        }
-        // No entry for a name may also come back as one of these, as glibc documents.
-        if matches!(code, libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM) {
-            return Ok(None);
-        }
-        return Err(format!("{database} lookup failed: {}", std::io::Error::from_raw_os_error(code)));
-    }
-}
-
-#[cfg(test)]
-mod nss_tests {
-    use super::{group, nss_line, passwd};
-
-    #[test]
-    fn answers_lines_as_getent_prints_them_and_none_for_no_entry() {
-        let by_name = nss_line("passwd", "root").expect("root").expect("root present");
-        let by_id = nss_line("passwd", "0").expect("uid 0").expect("uid 0 present");
-        assert_eq!(by_name, by_id);
-        let (name, uid, gid, _, _) = passwd(&by_name).expect("a passwd line");
-        assert_eq!((name.as_str(), uid, gid), ("root", 0, 0));
-        let root_group = nss_line("group", "0").expect("gid 0").expect("gid 0 present");
-        assert_eq!(group(&root_group).map(|(_, id)| id), Some(0));
-        assert_eq!(nss_line("passwd", "orbit-no-such-user-4f1e"), Ok(None));
-        assert_eq!(nss_line("group", "orbit-no-such-group-4f1e"), Ok(None));
-        assert!(nss_line("shadow", "root").is_err());
-    }
 }

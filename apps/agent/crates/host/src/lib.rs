@@ -574,17 +574,6 @@ pub trait System {
         Box::new(orbit_executor_incus::Local::default())
     }
 
-    /// One account database line as `getent -- <database> <key>` prints it (`passwd` or `group`, by name or numeric id), or
-    /// `None` when NSS holds no such entry. The default runs `getent`; the Node asks NSS in-process
-    /// ([`NodeSystem`]'s `getpwnam_r` family).
-    ///
-    /// # Errors
-    ///
-    /// Why the lookup failed.
-    fn nss(&self, database: &str, key: &str) -> Result<Option<String>, String> {
-        account::getent_command(self, database, key)
-    }
-
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -673,10 +662,6 @@ thread_local! {
 }
 
 impl System for NodeSystem {
-    fn nss(&self, database: &str, key: &str) -> Result<Option<String>, String> {
-        account::nss_line(database, key)
-    }
-
     fn root(&self) -> &Path {
         Path::new("/")
     }

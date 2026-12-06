@@ -764,6 +764,7 @@ The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Bot
 | State | Guard | Result |
 | --- | --- | --- |
 | `file` | `expect_absent: true`, with blob `content` and `owner` | Publishes without replacing an existing entry and returns 1. An existing single-link regular file with the exact digest, owner and mode returns 0. |
+| `file` | `owner_line`, one plain line the content also holds, such as `X-Orbit-Process-ID=<id>` | Writes a missing file, and replaces a live file only when it holds that line as one whole line (the order's own marker). Any other file fails `file.owner_mismatch` and nothing changes. It excludes `expect_absent` and `from_sha256`. |
 | `absent` | `from_revision: {sha256, uid, gid, mode}`, with numeric UID and GID and an octal mode string | Unlinks only a single-link regular file matching the revision and returns 1. A path already absent returns 0. |
 
 Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combine neither form with another file guard. Guarded absence requires a nonrecursive unlink.
@@ -2087,6 +2088,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file`, or a FIFO, socket or device `fstat`ed through its `O_PATH` entry |
 | `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.owner_line` | `file.ensure` | `owner_line` replaces a live plain file only when it holds the order's own marker line, and writes a missing one |
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |

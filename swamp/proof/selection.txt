@@ -82,6 +82,10 @@ swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
 swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 swamp/proof/websocket/app-rotate.cases.yaml                websocket:app:rotate
+# process:create of a Node-owned systemd Process on the executor (slice A1): its admission, plan and settlement.
+swamp/proof/process/create.cases.yaml                      process:create
+apps/gateway/app/Domain/Processes/RustProcessLifecycle.php  process:create
+apps/agent/crates/host/src/file.rs                         process:create
 # conn:environment:renew on the signed executor (docs/cli/conn/environment-renew.mmd): its admission, plan, settlement and the guest
 # session primitive with the native Incus calls it uses.
 swamp/proof/conn/environment-renew.cases.yaml              conn:environment:renew

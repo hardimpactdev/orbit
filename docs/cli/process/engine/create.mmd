@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% process.create on the Node's executor (phase 1 slice A1; RustProcessLifecycle::create): a Node-owned systemd Process with no container, Vite plan, preset, Project definition, on-demand start, retired runtime or managed environment. Every other create keeps the Swamp flow of process/create.mmd until its slice moves (Docker: A2; Instance owners: B and C). Proved on a nested fleet by swamp/proof/process/create.cases.yaml.
+  %% status: built
+  %% command: process:create
+  %% kind: process.create
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Engine<br/>Gateway and NATS
+  participant N as Target Node<br/>executor
+  CLI->>GW: process:create worker
+  Note over GW: Validate and record<br/>Process: provisioning
+  %%> Same admission and refusals as process/create.mmd: the request, the target Node, the name, the user and the start option
+  alt the Node's executor cannot run it
+    GW--xCLI: 409<br/>process.executor_unavailable
+    %%> - the Rust worker does not serve `process.create.r1`, or the Node does not report `account.read`, `file.ensure`, `file.read`, `systemd.manager.ensure`, `systemd.unit.ensure` and `systemd.unit.read` with the features of `RustProcessLifecycle::CreateFeatures` (`file.ensure.owner_line` among them), and `systemd.unit.read_stability` for a started unit
+    %%> - nothing is recorded: the Process row and the Operation roll back with the admission
+  end
+  Note over GW: Bind the plan<br/>lock process:id
+  %%> - one Rust receipt plan, bound with the Operation under the lock `process:<id>` before the start event; no Swamp run starts
+  GW-->>CLI: 202 Accepted<br/>Operation
+  EN->>N: Check the account<br/>account.read
+  %%> The unit's user must resolve on the Node (`state: present`)
+  opt started
+    EN->>N: Check required mounts<br/>file.read
+    %%> - each required mount path, or `/` when there is none, must be a folder; a stopped unit does not need them yet
+  end
+  EN->>N: Publish the unit<br/>owner_line guard
+  %%> - `file.ensure` of `/etc/systemd/system/orbit-process-<id>-<name>.service`, root 0644, with `owner_line: X-Orbit-Process-ID=<id>`
+  %%> - a missing file is written; a file that holds the Process's own marker line is converged; any other file fails `file.owner_mismatch` and stays untouched: the Operation fails with `process.unit_foreign`
+  EN->>N: Reload and apply<br/>systemd
+  %%> - a manager reload when the publish changed the file, then `systemd.unit.ensure` strict: running and enabled when started, else stopped and disabled
+  alt started
+    EN->>N: Two stability reads<br/>10 s apart
+    %%> - the unit must read `active` twice with the same restart count, so a unit that exits at once and restarts fails
+  else stopped
+    EN->>N: Final stop<br/>systemd.unit.ensure
+  end
+  EN->>N: Verify the unit<br/>systemd.unit.read
+  %%> - loaded, `active` and `enabled` when started, else `inactive` and `disabled`
+  Note over GW: Settle the receipt<br/>Process: active
+  %%> - success: the Process becomes active with its activation hash; `process.created` is broadcast
+  %%> - a failed step: the Process becomes failed with `process.unit_foreign` (a foreign unit file) or `operation.native_failed`, as the Swamp flow records it
