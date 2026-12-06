@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Infrastructure\Caddy\Build;
 
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use App\Models\Operation;
@@ -73,6 +74,10 @@ final readonly class NodeCaddyBuilder implements NodeCaddyBuilds
                 }
 
                 return ($operation->result['result'] ?? null) === 'unchanged' ? NodeCaddyBuildResult::Unchanged : NodeCaddyBuildResult::Published;
+            }
+            // Queued behind a Route write's hold on the Node: it renders when it starts, so the build returns now and frees its locks.
+            if ($operation instanceof Operation && RoutePublicationHolds::waitsForNodes($operation)) {
+                throw new NodeCaddyBuildPending($node->name, $id);
             }
             if (now()->greaterThanOrEqualTo($deadline)) {
                 throw new NodeCaddyBuildPending($node->name, $id);

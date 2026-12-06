@@ -11,6 +11,7 @@ use App\Domain\Nodes\RoleName;
 use App\Infrastructure\AgentCommands\AgentCommandRunner;
 use App\Infrastructure\AgentCommands\AgentStep;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\Roles\CaddyRoleFailure;
 use App\Models\Node;
@@ -65,6 +66,9 @@ final readonly class RemoteAppDevCaddyManager implements AppDevCaddyManager
     {
         try {
             $this->builds->build($node);
+        } catch (NodeCaddyBuildPending $pending) {
+            // Queued behind another write on the Node, or still running: it publishes when it ends. Not a failed convergence.
+            throw $pending->pending();
         } catch (NodeCaddyBuildException $exception) {
             throw new RuntimeConvergenceException(
                 step: 'caddy-config',
