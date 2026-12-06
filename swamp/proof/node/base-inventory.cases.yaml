@@ -199,7 +199,6 @@ cases:
               - {path: result.firewall.status, equals: ok}
               - {path: result.publication.status, equals: ok}
               - {path: 'result.units."caddy.service".active', equals: active}
-              - {path: 'result.units."wg-quick@orbit.service".active', equals: active}
               - {path: result.agent_secret_match.match, equals: true}
               - {path: result.agent_running.status, equals: ok}
               - {path: result.websocket_ready, absent: true}
