@@ -20,7 +20,18 @@ covers:
 
 Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds `host`. Any Linux Node can be a Metrics exporter member, and [role removal](/reference/node-provisioning#remove-a-role) reads and withdraws units and files on it, so `host` doesn't depend on a role.
 
-Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `docker`; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `ci-runner` adds `incus`, which its removal uses for the `orbit-ci` project. `app-prod` adds `host` and `incus` for [`env:import`](/cli/env/import), which reads a production home's or serving release container's `.env` and checks that container's identity.
+Roles add their own families, one row a role (`NodeExecutorInput::RoleFamilies`). A Node with no role, or only roles not listed here, uses the baseline.
+
+| Role | Adds | Why |
+| --- | --- | --- |
+| `analytics` | `docker`, `host` | The [base inventory](/reference/rollout-base-inventory)'s services reads. |
+| `app-dev` | `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `route` | Processes, Instance checkouts and task sync, Route steps, Incus instances, sleep and wake. |
+| `app-prod` | `host`, `incus` | [`env:import`](/cli/env/import) reads a production home's or serving release container's `.env` and checks that container's identity. |
+| `ci-runner` | `incus` | Its removal uses the `orbit-ci` project. |
+| `database` | `docker`, `host` | The base inventory's services reads. |
+| `metrics` | `docker` | Prometheus and Grafana; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. |
+| `vpn` | `dns`, `host` | The private DNS records and Route steps. |
+| `websocket` | `docker`, `host` | The base inventory's services reads. |
 
 | Path | Content |
 | --- | --- |
@@ -216,11 +227,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
+| `git.commit` | One guest work tree recorded as one commit, with the facts that carry an approval to it | Built ([contract](#handoff-check-writes)) | The candidate commit of a `tasks.check` handoff |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.config.read` | Whether one guest account has a nonblank global Git identity setting | Built ([the git family](#the-git-family)) | Verify the guest Git identity after Instance completion |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
+| `git.merge` | A fetched default head merged into one guest work tree when clean, through a private index | Built ([contract](#handoff-check-writes)) | The base merge of a `tasks.check` handoff |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
@@ -1686,6 +1699,28 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 
 `git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
 
+#### Handoff check writes
+
+`git.merge` and `git.commit` write one guest work tree, as the instance's non-root user named in `at`, with the crate's fixed settings. Both take the commit `identity` (`name`, `email`) and messages from the order.
+
+`git.merge` takes `worktree`, `at`, `default_ref` (a full ref), `identity`, `message`, `merge_message` and an optional `start`:
+
+- It copies the real index into a private one, adds every change and untracked path, and writes the tree.
+- A work tree that already holds the default head answers `{"state": "held"}`. Nothing changes.
+- Otherwise it records uncommitted work with `commit-tree`, then runs `merge-tree --write-tree`. A conflict answers `{"state": "conflict", "conflicting_paths", "conflicting_more"}`, at most 100 paths in 3,000 bytes. Nothing changes.
+- An added path that lands on an untracked or ignored entry refuses the merge with `git.merge_refused`.
+- Otherwise it updates the work tree with `read-tree -m -u` on the private index and swaps that index in.
+- Last it moves `HEAD` with `update-ref <new> <old>` and answers `{"state": "merged", "commit"}`.
+- `%(default_commit)` in `merge_message` becomes the default head's commit. With `start`, `start_tree` is the start with the default head merged in.
+
+`git.commit` takes `worktree`, `at`, `identity`, `message`, `recorded_prefix` and an optional `default_commit`:
+
+- It adds every change to the index. A clean tree whose `HEAD` a ref under `recorded_prefix` names makes no commit.
+- Otherwise it commits with `--allow-empty --allow-empty-message --cleanup=verbatim` and `commit.gpgSign=false`.
+- It answers `committed`, `commit`, `tree` and `parent`.
+- With `default_commit` it adds `merge_facts`, read with `--no-replace-objects`. A shallow or grafted repository answers none.
+- The facts name the wrapped commit, its parents and those the default head holds. They add `git_merge`, `tree_changed`, `merge_base` and the `patch_id`.
+
 #### The systemd manager
 
 The `systemd.manager.ensure_force` feature accepts `force: true` with `reloaded: true` and `budget_ms`. It runs one explicit `daemon-reload` without inspecting the loaded units and reports one change on success. Use `force` without `files`.
@@ -2075,6 +2110,10 @@ On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.r
 `systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature. With `"replay": "first"` (feature `systemd.unit.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
 On the Node every read of this action (also `template`, `stability`, `effective` and `runtime`) goes through systemd's D-Bus API on the system bus (`/run/dbus/system_bus_socket`): `LoadUnit`, then `Properties.GetAll` of every interface, printed exactly as `systemctl show` prints the same properties, so no `systemctl` process starts. An unreachable bus fails the read like a failed `show`; there is no `systemctl` fallback. systemd's private socket is not used for these reads: zbus 5.19 refuses the sender field of its replies. Inside a guest (`at`) the same `systemctl show` runs there.
+
+On the Node the writes go through the same D-Bus API: `systemd.unit.ensure`, `systemd.unit.restart` and `systemd.unit.signal`, `systemd.manager.ensure`, the reads of `systemd.unit.executable.read`, `systemd.transient.exec.stop` and the reload or restart of `config.apply`. Each `systemctl` verb maps to the manager method of the same job (`StartUnit`, `StopUnit`, `RestartUnit`, `TryRestartUnit`, `ReloadUnit`, `ResetFailedUnit`, `KillUnit`, `EnableUnitFiles` or `DisableUnitFiles` and a reload, `Reload`).
+
+A call that `systemctl` makes without `--no-block` waits for its job: the executor subscribes to the manager's `JobRemoved` signals, filtered by a match rule, before it queues the job, and the job must end `done` or `skipped`. Any other result fails the call, as it fails `systemctl`. `systemd.manager.ensure` reads `NeedDaemonReload` from the units `systemctl list-units` shows (not inactive, or with a pending job), by primary name, as `systemctl show '*'` does. `machine.reboot` keeps `systemctl reboot`, which goes through logind and honours its delay inhibitors. Inside a guest (`at`) every call still runs `systemctl` there.
 
 A parity restart takes, besides `unit` and `budget_ms` (the limit of each read and of the boot policy's call):
 

@@ -230,6 +230,8 @@ fn output(line: &Value) -> Option<Value> {
     serde_json::from_str(line["stdout"].as_str()?).ok()
 }
 
+crate::families::local_plan!("conn.environment_restart.r1");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,3 +282,5 @@ mod tests {
         ));
     }
 }
+
+crate::families::engine_handler!(ENGINE_HANDLER);

@@ -16,6 +16,14 @@ sources: [gateway]
 baseline: [operations]
 parallel: 1
 
+batches:
+  env-sync:
+    summary: >-
+      As fresh-fleet. The cases plant labelled host checkouts on app-dev and clone app-dev's default onto app-prod through
+      instance:clone, so they run one after another.
+    # The production clone took 71 s in a migration clone; x 1.5 plus the reset and setup bounds, rounded up.
+    budget_seconds: 3000
+
 uncovered:
   "case:host-release-runtime": "A host release's runtime refresh (the config cache in `current` as the account, the PHP-FPM SIGUSR2 reload, the restart of each running Process). No product path makes a host release any more: a production deploy makes a release container. The Gateway test RustHostEnvironmentSyncTest covers the bound steps and their order, and the executor's laravel_cache node tests cover the Node config cache."
   "case:testing-file": "`.env.testing` needs a host checkout that owns a MySQL or PostgreSQL database, which no fixture makes for a planted checkout. RustHostEnvironmentSyncTest covers its write, group and check steps, and its settled testing_status."
