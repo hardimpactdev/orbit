@@ -173,19 +173,4 @@ final readonly class TaskCancelIntent
             throw new ResourceOperationException('tasks.not_cancellable', 'A completed group or a settling group with a PR cannot be cancelled.', 409);
         }
     }
-
-    /** @return array<string,mixed> */
-    public function input(Operation $operation): array
-    {
-        $group = Task::topLevel()->findOrFail($operation->target_id);
-        self::eligible($group, $operation->kind);
-        // A release that ended after the admission may have deleted the workspace and unbound the group; then nothing is left to own.
-        if (($operation->input['group_id'] ?? null) !== $group->id || ($operation->input['project_id'] ?? null) !== $group->project_id
-            || (($operation->input['instance_id'] ?? null) !== $group->taskable_id && $group->taskable_id !== null)) {
-            throw new ResourceOperationException('operation.execution_forbidden', 'Cancellation no longer owns its admitted group workspace.', 422);
-        }
-
-        return ['intent' => ['group_id' => $group->id, 'release' => $operation->input['release'] ?? null],
-            'execution_secrets' => []];
-    }
 }

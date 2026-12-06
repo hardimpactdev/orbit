@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Domain\Engine\MachineBus;
 use App\Actions\Instances\ListInstanceReleasesAction;
 use App\Actions\Instances\StartInstanceDeployAction;
 use App\Actions\Instances\StartInstanceEnvironmentImportAction;
@@ -10,6 +9,7 @@ use App\Actions\Instances\StartInstanceEnvironmentSyncAction;
 use App\Actions\Instances\StartInstanceRollbackAction;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Instances\ContainerProcessCommands;
 use App\Domain\Instances\Deployment\AutomaticDeployFailure;
 use App\Domain\Instances\Deployment\ContainerHostPaths;
@@ -348,7 +348,7 @@ describe('production container deployments', function (): void {
         expect($sync->input['production_control'])->toBe($target)
             ->and(app(DirectOperation::class)->workflowFor($sync))->toBe('production-environment-sync');
         $instance->forceFill(['production_release' => ['live' => str_repeat('d', 40)]])->save();
-        expect(fn () => $projection->input($import))->toThrow(ResourceOperationException::class);
+        expect(fn () => $projection->assertPlacement($import))->toThrow(ResourceOperationException::class);
     });
 
     it('projects only this Instance’s attached private SQL publications, including same-port databases', function (): void {

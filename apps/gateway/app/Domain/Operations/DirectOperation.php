@@ -7,6 +7,7 @@ namespace App\Domain\Operations;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
+use App\Domain\Instances\Environment\NativeInstanceEnvironmentImportProjection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskRustPublish;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -105,9 +106,6 @@ final readonly class DirectOperation
                 $definitions[$kind] = $versions[$kind][$active];
             }
         }
-        if (array_filter(array_diff(array_keys($policies), array_keys($definitions)), static fn (string $kind): bool => ! OperationKinds::gatewayJob($kind)) !== []) {
-            throw new LogicException('Versioned Operations require a registered native declaration.');
-        }
         foreach ($policies as $kind => $policy) {
             if (OperationKinds::gatewayJob($kind) && ($policy['current'] !== 1 || $policy['retained'] !== [])) {
                 throw new LogicException('A Gateway-owned job requires a versioned handler before it can change version.');
@@ -117,11 +115,15 @@ final readonly class DirectOperation
         foreach ($receiptContributions as $contribution) {
             foreach ($contribution->receiptProjections() as $kind => $projection) {
                 if (preg_match(OperationKinds::NamePattern, $kind) !== 1 || isset($versions[$kind]) || isset($receipts[$kind])
-                    || isset($policies[$kind]) || ! is_a($projection, DirectOperationReceiptProjection::class, true)) {
+                    || ($policies[$kind]['retained'] ?? []) !== [] || ! is_a($projection, DirectOperationReceiptProjection::class, true)) {
                     throw new LogicException("Invalid receipt-only Operation declaration [{$kind}].");
                 }
                 $receipts[$kind] = $projection;
             }
+        }
+        $registered = $definitions + $receipts;
+        if (array_filter(array_diff(array_keys($policies), array_keys($registered)), static fn (string $kind): bool => ! OperationKinds::gatewayJob($kind)) !== []) {
+            throw new LogicException('Versioned Operations require a registered declaration.');
         }
         $this->versions = $versions;
         $this->definitions = $definitions;
@@ -502,7 +504,8 @@ final readonly class DirectOperation
     {
         $operation->refresh();
         if (! self::owns($operation) && ! FirewallEngineFlow::owns($operation)
-            && ! (isset($this->receipts[$operation->kind]) && RustReceiptPlan::owns($operation))) {
+            && ! (isset($this->receipts[$operation->kind])
+                && (RustReceiptPlan::owns($operation) || NativeInstanceEnvironmentImportProjection::owns($operation)))) {
             throw new ResourceOperationException('operation.direct_invalid', 'A declared direct Swamp intent is required.', 422);
         }
         $this->assertRun($operation, ValidatedData::string($data['run_id']));

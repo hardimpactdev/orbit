@@ -3,7 +3,6 @@
 declare(strict_types=1);
 
 use App\Domain\Tasks\DependencyMergeProjection;
-use App\Domain\Tasks\TaskCancelProjection;
 use App\Domain\Tasks\TaskCheckProjection;
 use App\Domain\Tasks\TaskGitHubTokens;
 use App\Domain\Tasks\TaskProvisionProjection;
@@ -15,7 +14,7 @@ use App\Domain\Tasks\TaskRustPublish;
 use App\Domain\Tasks\TaskSyncProjection;
 use App\Domain\Tasks\TaskTurnProjection;
 
-return ['tasks.maintenance_finish' => ['workflow' => 'operation-task-cancel', 'projection' => TaskCancelProjection::class, 'workflow_inputs' => true, 'terminal_result' => ['job' => 'check', 'step' => 'Check the end', 'native' => true]], 'tasks.cancel' => ['workflow' => 'operation-task-cancel', 'projection' => TaskCancelProjection::class, 'workflow_inputs' => true, 'terminal_result' => ['job' => 'check', 'step' => 'Check the end', 'native' => true]], 'tasks.provision' => [
+return ['tasks.provision' => [
     // The request kind of `task:start`, which scopes the route's Idempotency-Key. No Operation of it starts: the start makes a task copy
     // through an `instance.create` and moves the key there, so the kind names the workflow that runs. The projection and the terminal
     // result read an old Operation, whose start recorded its own deleted workflow (docs/reference/old-paths.md#the-pi-task-loop).

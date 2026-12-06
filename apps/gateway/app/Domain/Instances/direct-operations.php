@@ -9,7 +9,6 @@ use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\DevelopmentInstanceDestroyProjection;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
-use App\Domain\Instances\Environment\NativeInstanceEnvironmentImportProjection;
 use App\Domain\Instances\Environment\NativeInstanceEnvironmentProjection;
 use App\Domain\Instances\InstanceCloneProjection;
 use App\Domain\Instances\InstanceCompleteProjection;
@@ -72,12 +71,6 @@ return [
             ['vault' => 'orbit-control-inputs', 'key_pattern' => '^route-[a-f0-9]{16}-(?:forward|restore)-route_material_[0-9]+$'],
             // The owned server database and Valkey user: the same copies as database:create.
             ['vault' => 'orbit-control-inputs', 'key_pattern' => '^database-create-intent-[1-9][0-9]*$'], ['vault' => 'orbit-control-inputs', 'key_pattern' => '^database-create-owner-[1-9][0-9]*$']]],
-    'instance.env_import' => ['workflow' => 'operation-instance-env-import', 'workflow_inputs' => true,
-        'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^instance-env-import\.content\.[1-9][0-9]*$']],
-        'terminal_result' => ['job' => 'import', 'step' => 'Read .env into the vault', 'native' => true,
-            'captures' => ['size' => ['job' => 'import', 'step' => 'Read .env into the vault', 'field' => 'size'],
-                'sha256' => ['job' => 'import', 'step' => 'Read .env into the vault', 'field' => 'sha256']]],
-        'projection' => NativeInstanceEnvironmentImportProjection::class],
     'instance.sync_environment' => ['workflow' => 'operation-instance-environment', 'alternate_workflows' => ['production-environment-sync'], 'workflow_inputs' => true,
         'alternate_results' => ['production-environment-sync' => ['job' => 'environment', 'step' => 'Apply the live environment', 'native' => true,
             'captures' => ['receipt' => ['job' => 'environment', 'step' => 'Apply the live environment', 'field' => 'stdout']]]],

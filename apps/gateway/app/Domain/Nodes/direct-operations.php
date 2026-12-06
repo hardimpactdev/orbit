@@ -3,13 +3,11 @@
 declare(strict_types=1);
 
 use App\Domain\Nodes\NativeNodeEnrollmentProjection;
-use App\Domain\Nodes\NodeAgentRekeyProjection;
 use App\Domain\Nodes\NodeBaseInventoryProjection;
 use App\Domain\Nodes\NodeConvergeProjection;
 use App\Domain\Nodes\NodeRemovalProjection;
 use App\Domain\Nodes\NodeRoleDirectProjection;
 use App\Domain\Nodes\NodeRoleRelocateProjection;
-use App\Domain\Nodes\NodeRoleRemovalProjection;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Nodes\NodeSshAccessProjection;
 use App\Domain\Nodes\WorkerKnownHostsProjection;
@@ -38,12 +36,6 @@ return ['node.add' => [
     'workflow' => 'operation-node-remove', 'projection' => NodeRemovalProjection::class,
     'workflow_inputs' => true,
     'terminal_result' => ['job' => 'remove', 'step' => 'Confirm Node removal', 'native' => true],
-], 'node.agent_rekey' => [
-    'workflow' => 'operation-node-agent-rekey',
-    'projection' => NodeAgentRekeyProjection::class,
-    'workflow_inputs' => true,
-    'terminal_result' => ['job' => 'rekey', 'step' => 'Prove the new key', 'native' => true],
-    'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^node-agent-rekey-[1-9][0-9]*-[1-9][0-9]*$']],
 ], 'node.update' => [
     'workflow' => 'operation-node-update',
     'projection' => NodeSettingsProjection::class,
@@ -93,9 +85,4 @@ return ['node.add' => [
         ['vault' => 'orbit-control-inputs', 'key_pattern' => '^metrics-role-operation-[1-9][0-9]*$'],
         ['vault' => 'orbit-control-inputs', 'key_pattern' => '^node-role-relocate-operation-[1-9][0-9]*$'],
     ],
-], 'node.role_remove' => [
-    'workflow' => 'node-role-remove',
-    'workflow_inputs' => true,
-    'terminal_result' => ['job' => 'remove', 'step' => 'Confirm role removal', 'native' => true],
-    'projection' => NodeRoleRemovalProjection::class,
 ]];
