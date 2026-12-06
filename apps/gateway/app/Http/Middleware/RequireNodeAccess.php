@@ -119,7 +119,7 @@ final readonly class RequireNodeAccess
 
     private function allowsScheduleRun(Request $request, Node $consumer): bool
     {
-        if (! $request->routeIs('schedule:run') || $request->headers->get('X-Orbit-Client') === 'mcp') {
+        if (! $request->routeIs('schedule:run')) {
             return false;
         }
 

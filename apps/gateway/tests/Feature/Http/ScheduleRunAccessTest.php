@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Actions\Schedules\RunScheduleAction;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Node;
@@ -19,6 +20,19 @@ function scheduleRunPeer(string $name, string $address): Node
     return Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => $name, 'platform' => 'linux', 'status' => 'active', 'user' => 'orbit',
         'wireguard_ip' => $address, 'public_ssh_host' => $address,
+    ]));
+}
+
+function scheduleRunCheckout(Node $node): Instance
+{
+    $project = Project::query()->create([
+        'name' => 'Callback checkout', 'slug' => 'callback-checkout',
+        'repository_url' => 'https://github.com/example/callback-checkout.git',
+    ]);
+
+    return Instance::withoutEvents(fn (): Instance => Instance::query()->create([
+        'project_id' => $project->id, 'node_id' => $node->id, 'name' => 'default',
+        'checkout_path' => '/srv/workspace', 'status' => 'active', 'provisioning_step' => 'active',
     ]));
 }
 
@@ -85,24 +99,50 @@ it('checks current placement again before recording a run for a previously autho
     $this->assertDatabaseCount(Operation::class, 0);
 });
 
-it('keeps owner authority for MCP and for a disabled Schedule', function (): void {
-    $this->post($this->path.'/run', headers: ['X-Orbit-Client' => 'mcp'])->assertForbidden();
+it('admits a scoped Run from the host through MCP', function (): void {
+    config(['app.url' => 'https://gateway.orbit']);
+    $this->postJson('https://gateway.orbit/mcp', [
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => 'tools/call',
+        'params' => ['name' => 'schedule-run', 'arguments' => ['schedule' => $this->schedule->id]],
+    ])->assertOk()->assertJsonMissingPath('error')->assertJsonPath('result.isError', false);
+
+    $operation = Operation::query()->sole();
+    expect($operation->kind)->toBe('schedule.run')
+        ->and($operation->callerNodeId())->toBe($this->host->id)
+        ->and($this->host->accessibleNodes()->exists())->toBeFalse();
+});
+
+it('keeps owner authority for a disabled Schedule', function (): void {
     $this->schedule->update(['desired_timer_state' => 'disabled']);
     $this->host->accessibleNodes()->attach($this->host->id);
 
-    $this->post($this->path.'/run', headers: ['X-Orbit-Client' => 'mcp'])->assertAccepted();
+    $this->post($this->path.'/run')->assertAccepted();
     $this->assertDatabaseCount(Operation::class, 1);
 });
 
+it('admits an Instance checkout Schedule from its current timer host', function (): void {
+    $this->host->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    $instance = scheduleRunCheckout($this->host);
+    $this->schedule->update(['target_type' => Instance::MorphAlias, 'target_id' => $instance->id]);
+
+    $this->post($this->path.'/run')->assertAccepted()->assertJsonPath('data.kind', 'schedule.run');
+    expect(Operation::query()->sole()->callerNodeId())->toBe($this->host->id);
+});
+
+it('refuses the recorded timer host after the Instance checkout moves', function (): void {
+    $instance = scheduleRunCheckout($this->host);
+    $this->schedule->update(['target_type' => Instance::MorphAlias, 'target_id' => $instance->id]);
+    $destination = scheduleRunPeer('new-checkout-host', '10.44.0.9');
+    $instance->forceFill(['node_id' => $destination->id])->saveQuietly();
+
+    $this->post($this->path.'/run')->assertForbidden()->assertJsonPath('error.code', 'node_access.required');
+    $this->assertDatabaseCount(Operation::class, 0);
+});
+
 it('denies scoped Run for a container placement with a retained Node trigger', function (string $placement): void {
-    $project = Project::query()->create([
-        'name' => 'Callback container', 'slug' => 'callback-container',
-        'repository_url' => 'https://github.com/example/callback-container.git',
-    ]);
-    $instance = Instance::withoutEvents(fn (): Instance => Instance::query()->create([
-        'project_id' => $project->id, 'node_id' => $this->host->id, 'name' => 'default',
-        'checkout_path' => '/srv/workspace', 'status' => 'active', 'provisioning_step' => 'active',
-    ]));
+    $instance = scheduleRunCheckout($this->host);
     if ($placement === 'release') {
         $instance->forceFill(['production_release_started_at' => now(), 'production_release' => ['live' => str_repeat('a', 40)]])->saveQuietly();
     } else {

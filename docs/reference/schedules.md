@@ -38,7 +38,7 @@ Cron triggers fire in UTC; `CRON_TZ=` and `TZ=` prefixes return `schedule.calend
 
 ## API
 
-Schedule operator actions require access to the target's Node. A retained [Node timer](#node-timers) can submit Run using its host's active WireGuard identity and the Schedule's recorded placement.
+Schedule operator actions require access to the target's Node. Run also accepts the active WireGuard peer of an eligible retained timer's host. The `schedule-run` MCP tool applies the same rule. [Node timers](#node-timers)
 
 | Operation | Request | Result |
 | --- | --- | --- |
