@@ -939,7 +939,9 @@ mod tests {
         ("docker", &[
             "docker.promtool.validate_rules",
             "docker.container.parity",
+            "docker.container.parity_expected_id",
             "docker.container.restart_parity",
+            "docker.container.restart_by_id",
             "docker.container.read_replay",
             "docker.container.create",
             "docker.container.expected_id",

@@ -249,10 +249,11 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | --- | --- | --- |
 | `container_facts` | `setup`, `expect` | One Docker container on the Node `on`, by its exact `name`: present or absent, its status, image, whether the image is pinned by digest, restart policy and count, Orbit's labels, and whether its environment names `env_name` (names only, never a value). `expect` checks paths of those facts. |
 | `container_plant` | `setup`, `act` | Labelled case input on the Node `on`: `kind: foreign` replaces the Process container `name` with one of the same name and image that carries none of Orbit's labels, so the Process stops owning it. |
-| `path_facts` | `setup`, `expect` | One path on the Node `on`: its type (file, directory or absent), and when present its octal mode and owner. `expect` checks paths of those facts. |
+| `http_probe` | `setup`, `expect` | Require text in a successful HTTP response from a fleet Node. |
+| `path_facts` | `setup`, `expect` | Read type, mode and owner. Save a fingerprint to compare file contents, inode and modification time after the Operation. |
 | `process_compare` | `expect` | Record the timings of the process lane's steps in the evidence. |
 | `unit_facts` | `setup`, `expect` | One systemd unit on the Node `on` as process:create leaves it: its load, active, sub and file state and `User=`, and its file under `/etc/systemd/system` (presence, mode, owner, and the `marker` line X-Orbit-Process-ID). `expect` checks paths of those facts. |
-| `unit_plant` | `setup`, `act` | Labelled case input on the Node `on`: `kind: strip_marker` removes Orbit's X-Orbit-Process-ID line from the unit's file, so the Process stops owning the file. |
+| `unit_plant` | `setup`, `act` | Labelled case input. `strip_marker` removes the Process ownership marker. `remove` deletes the unit file and reloads systemd. |
 
 ### Vault
 

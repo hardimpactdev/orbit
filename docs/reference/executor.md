@@ -3430,9 +3430,9 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image`; with `create` (feature `docker.container.create`) `image`, `mounts` and `env` | Converges one container to the state, reads it back, and answers its changes (`applied`). Without `create` it does not create a container. See below for `parity` and for `create`. |
+| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also optional `image` and `expected_id`; with `create` (feature `docker.container.create`) `image`, `mounts` and `env` | Converges one container to the state, reads it back, and answers its changes (`applied`). Without `create` it does not create a container. See below for `parity` and for `create`. |
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"`; with `labels` (feature `docker.container.read_membership`) the label names to return | Answers `{"id", "started_at", "status", "image"}`, and with `labels` also `labels` and `networks`. Reads only, outside the journal unless `replay` asks for it. See below. |
-| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
+| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `expect`, `restart_seconds` and optional `image` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
 | `docker.image.pull` | `image` (`repository[:tag]` or `repository@sha256:<hex>`), `timeout_seconds` (1 to 600), and optionally `socket` | `{"changes", "reference"}`: pulls the image and answers its repository digest. See [Pull by tag](#pull-by-tag). |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
@@ -3460,9 +3460,11 @@ The read-back requires the same `Id` at `running` or `exited` exactly; `absent` 
 
 `"parity": true` keeps the container rules of `process.ensure_state` for a start or a stop. An executor with the docker family reports the `docker.container.parity` feature; agent `0.43.0` does not, and refuses the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
 
-An order with a `parity` field, whatever its value, is a parity order, and needs `parity: true`. It takes `state` `running` or `stopped`, `timeout_seconds` (1 to 600), and optionally `image` and `socket`. It has no `stop_seconds` or `force` field: either one present fails `docker.input_invalid`, whatever its value, `false` and `null` included. An explicit `null` for any field fails `docker.input_invalid` too.
+An order with a `parity` field, whatever its value, is a parity order, and needs `parity: true`. It takes `state` `running` or `stopped`, `timeout_seconds` (1 to 600), and optionally `image`, `expected_id` and `socket`. It has no `stop_seconds` or `force` field: either one present fails `docker.input_invalid`, whatever its value, `false` and `null` included. An explicit `null` for any field fails `docker.input_invalid` too.
 
 `image` is one string without whitespace, at most 512 bytes, and is only compared, never sent to Docker. An order without `parity` keeps the fields and answers above, so its `image`, `null` included, is an unknown field and fails `docker.input_invalid` before any request.
+
+With `docker.container.parity_expected_id`, a parity start or stop takes a full container ID in `expected_id`. The name must resolve to that ID both before the change and at read-back. A replacement at the name fails `docker.container_id_mismatch`.
 
 A parity order reads the container once, changes it only when its status is not exactly `running` or `exited` as ordered, and reads it once more. Each request has its own limit of `timeout_seconds`, as each `docker` command of the old action had `timeout 20`. No deadline spans the order, so the Gateway sends `timeout_seconds: 20` to keep the old limits.
 
@@ -3606,9 +3608,11 @@ With `docker.container.stop_expected`, a `stopped` order also takes a full `expe
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
 
-An order with a `parity` field, whatever its value, is a parity restart, and needs `parity: true`. It takes `name`, `image`, `expect` (`{"id", "started_at"}`, both non-empty without whitespace), `timeout_seconds` and `restart_seconds` (each 1 to 600), and optionally `socket`. It has no `stop_seconds` field: one present fails `docker.input_invalid`, whatever its value. An explicit `null` for any field fails `docker.input_invalid` too. An order without `parity` keeps the fields and answers above, so `image`, `expect` and `restart_seconds` are unknown fields there.
+An order with a `parity` field, whatever its value, is a parity restart, and needs `parity: true`. It takes `name`, optional `image`, `expect` (`{"id", "started_at"}`, both non-empty without whitespace), `timeout_seconds` and `restart_seconds` (each 1 to 600), and optionally `socket`. It has no `stop_seconds` field: one present fails `docker.input_invalid`, whatever its value. An explicit `null` for any field fails `docker.input_invalid` too. An order without `parity` keeps the fields and answers above, so `image`, `expect` and `restart_seconds` are unknown fields there.
 
 `expect` is the run the order may replace, as `docker.container.read` answered it. A run is `<Id>@<StartedAt>`. `image` is only compared, never sent to Docker. Each read has its own limit of `timeout_seconds` and the restart request its own of `restart_seconds`, as the old action ran each `docker container inspect` under `timeout 20` and `docker container restart` under `timeout 60`. No deadline spans the order. Each read is a parity read and keeps only `Id`, `Name`, `State.Status`, `State.StartedAt` and `Config.Image`.
+
+With `docker.container.restart_by_id`, omit `image` and pass the full container ID in `expect.id`. The executor posts the restart by that ID and verifies it again at read-back. A replacement at the name fails `docker.container_id_mismatch`.
 
 | Step | Request | Failure |
 | --- | --- | --- |
@@ -3635,7 +3639,7 @@ The auto-remove refusal does not apply: a parity restart restarts such a contain
 
 Unlike a restart without `parity`, an order the journal handed back for recovery without a note restarts: it died before its note, so before any restart, as the old action restarted when it found no attempt file. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, a parity order its image and the budget of each request, and a parity restart the run it may replace.
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, a parity order the budget of each request, and a parity restart the run it may replace. A caller can supply an image check or fence the change by the full container ID.
 
 `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
 
@@ -3749,6 +3753,8 @@ An executor with the `instance` family reports these features (`orbit_executor_i
 | `instance.fetch_seed` | `instance.fetch_branch` | `seed`: the branch fetch of a copy sync from its seed ([Gateway engine](/reference/gateway-engine)) |
 
 ### The process family
+
+The Node-owned Process receipt plan uses one signed ensure order for start or stop. A restart binds the unit invocation or both Docker run fields from its recorded read. The worker reuses the same step identity for a resend. [Gateway engine](/reference/gateway-engine#process-lifecycle-receipt-plans)
 
 The `process` family holds no action. Its four actions, `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`, predated the catalogue and are deleted (ADR 0271 row 5). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure`, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A step an Operation bound to a deleted action fails at `Engine::retire` with a code that action gave, so its public failure reads as before.
 

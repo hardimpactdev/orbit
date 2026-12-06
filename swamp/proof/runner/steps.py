@@ -1596,13 +1596,15 @@ def unit_facts(run, args):
 @registry.step('unit_plant', ('setup', 'act'), {'on', 'unit', 'kind'}, set())
 def unit_plant(run, args):
     """An outside change to a unit's file on a Node, a case input no product path makes: `kind: strip_marker` removes Orbit's
-    X-Orbit-Process-ID line, so the file is no longer the Process's own."""
+    X-Orbit-Process-ID line, and `kind: remove` removes the file and reloads the manager."""
     node = nodes_of(run, 'unit_plant', args['on'])[0]
     unit = str(args['unit'])
-    if args['kind'] != 'strip_marker' or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
-        raise Infra('unit_plant: kind strip_marker on a service unit')
+    edits = {'strip_marker': 'sed -i "/^X-Orbit-Process-ID=/d" "$1"', 'remove': 'rm -- "$1"'}
+    edit = edits.get(args['kind'])
+    if edit is None or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra('unit_plant: use kind strip_marker or remove on a service unit')
     path = '/etc/systemd/system/' + unit
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', 'test -f "$1" && sed -i "/^X-Orbit-Process-ID=/d" "$1" && systemctl daemon-reload', 'sh', path]))
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', f'test -f "$1" && {edit} && systemctl daemon-reload', 'sh', path]))
     return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
 
 # process:create's Process containers: `container_facts` reads one by name (labels and environment names only, never a value);
@@ -1662,23 +1664,30 @@ def container_plant(run, args):
     return [] if done.returncode == 0 else [f'container_plant {node} {name}: {done.stderr.strip()[-200:]}']
 
 
-@registry.step('path_facts', ('setup', 'expect'), {'on', 'path'}, {'expect'})
+@registry.step('path_facts', ('setup', 'expect'), {'on', 'path'}, {'expect', 'save'})
 def path_facts(run, args):
     """One path on a Node: `type` (file, directory or absent), and when present its octal `mode` and `owner` (user:group).
-    `expect` checks paths of those facts."""
+    For a file, `fingerprint` includes the digest, inode and modification time. `save` binds selected facts."""
     node = nodes_of(run, 'path_facts', args['on'])[0]
     path = str(args['path'])
     if not path.startswith('/') or '..' in path.split('/'):
         raise Infra(f'path_facts: not an absolute path: {path}')
+    expect = args.get('expect') or []
+    save = args.get('save') or {}
+    fingerprint = 'fingerprint' in save or any(check.get('path') == 'fingerprint' for check in expect)
     script = ('if [ -d "$1" ]; then echo Type=directory; elif [ -f "$1" ]; then echo Type=file; else echo Type=absent; exit 0; fi; '
-              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"')
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path]))
+              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"; '
+              'if [ "$2" = yes ] && [ -f "$1" ]; then digest=$(sha256sum < "$1") && file=$(stat -Lc "%i:%y" -- "$1") '
+              '&& printf "Fingerprint=%s:%s\\n" "${digest%% *}" "$file"; fi')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, 'yes' if fingerprint else 'no']))
     if done.returncode:
         raise Infra(f'path_facts {node} {path}: {done.stderr.strip()[-200:]}')
     raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
-    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner')}
-    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + '.json', json.dumps(facts, indent=2))
-    return [f'path_facts {path}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'fingerprint': raw.get('Fingerprint')}
+    for key, name in save.items():
+        run.names[name] = json_value(facts, key)
+    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + f'-{run.calls}.json', json.dumps(facts, indent=2))
+    return [f'path_facts {path}: {failure}' for failure in check_json(facts, expect)]
 
 
 @registry.step('executor_families', ('setup',), {'on', 'without'}, set(), names_node=True)

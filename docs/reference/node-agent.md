@@ -117,6 +117,8 @@ An executor that supports the dedicated Ingress relocation inputs reports `http.
 
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
+A Docker-enabled executor reports `docker.container.parity_expected_id` for start and stop by full container ID. It reports `docker.container.restart_by_id` for a restart fenced by the full ID and the observed start time. See [the Docker family](/reference/executor#the-docker-family).
+
 A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
