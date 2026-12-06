@@ -350,23 +350,7 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
             return Ok(None);
         }
     }
-    let source = &spec["input_from"];
-    if !source.is_null() {
-        let output = previous(steps, step, &source["step"])?;
-        let data = serde_json::from_str::<Value>(output)
-            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
-        let key = source["field"]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
-        let target = source["target"]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.order_invalid"))?
-            .to_owned();
-        let value = data[key]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
-        spec["input"][target] = json!(value);
-    }
+    apply_input_from(&mut spec, step, steps)?;
     let source = &spec["expect_from"];
     if !source.is_null() {
         let output = previous(steps, step, &source["step"])?;
@@ -384,6 +368,40 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
     }
     bind_network_resources(&mut spec, step, steps)?;
     Ok(Some(spec))
+}
+
+/// `input_from`: one `{step, field, target}`, or a list of them, each copying a string field of an earlier step's output into
+/// the order's input. A `target` with a dot (`expect.id`) names a field of an object in the input.
+fn apply_input_from(spec: &mut Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<()> {
+    let sources = match &spec["input_from"] {
+        Value::Null => return Ok(()),
+        Value::Array(sources) => sources.clone(),
+        source => vec![source.clone()],
+    };
+    for source in sources {
+        let output = previous(steps, step, &source["step"])?;
+        let data = serde_json::from_str::<Value>(output)
+            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+        let target = source["target"]
+            .as_str()
+            .filter(|target| !target.is_empty() && target.split('.').all(|part| !part.is_empty()))
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+        let value = data[key]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        let mut slot = &mut spec["input"];
+        for part in target.split('.') {
+            if !slot.is_object() {
+                *slot = json!({});
+            }
+            slot = &mut slot[part];
+        }
+        *slot = json!(value);
+    }
+    Ok(())
 }
 
 fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<i64>> {
@@ -2108,6 +2126,20 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_list_of_sources_fills_nested_fields_from_the_pinned_read() {
+        let restart = step(3, "restart", None);
+        let spec = json!({"input": {"parity": true, "name": "box"}, "input_from": [
+            {"step": "read", "field": "id", "target": "expect.id"},
+            {"step": "read", "field": "started_at", "target": "expect.started_at"},
+        ]});
+        let read = [step(1, "read", Some(r#"{"id":"abc","started_at":"t1","status":"running"}"#))];
+        let prepared = prepare(&spec, &restart, &read).unwrap().unwrap();
+        assert_eq!(prepared["input"], json!({"parity": true, "name": "box", "expect": {"id": "abc", "started_at": "t1"}}));
+        let bad = json!({"input": {}, "input_from": [{"step": "read", "field": "id", "target": "expect..id"}]});
+        assert!(prepare(&bad, &restart, &read).is_err());
     }
 
     #[test]

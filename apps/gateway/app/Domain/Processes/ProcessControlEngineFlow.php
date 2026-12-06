@@ -349,7 +349,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      *
      * @return array{failed_step: string, detail: string, stderr_recorded: false}
      */
-    private static function failure(Operation $operation, string $step, string $action, string $code): array
+    public static function failure(Operation $operation, string $step, string $action, string $code): array
     {
         if (isset(self::BaseActions[$action])) {
             [$action, $code] = [self::BaseActions[$action], self::BaseCodes[$code] ?? $code];
