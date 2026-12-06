@@ -75,7 +75,7 @@ final readonly class RustTaskCheck
         $at = ['instance' => $runtime];
         $agent = ['at' => $at, 'uid' => $uid, 'gid' => $gid];
         $git = ['worktree' => TaskInstanceWorkspace::Root, 'at' => [...$at, 'user' => 'agent']];
-        $clear = static fn (string $path, array $more = []): array => ['action' => 'task.check.path.clear', 'input' => [...$agent, 'path' => $path, ...$more]];
+        $clear = static fn (string $path, array $more = []): array => ['action' => 'task.check.path.clear', 'input' => [...$agent, 'path' => $path, ...$more], 'receipt_expect' => (object) []];
         $observe = static fn (string $action, array $input): array => ['action' => $action, 'input' => $input, 'observe' => true];
         $receipt = self::receipt();
         $steps = [
