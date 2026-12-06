@@ -32,19 +32,20 @@ fixtures:
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
   source:
     summary: An external MySQL connection registered through the API, a source of one item.
-    params: {slug: proof_x, password: proof-password}
+    # The slug is kebab-case; `key` (snake_case) names the database, the user and the saved ID.
+    params: {slug: proof-x, key: proof_x, password: proof-password}
     steps:
       - api:
           method: POST
           path: database-connections
-          body: {slug: "${slug}", driver: mysql, host: db.proof.test, port: 3306, database: "${slug}", username: "${slug}", password: "${password}"}
-          save: {data.id: "${slug}_id"}
+          body: {slug: "${slug}", driver: mysql, host: db.proof.test, port: 3306, database: "${key}", username: "${key}", password: "${password}"}
+          save: {data.id: "${key}_id"}
           expect: {status: 201}
   known:
     summary: The ID of a connection an earlier case registered.
-    params: {slug: proof_x}
+    params: {slug: proof-x, key: proof_x}
     steps:
-      - api: {method: GET, path: "database-connections/${slug}", save: {data.id: "${slug}_id"}, expect: {status: 200}}
+      - api: {method: GET, path: "database-connections/${slug}", save: {data.id: "${key}_id"}, expect: {status: 200}}
 
 uncovered:
   "code:vault.worker_unavailable": "The product install always provides the CLI and the plan; the Rust tests of vault:setup prove the refusal, which sync shares (vault_public::tests)."
@@ -76,8 +77,8 @@ cases:
       second run with nothing changed writes nothing.
     setup:
       - use: configured
-      - use: {fixture: source, slug: proof_a, password: proof-password-a-1}
-      - use: {fixture: source, slug: proof_b, password: proof-password-b-1}
+      - use: {fixture: source, slug: proof-a, key: proof_a, password: proof-password-a-1}
+      - use: {fixture: source, slug: proof-b, key: proof_b, password: proof-password-b-1}
       - events_listen: {}
     act:
       - api:
@@ -144,11 +145,11 @@ cases:
     summary: A changed password rewrites the same item; a manual edit in Vaultwarden is rewritten too.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_a}
-      - use: {fixture: known, slug: proof_b}
+      - use: {fixture: known, slug: proof-a, key: proof_a}
+      - use: {fixture: known, slug: proof-b, key: proof_b}
       - vault_items:
           save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
-      - api: {method: PATCH, path: database-connections/proof_a, body: {password: proof-password-a-2}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-2}, expect: {status: 200}}
       - vault_plant: {edit: {source: "database-connection:${proof_b_id}", password: someone-else-typed-this}}
     act:
       - api:
@@ -177,8 +178,8 @@ cases:
     summary: A source that still exists but lost its password keeps its item and ledger row; nothing is removed.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_b}
-      - api: {method: PATCH, path: database-connections/proof_b, body: {password: null}, expect: {status: 200}}
+      - use: {fixture: known, slug: proof-b, key: proof_b}
+      - api: {method: PATCH, path: database-connections/proof-b, body: {password: null}, expect: {status: 200}}
     act:
       - api:
           method: POST
@@ -203,10 +204,10 @@ cases:
     summary: A source whose record is gone has its item moved to the trash, not purged, and its ledger row dropped.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_b}
+      - use: {fixture: known, slug: proof-b, key: proof_b}
       - vault_items:
           save: {"sources.database-connection:${proof_b_id}.ids[0]": b_item}
-      - api: {method: DELETE, path: database-connections/proof_b, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-b, expect: {status: 200}}
     act:
       - api:
           method: POST
@@ -228,7 +229,7 @@ cases:
     summary: A recorded item a person put in the trash stays there, and a new item replaces it.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_a}
+      - use: {fixture: known, slug: proof-a, key: proof_a}
       - vault_items:
           save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
       - vault_plant: {trash: {source: "database-connection:${proof_a_id}"}}
@@ -254,13 +255,13 @@ cases:
       sync.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_a}
-      - use: {fixture: source, slug: proof_c, password: proof-password-c-1}
+      - use: {fixture: known, slug: proof-a, key: proof_a}
+      - use: {fixture: source, slug: proof-c, key: proof_c, password: proof-password-c-1}
       - api: {method: POST, path: vault/sync, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
       - vault_plant: {collection: Proof other collection}
       - vault_plant: {share: {source: "database-connection:${proof_a_id}", collections: [orbit, Proof other collection]}}
-      - api: {method: PATCH, path: database-connections/proof_a, body: {password: proof-password-a-3}, expect: {status: 200}}
-      - api: {method: PATCH, path: database-connections/proof_c, body: {password: proof-password-c-2}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-3}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-c, body: {password: proof-password-c-2}, expect: {status: 200}}
     act:
       - api:
           method: POST
@@ -294,8 +295,8 @@ cases:
       copies in another collection, and items another installation marked, are left alone.
     setup:
       - use: configured
-      - use: {fixture: source, slug: proof_d, password: proof-password-d-1}
-      - use: {fixture: source, slug: proof_e, password: proof-password-e-1}
+      - use: {fixture: source, slug: proof-d, key: proof_d, password: proof-password-d-1}
+      - use: {fixture: source, slug: proof-e, key: proof_e, password: proof-password-e-1}
       - vault_plant: {item: {source: "database-connection:${proof_d_id}", password: proof-password-d-1, installation: this, collections: [orbit]}}
       - vault_plant: {item: {source: "database-connection:${proof_d_id}", password: a-copy, installation: this, collections: [Proof other collection]}}
       - vault_plant: {item: {source: "database-connection:${proof_e_id}", password: another-gateway, installation: other, collections: [orbit]}}
@@ -328,21 +329,21 @@ cases:
       stays and the ledger is unchanged.
     setup:
       - use: configured
-      - use: {fixture: known, slug: proof_c}
-      - use: {fixture: source, slug: proof_m1, password: proof-password-m}
-      - use: {fixture: source, slug: proof_m2, password: proof-password-m}
-      - use: {fixture: source, slug: proof_m3, password: proof-password-m}
-      - use: {fixture: source, slug: proof_m4, password: proof-password-m}
-      - use: {fixture: source, slug: proof_m5, password: proof-password-m}
-      - use: {fixture: source, slug: proof_m6, password: proof-password-m}
+      - use: {fixture: known, slug: proof-c, key: proof_c}
+      - use: {fixture: source, slug: proof-m1, key: proof_m1, password: proof-password-m}
+      - use: {fixture: source, slug: proof-m2, key: proof_m2, password: proof-password-m}
+      - use: {fixture: source, slug: proof-m3, key: proof_m3, password: proof-password-m}
+      - use: {fixture: source, slug: proof-m4, key: proof_m4, password: proof-password-m}
+      - use: {fixture: source, slug: proof-m5, key: proof_m5, password: proof-password-m}
+      - use: {fixture: source, slug: proof-m6, key: proof_m6, password: proof-password-m}
       - api: {method: POST, path: vault/sync, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
-      - api: {method: DELETE, path: database-connections/proof_m1, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_m2, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_m3, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_m4, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_m5, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_m6, expect: {status: 200}}
-      - api: {method: DELETE, path: database-connections/proof_c, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m1, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m2, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m3, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m4, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m5, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-m6, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof-c, expect: {status: 200}}
     act:
       - api:
           method: POST
