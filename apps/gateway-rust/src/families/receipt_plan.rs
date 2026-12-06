@@ -1877,6 +1877,58 @@ mod tests {
         ));
     }
 
+    /// #4682: a read whose `expect_from` names a create step that finished without output waited until the run
+    /// budget. A finished reference without the value fails the dependent step; an unfinished one still waits.
+    #[test]
+    fn a_reference_to_a_finished_step_without_its_value_fails_at_once() {
+        let read = step(3, "read", None);
+        let expect = json!({"expect_from": {"step": "create", "field": "id"}});
+        let input = json!({"input_from": {"step": "create", "field": "id", "target": "expected_id"}});
+        let mut empty = step(2, "create", None);
+        empty.status = "done".into();
+        for spec in [&expect, &input] {
+            assert_eq!(
+                unresolved_reference(spec, &read, &[empty.clone()]),
+                Some("engine.evidence_missing")
+            );
+            assert!(prepare(spec, &read, &[empty.clone()]).is_err());
+            for status in ["failed", "skipped"] {
+                let mut ended = step(2, "create", None);
+                ended.status = status.into();
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[ended]),
+                    Some("engine.evidence_missing"),
+                    "{status}"
+                );
+            }
+            for output in [r#"{"other":"x"}"#, r#"{"id":null}"#, "not json"] {
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[step(2, "create", Some(output))]),
+                    Some("engine.evidence_invalid"),
+                    "{output}"
+                );
+            }
+            for status in ["pending", "sent"] {
+                let mut running = step(2, "create", None);
+                running.status = status.into();
+                assert_eq!(unresolved_reference(spec, &read, &[running]), None, "{status}");
+            }
+            assert_eq!(unresolved_reference(spec, &read, &[]), None);
+            let created = step(2, "create", Some(r#"{"id":"c1"}"#));
+            assert_eq!(unresolved_reference(spec, &read, &[created.clone()]), None);
+            assert!(prepare(spec, &read, &[created]).unwrap().is_some());
+        }
+        assert_eq!(
+            unresolved_reference(
+                &input,
+                &read,
+                &[step(2, "create", Some(r#"{"id":7}"#))]
+            ),
+            Some("engine.evidence_invalid")
+        );
+        assert_eq!(unresolved_reference(&json!({}), &read, &[empty]), None);
+    }
+
     /// A unit with `ExecStart=/bin/false` and `Restart=always` reads `active/running` with `n_restarts` 0 right after
     /// `systemctl restart` (systemd 259). Only the pinned second read tells it from a running service.
     #[test]
