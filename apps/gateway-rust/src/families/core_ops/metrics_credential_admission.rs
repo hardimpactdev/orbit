@@ -31,7 +31,7 @@ fn executor_unavailable() -> Answer {
     reject(
         StatusCode::CONFLICT,
         "metrics.executor_unavailable",
-        "The Metrics Node cannot run the credential reset on its executor.",
+        "The Metrics Node cannot run the credential reset on its executor. Converge it with node:converge --base, then retry.",
     )
 }
 

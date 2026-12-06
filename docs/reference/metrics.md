@@ -101,7 +101,7 @@ The Gateway refuses the reset with `metrics.executor_unavailable` (409) before i
 
 - the Node has no WireGuard address;
 - the Node record holds no recipient key;
-- the Node's executor does not report the action.
+- the Node's executor does not report the action. The `metrics` role enables the executor's `host` family, so a converge of the Metrics Node after enable (`orbit node:converge <node> --base`) makes it report the action.
 
 There is no Swamp path. PHP refuses a reset that does not reach the Rust `metrics` family in the same way.
 

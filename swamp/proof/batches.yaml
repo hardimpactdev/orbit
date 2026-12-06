@@ -39,7 +39,8 @@ batches:
   metrics:
     summary: >-
       As fresh-fleet, with the Metrics fixture made through Orbit's own paths: the metrics family on the nested Rust Gateway, app-prod's
-      executor enrolled as the recipient by a base converge, and the Metrics role enabled on app-prod through POST /api/v1/metrics.
+      executor enrolled as the recipient by a base converge, the Metrics role enabled on app-prod through POST /api/v1/metrics,
+      and a base converge of app-prod after it, which installs the host family the role enables.
     setup:
       - metrics_fixture: {on: app-prod}
   metrics-family:
