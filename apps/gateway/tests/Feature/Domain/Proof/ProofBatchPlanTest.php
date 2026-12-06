@@ -37,6 +37,19 @@ it('balances whole batches using the latest measured case times and expands vari
         ->and(array_column($shards[1], 'batch'))->toBe(['second', 'fourth']);
 });
 
+it('runs a cases file\'s own batches after the shared ones and refuses one that repeats a shared name', function (): void {
+    $source = Mockery::mock(ProofCommitSource::class);
+    $source->shouldReceive('file')->with('head', 'swamp/proof/batches.yaml')->andReturn("batches:\n  fresh: {}\n  shared: {}\n");
+    $source->shouldReceive('file')->with('head', 'own.cases.yaml')->andReturn("command: vault:setup\nbatches:\n  vault: {}\n"
+        ."cases:\n  - {id: own, batch: vault}\n  - {id: base, batch: fresh}\n");
+    $source->shouldReceive('file')->with('head', 'clash.cases.yaml')->andReturn("command: vault:setup\nbatches:\n  fresh: {}\n"
+        ."cases:\n  - {id: base, batch: fresh}\n");
+    $plan = new ProofBatchPlan($source);
+
+    expect(array_column($plan->read('head', [['command' => 'vault:setup', 'file' => 'own.cases.yaml']]), 'batch'))->toBe(['fresh', 'vault'])
+        ->and(fn () => $plan->read('head', [['command' => 'vault:setup', 'file' => 'clash.cases.yaml']]))->toThrow(ResourceOperationException::class);
+});
+
 it('weighs the reset of each batch, so short batches do not pile up on one copy', function (): void {
     $batch = static fn (string $name, float $seconds): array => ['command' => 'node:converge', 'file' => 'converge.cases.yaml', 'batch' => $name,
         'cases' => ['a'], 'seconds' => $seconds, 'read_only' => false];

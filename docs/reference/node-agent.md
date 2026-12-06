@@ -97,6 +97,8 @@ Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 327
 
 Agent `0.16.0` introduces `ufw.ensure_rule` in the [firewall family](/reference/executor#the-firewall-family). Agent `0.53.0` adds the read-only `ufw.rule.list` action and extends `ufw.ensure_rule` with a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`).
 
+The first agent release after `0.56.0` adds the [nftables policy](/reference/executor#the-nftables-policy): `firewall.policy.apply`, `firewall.policy.confirm` and `firewall.policy.read`, which load and read one whole nftables table over netlink with a lockout floor, and the boot mode `orbit-agent execute firewall-restore <table> <interface> <port>`. They change nothing on a Node until the Gateway migrates it. On a Node whose `/etc/orbit/firewall-backend` reads `nft`, the executor refuses `ufw.ensure_rule` with `firewall.backend_nft`.
+
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
 
 Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instance.read_ready`) and `incus.instance.read` and `incus.instance.ensure` a `socket_root` (feature `incus.socket_root`); gives `http.probe` `at`, `request`, `prefix` and `body` (features `http.probe.at`, `http.probe.request`, `http.probe.prefix`, `http.probe.body`); gives `file.read` and `systemd.unit` reads and restarts an instance `at` (features `file.read_at`, `systemd.unit.read_at`, `systemd.unit.restart_at`) and restart `reset_failed` (feature `systemd.unit.restart_reset_failed`); and deletes `instance.destroy`, which the Gateway now composes from catalogue primitives. All are in the known incus, host and instance families, so family gates are unchanged.
@@ -119,7 +121,7 @@ A Node reports `directory.publish_if_absent` when its executor can publish a pre
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
 
-For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. A Process create requires `file.ensure.owner_line`, which replaces a unit file only when it holds the Process's own marker line. [Host action contracts](/reference/executor#the-host-family)
+For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. A Process create requires `file.ensure.owner_line`, which replaces a unit file only when it holds the Process's own marker line. A Docker Process create also requires `docker.image.pull`, which pulls an image by tag and answers its pinned digest, `docker.container.expected_id` and `docker.container.stop_expected`; a managed environment requires `file.sealed.ensure`. [Host action contracts](/reference/executor#the-host-family)
 
 The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
 
@@ -154,6 +156,14 @@ The Gateway installs the observer on every active managed Linux Node with a Wire
 When the Gateway repairs DNS on a WireGuard peer, it takes the peer fence before calling the native command. See [Repair one peer](/reference/private-dns#repair-one-peer).
 
 macOS Nodes have no observer service, agent secret, or LaunchAgent; macOS releases ship command-mode binaries only (`macos-aarch64`, `macos-x86_64`).
+
+### Requirements
+
+A managed Linux Node needs a running system bus at `/run/dbus/system_bus_socket`. The observer, supervised commands and the executor's `systemd.unit.*` actions reach systemd only through it. There is no `systemctl` fallback. Ubuntu server images ship the bus, but a minimal image may not.
+
+`node:add` and `node:converge` install the `dbus` package when neither `dbus` nor `dbus-broker` is installed. They then enable and start `dbus.socket` before the agent starts. A Node that has the package and an active socket sees no change.
+
+Without the bus, the agent stops at startup with `systemd bus unreachable`. The converge fails at its system bus check with the same words. An executor systemd read logs that detail with its failure code, and Doctor reports the silent agent.
 
 ## What it observes
 
@@ -338,7 +348,7 @@ From admission until it settles, the new secret is pending. The Gateway accepts 
 
 A failed rekey keeps the secret pending, because the write may have landed. The next attempt sends the same pending secret again instead of a new one. A file that holds it already is left as it is. A file that holds the current secret is replaced. Any other file fails the write and stays unchanged.
 
-While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. The converge's Rust fast path stands aside while a secret is pending.
+While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`: an agent that systemd kept restarting may have used up its start limit (5 starts in 10 s), and without the reset the converge's own start or restart would fail with `start-limit-hit`. The converge's Rust fast path stands aside while a secret is pending.
 
 The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 

@@ -111,6 +111,8 @@ These rules apply when an Activity is stored. They do not rewrite records that a
 
 The [executor signing request](/reference/swamp-command-steps#node-execution-through-official-ssh) records no Activity input. The signed order is not part of Activity.
 
+[Analytics credential writes](/reference/analytics#credentials) keep the caller, outcome, and request ID. Activity input is empty for both successful and refused writes.
+
 Doctor writes one ordinary Activity for each run and stores no findings in it.
 
 ### Text-redaction failures

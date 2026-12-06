@@ -6,9 +6,9 @@ covers:
   - apps/gateway/app/Domain/Nodes/GatewayRuntimeFiles.php
   - apps/gateway/app/Actions/*/*Swamp*Credential*Action.php
   - apps/gateway/app/Console/Commands/*Swamp*Credential*Command.php
-  - apps/gateway/app/Console/Commands/InstallNestedFleetClubKeyCommand.php
-  - apps/gateway/app/Domain/Tasks/SwampReader*.php
-  - apps/gateway/app/Infrastructure/Tasks/SwampReaderEnvironment.php
+  - apps/gateway/app/Console/Commands/{InstallNestedFleetClubKeyCommand,GatewayForgesCommand}.php
+  - apps/{gateway/app/Domain/Forges/*.php,gateway-rust/src/forge_urls.rs}
+  - apps/gateway/app/{Domain/Tasks/SwampReader*.php,Infrastructure/Tasks/SwampReaderEnvironment.php}
   - apps/gateway/app/Infrastructure/SwampCredentials/*.php
 ---
 
@@ -69,9 +69,9 @@ Include `database_user_create` in `ORBIT_RUST_FAMILIES` to select creation of fr
 
 Set `ORBIT_RUST_HOST_CONTROL=true` with `ORBIT_RUST_ENGINE_SOCKET` to opt in to eligible app-dev systemd Process controls and first activation of a retained Schedule timer. Add `process.start`, `process.stop`, `process.restart` or `schedule.enable` to `ORBIT_ENGINE_KINDS` for the controls you want to enable. The flag defaults to false. Keep the worker and PHP engine subscriber running until their admitted work settles after clearing the flag. [Rust development worker](/reference/gateway-engine#rust-development-worker)
 
-Set `ORBIT_RUST_ENGINE_SOCKET` to the private worker listener and add `schedule.run` to both `ORBIT_ENGINE_KINDS` and `ORBIT_RUST_RECEIPT_PLANS` to select the receipt-bound worker for eligible host runs. Set `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS` to a JSON object mapping Node IDs to their enrolled base64 X25519 public keys. The Node must advertise the matching recipient and profile catalogue digests. The recipient map defaults to an empty object. Keep the worker and engine subscriber available until outstanding work settles after removing the opt-in. [Host Schedule run](/reference/schedules#receipt-bound-host-runs)
+Set `ORBIT_RUST_ENGINE_SOCKET` to the private worker listener and add `schedule.run` to both `ORBIT_ENGINE_KINDS` and `ORBIT_RUST_RECEIPT_PLANS` to select the receipt-bound worker for eligible host runs. Node converge enrolls each Node's [transient recipient](/reference/executor#the-transient-recipient-key) and installs the profile catalogue; the Gateway records the recipient on the Node. `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS`, a JSON object mapping Node IDs to base64 X25519 public keys, is only a fallback for a Node without a record, and a disagreement with the record refuses the Node. It defaults to an empty object. Keep the worker and engine subscriber available until outstanding work settles after removing the opt-in. [Host Schedule run](/reference/schedules#receipt-bound-host-runs)
 
-To publish eligible Node-owned cron Schedules through the Rust owner, add `schedule.create` to `ORBIT_RUST_RECEIPT_PLANS` and enable `ORBIT_RUST_SCHEDULE_DUE=1` on the Rust worker. Set `ORBIT_SCHEDULE_MATERIAL_KEY_FILE` on the PHP Gateway to an absolute path holding one base64-encoded random 32-byte key. The file must have mode `0600` and belong to the Gateway account.
+To publish eligible Node-owned cron Schedules through the Rust owner, add `schedule.create` to `ORBIT_RUST_RECEIPT_PLANS` and enable `ORBIT_RUST_SCHEDULE_DUE=1` on the Rust worker. The [Schedule material key](/reference/gateway-recovery#the-schedule-material-key) defaults to `ORBIT_HOME/gateway.schedule-material-key`, which the Gateway makes on its first start. Set `ORBIT_SCHEDULE_MATERIAL_KEY_FILE` only to keep an existing key at another absolute path; it then wins. The file holds one base64-encoded 32-byte key, with mode `0600`, owned by the Gateway account.
 
 Set `ORBIT_SCHEDULE_DUE_CONCURRENCY` to the number of automatic runs the Gateway may have active at once. The limit defaults to one. Keep the scope's receipt worker, cron lease and Gateway subscriber running until the existing native definitions are removed or transferred. Preserve the material key with the database because it wraps the private keys for those definitions. [Rust-owned cron Schedules](/reference/schedules#rust-owned-cron-schedules)
 
@@ -159,6 +159,51 @@ Long-running Gateway processes checked for restart are `orbit-agent-view`, Horiz
 During a Gateway release, `Renew Swamp tokens` starts `orbit-swamp-token-renewal` on the Swamp Node ([Swamp token renewal](/reference/node-provisioning#swamp-token-renewal)), renews due Gateway tokens, and re-caches candidate config. It prints `gateway.swamp_node_renewal_not_installed` if the Swamp Node unit is absent, and fails with `gateway.release_swamp_token_expiring` if any live consumer still holds a token expiring within 3 days. After handover, `Revoke replaced tokens` runs `--revoke`. If hourly renewal fails and an installed Gateway token expires within 3 days, the Gateway opens an operator assistance request on the `orbit` Project.
 
 `gateway:swamp-reader:install` remains available as the manual stdin installer for `ORBIT_SWAMP_READ_TOKEN` (max 16 KiB `swamp access token reveal --yes --json` with `--expires-at`). After manual install, apply config, verify a fresh `/api/v1/tasks/{task}/swamp-runs` read, and revoke the old name once no Gateway process holds it.
+
+## Forge and registry origins
+
+These settings name the outside services the Gateway reads. Every Gateway runtime client uses them: the PHP GitHub clients (the App, pull requests, reviews, Actions, releases and the CLI release catalog), the Rust worker's pull request and merge evidence reads, and Project dependency inspection.
+
+| Variable | Default | Used for |
+| --- | --- | --- |
+| `ORBIT_GITHUB_API_URL` | `https://api.github.com` | The GitHub REST and GraphQL API. Review pagination links are accepted only from this origin's scheme, host and port. |
+| `ORBIT_PACKAGIST_URL` | `https://packagist.org` | Composer package data (`/p2/…`) and security advisories (`/api/security-advisories/`). |
+| `ORBIT_NPM_REGISTRY_URL` | `https://registry.npmjs.org` | npm package data and the bulk security advisories. |
+
+Each value is an origin:
+
+- **HTTPS origins:** a value is `https://host[:port]` for any DNS host.
+- **Loopback HTTP:** `http://` is allowed only on 127.0.0.0/8 or `[::1]`. A token never leaves the machine unencrypted.
+- **Refused:** a path, query, fragment, credentials or trailing slash.
+
+The Gateway reads the values like this:
+
+- **Read at each use:** PHP and the Rust worker read these keys from the live env file, not from the configuration cache.
+- **No restart:** a change takes effect on the next call. It needs no `gateway:release:configure`.
+- **File owner:** the Gateway account owns the file. Group and others may not write it.
+
+A bad value never redirects a call:
+
+- **Fails closed:** an invalid or repeated origin makes every GitHub, Packagist and npm call fail.
+- **Rust code:** the Rust pull request steps then fail with `tasks_pr.forge_unavailable`.
+- **Status:** [`gateway:status`](/cli/gateway/status) then shows `forge_overrides: null`.
+
+Convergence and status keep the values visible:
+
+- **Converge:** `gateway` role convergence adds a missing key with its public default. It never changes a key that is present.
+- **Visible:** `gateway:status` lists every non-default origin in `forge_overrides`.
+
+### Set the origins
+
+Run `gateway:forges` on the Gateway host as `orbit`:
+
+```bash
+php /home/orbit/orbit/apps/gateway/artisan gateway:forges                       # print the origins in use
+php /home/orbit/orbit/apps/gateway/artisan gateway:forges --github-api=https://github.example.test --packagist=https://packagist.example.test
+php /home/orbit/orbit/apps/gateway/artisan gateway:forges --reset               # back to the public services
+```
+
+It validates each origin, holds the Gateway release lock, writes a mode-`0600` backup and changes only these keys, in one atomic rename. It writes `shared/gateway.env`, republishing the read-only container env mount, or a plain checkout's own `apps/gateway/.env`. On a plain checkout the backup goes to `apps/gateway/storage/app/env-backups/` (mode `0700`, ignored by Git), never next to the `.env` in the checkout. A nested fleet's Gateway gets that `.env` as a bind mount, which `rename(2)` cannot replace (`EBUSY`): there it rewrites the same file in place, and a failed rewrite names the backup to restore. Proof jobs use it to point a nested Gateway at a local stub forge.
 
 ## Services dependency detection
 

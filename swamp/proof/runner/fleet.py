@@ -696,12 +696,19 @@ def prepare_observers():
 # fixture changes nothing.
 DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
-# The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
-DATABASE_FAMILIES = ('database', 'database_import')
-# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families, websocket
-# (websocket:app:create, whose Operations Reverb's registry reports close) and analytics (analytics:update on the executor,
-# swamp/proof/analytics/update.cases.yaml).
-RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket', 'analytics')
+# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the union of the `rust_families`
+# of every cases file, so a command adds its family in its own file (docs/reference/verification-cases.mdx#file-keys).
+PROOF_ROOT = Path(__file__).resolve().parents[1]
+
+
+def rust_families(root=PROOF_ROOT):
+    import spec
+
+    return tuple(sorted({family for path in sorted(root.glob('*/*.cases.yaml'))
+                         for family in spec.rust_families(spec.read_yaml(path), path)}))
+
+
+RUST_FAMILIES = rust_families()
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'
@@ -776,7 +783,7 @@ def restart_rust_gateway(why):
 
 # The Metrics fixture (metrics:credentials): the metrics family served by the Rust Gateway, the Metrics Node's executor enrolled as the
 # recipient through a base converge (as the database fixture), the Metrics role enabled through the Gateway's own
-# POST /api/v1/metrics, followed to its end, and a base converge of the Metrics Node after it: the role enables the executor's host
+# POST /api/v1/metrics, followed to its end, and a base converge of the Metrics Node after it: the role enables the executor's docker
 # family, which a converge installs. The setup never writes a key, a credential or a record.
 METRICS_FAMILIES = ('metrics',)
 METRICS_SECONDS = 900
@@ -803,11 +810,21 @@ def metrics_fixture(fleet, node, enabled):
         if made.get('status') != 202 or operation.get('status') != 'succeeded':
             raise FleetError(f"cannot enable Metrics on {node}: HTTP {made.get('status')}, Operation {operation.get('id')} "
                              f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
-    # The metrics role enables the executor's host family; a base converge installs the new enabled file.
+    # The metrics role enables the executor's docker family; a base converge installs the new enabled file.
     done = fleet.cli(['node:converge', str(fleet.nodes[node]['node_id']), '--base'])
     status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
     if done['rc'] or status != 'succeeded':
         raise FleetError(f'{node}: the converge after enabling Metrics did not succeed: rc {done["rc"]}, {status}, '
+                         f'{(done["stderr"] or done["stdout"]).strip()[-300:]}')
+
+
+def base_converge(fleet, node):
+    """A base converge of the Node through the product path (`node:converge <id> --base`), followed to its end: the executor families
+    a role or the Linux default enables arrive only this way."""
+    done = fleet.cli(['node:converge', str(fleet.nodes[node]['node_id']), '--base'])
+    status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
+    if done['rc'] or status != 'succeeded':
+        raise FleetError(f'{node}: the base converge did not succeed: rc {done["rc"]}, {status}, '
                          f'{(done["stderr"] or done["stdout"]).strip()[-300:]}')
 
 

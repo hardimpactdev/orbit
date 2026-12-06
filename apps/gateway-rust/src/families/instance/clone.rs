@@ -743,6 +743,9 @@ fn adopt_check(account: &Value, marker: &Value, direct: &Value) -> laravel::Resu
     }
 }
 
+crate::families::engine_handler!(HANDLER);
+crate::families::local_plan!(PLAN);
+
 #[cfg(test)]
 mod tests {
     use super::*;

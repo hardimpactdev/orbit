@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Proof;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubAppCredentials;
@@ -34,8 +35,6 @@ use Throwable;
 #[Scoped]
 final class GitHubProofCommitSource implements ProofCommitSource
 {
-    private const string BASE_URL = 'https://api.github.com';
-
     private const int PAGE_SIZE = 100;
 
     /** GitHub lists at most 300 files of a comparison, on its first page. */
@@ -424,7 +423,7 @@ final class GitHubProofCommitSource implements ProofCommitSource
     {
         while (true) {
             try {
-                $response = Http::baseUrl(self::BASE_URL)->timeout(self::ReadTimeoutSeconds)->withoutRedirecting()->withToken($token)->withHeaders([
+                $response = Http::baseUrl(ForgeUrls::github())->timeout(self::ReadTimeoutSeconds)->withoutRedirecting()->withToken($token)->withHeaders([
                     'Accept' => 'application/vnd.github+json', 'X-GitHub-Api-Version' => '2022-11-28', 'User-Agent' => 'orbit-gateway',
                 ])->get($path, $query);
                 if ($response->status() === 200 || in_array($response->status(), $expected, true)) {

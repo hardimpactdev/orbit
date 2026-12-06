@@ -29,6 +29,10 @@ mod fetch;
 mod history;
 mod push;
 mod read;
+mod merge;
+pub use merge::{worktree_commit, worktree_merge, Committed, MergeFacts, Merged};
+mod snapshot;
+pub use snapshot::{worktree_snapshot, Snapshot};
 mod ref_move;
 mod reference;
 #[cfg(test)]
@@ -178,6 +182,8 @@ pub struct NodeSystem {
     stdout_limit: Option<usize>,
     /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stderr_limit: Option<usize>,
+    /// The index file Git uses instead of the repository's own (`GIT_INDEX_FILE`), for a snapshot that must not touch it.
+    index_file: Option<String>,
     /// The admitted directory. Git and a file read open beneath it, never by a path that can be swapped for another.
     root: Option<PathBuf>,
     /// That directory, opened once. Repository, source, discovery and body reads use this handle.
@@ -445,6 +451,7 @@ impl NodeSystem {
             identity: None,
             stdout_limit: None,
             stderr_limit: None,
+            index_file: None,
             root: None,
             opened: None,
             #[cfg(test)]
@@ -456,6 +463,21 @@ impl NodeSystem {
             #[cfg(test)]
             fail_at: None,
         }
+    }
+
+    /// The same system with Git reading and writing `file` as its index instead of the repository's own.
+    pub(crate) fn with_index(&self, file: &str) -> Self {
+        let mut system = self.clone();
+        system.index_file = Some(file.to_owned());
+        system
+    }
+
+    /// Runs one fixed program, not Git, inside the order's instance as its user, with `PATH` alone in the environment.
+    pub(crate) fn guest_program(&self, at: &Path, argv: &[&str]) -> Result<Ran, Failure> {
+        let guest = self.guest.as_ref().ok_or_else(|| invalid("the program runs only inside an instance"))?;
+        let mut tail = vec!["PATH=/usr/bin:/bin".to_owned(), TIMEOUT.to_owned(), LOCAL_SECONDS.to_string()];
+        tail.extend(argv.iter().map(|arg| (*arg).to_owned()));
+        self.in_instance(guest, at, tail)
     }
 
     /// Permit the fixed guarded-rename helper to mount its verified executable.
@@ -925,6 +947,7 @@ impl NodeSystem {
             ("GIT_ASKPASS", "/bin/false"),
             ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
         ])
+        .chain(self.index_file.as_deref().map(|file| ("GIT_INDEX_FILE", file)))
         .collect();
         let Some(guest) = &self.guest else {
             // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.

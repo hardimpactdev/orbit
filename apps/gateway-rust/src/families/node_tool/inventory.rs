@@ -985,6 +985,8 @@ async fn advance(id: i64) -> laravel::Result<()> {
     finish(id, outcome).await
 }
 
+crate::families::local_plan!(PLAN);
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1106,3 +1108,5 @@ mod tests {
         );
     }
 }
+
+crate::families::engine_handler!(HANDLER);

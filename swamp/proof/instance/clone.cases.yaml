@@ -3,6 +3,33 @@ chart: instance/clone
 target: app-prod
 sources: [gateway]
 baseline: [operations]
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  prod-clone:
+    summary: >-
+      As fresh-fleet. One production clone case (host candidate on the Rust plan): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-branch:
+    summary: >-
+      As fresh-fleet. One production clone case (another branch): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-foreign:
+    summary: >-
+      As fresh-fleet. One production clone case (foreign account): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-preview:
+    summary: >-
+      As fresh-fleet. One production clone case (failed preview): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-retry:
+    summary: >-
+      As fresh-fleet. One production clone case (retry adoption): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-refused:
+    summary: >-
+      As fresh-fleet. One production clone case (executor refusal): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+
 uncovered:
   production-checkout-exception: "Process and Schedule members, SQLite snapshots and Vite+ checkouts (PRs 2b, 2c, 4) are covered by Gateway tests only until their own cases land."
   first-production-from-container-default: "A container default candidate (PR 3) is covered by Gateway tests only until its case lands."

@@ -256,7 +256,21 @@ In a development Gateway, an eligible sync can use the Rust engine worker with t
 
 A baseline check (`phase: baseline`) verifies the clean starting commit passes the Project check before implementation begins.
 
-The development receipt plan for `tasks.check` covers a clean baseline configured as `true` or `/usr/bin/true` without setup or deliverables. The Node binds the service result to its invocation and verifies the same clean Git HEAD and tree before and after the check. [Receipt plan settings](/reference/gateway-environment#rust-development-sockets)
+A baseline check of a task copy runs on the Node's executor when the Node has the [task check actions](/reference/executor#task-check-reads). Its engine owner is `rust`.
+
+- The Project check command runs as the copy's `agent` in its own transient unit (`tc-p-<token>`).
+- The unit runs for at most 3,600 s, with exactly the check environment and `/bin/bash -lc`.
+- Its output and errors go to one file, and its stdin is empty.
+- The agent's own shell writes that file into the check's private scratch (`/tmp/orbit-task-check-<token>`, 0700).
+
+Only the redacted tail reaches the Gateway, and the scratch is cleared after the read. Around the command:
+
+- The delivery receipt is cleared before and after the command. Only its validated part table is kept.
+- The work tree is read through a private index before and after the command. The repository's own index never changes.
+- A command that ends without an exit code fails with `tasks.workspace_phase_failed`. A timeout, a signal and an out-of-memory kill end that way. The part table so far is kept.
+- A cancel stops the unit.
+
+A handoff check still runs through Swamp. So do setup steps, command deliverables, and a check command over 1,024 bytes or with a line break.
 
 ### Check an external group
 
@@ -277,6 +291,24 @@ Pest commands executed inside a task check inherit CI's bounded execution timeou
 ### The handoff check merges main first
 
 Before running a handoff check (`phase: handoff`), `task-instance-check` runs `task-copy-base` and merges `refs/remotes/origin/<default>` if clean; merge conflicts fail the check with conflicting paths.
+
+On a Node with the [handoff check actions](/reference/executor#handoff-check-writes), the check runs on the executor instead, with engine owner `rust`.
+
+The check first admits a child `tasks.sync` of the copy and waits for it without the copy's lock. Its result names that sync as `base_operation_id`. The sync's end sets the base:
+
+- A succeeded sync gives `base: merged`. Then `git.merge` merges the default head if Git merges it cleanly.
+- A conflict ends the check with `tasks.check_conflict` before any command, and changes nothing. The result names `conflicting_paths`, at most 100 paths in 3,000 bytes, and `conflicting_more`.
+- A failed sync gives `base: unavailable` and `base_reason`, the sync's error code. Then the check runs on the tree as it is.
+
+The Project command and each command deliverable run in their own units, as in the [baseline check](#baseline-check). Then the planner decides the check:
+
+- The tree must not move, and the Project command and every command deliverable must pass.
+- Every file deliverable's glob must match a change in the diff from the start.
+- The decision and its reasons are the run's result. The Gateway projects it and never decides again.
+
+Only a passed check is committed (`git.commit`) and pinned at `refs/orbit/check-operations/<operation>`. A failed check makes no commit. A cancel of a waiting check cancels its sync. A cancel or failure during a command stops its unit, and then the scratch is cleared.
+
+Setup steps, hosted CI, `fails_on_base` and commands over 1,024 bytes or with a line break still run through Swamp.
 
 The check's commit phase records the merge facts of the commit it wraps in the check's `merge_facts`. They are:
 

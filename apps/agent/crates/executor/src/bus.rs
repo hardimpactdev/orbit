@@ -943,6 +943,7 @@ mod tests {
             "docker.container.read_replay",
             "docker.container.create",
             "docker.container.expected_id",
+            "docker.container.stop_expected",
             "docker.container.read_presence",
             "docker.container.read_membership",
             "docker.volume.ensure_unlabelled",
@@ -996,6 +997,7 @@ mod tests {
             "incus.snapshot.ensure_created_at",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
+            "systemd.guest_service.environment",
         ]),
         ("proof", &[
         ]),

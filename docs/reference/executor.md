@@ -9,7 +9,7 @@ covers:
   - apps/gateway-rust/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
-  - apps/gateway/database/migrations/2027_04_06_000000_add_executor_database_recipient_to_nodes.php
+  - apps/gateway/database/migrations/{2027_04_06_000000_add_executor_database_recipient_to_nodes,2027_04_07_000000_add_schedule_transient_provisioning}.php
 ---
 
 # Executor
@@ -20,7 +20,18 @@ covers:
 
 Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds `host`. Any Linux Node can be a Metrics exporter member, and [role removal](/reference/node-provisioning#remove-a-role) reads and withdraws units and files on it, so `host` doesn't depend on a role.
 
-Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `docker`; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `ci-runner` adds `incus`, which its removal uses for the `orbit-ci` project. `app-prod` adds `host` and `incus` for [`env:import`](/cli/env/import), which reads a production home's or serving release container's `.env` and checks that container's identity, and `git` and `route` (with `host`) for a production clone's signed plan.
+Roles add their own families, one row a role (`NodeExecutorInput::RoleFamilies`). A Node with no role, or only roles not listed here, uses the baseline.
+
+| Role | Adds | Why |
+| --- | --- | --- |
+| `analytics` | `docker`, `host` | The [base inventory](/reference/rollout-base-inventory)'s services reads. |
+| `app-dev` | `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `route` | Processes, Instance checkouts and task sync, Route steps, Incus instances, sleep and wake. |
+| `app-prod` | `git`, `host`, `incus`, `route` | [`env:import`](/cli/env/import) reads a production home's or serving release container's `.env` and checks that container's identity (`host`, `incus`); a production clone's signed plan writes the account's files, checks out the source and makes the preview Route's key and request (`git`, `host`, `route`). |
+| `ci-runner` | `incus` | Its removal uses the `orbit-ci` project. |
+| `database` | `docker`, `host` | The base inventory's services reads. |
+| `metrics` | `docker` | Prometheus and Grafana; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. |
+| `vpn` | `dns`, `host` | The private DNS records and Route steps. |
+| `websocket` | `docker`, `host` | The base inventory's services reads. |
 
 | Path | Content |
 | --- | --- |
@@ -31,6 +42,8 @@ Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `
 | `/etc/orbit/executor/nats.json` and `bus-guard.nft` | [Machine bus](#the-machine-bus) URL and root-only nftables guard (when NATS is enabled) |
 | `/etc/orbit/executor/restore-threads` | Restore pool thread count (`32`; executor requires `16`–`256`) |
 | `/etc/orbit/executor/database.key` | The [database recipient key](#the-database-recipient-key): an X25519 private key, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient.key` | The [transient recipient key](#the-transient-recipient-key): an X25519 private key for Schedule Run input, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient-profiles.json` | The fixed transient exec profiles, byte for byte the Gateway's `resources/agent/schedule-transient-profiles.json`, root `0600` |
 | `/etc/systemd/system/orbit-executor.service` | Runs `orbit-executor serve` with `Restart=always` |
 | `/etc/sudoers.d/orbit-executor-relay` | Allows the Node user to run `orbit-executor relay` as `orbit-executor-relay` |
 
@@ -181,12 +194,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.oneshot` | One container from a pinned image, run to completion; answers only its exit code | Built; [its contract](#process-container-replacement) | `analytics.update`'s `createdb` and `migrate` |
 | `docker.container.owned.read` | The containers of one name prefix and owner label, with their state, read only | Built; [its contract](#process-container-replacement) | `analytics.update`'s check for a one-shot of another Operation |
-| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container |
+| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container; `process.create`'s container |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.rename` | One container, matched by its full ID, moved to another name, stopped before or started after | Built; [its contract](#process-container-replacement) | `analytics.update`'s move aside and restore |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.signal` | One reload signal to one running container, whose run must stay the same | Built ([contract](#the-docker-family)) | The Prometheus reload of the Metrics exporter changes |
 | `docker.container.sweep` | The stopped one-shot containers of other Operations, removed by ID | Built; [its contract](#process-container-replacement) | `analytics.update`'s leftovers |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.image.pull` | One Docker image pulled by tag or digest, answered as its pinned repository digest | Built; [its contract](#pull-by-tag) | `process.create`'s image for `docker.container.process.create` |
 | `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
@@ -200,24 +215,34 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.executable.version` | One digest-pinned executable run under its non-root owner to confirm a version | Built ([contract](#conditional-files-and-apt-observations)) | Check a prepared Process release |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
+| `file.overwrite_in_place` | One existing regular file rewritten through its own inode, guarded by its current digest | Built ([contract](#the-host-family)) | The Prometheus configuration publish under a single-file bind mount |
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
 | `file.stat` | The modification time or absence of one regular file | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
+| `firewall.policy.apply` | A Node's whole firewall policy as one `inet` nftables table, loaded in one atomic netlink batch behind a fixed lockout floor; enforce or shadow; optionally pending until confirmed | Built; [its contract](#the-nftables-policy) | `ufw.ensure_rule` and the ufw writes of roles, Instances and converge, once the Gateway sends whole policies (phase 1, PR 1b and 2) |
+| `firewall.policy.confirm` | One pending policy generation, promoted to applied | Built; [its contract](#the-nftables-policy) | |
+| `firewall.policy.read` | That table read back: its identity, rule comments, would-drop flows and lifecycle state, read only | Built; [its contract](#the-nftables-policy) | `ufw.rule.list` and the agent's `ufw` fact |
 | `git.blob.read` | A UTF-8 byte range from one regular blob at a full commit ID | Built ([contract](#read-a-blob-at-a-pinned-commit)) | Retained Gateway release compatibility reads |
 | `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
+| `git.commit` | One guest work tree recorded as one commit, with the facts that carry an approval to it | Built ([contract](#handoff-check-writes)) | The candidate commit of a `tasks.check` handoff |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.config.read` | Whether one guest account has a nonblank global Git identity setting | Built ([the git family](#the-git-family)) | Verify the guest Git identity after Instance completion |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
+| `git.merge` | A fetched default head merged into one guest work tree when clean, through a private index | Built ([contract](#handoff-check-writes)) | The base merge of a `tasks.check` handoff |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `git.worktree.snapshot` | The tree of one guest work tree as it stands, through a private index | Built ([contract](#task-check-reads)) | The snapshots of `tasks.check` |
 | `grafana.admin_password.rotate` | The administrator password of one Grafana on the Node, rotated over loopback with both generations sealed to the Node | Built ([contract](#grafana-administrator-password)) | The Swamp curl steps and the Gateway-side HTTP of `metrics.credentials_reset` |
+| `guest.output.read` | The redacted tail of one check command's output file | Built ([contract](#task-check-reads)) | `tasks.check` output |
+| `guest.path.clear` | Clear one check path as the check's account, optionally leaving a private folder | Built ([contract](#task-check-reads)) | `tasks.check` scratch and receipt |
+| `guest.receipt.read` | The validated part table of one check's delivery receipt | Built ([contract](#task-check-reads)) | `tasks.check` part table |
 | `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
@@ -300,6 +325,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `systemd.guest_service.observe` | The same observation as `systemd.guest_service.read`, read only, so a plan observes it again while it runs | Built ([contract](#transient-services-in-incus-guests)) | Waiting on a `tasks.check` command |
 | `systemd.guest_service.read` | Observe the invocation and exit state of one transient systemd service in an identified Incus guest | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check observation for `tasks.check` |
 | `systemd.guest_service.start` | Submit one bounded transient guest service as a non-privileged account | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check start for `tasks.check` |
 | `systemd.guest_service.stop` | Stop and remove one matching transient guest service invocation | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check cancellation for `tasks.check` |
@@ -418,6 +444,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | --- | --- | --- |
 | `proof.noop` | `proof` | No-op diagnostic targeting the Node |
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
+| `firewall.policy.apply`, `firewall.policy.confirm`, `firewall.policy.read` | `firewall` | A Node's whole policy as one nftables table over netlink; pending, confirm and rollback; read-back |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain, in-process (rcgen); folder, owner, modes and subject come from the input |
@@ -479,6 +506,7 @@ An executor with the `route` family reports these features (`orbit_executor_rout
 | --- | --- |
 | `ufw.ensure_rule` | `0.16.0` |
 | `ufw.rule.list` | `0.53.0` |
+| `firewall.policy.apply`, `firewall.policy.confirm`, `firewall.policy.read` | The first release after `0.56.0` (phase 1 branch) |
 
 `ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out`, `destination` or `position`) takes the exact form.
 
@@ -513,6 +541,96 @@ The exact form writes and deletes one shape, the one Orbit's rules take. Each ne
 Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a port range or list, an action other than `allow` or `deny`, another protocol, a log, a direction, an application and `retain`. A CIDR that is not the canonical network, a position of `0`, a position on a `route` rule, and a position on a rule from and to anywhere are refused the same way.
 
 The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `protocol: "any"` together on an exact inbound rule with a named interface and a specific IPv4 destination address. The source can be `any`, a canonical IPv4 address or a canonical IPv4 CIDR. The primitive omits the `port` and `proto` clauses and checks ownership against the stored IPv4 record. `ufw.rule.list` returns the record as an exact tuple. Require this capability on the serving Node before signing an order with these values.
+
+#### The nftables policy
+
+Phase 1 moves the Node firewall from ufw to one nftables table that the Gateway owns whole ([decision](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats)). The executor talks to `nf_tables` over raw netlink, from its own small encoder in `crates/firewall/src/{nl,nft,kernel}.rs`, written from the kernel UAPI headers. No `nft`, `ufw` or Python program runs on this path. Until a Node is migrated, these actions change nothing on it.
+
+`firewall.policy.apply` takes the whole policy. A Node's policy outgrows an order's 4096 bytes, so the Gateway sends it as a blob: the input is `{"blob": {"sha256": …}}`, and the blob is the policy's JSON. The executor fetches and checks it like any other blob, and a blob that is not a policy refuses `firewall.input_invalid`. Every field is required unless the table says otherwise, and `null` is refused like an unknown field (`firewall.input_invalid`).
+
+| Field | Value |
+| --- | --- |
+| `table` | The `inet` table the policy owns, such as `orbit_firewall`: a lower-case letter, then lower-case letters, digits and `_`, at most 32 bytes. Another name than the Node's refuses `firewall.table_conflict`. |
+| `generation` | A positive number that grows with every policy the Gateway computes for the Node ([generations](#policy-generations)) |
+| `mode` | `enforce` or `shadow` (below) |
+| `confirm_seconds` | Optional, 5 to 900. The policy is pending until `firewall.policy.confirm` names its generation within that time. |
+| `wireguard_interface` | The interface SSH is allowed on, and whose kernel listen port is opened |
+| `wireguard_ports` | Optional, up to 8 more `WireGuard` ports to open, such as the hub's |
+| `input`, `forward` | The Gateway's rules for each hook, in their final order, at most 1024 each |
+
+A rule has a `comment` (1 to 96 printable bytes, no `"` or `\`; `nft list` shows it), an `action` (`accept` or `drop`), and optional matches; a match left out matches anything:
+
+| Match | Value |
+| --- | --- |
+| `family` | `ip` or `ip6`, for a rule without addresses that must match one family only, such as DHCP on a bridge |
+| `iifname`, `oifname` | An interface, 1 to 15 bytes of letters, digits, `_`, `.` and `-`; a trailing `*` matches a prefix such as `br-*`. `oifname` only in `forward`. |
+| `not_iifname`, `not_oifname` | Interfaces the rule does not match, such as Docker's bridges for hairpin traffic; at most 8 together |
+| `saddr`, `daddr` | One address or a canonical CIDR; both of one family |
+| `protocol` | `tcp` or `udp`; needed for ports |
+| `sport`, `dport` | A port or a range `first:last` |
+| `original` | `forward` only: `{protocol, dport, saddr?}` of the connection before DNAT. It matches only DNATed connections, so a deny names a container's published port as the client used it. |
+
+##### Policy generations
+
+| Generation compared with the Node's newest | Answer |
+| --- | --- |
+| Older | `firewall.generation_stale` |
+| The same, another policy | `firewall.generation_conflict` |
+| The same, the same policy, already live | `0`, nothing changes |
+| Newer | The table is replaced (`1`) |
+
+The executor renders one table:
+
+| | Enforce | Shadow |
+| --- | --- | --- |
+| `input` chain | Priority `filter` (0), policy drop | Priority `filter + 5`, policy accept |
+| `forward` chain | Priority `filter - 1`, policy drop. It runs before Docker's iptables chains and incus: a drop is final, an accept only passes the packet on. | Priority `filter + 5`, policy accept |
+| A `drop` rule | Drops | Jumps to `would_drop_<chain>`, which counts the packet, records `iifname . saddr . l4proto . dport` in a dynamic set (4096 entries, one day each), logs it at most 10 a minute with the prefix `firewall would-drop: `, and accepts |
+| The end of a chain | The policy drops | The same would-drop record |
+
+Before the Gateway's rules, the executor puts a lockout floor that no rule can precede. It is a floor, not a policy: everything else, `WireGuard` member trust included, is the Gateway's.
+
+| Chain | Floor, in order (comment `floor:<name>`) |
+| --- | --- |
+| `input` | Loopback, established and related, invalid dropped, the ICMP and `ICMPv6` types below, the DHCP and `DHCPv6` clients, SSH on `wireguard_interface`, the `WireGuard` ports |
+| `forward` | Established and related, invalid dropped |
+
+In detail:
+
+- ICMP types 3, 8, 11 and 12.
+- `ICMPv6` types 1 to 4, 128, 130 to 137 (MLD, neighbour discovery, redirect) and 143.
+- The DHCP client: UDP from port 67 to 68.
+- The `DHCPv6` client: UDP from port 547 to 546, from `fe80::/10`.
+- SSH: TCP 22 on `wireguard_interface` only, never on another interface.
+- Each `WireGuard` port: UDP.
+
+The `WireGuard` ports are the interface's listen port, which the executor reads from the kernel over generic netlink, with `wireguard_ports` added. An `enforce` policy whose interface has no kernel listen port is refused with `firewall.wireguard_port_unknown`: its floor would open no `WireGuard` port and allow SSH on an interface that does not exist. A `shadow` policy drops nothing, so it may load. At executor start, a table rendered without the interface's current kernel port is rendered again.
+
+The batch is atomic: begin, add the table (a no-op when it exists), delete it, add it with its sets, chains and rules, end. The kernel applies all of it or none, and a refused batch leaves the old table as it was (`firewall.apply_failed`). Established connections survive a replace. The table's comment, `generation=<n> mode=<mode> sha256=<hash of the policy>`, is how the executor reads the policy back (`firewall.verify_failed` when it differs after a load); rule comments name each rule. It never decodes expressions.
+
+Files in `/var/lib/orbit/executor/firewall` (beside the journal):
+
+| File | Holds |
+| --- | --- |
+| `applied.json` | The last policy applied without a confirm, or confirmed, and the ports it was rendered with |
+| `pending.json` | A policy applied with `confirm_seconds` and its deadline |
+| `rolled-back.json` | The last rollback: the generation, the generation restored (0 when the table was removed), `confirm_expired`, `executor_restart` or `boot`, and when |
+| `floor.json` | The table, interface and ports of the last apply, for the boot fallback |
+| `status.json` | The state the agent reports: `absent`, `applied`, `pending`, `rolled_back`, `fallback` or `drift`, the generations, the would-drop count and whether ufw's chains are loaded |
+
+A pending policy rolls back to `applied.json`. Without one, a ufw Node loses the table, since ufw is still its firewall, and an `nft` Node gets the floor alone with both chains' policy drop, never no firewall. It rolls back:
+
+- at its deadline, checked every second by the executor;
+- when the executor starts and finds it pending, because the confirm was sent to the old process;
+- at boot.
+
+`firewall.policy.confirm` takes `{"generation": n}`. It answers `1` when it promotes the pending policy, `0` when that generation is already applied, `firewall.confirm_expired` when it was rolled back, and `firewall.confirm_unknown` otherwise. The Gateway confirms only after a new connection works: a fresh TCP connection to SSH over `WireGuard` and a new executor connection (phase 1, PR 1b).
+
+At executor start, a table that differs from `applied.json` is reloaded. At boot, a unit that the Gateway installs with the migration runs `orbit-agent execute firewall-restore <table> <interface> <port>` after `nftables.service` (whose `/etc/nftables.conf` flushes the ruleset) and before the network. It drops a pending policy and loads `applied.json`. On an `nft` Node without one, it loads the floor alone with both chains' policy drop, so forwarding stops but SSH over `WireGuard` stays open.
+
+`firewall.policy.read` answers `{"status": {...}, "live": {"mode", "hash", "rules": {"input": [...], "forward": [...]}}, "would_drop": {"packets", "flow_count", "flows": [...]}}`, with at most 256 flows, each `{chain, iifname, saddr, protocol, dport}` (`dport` 0 for a protocol without ports).
+
+The Node's backend flag is `/etc/orbit/firewall-backend`. The migration writes `nft` there after it disables ufw. Then the executor refuses `ufw.ensure_rule` with `firewall.backend_nft`, the locked ufw frontend (`swamp/ansible/files/node-ufw.py`) refuses every command but a read, `enable` included, and the Gateway's bootstrap (`gateway-swamp.yml`) neither adds ufw rules nor enables ufw. Until then ufw stays the Node's firewall and these actions are inert.
 
 #### Placing one rule
 
@@ -713,6 +831,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | --- | --- | --- |
 | `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
 | `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
+| `file.overwrite_in_place` | `path`, `from_sha256`, `content` (a blob) | Rewrites the regular file through its own inode, so a single-file bind mount sees the new bytes. Answers 0 when it already holds them. Refuses links, missing files and changed files. |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
@@ -723,6 +842,8 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+`file.overwrite_in_place` keeps the file's owner, mode and inode. A missing path or a link fails `file.overwrite_missing`. A file that holds neither `from_sha256` nor the new bytes fails `file.overwrite_changed`.
 
 The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
 
@@ -1159,6 +1280,14 @@ The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields a
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
 
+###### The transient recipient key
+
+The Gateway's native Schedule runs seal their command to this key, through `systemd.transient.exec.start`'s protected input. The executor install in the agent phase makes `/etc/orbit/executor/transient.key` exactly like the [database recipient key](#the-database-recipient-key): once, as 32 raw bytes in standard base64, root `0600`, made again only when it does not decode to 32 bytes. It also installs the profile catalogue `/etc/orbit/executor/transient-profiles.json` from the executor intent, root `0600`, and checks its SHA-256 against the Gateway's. A changed key or catalogue restarts the executor, which then reports `systemd.transient.exec.recipient.<sha256 of the public key>` and `systemd.transient.exec.catalogue.<sha256>`.
+
+The converge reports the public half, and the Gateway records it on the Node (`nodes.executor_transient_recipient`), out of the public Operation result. The executor intent carries the catalogue and the recorded key, so a release that changes the catalogue, or a Node without a record, never skips the agent phase by its digest.
+
+A Schedule Run goes to a Node only when the executor reports the recorded recipient's digest and the Gateway's catalogue digest. The Gateway reads the Node record first. `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS` is only a fallback for a Node that has no record yet; a Node whose record and map disagree is not certified. Run `orbit node:converge <node> --base` to enroll a Node.
+
 ##### Managed database creation
 
 `database:create` runs four driver-neutral actions on one exact PostgreSQL or MySQL container run. They log in with sqlx at the server's published endpoint, not through a client program. Send them on the durable order stream, sealed to the Node's database recipient as above. Each attempt has a 30-second budget.
@@ -1541,6 +1670,54 @@ Send all three guest service actions to the Node hosting the Incus guest. The sh
 Start also accepts numeric `uid` and `gid` of at least 1000, an absolute working `directory`, a bounded `argv` beginning with an absolute executable, and `seconds` from 1 to 3600. The order can submit the service at most once. Systemd bounds the service runtime and discards all three standard streams.
 
 Read accepts an optional `invocation` for recovery after an ambiguous start. It reports null for absence when the caller supplied no invocation. Start and read return the systemd invocation, service state, result and exit code when available. Stop requires the matching invocation and confirms the unit is gone.
+
+Start also takes `environment` (feature `systemd.guest_service.environment`): at most 32 variables. Each name is an upper-case shell identifier. Each value is one line of at most 1 KiB. Systemd sets them as they are: it expands no `$`, and the executor escapes `%`.
+
+`systemd.guest_service.observe` takes the read's input and answers the same. It is read only. A receipt plan with `poll_while` reads it again while the service runs. Past the step's budget the step fails with `engine.poll_timed_out`.
+
+#### Task check reads
+
+These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), the check account's numeric `uid` and `gid`, and an absolute `path`:
+
+- The `uid` and `gid` are at least 1000 and never the overflow id.
+- The path has no `..` part.
+- A read reaches the path from the guest root with no link on the way, and reads only an entry the check account owns.
+- A clear runs inside the guest as the check account itself. No action runs on the Node itself or as guest root.
+
+`guest.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
+
+- The output holds whole redacted lines, at most 16 KiB. Redaction also removes every standalone run of exactly 64 hex digits, as a likely credential.
+- A first partial line is dropped.
+- An over-long line becomes `[a line of N bytes omitted]`.
+- A missing file answers `{"state": "absent"}`. No raw output leaves the Node.
+
+`guest.receipt.read` reads a delivery receipt of at most 64 KiB. It answers `{"parts": [...]}`, each part with its redacted `name`, its `result` and its `seconds`. A missing, oversized or malformed receipt answers `{"parts": null}`.
+
+`guest.path.clear` runs `rm -rf` on the path inside the guest as the check account. A link is removed, never followed. With `then: "directory"`, it then makes a new 0700 folder as that account. It answers `{"cleared": true}`.
+
+`git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
+
+#### Handoff check writes
+
+`git.merge` and `git.commit` write one guest work tree, as the instance's non-root user named in `at`, with the crate's fixed settings. Both take the commit `identity` (`name`, `email`) and messages from the order.
+
+`git.merge` takes `worktree`, `at`, `default_ref` (a full ref), `identity`, `message`, `merge_message` and an optional `start`:
+
+- It copies the real index into a private one, adds every change and untracked path, and writes the tree.
+- A work tree that already holds the default head answers `{"state": "held"}`. Nothing changes.
+- Otherwise it records uncommitted work with `commit-tree`, then runs `merge-tree --write-tree`. A conflict answers `{"state": "conflict", "conflicting_paths", "conflicting_more"}`, at most 100 paths in 3,000 bytes. Nothing changes.
+- An added path that lands on an untracked or ignored entry refuses the merge with `git.merge_refused`.
+- Otherwise it updates the work tree with `read-tree -m -u` on the private index and swaps that index in.
+- Last it moves `HEAD` with `update-ref <new> <old>` and answers `{"state": "merged", "commit"}`.
+- `%(default_commit)` in `merge_message` becomes the default head's commit. With `start`, `start_tree` is the start with the default head merged in.
+
+`git.commit` takes `worktree`, `at`, `identity`, `message`, `recorded_prefix` and an optional `default_commit`:
+
+- It adds every change to the index. A clean tree whose `HEAD` a ref under `recorded_prefix` names makes no commit.
+- Otherwise it commits with `--allow-empty --allow-empty-message --cleanup=verbatim` and `commit.gpgSign=false`.
+- It answers `committed`, `commit`, `tree` and `parent`.
+- With `default_commit` it adds `merge_facts`, read with `--no-replace-objects`. A shallow or grafted repository answers none.
+- The facts name the wrapped commit, its parents and those the default head holds. They add `git_merge`, `tree_changed`, `merge_base` and the `patch_id`.
 
 #### The systemd manager
 
@@ -3245,7 +3422,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart`, `docker.image.ensure` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart`, `docker.image.ensure`, `docker.image.pull` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -3253,6 +3430,7 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"`; with `labels` (feature `docker.container.read_membership`) the label names to return | Answers `{"id", "started_at", "status", "image"}`, and with `labels` also `labels` and `networks`. Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
+| `docker.image.pull` | `image` (`repository[:tag]` or `repository@sha256:<hex>`), `timeout_seconds` (1 to 600), and optionally `socket` | `{"changes", "reference"}`: pulls the image and answers its repository digest. See [Pull by tag](#pull-by-tag). |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
 With `absent`, `unlabelled: true` (feature `docker.volume.ensure_unlabelled`) also removes an unused volume of the exact name that carries none of the order's label keys: Orbit's older volume. A volume that names another value in one of those keys stays (`docker.volume_label_mismatch`). A role's removal with `purge_data` sends it.
@@ -3298,7 +3476,15 @@ Any status other than the ordered one runs the change, as before. A `created` co
 
 `create: true` (feature `docker.container.create`) lets `docker.container.ensure` create the named container. An executor reports the feature. An order without the field keeps the behaviour above, including `docker.container_missing` when the container is not there, and still refuses `image` as an unknown field. An order with the field needs `create: true`. It takes `name`, `state` (`running` or `stopped`), `image`, `timeout_seconds` (1 to 600), and optionally `mounts`, `env` and `socket`. It has no `absent`, `stop_seconds` or `force`. An unknown field or an explicit `null` fails `docker.input_invalid` before any request.
 
-`image` is one repository and a digest, `name@sha256:` plus 64 lower-case hex digits, with no tag. The create request sends that same reference as `Image`. Docker resolves the repository reference when the manifest digest and the config digest differ. Pulling stays with `docker.image.ensure`.
+`image` is one repository and a digest, `name@sha256:` plus 64 lower-case hex digits, with no tag. The create request sends that same reference as `Image`. Docker resolves the repository reference when the manifest digest and the config digest differ. Pulling stays with `docker.image.ensure` and `docker.image.pull`.
+
+### Pull by tag
+
+`docker.image.pull` pulls one image by the tag or digest the order names, as `docker pull` reads the reference: a repository with no tag is `latest`, and a repository name with an upper-case letter is refused. Every order asks the registry (`POST /images/create`), so a moved tag pulls its new image. The primitive then inspects the image under that tag or digest and answers `reference`, the `RepoDigests` entry of the same repository; Docker Hub's `docker.io/` and `library/` prefixes are implied. `changes` is 1 when the local image under that tag changed. A digest order answers only that digest.
+
+The pull uses the credential root's `docker login` stored for the image's registry in `/root/.docker/config.json` (`auths.<registry>.auth` or `identitytoken`), sent as `X-Registry-Auth`, as a root `docker pull` does; with no entry the pull is anonymous. A name on `docker.io`, `index.docker.io` or `registry-1.docker.io`, or with no registry, uses Docker Hub's entry, `https://index.docker.io/v1/`. A registry whose credential a credential helper or store keeps (`credHelpers`, or an `auths` entry without `auth` under `credsStore`) is refused with `docker.registry_auth_unsupported` rather than pulled anonymously, and an unreadable file or credential fails `docker.registry_auth_invalid`. No answer, failure detail or log line carries the credential.
+
+The Gateway feeds `reference` into `docker.container.process.create`'s `image` (`input_from`), so a container is always made from a pinned digest. The plan does not send a finished step again, so one Operation pins one digest even when the tag moves meanwhile. Errors: `docker.input_invalid`, `docker.pull_failed` (the registry refused; the detail omits the registry message), `docker.image_unpinned` (no repository digest of that repository, such as a locally built image), `docker.readback_mismatch`, `docker.api_failed` and `docker.timeout`.
 
 `mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
 
@@ -3345,8 +3531,11 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 | `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
 | `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
 | `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
+| `docker.container.signal` | `name`, `signal` (`HUP`, `USR1` or `USR2`), `timeout_seconds`, optional `socket` | Signals the running container through the Docker Engine API. Answers `{"id", "started_at", "signal"}`. |
 | `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
 | `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
+
+`docker.container.signal` fails `docker.container_not_running` for a stopped container. It fails `docker.signal_replaced_run` when the run after the signal is not the same run: a reload never restarts.
 
 `docker.container.process.create` creates and starts one container at a vacant name.
 - `restart` is `no`, `on-failure`, `always` or `unless-stopped`.
@@ -3406,6 +3595,8 @@ The read still meets the [five conditions](#what-a-primitive-may-be). It reads o
 Send `presence: true` to `docker.container.read` for an authoritative presence check. Docker HTTP 404 returns JSON `null`. HTTP 200 must identify the exact name and return its full container ID. The order can include `labels` for ownership checks and `replay: "first"` to keep the first observation across retries.
 
 Send that full ID as `expected_id` on an `absent` order to `docker.container.ensure`. The executor requires the name to resolve to that ID before deletion, deletes by ID, and retains volumes. Success requires Docker HTTP 404 for both the ID and the name. An explicit `expected_id: null` checks name absence without deleting a container. A different container at the name fails with `docker.container_id_mismatch`. A container still present at either selector after the removal check fails with `docker.readback_mismatch`.
+
+With `docker.container.stop_expected`, a `stopped` order also takes a full `expected_id`: the executor stops the container only when the name resolves to that ID, so one order never stops a later run. A missing container fails `docker.container_missing`; another run at the name fails `docker.container_id_mismatch` and is left as it is. `process.create` stops a new stopped container this way, by the ID its create answered.
 
 #### Restart parity
 
@@ -3516,6 +3707,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
+| `docker.container.stop_expected` | `docker.container.ensure` | `expected_id` on a `stopped` order: stop only that run |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 | `docker.volume.ensure_unlabelled` | `docker.volume.ensure` | `unlabelled: true` with `absent`: an older Orbit volume of the exact name without the order's labels |
@@ -3708,7 +3900,7 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery.
 
-Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/reference/verification-cases#the-agent-under-test)).
 
 Its answer also names the bus: `engine` (whether the Gateway holds the engine key) and `url` (the bus URL each Node gets). The `bus` mode returns only that. The batch setup reads it first and fails when the engine runs without a URL, because the executors would then take no engine order.
 

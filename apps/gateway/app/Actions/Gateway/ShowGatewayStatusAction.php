@@ -9,6 +9,7 @@ use App\Data\Fleet\DesiredFleetStateData;
 use App\Data\Gateway\GatewayAutoReleaseStatusData;
 use App\Data\Gateway\GatewayStatusData;
 use App\Domain\Fleet\DesiredFleetState;
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GatewayReleases\GatewayReleaseAutomation;
 use App\Domain\GatewayReleases\GatewayVersion;
 use App\Domain\Nodes\NodeAccessAuthorizer;
@@ -58,7 +59,23 @@ final readonly class ShowGatewayStatusAction
             autoRelease: $consumer !== null ? $this->autoRelease() : null,
             doctor: $consumer !== null ? $this->doctor($observation, $visibleIds, $gatewayId) : null,
             reconcile: $gatewayId !== null && isset($visibleIds[$gatewayId]) ? app(OperationReconcileHealth::class)->facts($observation) : null,
+            forgeOverrides: $gatewayId !== null && isset($visibleIds[$gatewayId]) ? $this->forgeOverrides() : null,
         );
+    }
+
+    /**
+     * The forge origins that differ from the public services; null when the env file's origins are invalid, because every forge call
+     * fails closed then (docs/reference/gateway-environment.md#forge-and-registry-origins).
+     *
+     * @return array<string, string>|null
+     */
+    private function forgeOverrides(): ?array
+    {
+        try {
+            return ForgeUrls::overrides();
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /**
