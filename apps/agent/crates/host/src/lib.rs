@@ -569,6 +569,11 @@ pub trait System {
         orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
     }
 
+    /// The Node's own Incus through its REST API over its default socket: reads and exec without the `incus` CLI.
+    fn local_incus(&self) -> Box<dyn LocalIncus + '_> {
+        Box::new(orbit_executor_incus::Local::default())
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -855,6 +860,35 @@ impl Owner {
 /// `0644` or `644` as permission bits, at most `07777`.
 pub(crate) fn mode(value: &str) -> Option<u32> {
     (value.len() <= 4 && !value.is_empty()).then(|| u32::from_str_radix(value, 8).ok()).flatten().filter(|bits| *bits <= 0o7777)
+}
+
+/// The Node's own Incus through its REST API ([`System::local_incus`]).
+pub trait LocalIncus {
+    /// What `incus query <path>` prints: the metadata of `GET <path>` as JSON, within `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed or came too late.
+    fn query(&self, path: &str, limit: Duration) -> Result<String, String>;
+
+    /// Runs `command` inside the local instance `name` of `project` through the exec API with websockets, its output kept in
+    /// memory and never recorded to a file, within `limit`; a command still running then is killed.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed, the output went over its bound or the command still ran at the limit.
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, limit: Duration) -> Result<Exit, String>;
+}
+
+impl LocalIncus for orbit_executor_incus::Local {
+    fn query(&self, path: &str, limit: Duration) -> Result<String, String> {
+        orbit_executor_incus::Local::query(self, path, Instant::now() + limit).map(|metadata| metadata.to_string()).map_err(|failure| failure.detail)
+    }
+
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, limit: Duration) -> Result<Exit, String> {
+        let executed = orbit_executor_incus::Local::exec(self, project, name, command, Instant::now() + limit).map_err(|failure| failure.detail)?;
+        Ok(Exit { code: i32::try_from(executed.code).ok(), stdout: executed.stdout, stderr: executed.stderr })
+    }
 }
 
 /// One inner Incus, reached at a socket under a Node folder ([`System::inner_incus`]).

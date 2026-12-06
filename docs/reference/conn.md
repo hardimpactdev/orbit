@@ -173,9 +173,11 @@ The hourly `conn:environments:renew` command renews expiring admin sessions on c
 
 A manual `POST /api/v1/conn/environments/{environment}/renew` accepts an empty body. Malformed JSON returns HTTP 422 with `validation.failed` before an Operation is created.
 
-The Gateway verifies the replacement session against the registered environment before storing it. A failed or cancelled renewal keeps the previous credential. A successful renewal records a new cleanup revision, then admits revocation of the older Gateway sessions.
+A renewal runs only on the executor of the Node that runs the Instance, as one [signed session issue](/reference/gateway-engine#receipt-bound-tool-and-router-plans) (`conn.guest_session.issue`). It has no Swamp path. When that Node's executor does not report the action, or the Gateway's private worker cannot serve the plan, the route, the hourly command and a wake refuse with `conn.executor_unavailable` (409) and record nothing. A container whose recorded agent folder is not in the current machine recipe returns `conn.renewal_unavailable` (503).
 
-With [signed renewal](/reference/gateway-engine#receipt-bound-tool-and-router-plans) enabled, the server can report that it already issued a session for this revision. The Gateway keeps the previous credential while it lacks a verified replacement.
+The executor issues the session in the container and seals it to the Gateway. The Gateway verifies the replacement session against the registered environment with one authenticated read before storing it. A failed or cancelled renewal keeps the previous credential. A successful renewal records a new cleanup revision, then admits revocation of the older Gateway sessions.
+
+The server can report that it already issued a session for this revision (`conn.session_issued`). The Gateway keeps the previous credential while it lacks a verified replacement.
 
 ### Restart for the machine name
 

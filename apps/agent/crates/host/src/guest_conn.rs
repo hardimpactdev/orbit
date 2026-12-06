@@ -1,4 +1,10 @@
 //! Fixed local Conn Server and T3 session calls under the admitted numeric guest account.
+//!
+//! The guest is found and rechecked through the Node's own Incus REST API ([`crate::System::local_incus`]), never the
+//! `incus` CLI. Each call runs through the exec API with websockets: its output, which may hold a session token, stays in
+//! memory and is never recorded to a file on the Node. The call runs as `/usr/bin/env -i <binary> …` in the guest: Incus
+//! always adds its default and instance `environment.*` variables, and `env -i` is the only way to give the server an empty
+//! environment. The time limit is the exec's deadline, which kills a call still running.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +20,16 @@ use crate::{bounded, invalid, strings, Failure, System};
 const SECONDS: u32 = 15;
 const CODE: &str = "conn.guest_session_failed";
 const MAX_ANSWER: usize = 1024 * 1024;
+/// What gives the server an empty environment inside the guest.
+const ENV: &str = "/usr/bin/env";
+
+/// `incus query <path>` through the REST API: `argv` is the `[incus, "query", path]` the guest lookup names.
+fn native_query(incus: &dyn crate::LocalIncus, argv: &[String]) -> Result<String, String> {
+    match argv {
+        [_, query, path] if query == "query" => incus.query(path, Duration::from_secs(u64::from(SECONDS))),
+        _ => Err("invalid Incus query".to_owned()),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +78,7 @@ struct Identity<'a> {
 
 pub(crate) struct Server<'a, S> {
     system: &'a S,
+    incus: Box<dyn crate::LocalIncus + 'a>,
     at: &'a At,
     guest: Guest,
     binary: &'a str,
@@ -158,13 +175,13 @@ impl<'a, S: System> Server<'a, S> {
         {
             return Err(invalid("guest binary, home, uid, gid or environment_id"));
         }
+        let incus = system.local_incus();
         let guest = at
-            .guest_with(system, |argv| {
-                At::query_local(system, Duration::from_secs(u64::from(SECONDS)), argv)
-            })
+            .guest_with(system, |argv| native_query(&*incus, argv))
             .map_err(|_| Failure::new(CODE, "the local guest could not be verified"))?;
         Ok(Self {
             system,
+            incus,
             at,
             guest,
             binary,
@@ -255,20 +272,13 @@ impl<'a, S: System> Server<'a, S> {
     ) -> Result<(), Failure> {
         use zeroize::Zeroizing;
         let failed = || Failure::new("conn.issue_outcome_unknown", "the issued session did not authenticate with its admitted identity and scope");
-        let still = || self.at.still_with(&self.guest, |argv| {
-            At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv)
-        }).map_err(|_| failed());
+        let still = || self.still().map_err(|_| failed());
         let url = format!("http://127.0.0.1:{port}/api/auth/session");
-        let mut call = self.at.exec_account(
-            Duration::from_secs(5), self.uid, self.gid,
-            &strings(&["/usr/bin/curl", "-q", "--fail", "--silent", "--noproxy", "*",
-                "--max-redirs", "0", "--proto", "=http", "--max-filesize", "16384", "--header", "@-", "--", &url]),
-        );
-        let at = call.iter().position(|arg| arg == "--disable-stdin").ok_or_else(failed)?;
-        call.remove(at);
+        let call = strings(&[ENV, "-i", "/usr/bin/curl", "-q", "--fail", "--silent", "--noproxy", "*",
+            "--max-redirs", "0", "--proto", "=http", "--max-filesize", "16384", "--header", "@-", "--", &url]);
         let auth = Zeroizing::new(format!("Authorization: Bearer {token}\n"));
         still()?;
-        let answer = self.system.exec(6, &call, Some(auth.as_bytes())).map_err(|_| failed())?;
+        let answer = self.exec(&call, Some(auth.as_bytes()), Duration::from_secs(6), 16385).map_err(|_| failed())?;
         still()?;
         self.check_environment().map_err(|_| failed())?;
         if answer.code != Some(0) || answer.stdout.len() > 16384 {
@@ -332,7 +342,7 @@ impl<'a, S: System> Server<'a, S> {
             if line.len() > 8191 || !line.starts_with("Added project ") || line.chars().any(char::is_control) {
                 return Err(failed());
             }
-            self.at.still(self.system, &self.guest).map_err(|_| failed())?;
+            self.still().map_err(|_| failed())?;
             let marker = format!("{line}\n");
             let result = crate::guest::replace_entry(
                 self.system, &place.folder, &place.leaf, marker.as_bytes(), ids, None, 8192,
@@ -346,9 +356,7 @@ impl<'a, S: System> Server<'a, S> {
 
     pub(crate) fn still(&self) -> Result<(), Failure> {
         self.at
-            .still_with(&self.guest, |argv| {
-                At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv)
-            })
+            .still_with(&self.guest, |argv| native_query(&*self.incus, argv))
             .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
     }
 
@@ -388,21 +396,14 @@ impl<'a, S: System> Server<'a, S> {
         let binary = self.checked_binary()?;
         self.check_environment()?;
         self.still()?;
-        let mut argv = vec![binary];
+        let mut argv = strings(&[ENV, "-i", &binary]);
         argv.extend(strings(words));
         if base_dir {
             argv.extend(strings(&["--base-dir", self.home]));
         }
-        let call = self.at.exec_account(
-            Duration::from_secs(u64::from(SECONDS)),
-            self.uid,
-            self.gid,
-            &argv,
-        );
         let failed = || command_failed(operation);
         let answer = self
-            .system
-            .exec_bounded(SECONDS, &call, MAX_ANSWER)
+            .exec(&argv, None, Duration::from_secs(u64::from(SECONDS)), MAX_ANSWER)
             .map_err(|_| failed())?;
         self.still().map_err(|_| failed())?;
         self.check_environment().map_err(|_| failed())?;
@@ -410,6 +411,14 @@ impl<'a, S: System> Server<'a, S> {
             return Err(failed());
         }
         Ok(answer.stdout)
+    }
+}
+
+impl<S: System> Server<'_, S> {
+    /// Runs `argv` in the guest as the admitted account, in `/`, through the exec API within `limit`.
+    fn exec(&self, argv: &[String], stdin: Option<&[u8]>, limit: Duration, max_output: usize) -> Result<crate::Exit, String> {
+        let command = orbit_executor_incus::LocalCommand { argv, uid: self.uid, gid: self.gid, cwd: "/", stdin, max_output };
+        self.incus.exec(self.at.project(), self.at.name(), &command, limit)
     }
 }
 
