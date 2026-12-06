@@ -9,7 +9,7 @@ pub fn for_kind(kind: &str) -> bool {
 }
 
 /// The receipt-bound plan of an exporter change: its member and Metrics Node steps.
-pub(super) const RECEIPT_PLAN: &str = "metrics.exporter_enable.r1";
+pub const RECEIPT_PLAN: &str = "metrics.exporter_enable.r1";
 
 /// Whether the Operation carries a receipt plan of its own kind, rather than the preference-only local plan.
 pub(super) async fn receipt_bound(id: i64) -> laravel::Result<bool> {
