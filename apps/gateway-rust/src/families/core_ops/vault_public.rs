@@ -719,6 +719,33 @@ fn ca_file() -> laravel::Result<String> {
     Ok(format!("{}/ca/root.pem", home.trim_end_matches('/')))
 }
 
+/// An Operation queued before Vault left Swamp may still wait for its Swamp copy (`state.vault_copy_pending`). Nothing uploads or
+/// starts it now, so the worker fails each one once at start, deletes its sealed snapshot and releases the Vault lock; otherwise it
+/// would hold the lock and every later Vault Operation would answer `vault.sync_busy`.
+pub(crate) async fn settle_legacy_copies() -> laravel::Result<()> {
+    let _writer = engine::WRITER.lock().await;
+    let mut tx = gateway_db()?.begin().await?;
+    let pending = tx
+        .query(
+            "select id from operations where status='queued' and kind in ('vault.setup','vault.sync','vault.teardown')
+            and json_type(state,'$.vault_copy_pending')='text' order by id",
+        )
+        .select_as::<(i64,)>()
+        .await?;
+    let at = engine::now();
+    for (id,) in pending {
+        tx.query("update operations set status='failed',sequence=sequence+1,finished_at=?,updated_at=?,state='[]',lock_key=null,
+            error_code='vault.executor_unavailable',result=json_object('error_code','vault.executor_unavailable') where id=?")
+            .bind(&at).bind(&at).bind(id).statement().await?;
+        tx.query("delete from settings where scope_type='gateway' and scope_id=0 and key=?")
+            .bind(format!("vault.operation.{id}"))
+            .statement()
+            .await?;
+        firewall_notices::committed_operation(&mut tx, id, false, true).await?;
+    }
+    tx.commit().await
+}
+
 // Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
 crate::firewall_notices::activity_command!("vault:setup");
 crate::firewall_notices::activity_command!("vault:sync");
@@ -792,6 +819,55 @@ mod tests {
             let operations = db.query("select count(*) from operations").scalar::<i64>().await.unwrap();
             let settings = db.query("select count(*) from settings").scalar::<i64>().await.unwrap();
             assert_eq!((operations, settings), (Some(0), Some(1)));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn legacy_queued_swamp_copies_are_failed_and_release_the_lock() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(uri),
+                );
+            })
+            .try_create()
+            .unwrap();
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            for sql in [
+                "create table settings (scope_type text, scope_id integer, key text, value text, is_secret integer)",
+                "create table operations (id integer primary key, kind text, node_id integer, target_type text, target_id integer,
+                    input text, state text, status text, sequence integer, lock_key text, created_at text, updated_at text,
+                    finished_at text, cancelled_at text, cancel_requested_at text, error_code text, result text, current_step text)",
+                "create table rust_firewall_notices (type text, fleet integer, notice text)",
+                "insert into operations (id,kind,node_id,target_type,target_id,input,state,status,sequence,lock_key,created_at)
+                    values (1,'vault.setup',1,'vault',1,
+                    json_object('execution_secrets',json_object('configuration',json_object('key','fixture-key'))),
+                    json_object('vault_copy_pending','operation-vault-setup'),'queued',1,'vault:1',datetime('now'))",
+                "insert into operations (id,kind,node_id,target_type,target_id,input,state,status,sequence,lock_key,created_at)
+                    values (2,'vault.teardown',1,'vault',1,'{}',
+                    json_object('vault_copy_pending','operation-vault-teardown'),'queued',1,'vault:1',datetime('now'))",
+                // A Rust-owned run has no Swamp copy and stays queued for the worker.
+                "insert into operations (id,kind,node_id,target_type,target_id,input,state,status,sequence,lock_key,created_at)
+                    values (3,'vault.sync',1,'vault',1,'{}',json_object('engine',json_object('owner','rust')),'queued',1,'vault:1',datetime('now'))",
+                "insert into settings values ('gateway',0,'vault.operation.1','not a ciphertext',1)",
+                "insert into settings values ('gateway',0,'vault.operation.2','not a ciphertext',1)",
+                "insert into settings values ('gateway',0,'vault.operation.3','not a ciphertext',1)",
+            ] {
+                db.query(sql).statement().await.unwrap();
+            }
+            // Nothing is uploaded or decrypted: the copies are not ciphertext, and there is no Swamp transport.
+            settle_legacy_copies().await.unwrap();
+            let failed = db.query("select count(*) from operations where status='failed' and lock_key is null
+                and error_code='vault.executor_unavailable' and json_extract(result,'$.error_code')=error_code
+                and json_extract(state,'$.vault_copy_pending') is null").scalar::<i64>().await.unwrap();
+            let settings = db.query("select count(*) from settings").scalar::<i64>().await.unwrap();
+            let queued = db.query("select count(*) from operations where id=3 and status='queued'").scalar::<i64>().await.unwrap();
+            assert_eq!((failed, settings, queued), (Some(2), Some(1), Some(1)));
         })
         .await;
     }

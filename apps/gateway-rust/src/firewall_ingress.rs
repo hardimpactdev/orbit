@@ -155,6 +155,14 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                             .await,
                     )
                 };
+                if !forward_peer {
+                    app.scope(async || laravel::task::spawn(async {
+                        if let Err(error) = crate::families::core_ops::vault_public::settle_legacy_copies().await {
+                            tracing::warn!(%error, "Legacy Vault Swamp copies were not settled");
+                        }
+                    }))
+                    .await;
+                }
                 // The private Task cancel writer runs in the worker: the same account, database and ORBIT_HOME as PHP.
                 if !forward_peer
                     && let Some(socket) = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|path| !path.is_empty())
