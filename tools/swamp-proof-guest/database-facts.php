@@ -480,8 +480,14 @@ function operation(int $id): array
     $state = json_decode((string) $row->state, true) ?: [];
     $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->orderBy('id')->pluck('action')->all();
     $failed = $state['engine']['receipt_outcome']['failed_step'] ?? null;
+    // node.remove: every key revocation finished before the first Hub step went out, the order its plan promises.
+    $rows = DB::table('operation_engine_steps')->where('operation_id', $id)->get(['name', 'status', 'done_ms', 'first_sent_ms']);
+    $keys = $rows->filter(static fn ($step): bool => str_starts_with((string) $step->name, 'revoke-key-'));
+    $hub = $rows->filter(static fn ($step): bool => in_array($step->name, ['read-hub-unit', 'apply-hub-peers'], true) && $step->first_sent_ms !== null);
+    $keysBeforeHub = $keys->isEmpty() || $hub->isEmpty() ? null
+        : $keys->every(static fn ($step): bool => $step->status === 'done' && $step->done_ms !== null && $step->done_ms <= $hub->min('first_sent_ms'));
 
-    return ['recorded' => true, 'kind' => $row->kind, 'status' => $row->status,
+    return ['recorded' => true, 'kind' => $row->kind, 'status' => $row->status, 'keys_before_hub' => $keysBeforeHub,
         'engine_owner' => $state['engine']['owner'] ?? null, 'swamp_run' => isset($state['swamp_run_id']) && ! str_starts_with((string) $state['swamp_run_id'], 'engine-'),
         'actions' => array_values(array_unique($steps)), 'steps' => count($steps), 'failed_step' => is_string($failed) ? $failed : null,
         'lock_key' => $row->lock_key];
