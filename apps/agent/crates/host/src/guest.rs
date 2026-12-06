@@ -17,6 +17,7 @@
 //! [`At::still`] reads the pid again at the end, and a pid that changed, or a process that ended, fails.
 
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::time::Duration;
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -42,7 +43,7 @@ const ID_MAP_BOUND: usize = 64 * 1024;
 pub(crate) const EDIT_BOUND: usize = 1024 * 1024;
 
 /// The time limit of one `incus query`.
-const QUERY_SECONDS: u32 = 10;
+const QUERY_SECONDS: u64 = 10;
 
 /// A local container whose init has been verified, with the descriptors of its `/proc` folder and of its root.
 pub(crate) struct Guest {
@@ -149,7 +150,7 @@ pub(crate) fn temporary(leaf: &str) -> String {
 impl At {
     /// The container, verified as [the module](self) describes, before any action; else why not.
     pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
-        self.guest_with(system, |argv| system.run(QUERY_SECONDS, argv))
+        self.guest_with(system, |argv| At::query_local(system, Duration::from_secs(QUERY_SECONDS), argv))
     }
 
     pub(crate) fn guest_with(&self, system: &impl System, query: impl Fn(&[String]) -> Result<String, String>) -> Result<Guest, String> {
@@ -191,7 +192,7 @@ impl At {
     /// folder the process still answers and is still in the instance's payload cgroup. A process that ended answers nothing
     /// there, even when its pid number now names another one.
     pub(crate) fn still(&self, system: &impl System, guest: &Guest) -> Result<(), String> {
-        self.still_with(guest, |argv| system.run(QUERY_SECONDS, argv))
+        self.still_with(guest, |argv| At::query_local(system, Duration::from_secs(QUERY_SECONDS), argv))
     }
 
     pub(crate) fn still_with(&self, guest: &Guest, query: impl Fn(&[String]) -> Result<String, String>) -> Result<(), String> {

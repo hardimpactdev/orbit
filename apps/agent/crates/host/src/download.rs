@@ -309,17 +309,35 @@ const MAX_PROXY_SETTING: usize = 4096;
 /// The HTTPS proxy the executor's environment names, with its exclusions, read as curl reads them: `https_proxy`, then
 /// `HTTPS_PROXY`; `no_proxy`, then `NO_PROXY`. A Node whose service unit sets a proxy (the nested fleet's
 /// `50-inner-fleet-proxy.conf`) reaches artifacts only through it. The URL is always HTTPS, so `HTTP_PROXY` plays no part.
-/// `None` without a usable proxy setting: the client then connects directly.
+/// The proxy must be a plain `http://host:port` relay with no credentials, as the Git fetch path takes it; any other value
+/// is ignored. `None` without a usable proxy setting: the client then connects directly.
 fn proxy(lookup: impl Fn(&str) -> Option<String>) -> Option<reqwest::Proxy> {
-    let first = |names: [&str; 2]| {
+    let first = |names: [&str; 2], usable: fn(&str) -> bool| {
         names
             .into_iter()
             .filter_map(&lookup)
-            .find(|value| !value.is_empty() && value.len() <= MAX_PROXY_SETTING)
+            .find(|value| !value.is_empty() && value.len() <= MAX_PROXY_SETTING && usable(value))
     };
-    let target = first(["https_proxy", "HTTPS_PROXY"])?;
-    let excluded = first(["no_proxy", "NO_PROXY"]).unwrap_or_default();
+    let target = first(["https_proxy", "HTTPS_PROXY"], plain_proxy)?;
+    let excluded = first(["no_proxy", "NO_PROXY"], |_| true).unwrap_or_default();
     Some(reqwest::Proxy::https(target).ok()?.no_proxy(reqwest::NoProxy::from_string(&excluded)))
+}
+
+/// `http://host:port`, optionally with a final `/`: a host name or IPv4 address, a port from 1 to 65535, and no credentials,
+/// path or query.
+fn plain_proxy(value: &str) -> bool {
+    let Some((host, port)) = value
+        .strip_prefix("http://")
+        .map(|authority| authority.strip_suffix('/').unwrap_or(authority))
+        .and_then(|authority| authority.rsplit_once(':'))
+    else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 /// One request of at most `max` body bytes within `left`, with no redirect followed: the next URL, made absolute against
@@ -517,6 +535,17 @@ mod tests {
         assert!(proxy(other).is_none());
         assert!(proxy(|_| None).is_none());
         assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| "::not a url::".to_owned())).is_none());
+        // Only a plain relay: no credentials, path, other scheme or missing port; an unusable https_proxy falls to HTTPS_PROXY.
+        for value in ["http://user:secret@10.0.0.1:3128", "http://10.0.0.1:3128/path", "https://10.0.0.1:3128", "http://10.0.0.1", "http://10.0.0.1:0", "http://[::1]:3128"] {
+            assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| value.to_owned())).is_none(), "{value}");
+        }
+        assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| "http://proxy.orbit:3128/".to_owned())).is_some());
+        let fallback = |name: &str| match name {
+            "https_proxy" => Some("http://user:secret@10.0.0.1:3128".to_owned()),
+            "HTTPS_PROXY" => Some("http://10.232.2.1:3128".to_owned()),
+            _ => None,
+        };
+        assert!(format!("{:?}", proxy(fallback).unwrap()).contains("Ipv4(10.232.2.1)"));
     }
 
     #[test]

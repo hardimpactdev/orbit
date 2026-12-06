@@ -64,6 +64,12 @@
             "path": "/",
             "pool": "topology-seed",
             "type": "disk"
+          },
+          "apparmor-off": {
+            "type": "disk",
+            "source": "/etc/orbit/apparmor-off",
+            "path": "/sys/module/apparmor/parameters/enabled",
+            "readonly": "true"
           }
         },
         "files": {
@@ -138,6 +144,12 @@
                 "path": "/",
                 "pool": "topology-seed",
                 "type": "disk"
+              },
+              "apparmor-off": {
+                "type": "disk",
+                "source": "/etc/orbit/apparmor-off",
+                "path": "/sys/module/apparmor/parameters/enabled",
+                "readonly": "true"
               }
             },
             "files": {

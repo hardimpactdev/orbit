@@ -86,3 +86,7 @@ When a development Instance captures definitions, a compatible direct Process wi
 ## How it works
 
 <div className="flow-at" data-chart="process/create"></div>
+
+A Node-owned systemd Process runs on the Node's executor instead: one signed plan that checks the unit's account, publishes the unit only when it is missing or holds this Process's own `X-Orbit-Process-ID` line, and starts and enables it, or leaves it stopped and disabled. A unit file that is not the Process's own fails with `process.unit_foreign` and stays untouched. A Node whose executor cannot run the create answers `process.executor_unavailable` (409), and nothing is recorded. Docker Processes, Instance Processes, presets, on-demand Processes and Processes with a managed environment keep the Swamp flow above for now. The nested-fleet proof is `swamp/proof/process/create.cases.yaml`.
+
+<div className="flow-at" data-chart="process/engine/create"></div>

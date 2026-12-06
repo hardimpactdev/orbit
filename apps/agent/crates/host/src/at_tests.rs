@@ -125,6 +125,10 @@ impl Incus {
 }
 
 impl System for Incus {
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -146,7 +150,7 @@ impl System for Incus {
             == strings(&[
                 "/usr/bin/incus",
                 "query",
-                "local:/1.0/instances/copy-1/state?project=copies",
+                "/1.0/instances/copy-1/state?project=copies",
             ])
         {
             if limit != std::time::Duration::from_secs(5) {
