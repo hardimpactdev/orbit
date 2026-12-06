@@ -66,9 +66,15 @@ class SleepLane(RenewLane):
             admitted = self.admitted('POST', 'instances', args, 'nested-default-volume')
             op, instance = int(admitted['id']), int(admitted['target_id'])
             failed = self.terminal(op, expect='failed', seconds=900)
-            detail = (failed.get('error') or {}).get('detail') or ''
-            require(failed['error_code'] == 'instance.container_container_failed' and 'block.mount_options' in detail,
-                    f'nested default could not reach the inner-volume boundary: {failed["error_code"]}')
+            recovery = (failed.get('result') or {}).get('recovery') or {}
+            require(failed['error_code'] == 'instance.container_container_failed' and failed.get('failed_step') == 'container'
+                    and recovery.get('state') == 'retained_for_retry',
+                    f"nested default did not retain a container reservation ({failed['error_code']}, {failed.get('failed_step')})")
+            project_args = ('--project', 'orbit-instances-nested', '-c', 'n', '-f', 'csv')
+            volumes = self.guest(self.node, 'incus', 'storage', 'volume', 'list', 'orbit-instances', *project_args).splitlines()
+            guests = self.guest(self.node, 'incus', 'list', *project_args).splitlines()
+            require(f'inner-{instance}' not in volumes and f'instance-{instance}' not in guests,
+                    'the nested reservation already owns a live guest or volume')
             saved = case_input(self, 'legacy-nested-default', instance, op)
             require(saved['instance'] == instance, 'the historical input changed the default identity')
             self.record('legacy-nested-default', {'instance': instance, 'failed_create': op, 'layout': 'directory'})

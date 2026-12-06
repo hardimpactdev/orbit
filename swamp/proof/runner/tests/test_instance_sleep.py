@@ -96,12 +96,12 @@ class SleepProofTest(unittest.TestCase):
         self.assertEqual(consumer.call_args_list, [call(self.lane, 'pause', 'orders'), call(self.lane, 'resume', 'orders')])
 
     def test_nested_btrfs_fixture_retries_the_same_default_with_the_directory_layout(self):
-        self.lane.guest.return_value = '{"driver":"btrfs"}'
+        self.lane.guest.side_effect = ['{"driver":"btrfs"}', '', '']
         self.lane.project = 15
         self.lane.admitted = Mock(return_value={'id': 42, 'target_id': 12})
         self.lane.terminal = Mock(return_value={
             'error_code': 'instance.container_container_failed',
-            'error': {'detail': 'Invalid option for volume: block.mount_options'},
+            'failed_step': 'container', 'result': {'recovery': {'state': 'retained_for_retry'}},
         })
         self.lane.instance = Mock(return_value=12)
         self.lane.record = Mock()
