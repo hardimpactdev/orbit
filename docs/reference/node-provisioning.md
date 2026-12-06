@@ -106,9 +106,9 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
-A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)). Those tasks make each Node's database recipient key, but only a converge reports it, so only a converge enrolls it with the Gateway.
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/reference/verification-cases#the-agent-under-test)). Those tasks make each Node's database and transient recipient keys and install the transient exec catalogue, but only a converge reports the keys, so only a converge enrolls them with the Gateway.
 
-`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
+`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for proof copies (each copy consumes one CI place; [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires these copies):
 
 | Classification | Requirements | Behavior |
 | --- | --- | --- |
@@ -176,14 +176,14 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes and its [database recipient key](/reference/executor#the-database-recipient-key), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor with its [recipient keys](/reference/executor#the-transient-recipient-key) and catalogue, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), [update policy](#update-policy), and the [system bus](#system-bus) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
 | `network` | Applies VPN hub and peer WireGuard configuration and verifies the handshake |
 | `check` | Updates container presented machine names and reads back software, units, role config, and tunnel state |
 
-The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending.
+The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`, so an agent that systemd kept restarting cannot make the start fail with `start-limit-hit`.
 
 Failed phases stop later phases and retain completed changes without rollback; fix the cause and start a new converge.
 
@@ -216,6 +216,8 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 
 Every converge (including `--base`) writes systemd unit files owned by the Node's roles (`orbit-swamp-worker@.service` for `swamp`, `orbit-websocket.service` for `websocket`) during the `agent` phase and reloads systemd if changed, without restarting running services.
 
+The `gateway` role converge also edits the shared Gateway env. It removes settings no code reads any more. It adds each [forge and registry origin](/reference/gateway-environment#forge-and-registry-origins) that is missing, with its public default, and never changes one that is present.
+
 Once a container Gateway's host serves no release, the `gateway` role keeps `nats-server.service` on the host and stops, disables and removes the host's `orbit-fleet-converge.service` and `orbit-fleet-converge.timer`. It does the same for the host's `orbit-gateway-engine.service` once the inventory records `engine: "container"`, after a release moved the engine consumer into the live container.
 
 ### Kernel policy
@@ -239,6 +241,10 @@ Both `node:add` (`baseline`) and `node:converge` (`agent`) apply the Ubuntu secu
 | `/etc/apt/apt.conf.d/53orbit-reboot-due` and `/usr/local/lib/orbit/reboot-due` | Marks `/var/run/reboot-required` when a protected unit runs an outdated library |
 
 Protected units (`orbit-swamp-*`, `orbit-gateway-*`, `orbit-process-*`, `orbit-agent`, `docker`, `containerd`, `incus*`, `wg-quick@*`) wait for a drained [fleet reboot](/reference/gateway-recovery#fleet-reboot). Nested fleet Nodes keep these files with daily apt timers disabled.
+
+### System bus
+
+Both `node:add` (`baseline`) and `node:converge` (`agent`) make sure the Node has a running system bus. The agent and the executor reach systemd only through it. The tasks install `dbus` only when neither `dbus` nor `dbus-broker` is installed, then enable and start `dbus.socket`. A Node that already has both sees no change. A missing socket fails the Node with `systemd bus unreachable`. See [Node agent requirements](/reference/node-agent#requirements).
 
 ### Shutdown never waits
 

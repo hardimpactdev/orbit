@@ -116,8 +116,10 @@ impl Run for Families {
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRename => orbit_executor_docker::container_rename(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
+            Action::DockerContainerSignal => orbit_executor_docker::container_signal(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerContainerSweep => orbit_executor_docker::container_sweep(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerImageEnsure => docker_image(order),
+            Action::DockerImagePull => orbit_executor_docker::image_pull(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerPromtoolValidate => orbit_executor_docker::promtool_validate(order.input(), order.operation().as_str())
                 .map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerVolumeDedicated => orbit_executor_docker::volume_dedicated(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
@@ -136,6 +138,7 @@ impl Run for Families {
             Action::FileExecutableVersion => host(order, orbit_executor_host::file_version_check, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
+            Action::FileOverwriteInPlace => host(order, orbit_executor_host::file_overwrite_in_place, applied),
             Action::FilePrivateMatch => host(order, orbit_executor_host::private_file_match, json),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::FileSealedEnsure => host(order, orbit_executor_host::sealed_file_ensure, applied),
@@ -149,6 +152,7 @@ impl Run for Families {
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitCleanupEntry => git(order, orbit_executor_git::cleanup_entry),
+            Action::GitCommit => git(order, orbit_executor_git::worktree_commit),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
             Action::GitConfigRead => git(order, orbit_executor_git::config_read),
             // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
@@ -157,6 +161,7 @@ impl Run for Families {
                 orbit_executor_git::fetch_with_private(system, input, orbit_executor_host::NodeSystem::private_order_blob)
             }),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
+            Action::GitMerge => git(order, orbit_executor_git::worktree_merge),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitTreeRead => git(order, orbit_executor_git::tree_read),

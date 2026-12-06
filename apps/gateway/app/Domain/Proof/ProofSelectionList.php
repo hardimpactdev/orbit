@@ -11,6 +11,11 @@ final readonly class ProofSelectionList
 {
     public const string Path = 'swamp/proof/selection.txt';
 
+    /** Each command's own lines, one file per command, spliced in after the include line of Path in file name order (bin/ci-build-plan). */
+    public const string FragmentDirectory = 'swamp/proof/selection.d';
+
+    public const string IncludeLine = '# @include selection.d/*.txt';
+
     private const string CommandPattern = '~\A[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+\z~D';
 
     /** @param list<ProofSelectionRule> $rules */
@@ -32,6 +37,33 @@ final readonly class ProofSelectionList
         }
 
         return new self($rules);
+    }
+
+    /**
+     * The complete list text of a checkout, as bin/ci-build-plan reads it: Path with the files of FragmentDirectory after its
+     * include line, in file name order. Without the include line the list takes no fragments. Null when the checkout has no list.
+     */
+    public static function checkoutText(string $root): ?string
+    {
+        $path = $root.'/'.self::Path;
+        if (! is_file($path)) {
+            return null;
+        }
+        $text = (string) file_get_contents($path);
+        $fragments = glob($root.'/'.self::FragmentDirectory.'/*.txt') ?: [];
+        sort($fragments, SORT_STRING);
+        $lines = preg_split('/(?<=\n)/', $text) ?: [];
+        $at = array_search(true, array_map(static fn (string $line): bool => trim($line) === self::IncludeLine, $lines), true);
+        if ($at === false || $fragments === []) {
+            return $text;
+        }
+        $body = '';
+        foreach ($fragments as $fragment) {
+            $content = (string) file_get_contents($fragment);
+            $body .= '# '.self::FragmentDirectory.'/'.basename($fragment)."\n".$content.(str_ends_with($content, "\n") ? '' : "\n");
+        }
+
+        return implode('', array_slice($lines, 0, $at + 1)).$body.implode('', array_slice($lines, $at + 1));
     }
 
     /** The rule of the last line that matches the path, or null when no line does. */

@@ -62,6 +62,71 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name:
+    "defaulted settings are added when missing and a present value stays as it was",
+  ignore: !hasAnsible,
+  fn() {
+    const folder = Deno.makeTempDirSync();
+    const env = `${folder}/gateway.env`;
+    Deno.writeTextFileSync(
+      env,
+      "APP_KEY=base64:abc\nexport ORBIT_GITHUB_API_URL=http://127.0.0.1:18080\n",
+    );
+    Deno.chmodSync(env, 0o600);
+    const names = [
+      "Read the Gateway environment",
+      "Find the defaulted settings the Gateway environment names",
+      "Add the public defaults the Gateway environment lacks",
+    ];
+    const tasks = names.map((name) => runtime.find((t) => t.name === name));
+    assertEquals(tasks.every((task) => task !== undefined), true);
+    const settings = [
+      { name: "ORBIT_GITHUB_API_URL", default: "https://api.github.com" },
+      { name: "ORBIT_PACKAGIST_URL", default: "https://packagist.org" },
+    ];
+    const run = (environment: string) => {
+      const play = [{
+        hosts: "localhost",
+        gather_facts: false,
+        vars: {
+          rt: { gateway: { environment, default_settings: settings } },
+        },
+        tasks,
+      }];
+      Deno.writeTextFileSync(`${folder}/play.yml`, JSON.stringify(play));
+      const done = new Deno.Command("ansible-playbook", {
+        args: ["-i", "localhost,", "-c", "local", `${folder}/play.yml`],
+        env: {
+          ANSIBLE_HOME: `${folder}/home`,
+          ANSIBLE_LOCAL_TEMP: `${folder}/tmp`,
+          ANSIBLE_NOCOLOR: "1",
+        },
+      }).outputSync();
+      assertEquals(done.success, true, new TextDecoder().decode(done.stdout));
+    };
+    run(env);
+    run(env);
+    assertEquals(
+      Deno.readTextFileSync(env),
+      "APP_KEY=base64:abc\nexport ORBIT_GITHUB_API_URL=http://127.0.0.1:18080\nORBIT_PACKAGIST_URL=https://packagist.org\n",
+    );
+    assertEquals(Deno.statSync(env).mode! & 0o777, 0o600);
+    // A Gateway without the shared file (a plain checkout) is left alone.
+    run(`${folder}/absent.env`);
+    assertEquals(Deno.statSync(env).isFile, true);
+    let absent = true;
+    try {
+      Deno.statSync(`${folder}/absent.env`);
+      absent = false;
+    } catch {
+      // expected
+    }
+    assertEquals(absent, true);
+    Deno.removeSync(folder, { recursive: true });
+  },
+});
+
 Deno.test("host recovery removal requires a committed handover in the recorded inventory version", () => {
     const tasks = parse(Deno.readTextFileSync(
         new URL("../ansible/tasks/gateway-retire.yml", import.meta.url),

@@ -51,6 +51,9 @@ pub fn unit_failed_list(
         .unit_bus()
         .systemctl(&argv, std::time::Duration::from_secs(u64::from(timeout_seconds)))
         .map_err(|_| failed())?;
+    if crate::systemd_bus::unreachable(&exit) {
+        return Err(Failure::new("systemd.unit_failed_list_failed", crate::systemd_bus::UNREACHABLE));
+    }
     if exit.code != Some(0) || exit.stdout.len() > MAX_STDOUT {
         return Err(failed());
     }

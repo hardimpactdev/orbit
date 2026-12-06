@@ -84,7 +84,11 @@ const COMMON_UNITS: &[&str] = &[
     "apt-daily-upgrade.timer",
     "wg-quick@orbit.service",
 ];
-const SERVICES_UNITS: &[&str] = &["docker.service", "containerd.service", "orbit-websocket.service"];
+const SERVICES_UNITS: &[&str] = &[
+    "docker.service",
+    "containerd.service",
+    "orbit-websocket.service",
+];
 const ROUTER_UNITS: &[&str] = &[
     "caddy.service",
     "orbit-node-worker.service",
@@ -154,7 +158,10 @@ fn active_name(name: &str) -> bool {
 }
 
 fn unit_chars(middle: &str) -> bool {
-    !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+    !middle.is_empty()
+        && middle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
 }
 
 /// The active services the router profile lists: PHP-FPM pools, Process units, Incus, and Orbit's DNS and ingress units.
@@ -165,17 +172,21 @@ fn router_active_name(name: &str) -> bool {
     let php = stem
         .strip_prefix("php")
         .and_then(|rest| rest.strip_suffix("-fpm"))
-        .is_some_and(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        .is_some_and(|version| {
+            !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
     let process = stem.strip_prefix("orbit-process-").is_some_and(|rest| {
         rest.split_once('-').is_some_and(|(id, unit)| {
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && unit_chars(unit)
         })
     });
-    let incus = stem.strip_prefix("incus").is_some_and(|rest| rest.is_empty() || unit_chars(rest));
+    let incus = stem
+        .strip_prefix("incus")
+        .is_some_and(|rest| rest.is_empty() || unit_chars(rest));
     // `orbit-<any>-dns<any>` or `orbit-<any>-ingress<any>`, as the collector's pattern: the marker may follow `orbit-` at once.
-    let orbit = stem
-        .strip_prefix("orbit-")
-        .is_some_and(|rest| unit_chars(rest) && (rest.contains("-dns") || rest.contains("-ingress")));
+    let orbit = stem.strip_prefix("orbit-").is_some_and(|rest| {
+        unit_chars(rest) && (rest.contains("-dns") || rest.contains("-ingress"))
+    });
     php || process || incus || orbit
 }
 
@@ -191,7 +202,10 @@ fn canonical(value: &Value) -> String {
                 .collect();
             format!("{{{}}}", inner.join(","))
         }
-        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
         other => other.to_string(),
     }
 }
@@ -826,7 +840,10 @@ async fn collect(
     }
 
     let mut units = Map::new();
-    for name in COMMON_UNITS.iter().chain(if router { ROUTER_UNITS } else { SERVICES_UNITS }) {
+    for name in COMMON_UNITS
+        .iter()
+        .chain(if router { ROUTER_UNITS } else { SERVICES_UNITS })
+    {
         units.insert((*name).to_owned(), unit(reader, name).await);
     }
     let agent_running = running(
@@ -945,14 +962,29 @@ async fn collect(
 /// and the link's MTU, state, addresses and routes, from `wireguard.device.read` and `network.link.read`. No private key is
 /// read: the device read never answers one.
 async fn wireguard(reader: &mut Reader) -> Value {
-    let link = reader.read("network.link.read", json!({"interface": WIREGUARD})).await;
-    let device = reader.read("wireguard.device.read", json!({"interface": WIREGUARD})).await;
+    let link = reader
+        .read("network.link.read", json!({"interface": WIREGUARD}))
+        .await;
+    let device = reader
+        .read("wireguard.device.read", json!({"interface": WIREGUARD}))
+        .await;
     match (link, device) {
-        (Ok(link), Ok(device)) if link["state"] == "absent" || device["state"] == "absent" => missing(),
-        (Ok(link), Ok(device)) if link["state"] == "present" && device["state"] == "present" && link["kind"] == "wireguard" => {
+        (Ok(link), Ok(device)) if link["state"] == "absent" || device["state"] == "absent" => {
+            missing()
+        }
+        (Ok(link), Ok(device))
+            if link["state"] == "present"
+                && device["state"] == "present"
+                && link["kind"] == "wireguard" =>
+        {
             let state = json!([
-                device["public_key"], device["listen_port"], link["mtu"], link["up"],
-                link["addresses"], link["routes"], device["peers"],
+                device["public_key"],
+                device["listen_port"],
+                link["mtu"],
+                link["up"],
+                link["addresses"],
+                link["routes"],
+                device["peers"],
             ]);
             ok(json!({"sha256": sha256_hex(&canonical(&state))}))
         }
@@ -1131,6 +1163,8 @@ async fn advance(id: i64) -> laravel::Result<()> {
     finish(id, outcome).await
 }
 
+crate::families::local_plan!(PLAN);
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1253,6 +1287,8 @@ mod tests {
     }
 }
 
+crate::families::engine_handler!(HANDLER);
+
 #[cfg(test)]
 mod router_tests {
     use serde_json::json;
@@ -1261,12 +1297,25 @@ mod router_tests {
 
     #[test]
     fn lists_only_the_router_services_the_collector_listed() {
-        for name in ["php8.4-fpm.service", "orbit-process-12-web.service", "incus.service", "incus-user.service",
-            "orbit-cluster-dns.service", "orbit--dns.service", "orbit-edge-ingress.service"] {
+        for name in [
+            "php8.4-fpm.service",
+            "orbit-process-12-web.service",
+            "incus.service",
+            "incus-user.service",
+            "orbit-cluster-dns.service",
+            "orbit--dns.service",
+            "orbit-edge-ingress.service",
+        ] {
             assert!(router_active_name(name), "{name}");
         }
-        for name in ["php-fpm.service", "orbit-process-x-web.service", "orbit-dns.service", "postgresql.service",
-            "orbit-cluster-dns.socket", "orbit-a b-dns.service"] {
+        for name in [
+            "php-fpm.service",
+            "orbit-process-x-web.service",
+            "orbit-dns.service",
+            "postgresql.service",
+            "orbit-cluster-dns.socket",
+            "orbit-a b-dns.service",
+        ] {
             assert!(!router_active_name(name), "{name}");
         }
     }
@@ -1277,6 +1326,10 @@ mod router_tests {
         let b = json!([{"a": [2, {"x": 0, "y": 1}], "b": 1}]);
         assert_eq!(canonical(&a), canonical(&b));
         assert_eq!(sha256_hex(&canonical(&a)), sha256_hex(&canonical(&b)));
-        assert_ne!(canonical(&a), canonical(&json!([{"a": [{"x": 0, "y": 1}, 2], "b": 1}])), "array order counts");
+        assert_ne!(
+            canonical(&a),
+            canonical(&json!([{"a": [{"x": 0, "y": 1}, 2], "b": 1}])),
+            "array order counts"
+        );
     }
 }

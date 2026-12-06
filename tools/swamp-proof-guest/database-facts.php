@@ -44,6 +44,7 @@ declare(strict_types=1);
 //                                                                   answers the key it held before
 //
 // One JSON line on stdout. No password leaves this program: it prints facts only.
+use App\Infrastructure\Engine\EngineBus;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
@@ -59,6 +60,7 @@ $result = match (true) {
     isset($input['plant']) => plant($input['plant']),
     isset($input['role_login']) => roleLogin((string) $input['server'], (string) $input['role_login']),
     isset($input['recipient']) => recipient($input['recipient']),
+    isset($input['transient_recipient']) => transientRecipient((string) $input['transient_recipient']),
     isset($input['operation']) => operation((int) $input['operation']),
     isset($input['tables']) => tables((string) $input['tables']),
     isset($input['slug']) => connection((string) $input['slug']),
@@ -272,6 +274,28 @@ function recipient(array $request): array
     }
 
     return ['recipient' => $node->executor_database_recipient];
+}
+
+/**
+ * Whether the Gateway records the Node's transient recipient (docs/reference/executor.md#the-transient-recipient-key), and whether the
+ * Node's executor reports that recipient's digest and the Gateway's own catalogue digest. The public half only.
+ */
+function transientRecipient(string $name): array
+{
+    $node = DB::table('nodes')->where('name', $name)->first(['id', 'executor_transient_recipient']);
+    if ($node === null) {
+        throw new RuntimeException("no Node {$name}");
+    }
+    $recorded = is_string($node->executor_transient_recipient) ? base64_decode($node->executor_transient_recipient, true) : false;
+    $catalogue = hash_file('sha256', base_path('resources/agent/schedule-transient-profiles.json'));
+    $bus = app(EngineBus::class);
+    $reports = static fn (string $feature): bool => $bus->supportsNodePlan((int) $node->id, [], [$feature]);
+
+    return [
+        'recorded' => $recorded !== false && strlen($recorded) === SODIUM_CRYPTO_BOX_PUBLICKEYBYTES,
+        'reported_recipient' => $recorded !== false && $reports('systemd.transient.exec.recipient.'.hash('sha256', $recorded)),
+        'reported_catalogue' => is_string($catalogue) && $reports('systemd.transient.exec.catalogue.'.$catalogue),
+    ];
 }
 
 function server(string $slug): object

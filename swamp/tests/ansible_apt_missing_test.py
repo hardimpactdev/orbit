@@ -113,6 +113,19 @@ class AptMissingTest(unittest.TestCase):
         wrong = {'update_policy': {'packages': ['unattended-upgrades=2.10', 'needrestart']}}
         self.assertRegex(self.run_install(finder, install, held, wrong), r'"update_cache": true')
 
+    def test_the_system_bus_installs_only_where_neither_bus_package_is(self):
+        path = TASKS / 'node-system-bus.yml'
+        finder, install = task(path, 'Find the system bus package'), task(path, 'Install the system bus')
+        skipped = r'TASK \[Install the system bus\][^\n]*\n[^\n]*skipping'
+        for held in ({'dbus': ['1.16.2-2ubuntu2', 'ii ']}, {'dbus-broker': ['36-1', 'ii ']}, {'dbus': ['1.16.2', 'hi ']}):
+            output = self.run_install(finder, install, held)
+            self.assertRegex(output, skipped, held)
+            self.assertIn('changed=0', output)
+        output = self.run_install(finder, install, {})
+        self.assertNotRegex(output, skipped)
+        self.assertRegex(output, r'"update_cache": true')
+        self.assertRegex(output, r'"name": "dbus"')
+
     def test_every_index_read_of_an_install_waits_for_a_missing_package(self):
         """An apt install that reads the index runs only when its finder names a missing package, or under a guard of its own."""
         # These read the index only on their own path to an install: Incus missing, or a tool that misses its pin.

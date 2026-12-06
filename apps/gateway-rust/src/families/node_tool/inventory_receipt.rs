@@ -111,7 +111,13 @@ mod tests {
         ))
         .unwrap();
         let fields = report.as_object_mut().unwrap();
-        for key in ["websocket_ready", "backing_containers", "executor_relay_user", "executor_relay_group", "powersync"] {
+        for key in [
+            "websocket_ready",
+            "backing_containers",
+            "executor_relay_user",
+            "executor_relay_group",
+            "powersync",
+        ] {
             fields.remove(key);
         }
         fields.insert("profile".into(), json!("router"));
@@ -133,8 +139,14 @@ mod tests {
         let units = fields["units"].as_object_mut().unwrap();
         let unit = units["orbit-agent.service"].clone();
         units.remove("orbit-websocket.service");
-        for name in ["caddy.service", "orbit-node-worker.service", "incus.service", "dnsmasq.service",
-            "systemd-resolved.service", "orbit-cluster-dns.service"] {
+        for name in [
+            "caddy.service",
+            "orbit-node-worker.service",
+            "incus.service",
+            "dnsmasq.service",
+            "systemd-resolved.service",
+            "orbit-cluster-dns.service",
+        ] {
             units.insert(name.into(), unit.clone());
         }
         fields.insert("active_services".into(), json!({"status": "ok", "units": {"php8.4-fpm.service": unit, "orbit-cluster-dns.service": unit}}));
@@ -149,7 +161,8 @@ mod tests {
         services_field["websocket_ready"] = json!({"status": "ok", "ready": true});
         assert!(!super::valid(&services_field));
         let mut database = report.clone();
-        database["active_services"]["units"]["postgresql@16-main.service"] = report["units"]["orbit-agent.service"].clone();
+        database["active_services"]["units"]["postgresql@16-main.service"] =
+            report["units"]["orbit-agent.service"].clone();
         assert!(!super::valid(&database));
         let mut unread = report.clone();
         unread["firewall"] = json!({"status": "read_error"});

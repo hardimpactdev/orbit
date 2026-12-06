@@ -25,6 +25,8 @@ use crate::{
 };
 
 pub(crate) const KIND: &str = "analytics.update";
+/// The other kind whose container create carries a sealed Process environment.
+const PROCESS_CREATE: &str = "process.create";
 const REPOSITORY: &str = "ghcr.io/plausible/community-edition";
 const REGISTRY_PATH: &str = "plausible/community-edition";
 const LABELS: [&str; 4] = [
@@ -992,7 +994,8 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
 }
 
 /// Signs one order whose sealed box carries the Process environment, bound to that exact order and opened only by the
-/// Node's recipient key. The environment is read from the Process now and is never in the Operation.
+/// Node's recipient key. The environment is read from the Process now and is never in the Operation. `analytics.update`'s
+/// replacement container and `process.create`'s container use it.
 pub(crate) async fn sign_sealed(
     id: i64,
     step: &StepRow,
@@ -1006,20 +1009,27 @@ pub(crate) async fn sign_sealed(
         working_directory: Option<String>,
         node_id: i64,
         process_id: i64,
+        kind: String,
     }
-    let unavailable = || engine::fail("analytics.environment_unavailable");
     let found = gateway_db()?
         .query(
             "select p.runtime_config, n.executor_database_recipient as recipient, p.restart_policy, p.working_directory,
-                n.id as node_id, p.id as process_id
+                n.id as node_id, p.id as process_id, o.kind
              from operations o join processes p on p.id = json_extract(o.input,'$.process_id')
-             join nodes n on n.id = o.node_id where o.id = ? and o.kind = ? and o.status = 'running'",
+             join nodes n on n.id = o.node_id where o.id = ? and o.kind in (?, ?) and o.status = 'running'",
         )
         .bind(id)
         .bind(KIND)
+        .bind(PROCESS_CREATE)
         .select_one_as::<Sealing>()
         .await?
-        .ok_or_else(unavailable)?;
+        .ok_or_else(|| engine::fail("analytics.environment_unavailable"))?;
+    let code = if found.kind == KIND {
+        "analytics.environment_unavailable"
+    } else {
+        "process.environment_unavailable"
+    };
+    let unavailable = || engine::fail(code);
     let recipient = found
         .recipient
         .filter(|key| seal::contributory(key))

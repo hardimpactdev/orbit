@@ -67,6 +67,7 @@ additionalFiles:
   - ansible/tasks/node-ufw.yml
   - ansible/files/node-ufw.py
   - ansible/tasks/node-update-policy.yml
+  - ansible/tasks/node-system-bus.yml
   - ansible/tasks/node-executor.yml
   - ansible/operation-fleet-reboot.yml
   - ansible/tasks/fleet-reboot-record.yml

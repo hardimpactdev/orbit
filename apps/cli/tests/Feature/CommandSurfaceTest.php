@@ -578,7 +578,7 @@ it('keeps the exact approved arguments options and defaults', function (): void 
             'json' => false,
         ]],
         'activity:show' => [['activity'], ['json' => false]],
-        'analytics:credentials' => [[], ['set' => false, 'api-key' => null, 'unset' => false, 'json' => false]],
+        'analytics:credentials' => [[], ['set' => false, 'api-key' => null, 'management-email' => false, 'management-password' => false, 'plugins-domain' => null, 'unset' => false, 'json' => false]],
         'analytics:update' => [['version'], ['json' => false]],
         'project:list' => [[], ['node' => null, 'json' => false]],
         'project:create' => [
@@ -1113,8 +1113,6 @@ it('keeps the exact approved arguments options and defaults', function (): void 
             'instance:node-service:attach', 'instance:node-service:list', 'instance:unregister' => ['instance'],
             'instance:node-service:detach' => ['instance', 'target'],
             'firewall:allow' => ['port'],
-            'proof' => ['orbit-command'],
-            'proof:run' => ['commit'],
             'project:document:list' => ['project'],
             'project:document:search' => ['project', 'query'],
             'project:document:create' => ['project', 'name'],

@@ -99,16 +99,19 @@ ROOT = plan.ROOT
 
 # Unconditional infrastructure and policy: explicit exceptions so new jobs cannot evade the table.
 NON_CHECKS = {'ci-policy', 'changes', 'gateway-release', 'required', 'cli-release', 'proof-run', 'proof-eligibility', 'delivery', 'main-required',
+              'standalone-proof-plan', 'standalone-proof-inert', 'standalone-proof',
               'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches', 'agent-release-cache'}
 OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-required', 'main-release-inputs', 'gateway-test-caches', 'web-test-caches',
+                      'standalone-proof-inert', 'standalone-proof',
                       'agent-test-caches', 'agent-release-cache'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
-UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30}
+# The standalone proof in shadow (ADR 0277): it gates nothing while in shadow; a slot wait, the copy and at most 60 minutes of cases.
+UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30, 'standalone-proof': 120}
 PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
 RUST_GATEWAY_JOBS = {
     'rust-gateway', 'rust-gateway/fmt', 'rust-gateway/clippy', 'rust-gateway/archive',
     'rust-gateway/test', 'rust-gateway/release', 'rust-gateway/release/build',
-    'main-rust-gateway', 'main-rust-gateway/build',
+    'main-rust-gateway', 'main-rust-gateway/build', 'standalone-proof-binary',
 }
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
@@ -123,6 +126,20 @@ def budget_errors(workflows, checks, fixture_budget):
 
     def reject(name, rule):
         errors.append(f'{name}: {rule}')
+
+    def check_limit(label, limit, expected):
+        if limit is None:
+            reject(label, 'missing timeout-minutes')
+            return
+        if type(limit) is not int:
+            reject(label, 'timeout-minutes must be an integer')
+            return
+        caps = {'agent-release': 30, 'agent/test': 8, 'web': 12}
+        cap = 30 if label in RUST_GATEWAY_JOBS else caps.get(label, 4)
+        if label not in UNGATED_LIMITS and limit > cap:
+            reject(label, f'timeout-minutes exceeds {cap} minutes')
+        if expected is not None and limit != expected:
+            reject(label, f'timeout-minutes must equal ceiling rounded up: {expected}, got {limit}')
 
     def visit(file, inherited=(), caller=None, stack=()):
         if file in stack:
@@ -171,19 +188,16 @@ def budget_errors(workflows, checks, fixture_budget):
                     visit(target, needs, label, (*stack, file))
                 continue
             limit = job.get('timeout-minutes')
-            if limit is None:
-                reject(label, 'missing timeout-minutes')
-            elif label == 'required':
+            if label == 'agent' and limit == '${{ matrix.timeout }}':
+                for entry in job['strategy']['matrix']['include']:
+                    lane = f"agent/{entry['duty']}"
+                    ceiling = checks[key].get('job_ceilings', {}).get(lane, checks[key]['ceiling'])
+                    check_limit(lane, entry.get('timeout'), math.ceil(ceiling / 60))
+            elif label == 'required' and limit is not None:
                 if limit != expected:
                     reject(label, 'timeout must be 2 minutes, or 275 only for blocking selected proof')
-            elif type(limit) is not int:
-                reject(label, 'timeout-minutes must be an integer')
             else:
-                cap = 30 if label in RUST_GATEWAY_JOBS or label == 'agent-release' else 12 if label == 'web' else 4
-                if label not in UNGATED_LIMITS and limit > cap:
-                    reject(label, f'timeout-minutes exceeds {cap} minutes')
-                if expected is not None and limit != expected:
-                    reject(label, f'timeout-minutes must equal ceiling rounded up: {expected}, got {limit}')
+                check_limit(label, limit, expected)
 
     visit('ci.yml')
     return errors
@@ -261,6 +275,14 @@ class CiBudgetTest(unittest.TestCase):
         changed = copy.deepcopy(self.workflows)
         changed['swamp-shape.yml']['jobs']['shape']['timeout-minutes'] = 4
         self.assert_rejected(changed, 'swamp/shape', 'must equal ceiling')
+
+    def test_agent_test_lane_has_its_own_budget(self):
+        changed = copy.deepcopy(self.workflows)
+        lint, test = changed['ci.yml']['jobs']['agent']['strategy']['matrix']['include']
+        test['timeout'] = lint['timeout']
+        self.assert_rejected(changed, 'agent/test', 'must equal ceiling')
+        lint['timeout'] = 8
+        self.assert_rejected(changed, 'agent/check and lint', 'exceeds 4')
 
     def test_fixture_ceiling_is_required_and_its_dependency_cannot_form_a_chain(self):
         self.assertEqual(240, self.fixture_budget['shard_ceiling_seconds'])

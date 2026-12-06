@@ -38,6 +38,10 @@ final readonly class TaskCheckIntent
             }
             $intent = $this->capture($group, $input);
             $node = ValidatedData::integer($intent['node_id']);
+            // A handoff check of a copy on the executor brings its base in through a child sync first (TaskCheckBase).
+            if (app(RustTaskCheck::class)->handoffSupported($intent)) {
+                return app(TaskCheckBase::class)->admit($group, $intent, $caller, $request);
+            }
             if (($steps = app(RustTaskCheck::class)->plan($intent)) !== null) {
                 $operation = $this->start->execute('tasks.check', 'task_group', $group->id, $node, $intent, $caller, $request,
                     lockKey: OperationStore::lockKey('instance', ValidatedData::integer($intent['instance_id'])), start: false);

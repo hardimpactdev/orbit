@@ -47,6 +47,7 @@ final readonly class MetricsRoleInput
                 $target = $item->node;
                 $selected = $enabled && $item->selection->selected;
                 $fleet[] = ['exporter_node_id' => $target->id, 'enabled' => $selected, 'metrics_address' => $node->wireguard_ip,
+                    'package_owned' => app(ExporterPackageOwnership::class)->owns($target->id),
                     'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($target),
                     'runtime' => ['ssh_execution' => $ssh, 'configuration' => $files['/etc/orbit/metrics/prometheus.yml']],
                     'service' => $this->service($node, $target, $selected, $gateway)];

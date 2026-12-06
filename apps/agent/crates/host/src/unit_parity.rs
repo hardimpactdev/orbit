@@ -99,8 +99,7 @@ fn systemctl(
     let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat();
     // On the host a read goes through systemd's D-Bus API; inside a guest `systemctl` runs there.
     let exit = match at {
-        None if args.first() == Some(&"show") => system.unit_bus().systemctl(&call, limit),
-        None => system.run_for(limit, &call),
+        None => system.unit_bus().systemctl(&call, limit),
         Some(at) => system.run_for(limit, &at.exec(limit, &call)),
     }
     .map_err(|error| Failure::new(code, error))?;
@@ -431,6 +430,9 @@ fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) 
             .map_err(|_| failed())?
     } else {
         let output = system.unit_bus().systemctl(&args, limit).map_err(|_| failed())?;
+        if crate::systemd_bus::unreachable(&output) {
+            return Err(Failure::new(code, crate::systemd_bus::UNREACHABLE));
+        }
         if output.stdout.len() > 8192 {
             return Err(failed());
         }

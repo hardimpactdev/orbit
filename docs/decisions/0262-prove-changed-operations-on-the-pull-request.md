@@ -6,7 +6,7 @@ description: "In progress. A check runs only when its inputs change, on the pull
 
 # ADR 0262: Prove changed operations on the pull request
 
-A check runs when its inputs change, and only then, on the pull request. The quick checks stay as they are. The [proof](/cli/proof/run) of every operation that a change touches runs on the same pull request and blocks the merge. It replaces the shape-gate fixtures, which test the same automation a second time against stand-ins. The after-merge consumers and the nightly sweep are removed.
+A check runs when its inputs change, and only then, on the pull request. The quick checks stay as they are. The [proof](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) of every operation that a change touches runs on the same pull request and blocks the merge. It replaces the shape-gate fixtures, which test the same automation a second time against stand-ins. The after-merge consumers and the nightly sweep are removed.
 
 ## Status
 
@@ -33,7 +33,7 @@ Orbit's CI has three stages:
 - **Release** on main: the same checks again, unless the merged tree matches a green pull request tree, then the CLI release and the docs site.
 - **After-merge consumers** (the Main full set): `Main deferred fixtures` runs the fixtures that pull requests skip, on every push and every 10 minutes, and sweeps the whole set every night; `Main full set` runs the same sweep on demand; `Main copy proof` runs a report-only proof of the newest main commit. Their shards queue for the self-hosted runners they are pinned to. Nothing waits for their result, so a failure surfaces after the merge, when main is already red.
 
-The shape-gate fixtures are 179 test files under `swamp/tests/`, `swamp/bin/` and `swamp/extensions/`, registered in `.github/ci/fixtures/`. Most run a shipped playbook or workflow on the CI runner against stand-ins: this machine as the Node, a stand-in Incus, no network. They declare about 6.6 hours of single-worker time; `ansible_instance_migrate_test.ts` alone declares 2.3 hours. The [proof](/cli/proof/run) runs the same operations end to end, through the Gateway and Swamp, against a nested fleet. The two layers test the same behavior twice.
+The shape-gate fixtures are 179 test files under `swamp/tests/`, `swamp/bin/` and `swamp/extensions/`, registered in `.github/ci/fixtures/`. Most run a shipped playbook or workflow on the CI runner against stand-ins: this machine as the Node, a stand-in Incus, no network. They declare about 6.6 hours of single-worker time; `ansible_instance_migrate_test.ts` alone declares 2.3 hours. The proof runs the same operations end to end, through the Gateway and Swamp, against a nested fleet. The two layers test the same behavior twice.
 
 The after-merge stage exists for two reasons: 18 fixture files are too slow for the pull request budget, and an input list may miss a file, so a nightly run of everything guards against it. Both are answered better at their root: slow work is sharded over more capacity ([ADR 0260](/decisions/0260-share-ci-places-between-runners-and-proof-copies)), and a missing input is a bug in the input list.
 
@@ -53,7 +53,7 @@ There are no after-merge consumers and no nightly sweep. Main builds and release
 
 ### Proof is the test of an operation
 
-When a change touches an operation's code, its proof cases run on the pull request: `proof:run` selects the changed cases, groups them into batches, and balances the batches over copies, as [proof:run](/cli/proof/run) describes. The proof is part of `Required checks` and blocks the merge. No switch makes it report-only: the only proof switch, `ORBIT_PROOF_ENABLED`, decides whether CI runs proof at all.
+When a change touches an operation's code, its proof cases run on the pull request: `proof:run` selects the changed cases, groups them into batches, and balances the batches over copies, as proof:run describes. The proof is part of `Required checks` and blocks the merge. No switch makes it report-only: the only proof switch, `ORBIT_PROOF_ENABLED`, decides whether CI runs proof at all.
 
 The shape-gate fixtures are retired. For each fixture file, a case that a proof case does not already cover becomes a proof case of its operation when it is reasonably expected to happen in normal use. A case for a rare situation is not kept: the operation is designed so that the situation cannot occur.
 
@@ -132,5 +132,5 @@ The quick checks of a public repository run on GitHub-hosted runners, except fix
 
 - Components: apps/gateway, apps/docs
 - ADRs: [0260](/decisions/0260-share-ci-places-between-runners-and-proof-copies)
-- Detail: [Implementation loop: CI](/reference/implementation-loop#ci); [proof:run](/cli/proof/run); the Main full set page, removed in step 2
+- Detail: [Implementation loop: CI](/reference/implementation-loop#ci); proof:run; the Main full set page, removed in step 2
 - Verify: a pull request that changes one operation runs that operation's proof cases and no fixture; `Required checks` fails on a failing proof case; main runs its quick checks only on a merged tree that differs and runs no proof; no after-merge consumer or nightly sweep runs
