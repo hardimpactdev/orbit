@@ -267,6 +267,60 @@ fn sealed_file_delivers_for_one_numeric_reader_at_mode_0400() {
     assert_eq!(system.read("/private"), bytes);
 }
 
+/// The recipient file holds raw 32 bytes, or the 32 bytes in standard base64 as converge writes it
+/// (`swamp/ansible/tasks/node-executor.yml`), with at most one trailing newline. Anything else is refused.
+#[test]
+fn sealed_file_accepts_a_raw_or_base64_recipient_and_refuses_other_formats() {
+    let secret = SecretKey::generate(&mut OsRng);
+    let raw = secret.to_bytes();
+    let encoded = STANDARD.encode(raw);
+    let with = |suffix: &str| [encoded.as_bytes(), suffix.as_bytes()].concat();
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("raw 32 bytes", raw.to_vec(), true),
+        ("converge base64", encoded.clone().into_bytes(), true),
+        ("base64 and a newline", with("\n"), true),
+        ("base64 and two newlines", with("\n\n"), false),
+        ("base64 and a carriage return", with("\r\n"), false),
+        ("base64 and a space", with(" "), false),
+        ("raw 31 bytes", raw[..31].to_vec(), false),
+        ("raw 33 bytes", [raw.as_slice(), &[0]].concat(), false),
+        ("base64 of 31 bytes", STANDARD.encode(&raw[..31]).into_bytes(), false),
+        ("base64 of 33 bytes", STANDARD.encode([raw.as_slice(), &[0]].concat()).into_bytes(), false),
+        ("bad base64", [b"!".as_slice(), &encoded.as_bytes()[1..]].concat(), false),
+        ("unpadded base64", encoded.trim_end_matches('=').as_bytes().to_vec(), false),
+        ("empty", Vec::new(), false),
+    ];
+    let bytes = b"fixture-recipient-format";
+    let digest = sha256(bytes);
+    let sealed = STANDARD.encode(secret.public_key().seal(&mut OsRng, bytes).expect("seal"));
+    for (name, recipient, accepted) in cases {
+        let system = Fake::new();
+        fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
+            .expect("private directory");
+        system.write("/recipient", &recipient);
+        fs::set_permissions(system.path("/recipient"), fs::Permissions::from_mode(0o600))
+            .expect("recipient mode");
+        let input = json!({
+            "path": "/private", "recipient_path": "/recipient",
+            "owner": {"user": "self", "group": "self", "mode": "0600"},
+            "sealed": sealed, "sha256": digest,
+        });
+        match sealed_file_ensure(&system, &input) {
+            Ok(changes) => {
+                assert!(accepted, "{name}: accepted");
+                assert_eq!(changes, 1, "{name}");
+                assert_eq!(system.read("/private"), bytes, "{name}");
+            }
+            Err(failure) => {
+                assert!(!accepted, "{name}: refused with {}", failure.code);
+                assert_eq!(failure.code, "file.sealed_failed", "{name}");
+                assert_eq!(failure.detail, "sealed file update failed", "{name}");
+                assert!(!system.path("/private").exists(), "{name}: nothing published");
+            }
+        }
+    }
+}
+
 fn attributes_of(system: &Fake, path: &str) -> (u32, u32, u32) {
     let metadata = fs::metadata(system.path(path)).expect("file attributes");
     (metadata.uid(), metadata.gid(), metadata.mode() & 0o777)
