@@ -20,10 +20,40 @@ pub(super) const HANDLER: crate::families::EngineHandler = crate::families::Engi
     on_receipt: |_, _| Box::pin(async { Ok(()) }),
 };
 
-#[derive(laravel::db::FromRow)]
 struct Checkout {
     checkout_path: String,
     user: String,
+}
+
+/// The admitted host placement: `direct_import` names this Node, an absolute folder with no empty, `.` or `..` part and
+/// no control character, and a Linux account name; `production_control` is absent. `None` for anything else.
+fn host_placement(input: &Value, node: i64) -> Option<Checkout> {
+    if !input["production_control"].is_null() || !input["replace"].is_boolean() {
+        return None;
+    }
+    let plan = &input["direct_import"];
+    let base = plan["base"].as_str()?;
+    let user = plan["user"].as_str()?;
+    let path_ok = base.len() <= 4096
+        && base.starts_with('/')
+        && base != "/"
+        && !base.chars().any(char::is_control)
+        && base
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    let user_ok = (1..=32).contains(&user.len())
+        && user
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_')
+        && user
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-".contains(&c));
+    (plan["node_id"] == node && path_ok && user_ok).then(|| Checkout {
+        checkout_path: base.to_owned(),
+        user: user.to_owned(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -162,17 +192,21 @@ async fn advance(id: i64) -> laravel::Result<()> {
     let deadline = state["engine"]["deadline_ms"]
         .as_i64()
         .ok_or_else(incompatible)?;
-    let checkout = tx.query("select i.checkout_path, n.user from instances i join nodes n on i.node_id=n.id
-        where i.id=? and i.node_id=? and i.status='active' and i.provisioning_step='active'
-        and i.source_is_laravel=0 and n.status='active'
-        and exists (select 1 from node_roles where node_id=n.id and role='app-dev' and status='active')
-        and not exists (select 1 from node_roles where node_id=n.id and role='app-prod' and status='active')
-        and not exists (select 1 from instance_runtimes where instance_id=i.id)")
-        .bind(row.target_id).bind(row.node_id).select_one_as::<Checkout>().await?;
-    let checkout = checkout.filter(|checkout| {
-        checkout.user != "root" && input["replace"] == false && input["production_control"].is_null()
-            && input["direct_import"] == json!({"node_id": row.node_id, "base": checkout.checkout_path, "user": checkout.user})
-    });
+    // Admission resolved the host placement (a development checkout or its application folder, or a production home, with
+    // its owner, root included); the settlement resolves it again before it stores anything. Here the Instance and its Node
+    // must still be active, on the admitted Node, with no container runtime and no production release container.
+    let active = tx
+        .query(
+            "select i.id from instances i join nodes n on i.node_id=n.id
+        where i.id=? and i.node_id=? and i.status='active' and i.provisioning_step='active' and n.status='active'
+        and not exists (select 1 from instance_runtimes where instance_id=i.id)",
+        )
+        .bind(row.target_id)
+        .bind(row.node_id)
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    let checkout = host_placement(&input, row.node_id).filter(|_| active);
     let outcome = if row.cancel_requested_at.is_some() {
         Some(json!({"status": "cancelled", "error_code": null}))
     } else if now_ms() >= deadline {
@@ -225,4 +259,71 @@ async fn advance(id: i64) -> laravel::Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(base: &str, user: &str) -> Value {
+        json!({"instance_id": 3, "replace": false, "node_id": 7,
+            "direct_import": {"node_id": 7, "base": base, "user": user}})
+    }
+
+    #[test]
+    fn every_host_placement_with_a_safe_path_and_account_is_admitted() {
+        for (base, user) in [
+            ("/home/orbit/projects/shop", "orbit"),
+            ("/home/orbit/projects/shop/apps/web", "orbit"),
+            ("/srv/production/shop", "shop_prod"),
+            ("/root/projects/tool", "root"),
+        ] {
+            let found = host_placement(&input(base, user), 7).expect(base);
+            assert_eq!(
+                (found.checkout_path.as_str(), found.user.as_str()),
+                (base, user)
+            );
+        }
+        let mut replace = input("/home/orbit/projects/shop", "orbit");
+        replace["replace"] = json!(true);
+        assert!(
+            host_placement(&replace, 7).is_some(),
+            "replace is a projection flag"
+        );
+    }
+
+    #[test]
+    fn another_node_an_unsafe_path_or_account_or_a_release_is_refused() {
+        assert!(host_placement(&input("/home/orbit/shop", "orbit"), 8).is_none());
+        for base in [
+            "relative/shop",
+            "/",
+            "/home/../etc",
+            "/home//shop",
+            "/home/./shop",
+            "/home/sh\nop",
+        ] {
+            assert!(host_placement(&input(base, "orbit"), 7).is_none(), "{base}");
+        }
+        for user in [
+            "",
+            "Orbit",
+            "1orbit",
+            "or bit",
+            "a-very-long-user-name-that-is-over-32",
+        ] {
+            assert!(
+                host_placement(&input("/home/orbit/shop", user), 7).is_none(),
+                "{user}"
+            );
+        }
+        let mut release = input("/srv/workspace/current", "orbit");
+        release["production_control"] = json!({"instance_id": 3});
+        assert!(host_placement(&release, 7).is_none());
+        let mut missing = input("/home/orbit/shop", "orbit");
+        missing
+            .as_object_mut()
+            .map(|fields| fields.remove("replace"));
+        assert!(host_placement(&missing, 7).is_none());
+    }
 }

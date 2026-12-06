@@ -13,6 +13,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
@@ -40,25 +41,20 @@ final readonly class StartInstanceEnvironmentImportAction
                 $input['production_control'] = $target;
             }
 
-            $rust = ! $replace && $target === null && $context->environment === 'development'
-                && ! $context->laravel && $context->executionUser !== 'root'
-                && ! $instance->runtime()->exists()
-                && $context->node->roles()->where('role', 'app-dev')->where('status', 'active')->exists()
-                && $this->canReadSealed($context->nodeId);
-            if ($rust) {
-                $recipient = ExecutorOrderSigner::fromConfig()->sealRecipient();
-                $operation = $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
-                    [...$input, 'node_id' => $instance->node_id], $caller, $requestId, start: false);
-                app(RustInstanceAdmission::class)->bind($operation, [
-                    'instance_plan' => 'instance.env_import.host',
-                    'seal_recipient' => $recipient,
-                ]);
-
-                return $operation;
+            // Phase 1: the Rust engine reads every admitted placement through the executor; admission moves to Rust in phase 2.
+            // A placement or Node it cannot serve is refused before anything is recorded: there is no Swamp path.
+            if ($target !== null || ! $this->canReadSealed($context->nodeId)) {
+                throw new ResourceOperationException('env.executor_unavailable',
+                    'The Instance Node\'s executor cannot read this environment. Converge the Node and try again.', 409);
             }
+            $operation = $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
+                [...$input, 'node_id' => $instance->node_id], $caller, $requestId, start: false);
+            app(RustInstanceAdmission::class)->bind($operation, [
+                'instance_plan' => 'instance.env_import.host',
+                'seal_recipient' => ExecutorOrderSigner::fromConfig()->sealRecipient(),
+            ]);
 
-            return $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
-                $input, $caller, $requestId);
+            return $operation;
         });
     }
 
