@@ -1,4 +1,4 @@
-//! Public Project inspection admission. Swamp runs the admitted inspection.
+//! Public Project maintenance admission: the Gateway's Rust plan runs an inspection; a routine runs locally or on Swamp.
 use std::net::SocketAddr;
 
 use laravel::axum::{
@@ -35,13 +35,6 @@ impl Maintenance {
         match self {
             Self::Inspect => "project.detect",
             Self::Routine => "project.routine",
-        }
-    }
-
-    fn workflow(self) -> &'static str {
-        match self {
-            Self::Inspect => "project-maintenance-inspect",
-            Self::Routine => "project-routine",
         }
     }
 }
@@ -236,9 +229,36 @@ async fn admit(
             json!({}),
         ));
     }
-    let Some(node) = tx.query("select node_id from node_roles where role = 'swamp' and status in ('active', 'provisioning') limit 1")
-        .scalar::<i64>().await? else {
-        return Ok(error(StatusCode::CONFLICT, "swamp.node_missing", "No Node holds the swamp role.", json!({})));
+    if mode == Maintenance::Inspect {
+        // Opening maintenance groups from an inspection comes with slice B; until then nothing is recorded.
+        if open {
+            return Ok(error(
+                StatusCode::CONFLICT,
+                "project.open_unavailable",
+                "An inspection cannot open maintenance groups yet; inspect without open.",
+                json!({}),
+            ));
+        }
+        if !worker_available || orbit_gateway::forge_urls::ForgeUrls::read().is_err() {
+            return Ok(executor_unavailable());
+        }
+    }
+    // The Gateway runs an inspection itself; a routine still names the swamp Node.
+    let node_sql = if mode == Maintenance::Inspect {
+        "select node_id from node_roles where role = 'gateway' and status = 'active' limit 1"
+    } else {
+        "select node_id from node_roles where role = 'swamp' and status in ('active', 'provisioning') limit 1"
+    };
+    let Some(node) = tx.query(node_sql).scalar::<i64>().await? else {
+        if mode == Maintenance::Inspect {
+            return Ok(executor_unavailable());
+        }
+        return Ok(error(
+            StatusCode::CONFLICT,
+            "swamp.node_missing",
+            "No Node holds the swamp role.",
+            json!({}),
+        ));
     };
     let now = laravel::time::Timestamp::now();
     let at = now.strftime("%Y-%m-%d %H:%M:%S").to_string();
@@ -269,8 +289,7 @@ async fn admit(
                 super::routine_slot(&project, &groups, now)
                     .is_some_and(|(_, completed, _)| completed)
             });
-    let detect_provider = mode == Maintenance::Inspect && !open && worker_configured;
-    if (local_routine || detect_provider) && !worker_available {
+    if local_routine && !worker_available {
         return Ok(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "project.gateway_unavailable",
@@ -300,8 +319,13 @@ async fn admit(
             return Err(std::io::Error::other("Project maintenance insert returned no ID").into());
         }
     };
-    if local_routine {
-        let budget = routine_budget(&mut tx).await?;
+    let local = local_routine || mode == Maintenance::Inspect;
+    if local {
+        let budget = if mode == Maintenance::Inspect {
+            DETECT_BUDGET_SECONDS
+        } else {
+            routine_budget(&mut tx).await?
+        };
         let state = json!({"swamp_run_id": format!("engine-{operation}"),
             "engine": {"owner": "rust", "local_plan": mode.kind(), "start_pending": true,
                 "budget_seconds": budget, "deadline_ms": now.as_millisecond() + budget * 1000}});
@@ -311,21 +335,32 @@ async fn admit(
             .statement()
             .await?;
     } else {
-        let mut state = json!({"swamp_start": {"key": format!("operation:{operation}"), "workflow": mode.workflow()}});
-        if detect_provider {
-            state["project_rust_provider"] = json!(true);
-        }
+        // Only a routine still runs on Swamp here.
+        let state = json!({"swamp_start": {"key": format!("operation:{operation}"), "workflow": "project-routine"}});
         crate::public_http::stage_native_start(&mut tx, operation, &state).await?;
     }
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
     tx.commit().await?;
-    if local_routine && crate::engine::publish_start(operation).await.is_err() {
+    if local && crate::engine::publish_start(operation).await.is_err() {
         tracing::error!(
             operation,
-            "Project routine start publish failed; Gateway recovery can retry"
+            command = mode.command(),
+            "Project start publish failed; Gateway recovery can retry"
         );
     }
     Ok(answer)
+}
+
+/// The run budget of one inspection: GitHub reads, changed blobs and the registry check of every stale package.
+const DETECT_BUDGET_SECONDS: i64 = 900;
+
+fn executor_unavailable() -> Answer {
+    error(
+        StatusCode::CONFLICT,
+        "project.executor_unavailable",
+        "No Gateway engine worker can run this inspection now.",
+        json!({}),
+    )
 }
 
 async fn routine_budget(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<i64> {

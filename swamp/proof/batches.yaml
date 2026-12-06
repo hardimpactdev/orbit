@@ -93,6 +93,13 @@ batches:
       cases run in file order on that one role.
     # The role's first convergence pulls Plausible and ClickHouse and took about 4 minutes on Beast; each update pulls one more image.
     budget_seconds: 6000
+  detect:
+    summary: >-
+      As database. The cases' own setup (detect_fixture) selects the project family and the project.detect engine kind, starts the stub
+      forge and registry in the nested Gateway, points the forge origins at it with gateway:forges and plants the fixture Project. The
+      cases run in file order on that one Project.
+    # Ten inspections against a loopback stub take seconds each; the bound covers the family selection's Gateway restart.
+    budget_seconds: 1800
   agent-rekey:
     summary: >-
       As database: app-dev's executor is enrolled as the database recipient, the key a rekey seals the new agent key to. The cases of

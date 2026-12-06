@@ -3,7 +3,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    DetectPrefix, RoutineIntent, Snapshot, configured, detect_capture,
+    RoutineIntent, Snapshot, configured,
+    detect::{
+        run::{Admitted, Prepared, run},
+        write::write,
+    },
     forge::{MergeEvidence, MergeIntent},
     observation::{ObserveEvidence, ObserveIntent},
     routine_capture,
@@ -30,12 +34,6 @@ struct DetectIntent {
     open: bool,
 }
 
-#[derive(Deserialize)]
-struct DetectEvidence {
-    project: Snapshot,
-    prefix: DetectPrefix,
-}
-
 fn mismatch() -> laravel::Error {
     laravel::abort_with(503, "project.plan_mismatch")
 }
@@ -58,45 +56,6 @@ fn evidence<T: serde::de::DeserializeOwned>(
         return Err(mismatch());
     }
     Ok(bound.outcome)
-}
-
-async fn inspect(
-    tx: &mut AnyTransaction<'_>,
-    id: i64,
-    project: i64,
-    state: &Value,
-    snapshot: &Snapshot,
-    now: &str,
-) -> laravel::Result<Value> {
-    let evidence: DetectEvidence = evidence(state, "project_detect", id)?;
-    if snapshot != &evidence.project {
-        return Err(mismatch());
-    }
-    let capture = detect_capture(evidence.prefix).ok_or_else(mismatch)?;
-    let commit = capture["manifests"]["commit"]
-        .as_str()
-        .ok_or_else(mismatch)?;
-    // The classified slice requires an existing inspection. Update only fields supplied by
-    // the manifest capture, keeping the sources and registry findings current at projection.
-    let changed = tx
-        .query("update project_inspections set source_commit = ?, manifests = ?, inspected_at = ?, updated_at = ? where project_id = ?")
-        .bind(commit)
-        .bind(capture["manifests"]["manifests"].to_string())
-        .bind(now)
-        .bind(now)
-        .bind(project)
-        .statement().await?;
-    if changed.rows_affected() != 1 {
-        return Err(mismatch());
-    }
-    let (targets, blocked) = tx
-        .query("select json_array_length(targets), json_array_length(blocked) from project_inspections where project_id = ?")
-        .bind(project)
-        .select_one_as::<(i64, i64)>().await?.ok_or_else(mismatch)?;
-    Ok(json!({
-        "project_id": project, "source_commit": commit, "changed_sources": 0,
-        "targets": targets, "blocked": blocked, "requests": []
-    }))
 }
 
 async fn settings_match(tx: &mut AnyTransaction<'_>, snapshot: &Snapshot) -> laravel::Result<bool> {
@@ -187,7 +146,8 @@ async fn project(
     row: &Operation,
     state: &Value,
     now: &str,
-) -> laravel::Result<Value> {
+    detect: Option<Result<Prepared, &'static str>>,
+) -> laravel::Result<Result<Value, &'static str>> {
     let (snapshot, mut result) = match row.kind.as_str() {
         "project.routine" => {
             let intent: RoutineIntent = serde_json::from_str(&row.input).map_err(|_| mismatch())?;
@@ -200,14 +160,17 @@ async fn project(
         }
         "project.detect" => {
             let intent: DetectIntent = serde_json::from_str(&row.input).map_err(|_| mismatch())?;
-            if intent.open
-                || intent.project.id != row.target_id
-                || configured(&intent.project).is_none()
-            {
+            // The policy check is part of the run: a Project it does not configure fails with its own code.
+            if intent.open || intent.project.id != row.target_id {
                 return Err(mismatch());
             }
-            let result = inspect(tx, id, row.target_id, state, &intent.project, now).await?;
-            (intent.project, result)
+            match detect.ok_or_else(mismatch)? {
+                Err(code) => return Ok(Err(code)),
+                Ok(prepared) => {
+                    let result = write(tx, row.target_id, &prepared, now).await?;
+                    (intent.project, result)
+                }
+            }
         }
         "project.observe" => observe(tx, id, row, state, now).await?,
         _ => return Err(mismatch()),
@@ -217,19 +180,73 @@ async fn project(
     if !settings_match(tx, &snapshot).await? {
         result["admission_blocked"] = json!("project_settings_changed");
     }
-    Ok(result)
+    Ok(Ok(result))
 }
 
 pub(super) async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
+    // A detect run reads GitHub and the registries before the write lock and any transaction (design note F3).
+    let detect = if deadline_event {
+        None
+    } else {
+        prepare_detect(id).await?
+    };
     let _writer = crate::engine::WRITER.lock().await;
     let db = crate::activity_http::gateway_db()?;
     let mut tx = db.begin().await?;
-    settle(&mut tx, id, deadline_event).await?;
+    settle(&mut tx, id, deadline_event, detect).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> laravel::Result<()> {
+/// The outcome of a `project.detect` run, read without any lock; None for another kind, an ended or cancelled Operation, or a
+/// run past its deadline, which settlement then ends as before.
+async fn prepare_detect(id: i64) -> laravel::Result<Option<Result<Prepared, &'static str>>> {
+    let Some((kind, input, status, state, cancelled)) = crate::activity_http::gateway_db()?
+        .query("select kind, input, status, state, cancel_requested_at is not null from operations where id = ?")
+        .bind(id)
+        .select_as::<(String, String, String, String, bool)>()
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    if kind != "project.detect" || !matches!(status.as_str(), "queued" | "running") || cancelled {
+        return Ok(None);
+    }
+    let intent: DetectIntent = serde_json::from_str(&input).map_err(|_| mismatch())?;
+    let state: Value = serde_json::from_str(&state).map_err(|_| mismatch())?;
+    let Some(deadline_ms) = state["engine"]["deadline_ms"].as_i64() else {
+        return Ok(None);
+    };
+    let now_ms = laravel::time::Timestamp::now().as_millisecond();
+    let Ok(remaining) = u64::try_from(deadline_ms - now_ms) else {
+        return Ok(None);
+    };
+    let project = intent.project;
+    let admitted = Admitted {
+        id: project.id,
+        repository: project.repository,
+        default_branch: project.default_branch,
+        check: project.check,
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(remaining),
+        run(&admitted, intent.open, now_ms),
+    )
+    .await
+    {
+        Ok(outcome) => Ok(Some(outcome?)),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn settle(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    deadline_event: bool,
+    detect: Option<Result<Prepared, &'static str>>,
+) -> laravel::Result<()> {
     // Take the SQLite write lock before reading either the Operation or its projection rows.
     tx.query("update operations set id = id where id = ?")
         .bind(id)
@@ -316,7 +333,7 @@ async fn settle(tx: &mut AnyTransaction<'_>, id: i64, deadline_event: bool) -> l
             let receipt: MergeEvidence = evidence(&state, "project_pr_merge", id)?;
             receipt.project(&intent).ok_or_else(mismatch)?
         } else {
-            Ok(project(tx, id, &row, &state, &now).await?)
+            project(tx, id, &row, &state, &now, detect).await?
         };
         let start = match provider_start {
             Some(ms) => Some(provider_time(ms)?),
@@ -373,7 +390,9 @@ mod tests {
              default_branch text, task_check text)",
             "create table project_inspections (project_id integer primary key, source_commit text,
              manifests text, sources text, targets text, blocked text, registry_checked_at text,
-             inspected_at text, updated_at text)",
+             inspected_at text, created_at text, updated_at text)",
+            "create table project_registry_facts (id integer primary key, ecosystem text, name text, facts text,
+             fetched_at text, created_at text, updated_at text, unique (ecosystem, name))",
             "create table rust_firewall_notices (type text, fleet integer, notice text)",
             "create table tasks (id integer primary key, project_id integer, parent_id integer,
              watched_pr_url text, watched_pr_number integer, watched_pr_state text, maintenance text, updated_at text)",
@@ -438,10 +457,6 @@ mod tests {
                 "swamp_run_id": format!("engine-{id}"),
                 "engine": {"owner": "rust", "local_plan": kind, "start_pending": true,
                     "deadline_ms": crate::engine::now_ms() + 60_000, "budget_seconds": 60,
-                    "project_detect": {"operation_id": id, "outcome": {"project": snapshot, "prefix": {
-                        "commit": commit, "open": false, "check_due": false, "manifests": {},
-                        "changed": [], "fetch": ""
-                    }}},
                     "project_observe": {"operation_id": id, "outcome": {"project": snapshot,
                         "findings": {"status": "no_index"},
                         "readings": [{"number": 42, "url": pull_url, "state": "CLOSED", "headRefOid": commit}]
@@ -461,9 +476,23 @@ mod tests {
                 .statement().await?;
         }
 
+        // Detect (1) settles a prepared run of an unchanged commit: no sources, registries or updates.
+        let prepared = |id: i64| {
+            (id == 1).then(|| {
+                Ok(Prepared {
+                    commit: commit.clone(),
+                    manifests: serde_json::Map::new(),
+                    changed: 0,
+                    sources: None,
+                    registries_checked_at: None,
+                    updates: None,
+                    fetched: Vec::new(),
+                })
+            })
+        };
         for id in 1..=6 {
-            settle(&mut tx, id, true).await?;
-            settle(&mut tx, id, false).await?;
+            settle(&mut tx, id, true, None).await?;
+            settle(&mut tx, id, false, prepared(id)).await?;
         }
         let (source, sources, stamp) = tx.query("select source_commit, sources, registry_checked_at from project_inspections where project_id = 32")
             .select_one_as::<(String, String, String)>().await?.unwrap();
@@ -483,7 +512,7 @@ mod tests {
         tx.query("update project_inspections set source_commit = 'newer'")
             .statement()
             .await?;
-        settle(&mut tx, 1, false).await?;
+        settle(&mut tx, 1, false, prepared(1)).await?;
         let (source,) = tx
             .query("select source_commit from project_inspections")
             .select_one_as::<(String,)>()
