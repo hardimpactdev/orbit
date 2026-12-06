@@ -145,7 +145,7 @@ Each entry in `cases` defines one independent test (no cleanup needed because ba
 | `stages` | No | Sequence of `act`/`expect` pairs for multi-round checks on one long Operation. |
 | `variants` | No | Variable sets producing separate verdicts (`id[variant]`). |
 | `node`, `exclusive` | No | Explicit target Node (overrides `spread`) and `exclusive: true` to force running alone. |
-| `read_only` | No | `true` for no-op/refusal cases (no `setup`/`negative`, `request: none`, read steps only). |
+| `read_only` | No | `true` when a case changes nothing: no setup, no negative, and only reads. A cli, api or mcp call must expect `request: none`. |
 | `fails_on_base`, `fails_today`, `negative` | No | Merge-base replay opt-in, temporary failing-today marker, and negative-test mutation block. |
 | `timeout`, `waits` | No | Per-case timeout in seconds (default `180`) and deferral name from file `waits`. |
 
