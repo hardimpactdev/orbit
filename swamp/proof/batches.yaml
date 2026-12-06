@@ -10,6 +10,30 @@ batches:
     summary: The healthy nested fleet from the ready copies. Only Orbit's own rules and the proof-network allowance exist.
     # The instance:destroy cases took 32 minutes; x 1.5 plus the reset and setup bounds, rounded up to five minutes.
     budget_seconds: 4200
+  prod-clone:
+    summary: >-
+      As fresh-fleet. One production clone case (host candidate on the Rust plan): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-branch:
+    summary: >-
+      As fresh-fleet. One production clone case (another branch): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-foreign:
+    summary: >-
+      As fresh-fleet. One production clone case (foreign account): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-preview:
+    summary: >-
+      As fresh-fleet. One production clone case (failed preview): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-retry:
+    summary: >-
+      As fresh-fleet. One production clone case (retry adoption): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
+  prod-clone-refused:
+    summary: >-
+      As fresh-fleet. One production clone case (executor refusal): its target on app-prod cannot be removed (production Instances are not
+      removable), so no other case may share the fleet it leaves.
   real-copy-shapes:
     summary: >-
       As fresh-fleet. The cases whose clones take the shapes of real copies (a foreign-owned `.git`, Vite+ hooks, the legacy

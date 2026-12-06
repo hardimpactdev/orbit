@@ -88,7 +88,7 @@ STEPS = {
     'prod_clone_fixture': (('setup',), {'repository', 'branch'}, set()),
     'prod_clone': (('act',), {'name'}, {'candidate', 'branch', 'local_branch', 'fault', 'expect', 'code'}),
     'prod_clone_refused': (('act',), {'name', 'family'}, set()),
-    'prod_clone_destroy': (('act',), {'name'}, set()),
+    'prod_preview_withdraw': (('act',), {'name'}, set()),
     'prod_foreign_account': (('act',), set(), set()),
     'prod_foreign_untouched': (('expect',), {'name'}, set()),
     'prod_failed_site_recorded': (('act', 'expect'), {'name'}, set()),

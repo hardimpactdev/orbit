@@ -69,10 +69,11 @@ class ProductionCloneLane(CloneLane):
         require(self.prod_address.count('.') == 3, f'{PROD}: no orbit address')
         self.repository = anonymous_origin(repository)
         self.branch = branch
-        # A laravel-app with web root `src`: a web-serving type, so the clone gets a preview Route. laravel/prompts declares no
-        # laravel/framework and has no artisan, which that type's Composer rules take as a non-Laravel source.
+        # A laravel-app with web root `public`: a web-serving type, so the clone gets a preview Route, whose application directory is
+        # the checkout root, where composer.json is. laravel/prompts declares no laravel/framework and has no artisan, which that
+        # type's Composer rules take as a non-Laravel source.
         code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-app', 'repository_url': self.repository,
-                                                              'default_branch': branch, 'root': 'src'})
+                                                              'default_branch': branch, 'root': 'public'})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.candidate('main')
@@ -204,18 +205,20 @@ class ProductionCloneLane(CloneLane):
         require(state['node']['site'], f'{name}: no site was written before the failure')
         return []
 
-    def clone_destroy(self, name):
-        """Destroy the clone through the public API; its preview site and Route must be gone from app-prod and the Gateway."""
+    def preview_withdraw(self, name):
+        """A production Instance is not removable: instance:destroy refuses (operation.kind_unavailable). Destroying the failed clone's
+        pending preview Route through the public API must remove its site from app-prod and its Route record."""
         state = self.targets[name]
-        row = self.admitted('DELETE', f"instances/{state['instance']}", {'force': True}, name + '-destroy')
+        code, _data, error = self.api('DELETE', f"instances/{state['instance']}", {'force': True}, name + '-destroy')
+        require(code == 503 and error == 'operation.kind_unavailable', f'{name}: instance destroy answered HTTP {code} {error}')
+        route = self.route(state['domain'])
+        row = self.admitted('DELETE', f"routes/{route['id']}", None, name + '-route-destroy')
         self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
         after = self.facts(state['instance'], state['domain'])
-        route = self.route(state['domain'])
-        self.record(name + '-destroy', {'operation': int(row['id']), 'route': route, 'node': after})
-        require(route is None, f'{name}: the preview Route outlived the destroy: {route}')
-        require(not after['site'], f'{name}: the preview site outlived the destroy on {PROD}')
-        require(not self.db(f"SELECT id FROM instances WHERE id={state['instance']}"), f'{name}: the Instance row outlived the destroy')
-        state['destroyed'] = True
+        left = self.route(state['domain'])
+        self.record(name + '-withdraw', {'instance_destroy': [code, error], 'route_operation': int(row['id']), 'route': left, 'node': after})
+        require(left is None, f'{name}: the preview Route outlived its destroy: {left}')
+        require(not after['site'], f'{name}: the preview site outlived its Route on {PROD}')
         return []
 
     def clone_refused(self, name, family):
@@ -318,13 +321,13 @@ class ProductionCloneLane(CloneLane):
             attempt('probe fault', lambda: self.block_probe(False))
         if self.family_off is not None:
             attempt('executor family', lambda: self.set_family(self.family_off, True))
-        for name, state in self.targets.items():
-            if not state.get('destroyed'):
-                attempt(f'target {name}', lambda state=state, name=name: destroy(state['instance'], name + '-cleanup'))
-        for name, source in self.candidates.items():
-            attempt(f'candidate {name}', lambda source=source, name=name: destroy(source['instance'], name + '-candidate-cleanup'))
-        if self.project is not None:
-            attempt('project', project)
+        # A production Instance is not removable, and its candidate and Project cannot go while it exists: each case has its own batch,
+        # whose fleet reset removes them. Only a Project without a target is removed here.
+        if not self.targets:
+            for name, source in self.candidates.items():
+                attempt(f'candidate {name}', lambda source=source, name=name: destroy(source['instance'], name + '-candidate-cleanup'))
+            if self.project is not None:
+                attempt('project', project)
         for user in self.foreign:
             attempt(f'account {user}', lambda user=user: self.guest(PROD, 'sh', '-c', 'userdel -r "$1" 2>/dev/null || :', 'sh', user))
         self.uninstall()

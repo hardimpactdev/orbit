@@ -20,9 +20,9 @@ cases:
 
   # The production clone fixture (tools/swamp-proof-guest/production_clone.py) adopts the copy's bus and turns instance.clone on in
   # ORBIT_RUST_RECEIPT_PLANS. Its candidate is a fixture row for a host checkout of laravel/prompts on app-dev (case input): a
-  # laravel-app with web root `src`, so every clone gets a private preview Route on app-prod.
+  # laravel-app with web root `public`, so every clone gets a private preview Route on app-prod.
   - id: host-candidate-on-the-rust-plan
-    batch: fresh-fleet
+    batch: prod-clone
     covers: []
     summary: >-
       A host checkout on app-dev is cloned into a production Instance on app-prod through POST /instances/{candidate}/clone. The
@@ -40,7 +40,7 @@ cases:
       - prod_clone_cleanup: {}
 
   - id: another-branch-is-pinned-to-its-fetch
-    batch: fresh-fleet
+    batch: prod-clone-branch
     covers: []
     summary: >-
       The candidate checkout is on a local branch; the clone names `main`. It runs on the Rust plan, is pinned to the commit its fetch
@@ -55,7 +55,7 @@ cases:
       - prod_clone_cleanup: {}
 
   - id: foreign-account-is-refused
-    batch: fresh-fleet
+    batch: prod-clone-foreign
     covers: []
     summary: >-
       Case input (outside data): app-prod already has an account of the Project's production name that Orbit did not make. The clone
@@ -71,13 +71,14 @@ cases:
       - prod_foreign_untouched: {name: foreign}
       - prod_clone_cleanup: {}
 
-  - id: failed-preview-is-withdrawn-by-destroy
-    batch: fresh-fleet
+  - id: failed-preview-is-withdrawn
+    batch: prod-clone-preview
     covers: []
     summary: >-
       Fault: app-prod drops the Gateway's TLS connections, so the clone fails at its preview probe after the site is written. The
-      pending Route is recorded as published and its site is on app-prod. Destroying the Instance through the public API removes the
-      site from app-prod's Caddyfile, the Route record and the Instance record.
+      pending Route is recorded as published and its site is on app-prod. A production Instance is not removable (instance:destroy
+      answers 503 operation.kind_unavailable, as documented); destroying the pending preview Route through the public API removes its
+      site from app-prod's Caddyfile and its Route record.
     exclusive: true
     timeout: 2000
     setup:
@@ -85,12 +86,12 @@ cases:
     act:
       - prod_clone: {name: failed, fault: probe, expect: failed, code: instance.clone_publication_failed}
       - prod_failed_site_recorded: {name: failed}
-      - prod_clone_destroy: {name: failed}
+      - prod_preview_withdraw: {name: failed}
     expect:
       - prod_clone_cleanup: {}
 
   - id: retry-adopts-its-own-account
-    batch: fresh-fleet
+    batch: prod-clone-retry
     covers: []
     summary: >-
       A clone fails at its preview probe (fault) after it created the account and wrote its marker. The identical request, repeated
@@ -106,7 +107,7 @@ cases:
       - prod_clone_cleanup: {}
 
   - id: node-without-the-plan-refuses
-    batch: fresh-fleet
+    batch: prod-clone-refused
     covers: []
     summary: >-
       With the host family off on app-prod (as a Node with an older delivery reports it), POST /instances/{candidate}/clone answers

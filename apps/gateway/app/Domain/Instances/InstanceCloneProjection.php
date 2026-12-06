@@ -127,7 +127,7 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
                 $data['error_code'] = is_string($code) ? $code : 'instance.clone_failed';
                 $data['failure'] = ['failed_step' => $label, 'stderr_recorded' => false];
             }
-            // A preview site written before the failure stays recorded as published, so that destroying the Instance withdraws it.
+            // A preview site written before the failure stays recorded as published, so that destroying the pending Route withdraws it.
             $data['preview_published'] = OperationEngineStep::query()->where('operation_id', $operation->id)
                 ->where('name', 'like', 'site-%-caddy')->where('status', 'done')->exists();
             $this->apply($operation, $data);

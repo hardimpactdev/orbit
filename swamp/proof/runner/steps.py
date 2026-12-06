@@ -1813,7 +1813,7 @@ FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent
                   'access_fixture': lambda run, args: clone_fixture(run, args, 'AccessLane', 'route_access'),
                   'prod_clone_fixture': lambda run, args: clone_fixture(run, args, 'ProductionCloneLane', 'production_clone'),
                   'prod_clone': clone_step('clone_run'), 'prod_clone_refused': clone_step('clone_refused'),
-                  'prod_clone_destroy': clone_step('clone_destroy'), 'prod_foreign_account': clone_step('foreign_account'),
+                  'prod_preview_withdraw': clone_step('preview_withdraw'), 'prod_foreign_account': clone_step('foreign_account'),
                   'prod_foreign_untouched': clone_step('foreign_untouched'), 'prod_failed_site_recorded': clone_step('failed_site_recorded'),
                   'prod_clone_cleanup': clone_step('cleanup'),
                   'host_route': clone_step('host_route'), 'access_compare': clone_step('access_compare'),

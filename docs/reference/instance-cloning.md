@@ -88,7 +88,7 @@ The clone reads the production account and its root-owned marker `/var/lib/orbit
 
 On success, Orbit activates the preview Route and Instance and returns key-only `warnings` in the Operation result (flagging copied keys that reference the candidate Node, development TLD, host paths outside the production home, or development drivers like `QUEUE_CONNECTION=sync`). Values never appear in warnings.
 
-If a clone fails, Orbit keeps the reserved target and records the error on the Instance and its pending Route (a preview site written before the failure is recorded as published, so destroying the Instance withdraws it); cancellation records the error on the Instance while leaving the pending Route unchanged. Repeat the identical request to retry (`instance.clone_retry_conflict` if any input changed); repeating after completion returns the original admission. A clone of another branch than the candidate's is pinned to the commit its fetch found, and its result has `candidate_commit: null`.
+If a clone fails, Orbit keeps the reserved target and records the error on the Instance and its pending Route (a preview site written before the failure is recorded as published, so destroying that Route with `route:destroy` withdraws it); cancellation records the error on the Instance while leaving the pending Route unchanged. Repeat the identical request to retry (`instance.clone_retry_conflict` if any input changed); repeating after completion returns the original admission. A clone of another branch than the candidate's is pinned to the commit its fetch found, and its result has `candidate_commit: null`.
 
 ## Next steps
 
