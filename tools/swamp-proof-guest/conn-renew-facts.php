@@ -13,7 +13,7 @@ declare(strict_types=1);
 //                                                                admits has revoked the older sessions (cleanup_completed_version
 //                                                                reaches cleanup_version)
 //
-// The session check reads `/.well-known/t3/environment` and `/api/auth/session` at the recorded URL with the stored session, the
+// The stored end keeps whole seconds, so the session's end matches it to the second. The session check reads `/.well-known/t3/environment` and `/api/auth/session` at the recorded URL with the stored session, the
 // path a pairing takes. One JSON line on stdout. No session leaves this program: it prints facts only.
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Carbon;
@@ -54,7 +54,7 @@ try {
     $descriptor = $server->describe($environment->url);
     $facts['serves_environment'] = $descriptor->environmentId === $environment->environment_id;
     $session = $server->session($environment->url, (string) $environment->admin_session);
-    $facts['session'] = ['accepted' => true, 'ends_as_recorded' => $session->expiresAt->equalTo($environment->admin_session_expires_at)];
+    $facts['session'] = ['accepted' => true, 'ends_as_recorded' => $session->expiresAt->getTimestamp() === $environment->admin_session_expires_at->getTimestamp()];
 } catch (T3ServerException $error) {
     $facts['session'] = ['accepted' => false, 'error_code' => $error->errorCode];
 }
