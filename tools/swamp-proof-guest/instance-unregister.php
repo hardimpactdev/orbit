@@ -22,7 +22,6 @@ $result = match ($request['mode']) {
     'legacy-timer' => legacyTimer($request),
     'move-timer-target' => moveTimerTarget($request),
     'facts' => facts($request),
-    'cron-fires' => cronFires($request),
     default => throw new InvalidArgumentException('unknown instance:unregister proof mode'),
 };
 echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n";
@@ -127,22 +126,4 @@ function facts(array $request): array
                 ])->all(),
         ],
     ];
-}
-
-
-function cronFires(array $request): array
-{
-    $id = $request['schedule'] ?? Schedule::query()->whereIn('target_type', Instance::morphTypes())
-        ->where('target_id', (int) $request['instance'])->where('name', 'keepcron')->where('trigger', 'swamp')->sole()->id;
-    $read = static fn (): array => Operation::query()->where('kind', 'schedule.run')->where('triggered_by', 'schedule')
-        ->where('input->id', $id)->whereNotNull('finished_at')->orderBy('id')->pluck('id')->all();
-    $fires = ($request['wait'] ?? false) ? retry(60, static function () use ($read): array {
-        $facts = $read();
-        if ($facts === []) {
-            throw new RuntimeException('the cron fire has not reached Operation history');
-        }
-        return $facts;
-    }, 1000) : $read();
-
-    return ['schedule' => $id, 'fires' => $fires];
 }

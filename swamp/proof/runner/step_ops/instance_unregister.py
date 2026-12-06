@@ -3,6 +3,8 @@ import json
 import re
 import secrets
 import shlex
+import time
+from urllib.parse import urlencode
 
 import fleet
 import registry
@@ -104,7 +106,7 @@ def unregister_timer(run, args):
     fire_file = '/home/orbit/' + name + '.fires'
     command = 'echo fired >>' + fire_file
     schedule = guest(run, 'legacy-timer', node=node_id, name=name, calendar=calendar, command=command)['id']
-    # The Node's timer is a peer caller. A proof fleet may lack the grant for its own Schedules.
+    # Case input: retained HTTP timers need an explicit access grant to their serving Node.
     label = 'timer caller access'
     access, _ = steps.reply_call(run, label, {'as': node},
                                  {'method': 'GET', 'path': f'/api/v1/schedules/{schedule}', 'body': None,
@@ -172,21 +174,53 @@ def unregister_timer_check(run, args):
     return [] if before == after else [f'unregistered timer still fired on {node}']
 
 
-@registry.step('unregister_cron_fire', ('setup', 'expect'), {'instance', 'path', 'phase'}, set(), lock='global')
+def operation_history(run, path):
+    reply, _ = steps.reply_call(run, 'unregister cron history', {},
+                                {'method': 'GET', 'path': '/api/v1/operations' + path, 'body': None})
+    if reply['status'] != 200:
+        raise steps.Failed(f"unregister cron history {path}: HTTP {reply['status']}")
+    return steps.json_value(reply.get('body'), 'data')
+
+
+@registry.step('unregister_cron_fire', ('setup', 'expect'), {'instance', 'schedule', 'path', 'phase'}, set(), lock='global')
 def unregister_cron_fire(run, args):
     path = args['path'] + '/cron.fires'
+    schedule = args['schedule']
     if args['phase'] == 'before':
         host(run, 'app-dev', 'sh "$1" initial-fire 135 "$2"', HOST_PROBE, path, timeout=140)
-        facts = guest(run, 'cron-fires', instance=args['instance'], wait=True)
-        run.names['unregister_cron_id'] = facts['schedule']
-        run.unregister_cron_history = facts['fires']
-        return []
+        query = urlencode({'kind': 'schedule.run', 'target_type': 'instance_schedules', 'target_id': args['instance']})
+        # Swamp reconciliation may take a full minute after the command writes its marker.
+        deadline = time.monotonic() + 135
+        while True:
+            rows = operation_history(run, '?' + query)
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise steps.Infra('unregister cron history: expected an Operations list at data')
+            fires = []
+            for row in rows:
+                if row.get('triggered_by') != 'schedule' or not row.get('finished_at'):
+                    continue
+                operation = steps.json_value(row, 'id')
+                if steps.json_value(operation_history(run, f'/{operation}'), 'input.id') == schedule:
+                    fires.append(operation)
+            if fires:
+                run.unregister_cron_history = fires
+                return []
+            if time.monotonic() >= deadline:
+                return [f'cron Schedule {schedule} wrote its marker but no finished fire reached Operation history in 135 seconds']
+            time.sleep(5)
     # Let the next complete minute and Swamp's trigger scan pass.
     before, after = host(run, 'app-dev', 'sh "$1" quiet 72 "$2"', HOST_PROBE, path, timeout=85).splitlines()
-    kept = guest(run, 'cron-fires', schedule=run.names['unregister_cron_id'])
-    if not set(run.unregister_cron_history) <= set(kept['fires']):
-        return ['unregister discarded earlier cron fire history']
-    return [] if before == after else ['the legacy cron workflow fired again after unregister']
+    failures = [] if before == after else ['the legacy cron workflow fired again after unregister']
+    for operation in run.unregister_cron_history:
+        failures += steps.api(run, {
+            'method': 'GET', 'path': f'operations/{operation}',
+            'expect': {'status': 200, 'json': [
+                {'path': 'data.id', 'equals': operation},
+                {'path': 'data.triggered_by', 'equals': 'schedule'},
+                {'path': 'data.input.id', 'equals': schedule},
+            ]},
+        })
+    return failures
 
 
 @registry.step('unregister_facts', ('act', 'expect'), {'instance', 'expect'}, {'operation', 'save'}, lock='read',

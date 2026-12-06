@@ -123,8 +123,9 @@ cases:
           key: u1-legacy-cron
           body: {target_type: instance, target_id: "${checkout}", name: keepcron, calendar: "* * * * *",
                  command: "echo fired >> ${checkout_path}/cron.fires", timeout_seconds: 15}
+          save: {data.input.id: cron}
           expect: {status: 202, operation: [{path: status, equals: succeeded}]}
-      - unregister_cron_fire: {instance: "${checkout}", path: "${checkout_path}", phase: before}
+      - unregister_cron_fire: {instance: "${checkout}", schedule: "${cron}", path: "${checkout_path}", phase: before}
       - events_listen: {}
     act:
       - api:
@@ -139,7 +140,7 @@ cases:
           operation: "${op}"
           expect: [{path: operation.owner, equals: rust}, {path: schedules, equals: 0}]
       - unregister_timer_check: {schedule: "${timer}"}
-      - unregister_cron_fire: {instance: "${checkout}", path: "${checkout_path}", phase: after}
+      - unregister_cron_fire: {instance: "${checkout}", schedule: "${cron}", path: "${checkout_path}", phase: after}
       - unregister_checkout_kept: {path: "${checkout_path}"}
       - events:
           has:
