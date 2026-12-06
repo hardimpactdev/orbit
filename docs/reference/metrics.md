@@ -62,7 +62,7 @@ Enable runs on the Rust Gateway through the agent executors of the member and th
 
 Enable changes a managed file only when it is absent or Orbit's: it begins with `# Managed by Orbit`, or holds a digest Orbit renders for that path, such as the pinned binaries. A PHP pool counts as Orbit's when its runtime's identity marker (`/etc/orbit/php-fpm/<user>/orbit.identity`) holds that runtime's identity. Anything else is refused with `metrics.exporter_footprint_foreign` (409) before anything is recorded.
 
-Orbit records that it installed `prometheus-node-exporter` only when an enable's own install step changed the Node. A disable, `metrics:disable` included, removes the package only while that record is set, so an operator's own exporter stays installed.
+Orbit records that it installed `prometheus-node-exporter` only when an enable's own install step ran; admission plans that step only for an absent package. A disable, `metrics:disable` included, removes the package only while that record is set, so an operator's own exporter stays installed.
 
 The allow rules restrict no other Node: the `orbit:wireguard-members` rule already admits every WireGuard member to every port. Narrowing that is a firewall follow-up.
 
