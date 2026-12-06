@@ -6,6 +6,7 @@ namespace App\Domain\Processes;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Metrics\RustMetricsEnableAdmission;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -217,7 +218,33 @@ final readonly class RustProcessLifecycle
             throw new ResourceOperationException('process.executor_unavailable', "Node [{$node->name}] cannot run the Process control on its executor.", 409);
         }
 
-        return self::control($kind, ValidatedData::string($input['name']), $unit ? null : ValidatedData::string($input['image']));
+        $image = $unit ? null : self::controlImage($process, ValidatedData::string($input['image']));
+
+        return self::control($kind, ValidatedData::string($input['name']), $image);
+    }
+
+    /**
+     * A Rust create installs the digest from its pull receipt. An older create or a later Docker update installs the
+     * configured image reference. Keep checking that exact installed reference even after the configured tag moves.
+     */
+    private static function controlImage(Process $process, string $image): string
+    {
+        $installation = Operation::query()->where('target_type', 'process')->where('target_id', $process->id)
+            ->where('node_id', $process->owner_id)->whereIn('kind', ['process.create', 'process.update'])
+            ->where('status', OperationStatus::Succeeded)->latest('id')->first(['id', 'kind', 'state']);
+        if ($installation?->kind !== 'process.create'
+            || data_get($installation->state, 'engine.receipt_plan.steps.pull-image.input.image') !== $image) {
+            return $image;
+        }
+
+        $output = OperationEngineStep::query()->where('operation_id', $installation->id)
+            ->where('name', 'pull-image')->where('action', 'docker.image.pull')->where('status', 'done')->value('output');
+        $reference = data_get(json_decode((string) $output, true), 'reference');
+        if (! is_string($reference) || preg_match('/\A[A-Za-z0-9][A-Za-z0-9._\/:\-]*@sha256:[0-9a-f]{64}\z/D', $reference) !== 1) {
+            throw new ResourceOperationException('process.executor_unavailable', "Process [{$process->name}] has no verified installed image.", 409);
+        }
+
+        return $reference;
     }
 
     /**

@@ -138,6 +138,32 @@ it('admits a Node container control with parity on the admitted image, and a res
         ->and($restart['restart']['input'])->toMatchArray(['parity' => true, 'image' => 'redis:7', 'restart_seconds' => 60]);
 });
 
+it('uses the pinned image of the last successful Rust container create', function (string $verb, bool $updated): void {
+    $process = processControlProcess($this->node, 'docker', $verb === 'start' ? 'stopped' : 'running');
+    $reference = 'redis@sha256:'.str_repeat('a', 64);
+    $install = ['target_type' => 'process', 'target_id' => $process->id, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Succeeded, 'input' => []];
+    $create = Operation::query()->create([...$install, 'kind' => 'process.create', 'state' => [
+        'engine' => ['owner' => 'rust', 'receipt_plan' => ['steps' => ['pull-image' => ['input' => ['image' => 'redis:7']]]]],
+    ]]);
+    OperationEngineStep::query()->create(['operation_id' => $create->id, 'name' => 'pull-image', 'node_id' => $this->node->id,
+        'action' => 'docker.image.pull', 'target' => (string) $this->node->id, 'after' => [], 'status' => 'done',
+        'budget_ms' => 300_000, 'resend_ms' => 15_000, 'output' => json_encode(['reference' => $reference], JSON_THROW_ON_ERROR)]);
+    if ($updated) {
+        Operation::query()->create([...$install, 'kind' => 'process.update']);
+    }
+
+    $steps = processControlSteps(processControlAdmit($verb, $process));
+    $step = $verb === 'restart' ? 'restart' : 'converge';
+
+    expect($steps[$step]['input']['image'])->toBe($updated ? 'redis:7' : $reference);
+})->with([
+    'start of the pinned create' => ['start', false],
+    'stop of the pinned create' => ['stop', false],
+    'restart of the pinned create' => ['restart', false],
+    'restart after an update' => ['restart', true],
+]);
+
 it('refuses with process.executor_unavailable and records nothing when the executor cannot run the control', function (string $gap): void {
     $process = processControlProcess($this->node);
     match ($gap) {
