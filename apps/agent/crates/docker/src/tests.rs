@@ -3418,7 +3418,7 @@ fn unlabelled_absent_takes_an_older_orbit_volume_and_keeps_another_owners() {
         let mut order = fake.volume_order("absent");
         order["unlabelled"] = json!(true);
         assert_eq!(volume_code(&order), Err("docker.volume_label_mismatch"), "{labels}");
-        assert_eq!(fake.volume_data("data").as_deref(), Some("survives"), "{labels}");
+        assert_eq!(fake.file("data", "sentinel").as_deref(), Some("survives"), "{labels}");
     }
     let fake = Fake::new();
     let mut order = fake.volume_order("present");
