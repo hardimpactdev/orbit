@@ -123,6 +123,7 @@ final readonly class StartVaultOperationAction
         if (is_array($configuration['previous'] ?? null)) {
             $intent['previous'] = $configuration['previous'];
         }
+
         return $intent;
     }
 
