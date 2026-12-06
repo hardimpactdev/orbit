@@ -69,7 +69,7 @@ The `vault` batch's setup (`vault_fixture` in `fleet.py`) changes nothing that t
 2. It adds `vault` to the nested Gateway's `ORBIT_RUST_FAMILIES` and restarts the Rust Gateway when the `.env` changed. Then it enables the `vault` extension through `POST /api/v1/extensions/vault/enable`.
 3. Case input, someone else's service: Vaultwarden 1.37.5, pinned by image digest, on app-dev's loopback port 18222, with its data in `/var/lib/orbit-proof/vaultwarden`.
 4. It makes the private custom proxy Route `vault-proof.orbit` to that port through `POST /api/v1/routes` and follows its Operation. The Gateway's CA signs the Route's certificate.
-5. Case input: it registers a disposable account with an organization, a collection and an API key through the Route (`tools/swamp-proof-guest/vault-seed.mjs`). The credentials stay in a 0600 file of the nested Gateway's `orbit` user.
+5. Case input: it registers a disposable account with an organization, its collection, a second collection and an API key through the Route (`tools/swamp-proof-guest/vault-seed.mjs`). The credentials stay in a 0600 file of the nested Gateway's `orbit` user.
 
 The batch then stops the nested Gateway's scheduler (`orbit-gateway-schedule.service`). Its minute-scheduled `vault:sync` starts as soon as a setup is configured and would take the Vault lock between cases. `vault.sync` has its own proof.
 
