@@ -240,3 +240,16 @@ it('never binds the host unregister plan to a production Instance, though app-pr
         ->and(app(App\Domain\Instances\RustInstanceAdmission::class)->unregister($instance, $input, 'operator', null))->toBeNull()
         ->and(Operation::query()->count())->toBe(0);
 });
+
+it('plans no host PHP runtime for a production Instance that records none, and validates one that records it', function (): void {
+    [$context, $instance] = hostSyncContext('production', 'orbit-app-16');
+    $instance->forceFill(['selected_php_version' => '8.4', 'production_user' => 'orbit-app-16', 'production_home' => '/home/orbit-app-16'])->saveOrFail();
+    $runtime = (new ReflectionMethod(App\Domain\Instances\Environment\NativeInstanceEnvironmentSync::class, 'runtime'));
+
+    expect($runtime->invoke(app(App\Domain\Instances\Environment\NativeInstanceEnvironmentSync::class), $instance->refresh()))
+        ->toBe(['config' => null, 'fpm_service' => null, 'processes' => []]);
+
+    $instance->forceFill(['production_php_service' => 'orbit-orbit-app-16-php8.4-fpm.service'])->saveOrFail();
+    expect(fn () => $runtime->invoke(app(App\Domain\Instances\Environment\NativeInstanceEnvironmentSync::class), $instance->refresh()))
+        ->toThrow(ResourceOperationException::class);
+});
