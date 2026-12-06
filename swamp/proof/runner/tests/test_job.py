@@ -165,7 +165,7 @@ class JobTest(unittest.TestCase):
         # A partial pass says so, with the full plan's count, in the verdict and in the summary line.
         plan = spec.plan(spec.load(CASES, runner.BATCHES))
         chosen = next(len(batch['cases']) for batch in plan if batch['batch'] == 'dual-stack')
-        self.assertEqual(verdict['scope'], {'partial': True, 'batches': ['dual-stack'], 'batch_filter': ['dual-stack'],
+        self.assertEqual(verdict['scope'], {'partial': True, 'batches': ['dual-stack'], 'batch_filter': ['dual-stack'], 'case_filter': None,
                                             'planned_cases': sum(len(batch['cases']) for batch in plan), 'selected_cases': chosen})
         self.assertLess(chosen, verdict['scope']['planned_cases'])
         self.assertEqual((line['partial'], line['batches'], line['planned_cases']), (True, ['dual-stack'], verdict['scope']['planned_cases']))
@@ -175,6 +175,44 @@ class JobTest(unittest.TestCase):
         self.assertNotIn('partial', line)
         code, _, _ = self.job('--batch', 'nope')
         self.assertEqual(code, 3)
+
+    def test_named_cases_run_alone_in_their_batches_and_the_verdict_says_partial(self):
+        code, line, verdict = self.job('--case', 'family-ipv6', '--case', 'conflict', '--case', 'conflict')
+        self.assertEqual(code, 0)
+        # Each kept batch still resets and sets up; only the named cases run, and a batch with none of them is dropped.
+        self.assertEqual(sorted(event[1] for event in self.events if event[0] == 'case'), ['conflict', 'family-ipv6'])
+        self.assertEqual([event[0] for event in self.events].count('reset'), 2)
+        self.assertEqual([(batch['batch'], batch['cases']) for batch in verdict['batches']],
+                         [('fresh-fleet', ['conflict']), ('dual-stack', ['family-ipv6'])])
+        plan = spec.plan(spec.load(CASES, runner.BATCHES))
+        self.assertEqual(verdict['scope'], {'partial': True, 'batches': ['fresh-fleet', 'dual-stack'], 'batch_filter': None,
+                                            'case_filter': ['family-ipv6', 'conflict'],
+                                            'planned_cases': sum(len(batch['cases']) for batch in plan), 'selected_cases': 2})
+        self.assertEqual(verdict['summary'], {'total': 2, 'passed': 2, 'failed': 0, 'unrun': 0})
+        self.assertTrue(line['partial'])
+
+    def test_a_named_case_outside_the_chosen_batches_is_refused_before_any_build(self):
+        code, _, verdict = self.job('--batch', 'fresh-fleet', '--case', 'conflict')
+        self.assertEqual((code, [batch['batch'] for batch in verdict['batches']]), (0, ['fresh-fleet']))
+        self.assertEqual(verdict['scope']['case_filter'], ['conflict'])
+        self.events.clear()
+        code, _, _ = self.job('--batch', 'fresh-fleet', '--case', 'family-ipv6')
+        self.assertEqual((code, self.events), (3, []))
+
+    def test_an_unknown_case_is_refused_before_any_build(self):
+        code, _, _ = self.job('--case', 'nope')
+        self.assertEqual(code, 3)
+        self.assertEqual(self.events, [])
+
+    def test_a_waiting_case_is_refused(self):
+        text = CASES.read_text().replace('uncovered:', 'waits:\n  later: "Needs a fixture that does not exist yet."\n\nuncovered:', 1)
+        text = text.replace('  - id: conflict\n', '  - id: conflict\n    waits: later\n', 1)
+        waiting = Path(self.directory.name) / 'allow.cases.yaml'
+        waiting.write_text(text)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = runner.main(['job', 'firewall:allow', '--file', str(waiting), '--evidence', self.directory.name, '--case', 'conflict'])
+        self.assertEqual(code, 3)
+        self.assertIn('case conflict of firewall:allow waits (Needs a fixture that does not exist yet.)', err.getvalue())
 
     def test_the_snapshot_project_and_verdict_path_come_from_arguments_else_the_environment(self):
         target = Path(self.directory.name) / 'out' / 'v.json'
