@@ -951,11 +951,11 @@ mod tests {
         live.prune(NOW);
         let mut live = Live::from_records(live.records());
         assert_eq!(live.nonces().count(), 1);
-        assert!(live.expired.contains_key(&nonce));
-        assert!(live.abandoned().is_empty());
+        assert_eq!(live.expired.get(&nonce), Some(&NOW));
+        assert_eq!(live.abandoned(), []);
         live.prune(expiry);
         assert_eq!(live.nonces().count(), 0);
-        assert!(live.expired.is_empty());
+        assert_eq!(live.expired.get(&nonce), None);
     }
 
     #[test]
