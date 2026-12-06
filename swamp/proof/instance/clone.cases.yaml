@@ -19,15 +19,15 @@ cases:
       - unchanged: {since: act, what: [operations]}
 
   # The production clone fixture (tools/swamp-proof-guest/production_clone.py) adopts the copy's bus and turns instance.clone on in
-  # ORBIT_RUST_RECEIPT_PLANS. Its candidate is a fixture row for a host checkout of laravel/prompts on app-dev (case input): a
-  # laravel-app served from the checkout root, so every clone gets a private preview Route on app-prod.
+  # ORBIT_RUST_RECEIPT_PLANS. Its candidate is a fixture row for a host checkout of laravel/prompts on app-dev (case input). By default its Project is a laravel-app with web root
+  # `src`: every clone gets a private preview Route on app-prod, and `src` holds no composer.json, so the clone has no profile.
   - id: host-candidate-on-the-rust-plan
     batch: prod-clone
     covers: []
     summary: >-
       A host checkout on app-dev is cloned into a production Instance on app-prod through POST /instances/{candidate}/clone. The
       Operation runs on the Rust plan (state.engine.owner = rust) and succeeds. The result names the candidate's branch and commit, the
-      same commit as candidate_commit, and the Composer profile of the cloned commit (a PHP version, not Laravel). On app-prod the
+      same commit as candidate_commit, and no profile (its application directory `src` holds no composer.json). On app-prod the
       account orbit-app-<project> exists, the root-owned release-layout marker is mode 0600, <home>/.env is <account>:orbit-env 0640, and
       the checkout is at the result's commit. The preview Route is active, and its site answers 503 "Orbit Route unavailable" over TLS.
     exclusive: true
@@ -43,12 +43,14 @@ cases:
     batch: prod-clone-branch
     covers: []
     summary: >-
-      The candidate checkout is on a local branch; the clone names `main`. It runs on the Rust plan, is pinned to the commit its fetch
-      found, and its result has candidate_commit null.
+      A laravel-package Project served from its checkout root: no web root, so no preview Route, and composer.json in the application
+      directory. The candidate checkout is on a local branch; the clone names `main`. It runs on the Rust plan, is pinned to the
+      commit its fetch found, its result has candidate_commit null and the PHP version its composer.json selects, and no Route or
+      site is made.
     exclusive: true
     timeout: 1500
     setup:
-      - prod_clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+      - prod_clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main, project_type: laravel-package, root: "."}
     act:
       - prod_clone: {name: other, candidate: local, local_branch: proof-local, branch: main}
     expect:

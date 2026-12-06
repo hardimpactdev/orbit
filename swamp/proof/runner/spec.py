@@ -85,7 +85,7 @@ STEPS = {
     'route_compare': (('expect',), {'engine', 'swamp'}, {'kind'}),
     'access_fixture': (('setup',), {'repository', 'branch', 'laravel_branch'}, set()),
     # The production clone fixture (tools/swamp-proof-guest/production_clone.py): instance:clone on the signed plan.
-    'prod_clone_fixture': (('setup',), {'repository', 'branch'}, set()),
+    'prod_clone_fixture': (('setup',), {'repository', 'branch'}, {'project_type', 'root'}),
     'prod_clone': (('act',), {'name'}, {'candidate', 'branch', 'local_branch', 'fault', 'expect', 'code'}),
     'prod_clone_refused': (('act',), {'name', 'family'}, set()),
     'prod_preview_withdraw': (('act',), {'name'}, set()),

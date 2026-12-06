@@ -59,9 +59,12 @@ class ProductionCloneLane(CloneLane):
         self.repository = None
         self.branch = None
         self.prod_address = None
+        self.web = True
+        self.profiled = False
 
-    def setup(self, repository, branch):
-        """Adopt the fleet's bus, route `instance.clone` to the signed plan, and make a web-serving Project with one host candidate."""
+    def setup(self, repository, branch, project_type='laravel-app', root='src'):
+        """Adopt the fleet's bus, route `instance.clone` to the signed plan, and make a Project with one host candidate. A laravel-app
+        is web-serving, so its clones get a preview Route; a laravel-package is not, so its clones get none."""
         self.install()
         require(self.adopted, 'the production clone proof needs a nested fleet that already runs the bus (a migration clone)')
         self.set_receipt_plan()
@@ -69,11 +72,13 @@ class ProductionCloneLane(CloneLane):
         require(self.prod_address.count('.') == 3, f'{PROD}: no orbit address')
         self.repository = anonymous_origin(repository)
         self.branch = branch
-        # A laravel-app served from the checkout root (`.`): a web-serving type, so the clone gets a preview Route, and its web root and
-        # application directory are the checkout root, where composer.json is. laravel/prompts declares no laravel/framework and has no artisan, which that
-        # type's Composer rules take as a non-Laravel source.
-        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-app', 'repository_url': self.repository,
-                                                              'default_branch': branch, 'root': '.'})
+        # laravel/prompts declares no laravel/framework and has no artisan, which both types' Composer rules take as a non-Laravel source.
+        # The profile is read in the application directory: `src` (a laravel-app's web root) holds no composer.json, so its clones
+        # have no profile, as on the Swamp path; the checkout root (`.`) holds it, so its clones take a PHP version.
+        self.web = project_type in ('laravel-app', 'symfony-app')
+        self.profiled = root == '.'
+        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': project_type, 'repository_url': self.repository,
+                                                              'default_branch': branch, 'root': root})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.candidate('main')
@@ -169,13 +174,17 @@ class ProductionCloneLane(CloneLane):
             require(result.get('candidate_commit') == (source['commit'] if same else None),
                     f'{name}: candidate_commit {result.get("candidate_commit")} (same branch: {same})')
             require(not same or result['commit'] == source['commit'], f'{name}: the clone does not hold the candidate commit')
-            require(isinstance(result.get('php_version'), str) and result.get('laravel') is False, f'{name}: profile {result}')
+            require(isinstance(result.get('php_version'), str) is self.profiled and result.get('laravel') is False,
+                    f'{name}: profile {result} (composer.json in the application directory: {self.profiled})')
             node = state['node']
             require(node['account'] and node['marker'] == 'root:root 600' and node['env'] == f'orbit-app-{self.project}:orbit-env 640'
                     and node['head'] == result['commit'], f'{name}: app-prod files {node}')
             route = self.route(domain)
-            require(route and route['status'] == 'active' and route['sites_published'] == 1, f'{name}: preview Route {route}')
-            require(node['site'] and self.answer(domain) == ('503', UNAVAILABLE), f'{name}: the preview site does not answer as unavailable')
+            if self.web:
+                require(route and route['status'] == 'active' and route['sites_published'] == 1, f'{name}: preview Route {route}')
+                require(node['site'] and self.answer(domain) == ('503', UNAVAILABLE), f'{name}: the preview site does not answer as unavailable')
+            else:
+                require(route is None and not node['site'], f'{name}: a Project without a web root got a preview: {route}')
         else:
             require(state['error_code'] == code, f'{name}: failed with {state["error_code"]}, expected {code}')
         return []
