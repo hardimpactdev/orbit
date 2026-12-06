@@ -43,6 +43,8 @@ pub(super) struct Extension {
     pub poll_ms: i64,
     /// Reads one receipt of a step; it replaces the step's evidence.
     pub verdict: fn(&str, &Value, Option<&Value>, orbit_nats::machine::Outcome) -> Verdict,
+    /// What a step's row keeps of its proof. The final step's whole proof still goes to the projection.
+    pub step_record: fn(&str, &Value) -> Value,
     /// The result fields of a failure without evidence (a timeout, an interrupted run), by step.
     pub failure_result: fn(&str) -> Value,
 }
@@ -64,6 +66,11 @@ fn extension(kind: &str) -> Option<&'static Extension> {
         super::read::KIND => Some(&super::read::EXTENSION),
         _ => None,
     }
+}
+
+/// Whether a step is a kind's read that runs outside the journal: `database.read`'s read, which keeps no answer on the Node.
+fn unjournaled_read(kind: &str, step: &str) -> bool {
+    kind == super::read::KIND && step == super::read::READ_STEP
 }
 
 /// Whether a step is a kind's polled read.
@@ -139,8 +146,10 @@ fn order_input(
     previous: Option<&Value>,
 ) -> laravel::Result<Value> {
     let input = (def.order_input)(intent, previous)?;
-    // A polled read may run outside the journal: each send is a fresh read and it changes nothing.
-    if (def.action.outside_journal(&input) && !(def.action.read_only() && polled(kind, def.name)))
+    // A polled read, or a kind's read step, may run outside the journal: each send is a fresh read and it changes nothing.
+    if (def.action.outside_journal(&input)
+        && !(def.action.read_only()
+            && (polled(kind, def.name) || unjournaled_read(kind, def.name))))
         || (!def.action.read_only() && !def.action.receipt_fenced())
     {
         return Err(invalid("engine.order_not_journaled"));
@@ -708,7 +717,8 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         if let Some(extension) = extension(def.kind) {
             match (extension.verdict)(run.spec.name, &run.intent, run.previous.as_ref(), outcome) {
                 Verdict::Proof(proof) => {
-                    settle_step(&mut tx, &run, Some(&proof), None).await?;
+                    let record = (extension.step_record)(run.spec.name, &proof);
+                    settle_step(&mut tx, &run, Some(&record), None).await?;
                     if run.final_step {
                         let result = (def.project)(&mut tx, &run.intent, &proof).await?;
                         finish(&mut tx, id, &mut run, "succeeded", None, None, result).await?;

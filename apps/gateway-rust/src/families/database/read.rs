@@ -40,7 +40,7 @@ use crate::{
 pub(super) const KIND: &str = "database.read";
 
 const INSPECT_STEP: &str = "inspect-container";
-const READ_STEP: &str = "run-read";
+pub(super) const READ_STEP: &str = "run-read";
 /// PHP's public name of the failed step.
 const FAILED_STEP: &str = "Run the read";
 
@@ -470,8 +470,22 @@ pub(super) static EXTENSION: Extension = Extension {
     poll_step: "",
     poll_ms: 0,
     verdict,
+    step_record,
     failure_result: |_| json!({"error_code": "database.query_failed"}),
 };
+
+/// What a read keeps in its step row: the inspect's run proof, and for the read only its counts. The rows exist only in
+/// the in-flight receipt and the Operation's result, as they did on the Swamp path.
+fn step_record(step: &str, proof: &Value) -> Value {
+    if step != READ_STEP {
+        return proof.clone();
+    }
+    let count = |key: &str| proof[key].as_array().map_or(0, Vec::len);
+    let rows = proof["row_count"]
+        .as_u64()
+        .unwrap_or_else(|| count("tables").max(count("columns")) as u64);
+    json!({"row_count": rows, "truncated": proof["truncated"] == true, "columns": count("columns")})
+}
 
 /// One fence per read: reads of one connection never wait on each other.
 fn read_fence(intent: &Value) -> Option<String> {

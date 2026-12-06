@@ -321,6 +321,9 @@ async fn my_read(
         .password(password)
         .database(database)
         .ssl_mode(MySqlSslMode::Required)
+        // The server's own session defaults, as the mysql client had them: `||` keeps its meaning and times their zone.
+        .pipes_as_concat(false)
+        .timezone(None)
         .disable_statement_logging()
         .connect()
         .await

@@ -173,3 +173,17 @@ fn the_read_step_fails_on_another_run_or_database() {
         }
     ));
 }
+
+#[test]
+fn the_read_step_row_keeps_only_counts() {
+    let query = json!({"columns":["id","v"],"rows":[{"id":"1","v":"secret"}],"row_count":1,"truncated":false});
+    let record = step_record(READ_STEP, &query);
+    assert_eq!(record, json!({"row_count":1,"truncated":false,"columns":2}));
+    assert!(!record.to_string().contains("secret"));
+    assert_eq!(
+        step_record(READ_STEP, &json!({"tables":["a","b"]})),
+        json!({"row_count":2,"truncated":false,"columns":0})
+    );
+    let inspect = json!({"id":"c","started_at":"t"});
+    assert_eq!(step_record("inspect-container", &inspect), inspect);
+}

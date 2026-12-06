@@ -104,7 +104,7 @@ A query takes `sql` (at most 16,384 characters) and optional `write`. Stacked st
 
 MySQL and PostgreSQL reads accept one `SELECT`, `WITH`, `SHOW`, `EXPLAIN`, or `DESCRIBE` statement and a fixed set of pure functions. Comments, backslash escapes, dollar quoting, file export clauses, transaction controls, and other function calls return `database.query_refused` (422) before anything runs. MySQL DDL commits a read-only transaction on its own, so this check guards against it. Pass `write: true` for statements outside this read subset.
 
-Read queries return `columns`, up to 500 `rows`, `row_count`, and `truncated` when rows or bytes hit the 64 KiB output bound. Values are the server's text, and SQL NULL is `null`. A MySQL value that is not UTF-8 (a `BINARY` or `BLOB` column) comes back with each invalid byte sequence replaced by U+FFFD. A MySQL query with no rows returns no `columns`. Each query has a 30-second timeout, and the Gateway strips the stored password and credential-shaped text before saving the result.
+Read queries return `columns`, up to 500 `rows`, `row_count`, and `truncated` when rows or bytes hit the 64 KiB output bound. Values are the server's text, and SQL NULL is `null`. A MySQL value that is not UTF-8 (a `BINARY` or `BLOB` column) comes back with each invalid byte sequence replaced by U+FFFD. A MySQL query with no rows returns no `columns`. A PostgreSQL read runs with the session time zone UTC, as Orbit's PostgreSQL images default to. A MySQL read keeps the server's time zone and `sql_mode`, so `||` keeps MySQL's meaning. Each query has a 30-second timeout, and the Gateway strips the stored password and credential-shaped text before saving the result.
 
 | Connection | Where it runs |
 | --- | --- |
