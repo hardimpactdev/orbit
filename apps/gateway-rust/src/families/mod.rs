@@ -35,23 +35,114 @@ pub(super) struct EngineHandler {
     pub on_receipt: fn(i64, Value) -> Transition,
 }
 
+/// One engine handler, declared in its operation's own module with `engine_handler!`, so parallel operations never edit
+/// one shared list. `module` is the declaring module's path; it gives the family and a stable order.
+pub(crate) struct EngineEntry {
+    pub module: &'static str,
+    pub handler: EngineHandler,
+}
+
+inventory::collect!(EngineEntry);
+
+/// One plan the engine worker runs locally (`/engine/local-plans`), declared in its operation's own module with `local_plan!`.
+pub(crate) struct LocalPlan(pub &'static str);
+
+inventory::collect!(LocalPlan);
+
+/// Declare the engine handler of the operation in this module.
+macro_rules! engine_handler {
+    ($handler:expr) => {
+        ::inventory::submit! {
+            $crate::families::EngineEntry { module: module_path!(), handler: $handler }
+        }
+    };
+}
+
+/// Declare a plan of the operation in this module that the engine worker runs locally.
+macro_rules! local_plan {
+    ($plan:expr) => {
+        ::inventory::submit! { $crate::families::LocalPlan($plan) }
+    };
+}
+
+pub(crate) use {engine_handler, local_plan};
+
+/// The families in lookup order. A family's fixed `ENGINE_HANDLERS` come first, then the handlers its modules declared, in
+/// module order. The first handler that supports a kind runs it.
+const FAMILY_ORDER: [&str; 10] = [
+    "core_ops",
+    "database",
+    "fleet",
+    "gateway",
+    "node_tool",
+    "conn_tasks",
+    "instance_fleet",
+    "instance",
+    "tool",
+    "cluster",
+];
+
+fn fixed_handlers(family: &str) -> &'static [EngineHandler] {
+    match family {
+        "core_ops" => core_ops::ENGINE_HANDLERS,
+        "database" => database::ENGINE_HANDLERS,
+        "fleet" => fleet::ENGINE_HANDLERS,
+        "gateway" => gateway::ENGINE_HANDLERS,
+        "tool" => tool::ENGINE_HANDLERS,
+        "cluster" => cluster::ENGINE_HANDLERS,
+        _ => &[],
+    }
+}
+
+/// The family of a declaring module: the path segment after `families`.
+fn family_of(module: &str) -> &str {
+    module
+        .split("::families::")
+        .nth(1)
+        .and_then(|rest| rest.split("::").next())
+        .unwrap_or("")
+}
+
+fn registered_entries() -> Vec<&'static EngineEntry> {
+    let mut entries: Vec<&'static EngineEntry> =
+        inventory::iter::<EngineEntry>.into_iter().collect();
+    entries.sort_by_key(|entry| entry.module);
+    entries
+}
+
+static HANDLERS: std::sync::LazyLock<Vec<&'static EngineHandler>> =
+    std::sync::LazyLock::new(|| {
+        let registered = registered_entries();
+        FAMILY_ORDER
+            .iter()
+            .flat_map(|family| {
+                fixed_handlers(family).iter().chain(
+                    registered
+                        .iter()
+                        .filter(move |entry| family_of(entry.module) == *family)
+                        .map(|entry| &entry.handler),
+                )
+            })
+            .collect()
+    });
+
 fn handler(kind: &str) -> laravel::Result<&'static EngineHandler> {
-    [
-        core_ops::ENGINE_HANDLERS,
-        database::ENGINE_HANDLERS,
-        fleet::ENGINE_HANDLERS,
-        gateway::ENGINE_HANDLERS,
-        node_tool::ENGINE_HANDLERS,
-        conn_tasks::ENGINE_HANDLERS,
-        instance_fleet::ENGINE_HANDLERS,
-        instance::ENGINE_HANDLERS,
-        tool::ENGINE_HANDLERS,
-        cluster::ENGINE_HANDLERS,
-    ]
-    .into_iter()
-    .flatten()
-    .find(|handler| (handler.supports)(kind))
-    .ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
+    HANDLERS
+        .iter()
+        .copied()
+        .find(|handler| (handler.supports)(kind))
+        .ok_or_else(|| laravel::abort_with(503, "engine.kind_unregistered"))
+}
+
+/// The local plans the operations declared, in name order.
+pub(crate) fn registered_local_plans() -> Vec<&'static str> {
+    let mut plans: Vec<&'static str> = inventory::iter::<LocalPlan>
+        .into_iter()
+        .map(|plan| plan.0)
+        .collect();
+    plans.sort_unstable();
+    plans.dedup();
+    plans
 }
 
 pub(crate) async fn advance(kind: &str, id: i64, deadline: bool) -> laravel::Result<()> {
@@ -60,4 +151,56 @@ pub(crate) async fn advance(kind: &str, id: i64, deadline: bool) -> laravel::Res
 
 pub(crate) async fn on_receipt(kind: &str, node: i64, line: Value) -> laravel::Result<()> {
     (handler(kind)?.on_receipt)(node, line).await
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::{FAMILY_ORDER, family_of, registered_entries, registered_local_plans};
+
+    #[test]
+    fn every_declared_handler_belongs_to_a_family_in_the_lookup_order() {
+        let entries = registered_entries();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(
+                FAMILY_ORDER.contains(&family_of(entry.module)),
+                "{} declares an engine handler outside the families of FAMILY_ORDER",
+                entry.module
+            );
+        }
+    }
+
+    #[test]
+    fn each_module_declares_at_most_one_handler() {
+        let modules: Vec<&str> = registered_entries()
+            .iter()
+            .map(|entry| entry.module)
+            .collect();
+        let mut unique = modules.clone();
+        unique.dedup();
+        assert_eq!(
+            modules, unique,
+            "one engine handler a module keeps the lookup order stable"
+        );
+    }
+
+    #[test]
+    fn the_family_is_the_segment_after_families() {
+        assert_eq!(
+            family_of("orbit_gateway_rust::families::instance::clone"),
+            "instance"
+        );
+        assert_eq!(
+            family_of("orbit_gateway_rust::families::node_tool::role_relocate::worker"),
+            "node_tool"
+        );
+        assert_eq!(family_of("orbit_gateway_rust::engine_worker"), "");
+    }
+
+    #[test]
+    fn declared_local_plans_are_sorted_and_unique() {
+        let plans = registered_local_plans();
+        assert!(plans.contains(&"instance.deploy.r1"));
+        assert!(plans.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 }

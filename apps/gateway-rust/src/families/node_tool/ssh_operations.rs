@@ -385,3 +385,5 @@ async fn read(input: &Input, deadline: Instant) -> Result<Value, ReadError> {
         .await?;
     Ok(json!({"ssh_access_ready":true}))
 }
+
+crate::families::engine_handler!(HANDLER);

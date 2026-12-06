@@ -26,6 +26,14 @@ uncovered:
   "operation.target_busy": "Needs an open process.upgrade on the same Process; Pest covers the refusal."
   "validation": "Request validation (name, runtime, command, ports) is unchanged PHP admission; Pest covers it."
 
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  process-create:
+    summary: >-
+      As fresh-fleet. process:create's cases each make a Node systemd Process on app-dev through the public API or MCP, and one runs
+      app-dev's executor without its host family, so they keep apart from the clone cases.
+    budget_seconds: 1800
+
 cases:
 
   - id: create-stopped

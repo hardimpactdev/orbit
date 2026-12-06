@@ -20,7 +20,18 @@ covers:
 
 Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds `host`. Any Linux Node can be a Metrics exporter member, and [role removal](/reference/node-provisioning#remove-a-role) reads and withdraws units and files on it, so `host` doesn't depend on a role.
 
-Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `docker`; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `ci-runner` adds `incus`, which its removal uses for the `orbit-ci` project. `app-prod` adds `host` and `incus` for [`env:import`](/cli/env/import), which reads a production home's or serving release container's `.env` and checks that container's identity.
+Roles add their own families, one row a role (`NodeExecutorInput::RoleFamilies`). A Node with no role, or only roles not listed here, uses the baseline.
+
+| Role | Adds | Why |
+| --- | --- | --- |
+| `analytics` | `docker`, `host` | The [base inventory](/reference/rollout-base-inventory)'s services reads. |
+| `app-dev` | `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `route` | Processes, Instance checkouts and task sync, Route steps, Incus instances, sleep and wake. |
+| `app-prod` | `host`, `incus` | [`env:import`](/cli/env/import) reads a production home's or serving release container's `.env` and checks that container's identity. |
+| `ci-runner` | `incus` | Its removal uses the `orbit-ci` project. |
+| `database` | `docker`, `host` | The base inventory's services reads. |
+| `metrics` | `docker` | Prometheus and Grafana; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. |
+| `vpn` | `dns`, `host` | The private DNS records and Route steps. |
+| `websocket` | `docker`, `host` | The base inventory's services reads. |
 
 | Path | Content |
 | --- | --- |

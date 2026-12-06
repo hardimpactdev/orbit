@@ -428,7 +428,7 @@ class BuildPlanTest(unittest.TestCase):
                 self.assertFalse(self.proof_run([path], selection))
 
     def test_the_moved_rust_gateway_selects_its_fleet_command_cases(self):
-        selection = (plan.ROOT / 'swamp/proof/selection.txt').read_text()
+        selection = plan.selection_of_checkout()
         for path in ('apps/gateway-rust/src/firewall_list.rs', 'apps/gateway-rust/swamp/service-packaging/probe'):
             with self.subTest(path=path):
                 self.assertTrue(self.proof_run([path], selection))

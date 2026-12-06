@@ -342,3 +342,5 @@ pub(super) async fn observe_existing_mac(
     }
     Ok(observation)
 }
+
+crate::families::engine_handler!(HANDLER);

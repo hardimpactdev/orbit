@@ -33,8 +33,8 @@ final readonly class ProofBatchPlan
      */
     public function read(string $commit, array $commands): array
     {
-        $definitions = $this->definition($commit, ProofSelection::BatchesFile)['batches'] ?? null;
-        if (! is_array($definitions) || $definitions === []) {
+        $shared = $this->definition($commit, ProofSelection::BatchesFile)['batches'] ?? null;
+        if (! is_array($shared) || $shared === []) {
             throw $this->invalid('The proof batch list is empty or malformed.');
         }
         $times = $this->times();
@@ -48,6 +48,12 @@ final readonly class ProofBatchPlan
             if (! is_array($spec['cases'] ?? null) || $spec['cases'] === []) {
                 throw $this->invalid('Selected command '.$command['command'].' has no valid cases.');
             }
+            // A cases file's own batches (its `batches` key) follow the shared ones; a name of both is invalid.
+            $own = $spec['batches'] ?? [];
+            if (! is_array($own) || array_intersect_key($own, $shared) !== []) {
+                throw $this->invalid('Selected command '.$command['command'].' has an invalid batch.');
+            }
+            $definitions = $shared + $own;
             $grouped = [];
             $population = self::population($spec);
             $unchanging = self::readOnly($spec);
