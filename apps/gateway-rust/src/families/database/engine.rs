@@ -35,7 +35,7 @@ pub(super) struct Definition {
 }
 
 /// What one kind adds to its step table: a step it polls, its own reading of receipts and the result fields of a
-/// failure. Only `database.import` has one; every other kind runs unchanged.
+/// failure. `database.import` and `database.read` have one; every other kind runs unchanged.
 pub(super) struct Extension {
     /// The step whose order is a read outside the journal, sent again until it answers a final state.
     pub poll_step: &'static str,
@@ -59,7 +59,11 @@ pub(super) enum Verdict {
 
 /// The extension of a kind, if it has one.
 fn extension(kind: &str) -> Option<&'static Extension> {
-    (kind == super::import::KIND).then_some(&super::import::EXTENSION)
+    match kind {
+        super::import::KIND => Some(&super::import::EXTENSION),
+        super::read::KIND => Some(&super::read::EXTENSION),
+        _ => None,
+    }
 }
 
 /// Whether a step is a kind's polled read.

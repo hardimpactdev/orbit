@@ -221,9 +221,11 @@ The worker holds the server fence and inspects the exact Docker run. `database.r
 
 ## SQL query and database import
 
-The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. For a query, the private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+The `database` family routes the full SQL query endpoint and the catalog reads (`tables`, `schema` and `describe`) through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads the credentials and commits the protected intent and the Operation.
 
-The existing query workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
+A read (`database.read`) on a managed PostgreSQL or MySQL server runs on the engine: an exact-run container read, then `database.sql.read` on the server Node's executor ([Database reads](/reference/executor#database-reads)). A query's SQL waits encrypted in the execution intent and reaches only the order's sealed secret.
+
+SQLite files and registered external databases answer `database.executor_unavailable` (409) for now. A write (`database.write`) still starts its native Swamp workflow on the admitted Node, or on the Swamp Node for an external SQL connection. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
 
 The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The public Rust listener does not receive the credential or the environment file path.
 

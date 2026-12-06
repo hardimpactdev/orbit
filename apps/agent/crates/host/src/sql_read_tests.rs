@@ -1,0 +1,92 @@
+use super::*;
+
+#[test]
+fn a_query_is_the_callers_statement_without_its_trailing_semicolon() {
+    assert_eq!(
+        statement(Driver::Pgsql, Mode::Query, Some(" select 1 ; "), None).unwrap(),
+        "select 1"
+    );
+    for (sql, table) in [
+        (None, None),
+        (Some("   "), None),
+        (Some(";"), None),
+        (Some("select 1"), Some("t")),
+        (Some("select \0"), None),
+    ] {
+        assert!(
+            statement(Driver::Mysql, Mode::Query, sql, table).is_err(),
+            "{sql:?} {table:?}"
+        );
+    }
+    assert!(statement(
+        Driver::Pgsql,
+        Mode::Query,
+        Some(&"x".repeat(SQL_MAX + 1)),
+        None
+    )
+    .is_err());
+}
+
+#[test]
+fn catalog_reads_take_the_fixed_statement_and_a_checked_table() {
+    assert!(statement(Driver::Pgsql, Mode::Tables, None, None)
+        .unwrap()
+        .contains("pg_catalog.pg_tables"));
+    assert!(statement(Driver::Mysql, Mode::Tables, None, None)
+        .unwrap()
+        .contains("information_schema.TABLES"));
+    assert!(!statement(Driver::Pgsql, Mode::Schema, None, None)
+        .unwrap()
+        .contains("c.relname = '"));
+    let describe = statement(Driver::Mysql, Mode::Describe, None, Some("orders_2")).unwrap();
+    assert!(describe.contains(" AND c.TABLE_NAME = 'orders_2' "));
+    assert!(
+        statement(Driver::Pgsql, Mode::Describe, None, Some("orders"))
+            .unwrap()
+            .contains(" AND c.relname = 'orders' ")
+    );
+    for (mode, sql, table) in [
+        (Mode::Tables, Some("select 1"), None),
+        (Mode::Schema, None, Some("t")),
+        (Mode::Describe, None, None),
+        (Mode::Describe, None, Some("x'; drop table t; --")),
+        (Mode::Describe, Some("select 1"), Some("t")),
+    ] {
+        assert!(
+            statement(Driver::Pgsql, mode, sql, table).is_err(),
+            "{mode:?} {sql:?} {table:?}"
+        );
+    }
+}
+
+#[test]
+fn table_names_follow_the_gateway_rule() {
+    for good in ["t", "_t", "Orders_2", &"a".repeat(64)] {
+        assert!(table_name(good), "{good}");
+    }
+    for bad in ["", "2t", "a-b", "a.b", "a b", "a'", &"a".repeat(65)] {
+        assert!(!table_name(bad), "{bad}");
+    }
+}
+
+#[test]
+fn rows_stop_at_the_row_and_byte_limits() {
+    let mut rows = Answer::default();
+    for _ in 0..ROW_LIMIT {
+        assert!(rows.push(vec![Some("v".into()), None]));
+    }
+    assert!(!rows.push(vec![None]));
+    assert!(rows.truncated);
+    assert_eq!(rows.rows.len(), ROW_LIMIT);
+
+    let mut rows = Answer::default();
+    assert!(rows.push(vec![Some("a".repeat(OUTPUT_LIMIT))]));
+    assert!(!rows.push(vec![Some("b".into())]));
+    assert!(rows.truncated && rows.rows.len() == 1);
+}
+
+#[test]
+fn values_that_are_not_utf8_are_replaced() {
+    assert_eq!(text(b"plain"), "plain");
+    assert_eq!(text(&[0x61, 0xff, 0x62]), "a\u{fffd}b");
+}

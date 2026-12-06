@@ -132,6 +132,7 @@ mod postgres_removal;
 mod sql_create;
 mod sql_dump;
 mod sql_load;
+mod sql_read;
 mod valkey;
 mod snapshot;
 mod systemd_bus;
@@ -262,6 +263,7 @@ pub use sql_create::{
     database_schema_create,
 };
 pub use sql_load::{database_dump_load_read, database_dump_load_start};
+pub use sql_read::database_sql_read;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};
 pub use valkey::{valkey_acl_file_create, valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_authenticate, valkey_endpoint_read};

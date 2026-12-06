@@ -50,6 +50,9 @@ final readonly class RouteRustFamily
     private const array PUBLIC_OPERATIONS = [
         'GET' => [
             'conn:environment:session' => ['conn', 'conn.session_hold'],
+            'database:tables' => ['database', 'database.read'],
+            'database:schema' => ['database', 'database.read'],
+            'database:describe' => ['database', 'database.read'],
         ],
         'POST' => [
             'firewall:allow' => ['firewall', 'firewall.allow'],

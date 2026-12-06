@@ -228,6 +228,9 @@ actions! {
     DatabaseRemovalRead = "database.removal.read", Host, Node, fenced, once_per_order;
     /// Create the planned databases for their owner and restrict their grants on one exact PostgreSQL or MySQL run.
     DatabaseSchemaCreate = "database.schema.create", Host, Node, fenced, at_most_once;
+    /// Run one bounded read (a caller's query, the table names, the schema or one table's columns) as the connection's user
+    /// inside a READ ONLY transaction on one exact PostgreSQL or MySQL run, and answer its rows as text (database.read).
+    DatabaseSqlRead = "database.sql.read", Host, Node, fenced, once_per_order;
     /// Create a vacant private directory and return its filesystem identity. Its target is the Node.
     DirectoryCreatePrivate = "directory.create.private", Host, Node, fenced, at_most_once;
     /// Remove one directory after matching its filesystem identity. Its target is the Node.

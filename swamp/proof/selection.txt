@@ -56,6 +56,8 @@ apps/gateway-rust/src/families/database/create/**  database:create
 apps/gateway-rust/src/families/database/public_destroy.rs  database:destroy
 apps/gateway-rust/src/families/database/destroy.rs  database:destroy
 apps/gateway-rust/src/families/database/destroy/**  database:destroy
+apps/gateway-rust/src/families/database/read*.rs  database:query
+apps/gateway-rust/src/families/database/public_sql.rs  database:query database:import
 apps/gateway-rust/src/families/core_ops/vault_public.rs  vault:setup
 apps/gateway-rust/src/families/core_ops/vault_worker.rs  vault:setup
 apps/gateway-rust/src/families/core_ops/vault_session.rs  vault:setup
@@ -77,6 +79,7 @@ swamp/proof/database/create.cases.yaml                     database:create
 swamp/proof/env/import.cases.yaml                          env:import
 swamp/proof/analytics/update.cases.yaml                    analytics:update
 swamp/proof/database/destroy.cases.yaml                    database:destroy
+swamp/proof/database/query.cases.yaml                      database:query
 swamp/proof/vault/setup.cases.yaml                         vault:setup
 tools/swamp-proof-guest/vault-facts.php                    vault:setup
 tools/swamp-proof-guest/vault-seed.mjs                     vault:setup
@@ -145,6 +148,7 @@ apps/agent/crates/route/**                                          route:destro
 apps/agent/crates/dns/**                                            route:destroy instance:destroy
 apps/agent/crates/host/src/sql_create*.rs                           database:create database:destroy
 apps/agent/crates/host/src/sql_destroy*.rs                          database:destroy
+apps/agent/crates/host/src/sql_read*.rs                             database:query
 apps/cli/app/Commands/Instances/MigrateInstanceCommand.php         instance:migrate
 apps/gateway/app/Actions/Instances/StartInstanceMigrateAction.php  instance:migrate
 apps/gateway/app/Http/Controllers/Api/InstanceMigrationsController.php  instance:migrate
