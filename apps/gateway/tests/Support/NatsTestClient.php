@@ -15,6 +15,9 @@ final class NatsTestClient extends Client
     /** @var array<string, mixed> */
     public array $requests = [];
 
+    /** @var list<string> Every subject dispatched, in order, repeats included. */
+    public array $published = [];
+
     public bool $unreachable = false;
 
     public bool $alive = true;
@@ -45,6 +48,7 @@ final class NatsTestClient extends Client
     public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
     {
         $this->requests[$name] = $payload;
+        $this->published[] = $name;
         if ($this->unreachable) {
             throw new RuntimeException('fixture unreachable');
         }

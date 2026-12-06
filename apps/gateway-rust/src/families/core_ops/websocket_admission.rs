@@ -812,9 +812,8 @@ async fn record(
         Ok(pending) => pending,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // A destroy's guards (404, the reserved app, an attached app) and replays answer first; only a real removal needs a
-    // Reverb process to apply it.
-    if matches!(pending, RegistryIntent::Remove(_)) && !runtime_serves_in(tx).await? {
+    if needs_runtime(change, &pending) && !runtime_serves_in(tx).await? {
+        // Rolling back undoes everything the intent wrote, a rotation's Instance environments included.
         return Ok(Err(runtime_unavailable()));
     }
     let gateway = tx.query("select n.id from nodes n where n.status = 'active' and exists
@@ -854,13 +853,27 @@ async fn record(
     Ok(Ok((data, false)))
 }
 
-/// The state a new Operation starts with. A create or destroy records that the Rust Gateway admitted it (`engine.owner`);
-/// no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it. The other changes
-/// keep the empty state until their own phase 1 move.
+/// Whether this admission changes the registry and so needs a Reverb process to apply it: a destroy that removes an app, or
+/// a rotation that issued a new credential. Guards (404, the reserved app, an attached app, an Instance that cannot take the
+/// environment write) and replayed receipts answer before this check, so they never meet the refusal. Creates check before
+/// the credential worker.
+fn needs_runtime(change: Change<'_>, pending: &RegistryIntent) -> bool {
+    matches!(
+        (change, pending),
+        (Change::Destroy(_), RegistryIntent::Remove(_))
+            | (Change::Rotate(_), RegistryIntent::Issued(_))
+    )
+}
+
+/// The state a new Operation starts with. A create, destroy or rotation records that the Rust Gateway admitted it
+/// (`engine.owner`); no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it.
+/// A sync keeps the empty state until its own phase 1 move.
 fn admitted_state(change: Change<'_>) -> Value {
     match change {
-        Change::Create(_) | Change::Destroy(_) => json!({"engine": {"owner": "rust"}}),
-        Change::Sync | Change::Rotate(_) => json!([]),
+        Change::Create(_) | Change::Destroy(_) | Change::Rotate(_) => {
+            json!({"engine": {"owner": "rust"}})
+        }
+        Change::Sync => json!([]),
     }
 }
 
@@ -1001,13 +1014,59 @@ mod tests {
     }
 
     #[test]
-    fn creates_and_destroys_start_owned_by_rust() {
-        for change in [Change::Create("app"), Change::Destroy("app")] {
+    fn app_changes_start_owned_by_rust() {
+        for change in [
+            Change::Create("app"),
+            Change::Destroy("app"),
+            Change::Rotate("app"),
+        ] {
             assert_eq!(admitted_state(change)["engine"]["owner"], "rust");
         }
-        for change in [Change::Sync, Change::Rotate("app")] {
-            assert_eq!(admitted_state(change), json!([]));
-        }
+        assert_eq!(admitted_state(Change::Sync), json!([]));
+    }
+
+    #[test]
+    fn only_new_removals_and_rotations_need_a_runtime() {
+        let version = || RegistryVersion {
+            epoch: "e".into(),
+            revision: 1,
+        };
+        let receipt = || RegistryReceipt {
+            id: "r".into(),
+            kind: "rotate".into(),
+            app_name: Some("app".into()),
+            epoch: "e".into(),
+            revision: 2,
+            credential_generation: Some(2),
+            result: "{}".into(),
+        };
+        let app = || App {
+            id: 1,
+            name: "app".into(),
+            app_id: "a".into(),
+            key: "k".into(),
+        };
+        assert!(needs_runtime(
+            Change::Rotate("app"),
+            &RegistryIntent::Issued(receipt())
+        ));
+        assert!(needs_runtime(
+            Change::Destroy("app"),
+            &RegistryIntent::Remove(app())
+        ));
+        // A replayed receipt answers its first Operation, with or without a runtime.
+        assert!(!needs_runtime(
+            Change::Rotate("app"),
+            &RegistryIntent::Recorded(receipt())
+        ));
+        assert!(!needs_runtime(
+            Change::Destroy("app"),
+            &RegistryIntent::Recorded(receipt())
+        ));
+        assert!(!needs_runtime(
+            Change::Sync,
+            &RegistryIntent::Observe(version())
+        ));
     }
 
     #[tokio::test]

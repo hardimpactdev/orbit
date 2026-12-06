@@ -189,6 +189,7 @@ The worker then runs the CLI in a private 0700 workspace under `$ORBIT_HOME/vaul
 - The CLI's stderr is discarded. Its stdout is parsed, never logged.
 - Failures become fixed error codes.
 - The result holds only the account email and the organization and collection IDs and names. A result that contains a secret is refused (`vault.result_invalid`).
+- Every run logs in as the same Vaultwarden device: the worker seeds the CLI's application ID from the stored `device_identifier`, so a fresh workspace registers no new device.
 - Logout and workspace removal end every run. A retry removes only its own Operation's stale workspace.
 
 The probe item is the only thing setup creates in Vaultwarden. Its name carries the task's ID, and the worker journals each claim before the write and reads it back after. Setup never deletes an item it did not create. It never creates or changes an account, organization or collection.

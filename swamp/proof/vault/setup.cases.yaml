@@ -89,6 +89,7 @@ cases:
             - {path: last_verified_at, equals: null}
             - {path: snapshots, equals: 0}
             - {path: vault_items, equals: 0}
+            - {path: vault_devices, equals: 2}
             - {path: activity.client_secret, equals: "[REDACTED]"}
             - {path: activity.master_password, equals: "[REDACTED]"}
             - {path: leaks.tables, equals: []}
@@ -320,6 +321,8 @@ cases:
             - {path: operation.engine_owner, equals: rust}
             - {path: configuration.client_secret_matches, equals: true}
             - {path: vault_items, equals: 0}
+            # The seed's device and Orbit's one stored device, after every setup of this batch.
+            - {path: vault_devices, equals: 2}
             - {path: leaks.tables, equals: []}
             - {path: leaks.journal, equals: false}
             - {path: leaks.logs, equals: false}

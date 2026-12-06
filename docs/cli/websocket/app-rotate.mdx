@@ -12,6 +12,8 @@ The `name` argument identifies the app. `--force` confirms rotation without prom
 
 Rotation updates the attached Instances' stored environment in the same transaction. The Operation’s `input.app.instance_rollout` lists those Instances. Run environment synchronization and reload their applications separately. An offline Instance cannot delay revocation.
 
+Without a serving Reverb process (no required runtime reported in the last 15 seconds), the Gateway refuses with `websocket.runtime_unavailable`. It keeps the old secret and leaves the Instances' stored environments unchanged. Repeat the rotation when Reverb runs.
+
 ## How it works
 
 <div className="flow-at" data-chart="websocket/app-rotate"></div>
