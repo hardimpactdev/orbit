@@ -103,3 +103,11 @@ batches:
     setup:
       - vault_fixture: {}
       - service: {on: gateway, name: orbit-gateway-schedule.service, state: stop}
+  vault-teardown:
+    summary: >-
+      As vault, for vault:destroy: the Vault fixture and the scheduler stopped. Apart from vault-sync so teardown cases never meet the
+      sync cases' items and ledger.
+    budget_seconds: 2400
+    setup:
+      - vault_fixture: {}
+      - service: {on: gateway, name: orbit-gateway-schedule.service, state: stop}

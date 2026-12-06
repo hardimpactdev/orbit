@@ -14,7 +14,7 @@ covers:
 
 # Vaultwarden
 
-The Gateway can publish the database credentials it holds into one collection of a [Vaultwarden](https://github.com/dani-garcia/vaultwarden) organization. Each credential becomes a **Database item** that the Vault app and Conn can read, so people get current credentials without asking Orbit. Orbit stays the source of truth: it creates, rewrites, and permanently deletes items. [`vault`](/cli/vault) lists the commands.
+The Gateway can publish the database credentials it holds into one collection of a [Vaultwarden](https://github.com/dani-garcia/vaultwarden) organization. Each credential becomes a **Database item** that the Vault app and Conn can read, so people get current credentials without asking Orbit. Orbit stays the source of truth: it creates and rewrites items, and moves an item to the trash when its source is deleted or the setup is torn down. [`vault`](/cli/vault) lists the commands.
 
 Vaultwarden publishing is the `vault` [extension](/reference/extensions). While the switch is off, its API endpoints and MCP tools return `extension.disabled` (409), the CLI hides its commands, and scheduled sync pauses. Turning the switch off keeps the stored setup and publishing ledger intact. New installs start with the switch off, and upgrades preserve its state.
 
@@ -116,11 +116,11 @@ The scheduler admits its sync through the same Rust worker. When the worker cann
 
 ## Tear down
 
-[`vault:destroy`](/cli/vault/destroy) permanently deletes every published item whose recorded ID and decrypted `orbit.source` still match in the configured organization and collection, then clears the stored configuration and publishing ledger. Unrecorded copies and items with mismatched sources stay untouched.
+[`vault:destroy`](/cli/vault/destroy) runs on the Gateway's Rust engine worker with the pinned CLI, like setup and sync. It moves every published item to the trash whose recorded ID and decrypted `orbit.source` still match in the configured organization, and whose installation mark, if it has one, is this Gateway's. Orbit never purges an item; Vaultwarden empties its trash on its own schedule. Then teardown clears the stored configuration and the publishing ledger. It keeps the installation ID. Unrecorded copies, items with another source or another installation's mark, and items in other collections stay untouched; teardown lists an item it left alone in its result.
 
-Before deleting anything, teardown refuses with `vault.item_shared` if any selected item also belongs to another visible collection (Vaultwarden deletes the whole item across collections). Sync uses the same guard. Note that Vaultwarden's `collectionIds` lists only collections visible to the Gateway account.
+Before removing anything, teardown refuses with `vault.item_shared` if any recorded item also belongs to another visible collection (Vaultwarden trashes the whole item across collections). Note that Vaultwarden's `collectionIds` lists only collections visible to the Gateway account. When the worker cannot run, teardown is refused with `vault.worker_unavailable` before anything is recorded.
 
-Pass `--keep-items` (API body `{"keep_items": true}`) to clear Orbit's configuration and ledger immediately without contacting Vaultwarden. The API returns HTTP 202 with a succeeded Operation and `backend` set to `absent`. Repeating the same request with the same idempotency key returns the original Operation even after the configuration is cleared. A later setup on the same collection adopts wanted items during sync. If Vaultwarden fails to delete some items, teardown keeps the configuration and removes only the ledger entries that succeeded so you can retry.
+Pass `--keep-items` (API body `{"keep_items": true}`) to clear Orbit's configuration and ledger immediately without contacting Vaultwarden. The API returns HTTP 202 with a succeeded Operation and `backend` set to `absent`. Repeating the same request with the same idempotency key returns the original Operation even after the configuration is cleared. A later setup on the same collection adopts wanted items during sync. If Vaultwarden fails to trash some items, teardown fails with `vault.teardown_failed`, keeps the configuration, and removes only the ledger rows of items it moved to the trash, so you can retry.
 
 ## API
 
@@ -166,6 +166,7 @@ These codes appear on failed Vault Operations:
 | `vault.effect_ambiguous` | Setup found an item with its probe's name that it did not create, and touched nothing. In a sync, the source is skipped. |
 | `vault.mass_delete_refused` | A sync would move more than 5 items and more than half of the ledger to the trash. Nothing changed. |
 | `vault.cipher_missing` | A sync could not find an item it had just written. |
+| `vault.teardown_failed` | Teardown could not move one or more items to the trash. The configuration stays. |
 | `vault.setup_cleanup_failed` | Setup could not confirm that its probe item was deleted. |
 
 ## Why it works this way

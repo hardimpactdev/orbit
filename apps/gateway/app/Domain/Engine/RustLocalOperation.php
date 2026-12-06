@@ -21,7 +21,7 @@ final readonly class RustLocalOperation
 
     public const string MetricsCredentialReset = 'metrics.credentials_reset';
 
-    public const array VaultKinds = ['vault.setup', 'vault.sync'];
+    public const array VaultKinds = ['vault.setup', 'vault.sync', 'vault.teardown'];
 
     public const array MetricsKinds = ['metrics.exporter_enable', 'metrics.exporter_disable'];
 
