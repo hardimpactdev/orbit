@@ -894,12 +894,22 @@ def first_result(line):
     return {key: value for key, value in (line or {}).items() if key not in ('repeat', 'node_clock_ms')}
 
 
-@registry.step('executor_power', ('act', 'expect'), {'on', 'instance', 'operation'}, {'action'})
+@registry.step('executor_power', ('act', 'expect'), {'on', 'instance', 'operation'}, {'action', 'vite_port'})
 def executor_power(run, args):
     """One signed sleep/discard on a durable proof Operation, with an independent read of its on-Node receipt.
-    A real clone fixture with T3/Vite is required by the case; it is not created or reset by this step."""
+    When given a Vite port, confirm the clone's T3 service is active and Vite serves its client before sending the order."""
     node = nodes_of(run, 'executor_power', args['on'])[0]
     action = args.get('action', 'sleep')
+    if 'vite_port' in args:
+        instance, port = int(args['instance']), int(args['vite_port'])
+        command = shlex.join(['incus', '--project', 'orbit-instances', 'exec', f'instance-{instance}', '--',
+                              'sh', '-ec', 'systemctl is-active --quiet t3 && exec curl "$@"', 'sh',
+                              '--noproxy', '*', '--fail', '--silent', '--show-error', '--max-time', '2', '--retry', '5',
+                              '--retry-connrefused', '--retry-max-time', '15', '--output', '/dev/null',
+                              f'http://127.0.0.1:{port}/@vite/client'])
+        ready = run.fleet.sh(node, command, timeout=30)
+        if ready.returncode:
+            raise Infra(f'executor power: T3 or Vite is not ready in Instance {instance}: {ready.stderr.strip()[-200:]}')
     answer = executor_guest(run, {'mode': 'power', 'node': run.fleet.nodes[node]['node_id'],
                                  'instance': args['instance'], 'action': action})
     line = answer.get('line') or {}
@@ -916,7 +926,8 @@ def executor_power(run, args):
     if action == 'sleep':
         read = run.fleet.sh(node, f'cat {base}/receipt.json')
         if read.returncode:
-            raise Infra('executor power: no readable sleep receipt')
+            reason = line.get('code') or answer.get('status')
+            raise Infra(f'executor power: no readable sleep receipt for Operation {operation} ({reason})')
         receipt = json.loads(read.stdout)
         answer['receipt'] = receipt
         if receipt.get('sleep') != 'frozen' or receipt.get('plan') != 'ready' or receipt.get('residual_anon_bytes', 1 << 63) > 32 << 20:
@@ -1087,7 +1098,8 @@ def take_baseline(run, steps):
 def ufw_concurrency(run, args):
     root = Path(__file__).resolve().parents[3]
     guest = root / 'tools/swamp-proof-guest/ufw_concurrency.py'
-    manifest = json.loads((root / 'apps/gateway/resources/agent/frozen-manifest.json').read_text())
+    # Converge installs the proof's candidate delivery, which may be a build of the checkout.
+    manifest, _, _ = fleet_module.candidate_delivery()
     digest = manifest['artifacts']['linux-x86_64']['sha256']
     done = run.fleet.sh(args['on'], f'python3 - {shlex.quote(digest)}', timeout=175, stdin_text=guest.read_text())
     run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
@@ -1261,7 +1273,7 @@ def route_fixture(run, args):
 
 
 # conn:environment:renew: a clone whose create registered its server (names `env`, `instance`), and the facts a renewal changes.
-@registry.step('renew_fixture', ('setup',), {'repository', 'branch'}, set(), lock='global')
+@registry.step('renew_fixture', ('setup',), {'repository', 'branch'}, {'sibling'}, lock='global')
 def renew_fixture(run, args):
     """conn:environment:renew's fixture (tools/swamp-proof-guest/conn_renew.py): a clone whose create registered its container server
     with the Gateway, and the names `env` (its environment id) and `instance`."""
@@ -1289,6 +1301,22 @@ def renew_facts(run, args):
     for path, name in (args.get('save') or {}).items():
         run.names[name] = json_value(facts, path)
     return [f'renew_facts: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
+@registry.step('conn_restart_history', ('setup',), set(), set())
+def conn_restart_history(run, args):
+    """Case input: a completed restart from before the routes were retired."""
+    run.names['historical_restart'] = run.clone_lane.plant_restart_history()
+    return []
+
+
+@registry.step('conn_restart_facts', ('setup', 'expect'), set(), {'expect', 'save'})
+def conn_restart_facts(run, args):
+    """The registered fixture server's live invocation and the restart Operations and orders on its Node."""
+    facts = run.clone_lane.restart_facts()
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return [f'conn_restart_facts: {failure}' for failure in check_json(facts, args.get('expect') or [])]
 
 
 def clone_step(method):
@@ -1599,27 +1627,47 @@ def api(run, args):
     return failures
 
 
-@registry.step('mcp', ('act',), {'tool'}, {'arguments', 'expect', 'save', 'is_error'})
+@registry.step('mcp', ('act',), {'tool'}, {'arguments', 'expect', 'save', 'is_error', 'rpc_error'})
 def mcp(run, args):
     """One MCP tools/call as the operator. The assertions read the document the tool answered with (an Operation start answers
-    {operation, poll}); `is_error` checks the tool's isError."""
+    {operation, poll}); `is_error` checks the tool's isError. `rpc_error` asserts a JSON-RPC error before tool execution."""
     label = f"mcp {args['tool']}"
     node = (args.get('arguments') or {}).get('node')
-    node_id = node if type(node) is int else None
+    node_id = node if type(node) is int and 'rpc_error' not in args else None
     body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': str(args['tool']), 'arguments': args.get('arguments') or {}}}
     answer, before = reply_call(run, label, args, {'method': 'POST', 'path': '/mcp', 'body': body, 'headers': {}}, node_id, 'operation.id')
     reply = answer.get('body') if isinstance(answer.get('body'), dict) else {}
     failures = []
-    if answer['status'] != 200 or 'result' not in reply:
-        failures.append(f"{label}: HTTP {answer['status']}, expected a JSON-RPC result")
-    if 'is_error' in args and bool((reply.get('result') or {}).get('isError')) != bool(args['is_error']):
-        failures.append(f"{label}: isError {(reply.get('result') or {}).get('isError')!r}, expected {args['is_error']!r}")
-    # The tool's reply carries the API's HTTP status only in its document: `status` is checked against the JSON-RPC reply's 200 above.
-    tool_args = {**args, 'expect': {key: value for key, value in (args.get('expect') or {}).items() if key != 'status'}}
-    failures += check_reply(run, label, tool_args, answer, answer.get('tool'))
+    if 'rpc_error' in args:
+        status = (args.get('expect') or {}).get('status', 400)
+        if answer['status'] != status or 'error' not in reply or 'result' in reply:
+            failures.append(f"{label}: HTTP {answer['status']}, expected a JSON-RPC error with HTTP {status}")
+        failures += [f'{label}: {failure}' for failure in check_json(reply.get('error') or {}, args['rpc_error'])]
+    else:
+        if answer['status'] != 200 or 'result' not in reply:
+            failures.append(f"{label}: HTTP {answer['status']}, expected a JSON-RPC result")
+        if 'is_error' in args and bool((reply.get('result') or {}).get('isError')) != bool(args['is_error']):
+            failures.append(f"{label}: isError {(reply.get('result') or {}).get('isError')!r}, expected {args['is_error']!r}")
+        # A tool result carries its own API status. The transport status was checked above.
+        tool_args = {**args, 'expect': {key: value for key, value in (args.get('expect') or {}).items() if key != 'status'}}
+        failures += check_reply(run, label, tool_args, answer, answer.get('tool'))
     if before is not None and newest_operation(run, node_id) > before:
         failures.append(f'{label}: started an Operation, expected no request')
     return failures
+
+
+@registry.step('mcp_list', ('act',), {'has', 'none'}, set())
+def mcp_list(run, args):
+    """List the Gateway's MCP catalogue and check present and absent tool names."""
+    body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+    answer, _ = reply_call(run, 'mcp tools/list', {}, {'method': 'POST', 'path': '/mcp', 'body': body, 'headers': {}})
+    result = (answer.get('body') or {}).get('result') or {}
+    tools = result.get('tools')
+    if answer['status'] != 200 or not isinstance(tools, list) or result.get('nextCursor'):
+        return ['mcp tools/list: expected the complete tool catalogue']
+    names = {tool['name'] for tool in tools}
+    return ([f'mcp tools/list: {name} is missing' for name in args['has'] if name not in names]
+            + [f'mcp tools/list: {name} is still listed' for name in args['none'] if name in names])
 
 
 @registry.step('events_listen', ('setup',), set(), set())
