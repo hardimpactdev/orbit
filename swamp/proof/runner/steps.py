@@ -1691,13 +1691,14 @@ def historical_process_plant(run, args):
         'test "$(docker container inspect -f "{{.State.Status}}" -- "$1")" = exited; '
         'image=$(docker container inspect -f "{{.Config.Image}}" -- "$1"); '
         'docker rm -- "$1" >/dev/null; '
-        'docker create --name "$1" --restart unless-stopped --env-file /dev/stdin '
+        'export PC_PROOF_VALUE=historical-fixture; '
+        'docker run --detach --name "$1" --restart unless-stopped --env PC_PROOF_VALUE '
         '--label orbit.managed=true --label orbit.container.kind=process '
-        '--label "orbit.process.id=$2" --label "orbit.process.spec=$3" "$image" sleep infinity >/dev/null'
+        '--label "orbit.process.id=$2" --label "orbit.process.spec=$3" "$image" sleep infinity >/dev/null; '
+        'docker stop --time 1 "$1" >/dev/null'
     )
     owner = '{{index .Config.Labels "orbit.process.id"}}'
-    done = run.fleet.sh('app-dev', shlex.join(['sh', '-c', script, 'sh', name, process, spec, owner]),
-                        stdin_text='PC_PROOF_VALUE=historical-fixture\n')
+    done = run.fleet.sh('app-dev', shlex.join(['sh', '-c', script, 'sh', name, process, spec, owner]))
     if done.returncode:
         raise Infra('historical_process_plant could not replace the stopped fixture container')
     run.names[args['save']['spec']] = spec
