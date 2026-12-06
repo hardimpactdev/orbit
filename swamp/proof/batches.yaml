@@ -52,3 +52,11 @@ batches:
       # The minute-scheduled vault:sync starts once a setup is configured and takes the family lock between cases; vault.sync has its
       # own proof. Stopping the scheduler keeps the cases' setups from racing it. The next batch's reset starts it again.
       - service: {on: gateway, name: orbit-gateway-schedule.service, state: stop}
+  vault-sync:
+    summary: >-
+      As vault, for vault:sync: the Vault fixture and the scheduler stopped, so only the cases start syncs. Apart from vault so the
+      sync cases' items and ledger never meet the setup cases.
+    budget_seconds: 2400
+    setup:
+      - vault_fixture: {}
+      - service: {on: gateway, name: orbit-gateway-schedule.service, state: stop}

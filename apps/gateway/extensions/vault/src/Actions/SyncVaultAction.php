@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\Vault\Actions;
 
+use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Operations\OperationStatus;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Config;
@@ -19,16 +21,15 @@ final readonly class SyncVaultAction
 {
     public const int VerifyEveryMinutes = 60;
 
-    public function __construct(private VaultSettings $settings, private DatabaseCredentialCatalog $catalog, private StartVaultOperationAction $operations) {}
+    public function __construct(private VaultSettings $settings, private DatabaseCredentialCatalog $catalog, private StartVaultOperationAction $operations, private NodeAccessAuthorizer $nodes) {}
 
+    /** The PHP route's sync, used only while the vault family is not routed to the Rust Gateway. The Rust plan is admitted there. */
     public function execute(string $trigger = 'operator'): Operation
     {
-        $local = $this->operations->supportsLocal('sync');
-
-        return DB::transaction(fn (): Operation => $this->admit($trigger, $local));
+        return DB::transaction(fn (): Operation => $this->admit($trigger));
     }
 
-    private function admit(string $trigger, bool $local): Operation
+    private function admit(string $trigger): Operation
     {
         $configuration = $this->settings->configuration() ?? throw new VaultException('vault.not_configured', 'Vaultwarden is not set up. Run vault:setup first.', 409);
         $wanted = [];
@@ -44,8 +45,7 @@ final readonly class SyncVaultAction
         return $this->operations->execute('sync', [
             ...$configuration->toStoredArray(), 'wanted' => $wanted,
             'ledger' => $ledger,
-        ], $trigger, $local && count($wanted) <= 1 && count($ledger) <= 1
-            && ($wanted === [] || $ledger === [] || $wanted[0]['source'] === $ledger[0]['source']));
+        ], $trigger, false);
     }
 
     /** A tick records at most one intent and skips an unchanged collection between hourly checks. */
@@ -67,6 +67,21 @@ final readonly class SyncVaultAction
             return null;
         }
 
-        return $this->execute('schedule');
+        // The Rust worker admits and runs the scheduled sync, as it does the public one; there is no Swamp path. A Gateway whose
+        // worker cannot run it records why once in the last error and starts nothing.
+        $gateway = $this->nodes->activeGatewayId();
+        if ($gateway === null) {
+            return null;
+        }
+        $answer = app(RustEngineWorker::class)->admitScheduledVaultSync($gateway);
+        if ($answer['status'] === 202 && $answer['id'] !== null) {
+            return Operation::query()->find($answer['id']);
+        }
+        if ($answer['status'] === 0 || $answer['code'] === 'vault.worker_unavailable') {
+            $reason = $answer['reason'] ?? 'plan_unavailable';
+            $this->settings->recordErrorOnce('vault.worker_unavailable', "The scheduled sync was skipped: the Gateway's Vault worker is unavailable ({$reason}).");
+        }
+
+        return null;
     }
 }

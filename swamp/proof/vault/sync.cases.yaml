@@ -1,0 +1,388 @@
+# The cases of vault:sync. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result and who ran it, what Vaultwarden holds after the
+# sync (read as the account's owner by the test-only checker, tools/swamp-proof-guest/vault-items.py, which prints no field value),
+# the Gateway's ledger and status, and that no account secret or database password leaks.
+#
+# The `vault-sync` batch has the Vault fixture of vault:setup (fleet.py `vault_fixture`) and stops the nested scheduler, so only the
+# cases start syncs. The sources come from product APIs: external Database connections registered, changed and removed through
+# /api/v1/database-connections. Case inputs, done by the person on the other side of Orbit (vault_plant): a second collection, a
+# manual edit, an item shared into another collection, and marked items. The cases build on each other, so they run one at a time in
+# this order.
+command: vault:sync
+chart: vault/sync
+target: gateway
+sources: [gateway]
+parallel: 1
+
+fixtures:
+  configured:
+    summary: The fixture account set up, so a sync can run.
+    steps:
+      - vault_credentials: {}
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+  source:
+    summary: An external MySQL connection registered through the API, a source of one item.
+    params: {slug: proof_x, password: proof-password}
+    steps:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: "${slug}", driver: mysql, host: db.proof.test, port: 3306, database: "${slug}", username: "${slug}", password: "${password}"}
+          save: {data.id: "${slug}_id"}
+          expect: {status: 201}
+  known:
+    summary: The ID of a connection an earlier case registered.
+    params: {slug: proof_x}
+    steps:
+      - api: {method: GET, path: "database-connections/${slug}", save: {data.id: "${slug}_id"}, expect: {status: 200}}
+
+uncovered:
+  "code:vault.worker_unavailable": "The product install always provides the CLI and the plan; the Rust tests of vault:setup prove the refusal, which sync shares (vault_public::tests)."
+  "path:scheduled": "This batch stops the scheduler so only the cases start syncs. The scheduled admission over the worker socket, and its once-only last error when the worker cannot run it, are proven by tests/Feature/Http/VaultScheduledSyncTest.php."
+  "code:vault.sync_failed": "Needs a write that Vaultwarden refuses without a reply; the issued-claim rules are proven by vault_worker::tests (a lost create, edit and trash reply settled from the inventory)."
+  "path:cancelled": "Needs a cancel between two writes of one run."
+
+cases:
+
+  - id: not-configured
+    batch: vault-sync
+    covers: [refused]
+    summary: Before any setup, a sync is refused with vault.not_configured and starts nothing.
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 409, code: vault.not_configured, request: none}
+    expect:
+      - vault_facts:
+          expect:
+            - {path: configuration, equals: null}
+
+  - id: publishes
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: >-
+      The Rust worker publishes one item per source with the source's password and this installation's mark, records the ledger, and a
+      second run with nothing changed writes nothing.
+    setup:
+      - use: configured
+      - use: {fixture: source, slug: proof_a, password: proof-password-a-1}
+      - use: {fixture: source, slug: proof_b, password: proof-password-b-1}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: vault.sync}
+              - {path: "data.input.intent.wanted[0].cipher", absent: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.data.backend, equals: synced}
+              - {path: result.data.sources, equals: ["database-connection:${proof_a_id}", "database-connection:${proof_b_id}"]}
+              - {path: result.data.skipped, equals: []}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_a_id}", password: proof-password-a-1}
+            - {source: "database-connection:${proof_b_id}", password: proof-password-b-1}
+          save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
+          expect:
+            - {path: "sources.database-connection:${proof_a_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_a_id}.password_matches", equals: true}
+            - {path: "sources.database-connection:${proof_a_id}.installations", equals: [this]}
+            - {path: "sources.database-connection:${proof_a_id}.collections", equals: [orbit]}
+            - {path: "sources.database-connection:${proof_b_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_b_id}.password_matches", equals: true}
+      - vault_facts:
+          operation: "${op}"
+          wrong: [proof-password-a-1, proof-password-b-1]
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: operation.local_plan, equals: vault.sync.r1}
+            - {path: operation.swamp_run, equals: false}
+            - {path: last_error, equals: null}
+            - {path: snapshots, equals: 0}
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+            - {path: leaks.events, equals: false}
+            - {path: leaks.logs, equals: false}
+      - api:
+          method: GET
+          path: vault
+          expect: {status: 200, json: [{path: data.items, equals: 2}, {path: data.pending, equals: 0}]}
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - vault_items:
+          expect:
+            - {path: "sources.database-connection:${proof_a_id}.ids", equals: ["${a_item}"]}
+            - {path: total, equals: 2}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "vault:sync"}]}
+
+  - id: password-changed
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: A changed password rewrites the same item; a manual edit in Vaultwarden is rewritten too.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_a}
+      - use: {fixture: known, slug: proof_b}
+      - vault_items:
+          save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
+      - api: {method: PATCH, path: database-connections/proof_a, body: {password: proof-password-a-2}, expect: {status: 200}}
+      - vault_plant: {edit: {source: "database-connection:${proof_b_id}", password: someone-else-typed-this}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_a_id}", password: proof-password-a-2}
+            - {source: "database-connection:${proof_b_id}", password: proof-password-b-1}
+          expect:
+            - {path: "sources.database-connection:${proof_a_id}.ids", equals: ["${a_item}"]}
+            - {path: "sources.database-connection:${proof_a_id}.password_matches", equals: true}
+            - {path: "sources.database-connection:${proof_b_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_b_id}.password_matches", equals: true}
+      - vault_facts:
+          wrong: [proof-password-a-2]
+          expect:
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+
+  - id: incomplete-kept
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: A source that still exists but lost its password keeps its item and ledger row; nothing is removed.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_b}
+      - api: {method: PATCH, path: database-connections/proof_b, body: {password: null}, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: result.data.skipped, equals: []}]}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_b_id}", password: proof-password-b-1}
+          expect:
+            - {path: "sources.database-connection:${proof_b_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_b_id}.trashed", equals: 0}
+            - {path: "sources.database-connection:${proof_b_id}.password_matches", equals: true}
+      - api:
+          method: GET
+          path: vault
+          expect: {status: 200, json: [{path: data.items, equals: 2}, {path: data.pending, equals: 0}]}
+
+  - id: removed-source-trashed
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: A source whose record is gone has its item moved to the trash, not purged, and its ledger row dropped.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_b}
+      - vault_items:
+          save: {"sources.database-connection:${proof_b_id}.ids[0]": b_item}
+      - api: {method: DELETE, path: database-connections/proof_b, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - vault_items:
+          expect:
+            - {path: "sources.database-connection:${proof_b_id}.live", equals: 0}
+            - {path: "sources.database-connection:${proof_b_id}.trashed_ids", equals: ["${b_item}"]}
+      - api:
+          method: GET
+          path: vault
+          expect: {status: 200, json: [{path: data.items, equals: 1}, {path: data.pending, equals: 0}]}
+
+  - id: trashed-by-a-person-replaced
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: A recorded item a person put in the trash stays there, and a new item replaces it.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_a}
+      - vault_items:
+          save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
+      - vault_plant: {trash: {source: "database-connection:${proof_a_id}"}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_a_id}", password: proof-password-a-2}
+          expect:
+            - {path: "sources.database-connection:${proof_a_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_a_id}.trashed_ids", equals: ["${a_item}"]}
+            - {path: "sources.database-connection:${proof_a_id}.password_matches", equals: true}
+
+  - id: shared-item-skipped
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: >-
+      An item a person also shared into another collection is skipped and named in the last error, while the other sources still
+      sync.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_a}
+      - use: {fixture: source, slug: proof_c, password: proof-password-c-1}
+      - api: {method: POST, path: vault/sync, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - vault_plant: {collection: Proof other collection}
+      - vault_plant: {share: {source: "database-connection:${proof_a_id}", collections: [orbit, Proof other collection]}}
+      - api: {method: PATCH, path: database-connections/proof_a, body: {password: proof-password-a-3}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof_c, body: {password: proof-password-c-2}, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: "result.data.skipped", equals: [{source: "database-connection:${proof_a_id}", error_code: vault.item_shared}]}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_a_id}", password: proof-password-a-2}
+            - {source: "database-connection:${proof_c_id}", password: proof-password-c-2}
+          expect:
+            - {path: "sources.database-connection:${proof_a_id}.password_matches", equals: true}
+            - {path: "sources.database-connection:${proof_a_id}.collections", equals: [Proof other collection, orbit]}
+            - {path: "sources.database-connection:${proof_c_id}.password_matches", equals: true}
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: last_error.code, equals: vault.items_skipped}
+            - {path: operation.status, equals: succeeded}
+
+  - id: lost-create-adopted
+    batch: vault-sync
+    covers: [main, succeeded]
+    summary: >-
+      An item this installation made whose reply was lost (one marked item in Orbit's collection) is adopted, not created twice; marked
+      copies in another collection, and items another installation marked, are left alone.
+    setup:
+      - use: configured
+      - use: {fixture: source, slug: proof_d, password: proof-password-d-1}
+      - use: {fixture: source, slug: proof_e, password: proof-password-e-1}
+      - vault_plant: {item: {source: "database-connection:${proof_d_id}", password: proof-password-d-1, installation: this, collections: [orbit]}}
+      - vault_plant: {item: {source: "database-connection:${proof_d_id}", password: a-copy, installation: this, collections: [Proof other collection]}}
+      - vault_plant: {item: {source: "database-connection:${proof_e_id}", password: another-gateway, installation: other, collections: [orbit]}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - vault_items:
+          passwords:
+            - {source: "database-connection:${proof_d_id}", password: proof-password-d-1}
+          expect:
+            # The adopted item in Orbit's collection, and the person's copy elsewhere, untouched.
+            - {path: "sources.database-connection:${proof_d_id}.live", equals: 2}
+            - {path: "sources.database-connection:${proof_d_id}.collections", equals: [Proof other collection, orbit]}
+            # Another installation's item stays; this installation creates its own.
+            - {path: "sources.database-connection:${proof_e_id}.live", equals: 2}
+            - {path: "sources.database-connection:${proof_e_id}.installations", equals: [other, this]}
+      - api:
+          method: GET
+          path: vault
+          expect: {status: 200, json: [{path: data.pending, equals: 0}]}
+
+  - id: mass-delete-refused
+    batch: vault-sync
+    covers: [refused]
+    summary: >-
+      A run that would remove more than 5 items and more than half of the ledger is refused with vault.mass_delete_refused; every item
+      stays and the ledger is unchanged.
+    setup:
+      - use: configured
+      - use: {fixture: known, slug: proof_c}
+      - use: {fixture: source, slug: proof_m1, password: proof-password-m}
+      - use: {fixture: source, slug: proof_m2, password: proof-password-m}
+      - use: {fixture: source, slug: proof_m3, password: proof-password-m}
+      - use: {fixture: source, slug: proof_m4, password: proof-password-m}
+      - use: {fixture: source, slug: proof_m5, password: proof-password-m}
+      - use: {fixture: source, slug: proof_m6, password: proof-password-m}
+      - api: {method: POST, path: vault/sync, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: DELETE, path: database-connections/proof_m1, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_m2, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_m3, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_m4, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_m5, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_m6, expect: {status: 200}}
+      - api: {method: DELETE, path: database-connections/proof_c, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: vault.mass_delete_refused}]}
+    expect:
+      - vault_items:
+          expect:
+            - {path: "sources.database-connection:${proof_m1_id}.live", equals: 1}
+            - {path: "sources.database-connection:${proof_c_id}.live", equals: 1}
+            - {path: trashed, equals: 2}
+      - vault_facts:
+          expect:
+            - {path: last_error.code, equals: vault.mass_delete_refused}
+
+  - id: busy-and-mcp
+    batch: vault-sync
+    covers: [main, refused]
+    summary: The MCP tool vault-sync starts the same Rust sync; a second sync while it runs is refused with vault.sync_busy.
+    setup:
+      - use: configured
+    act:
+      - mcp:
+          tool: vault-sync
+          arguments: {}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: vault.sync}
+      - api:
+          method: POST
+          path: vault/sync
+          expect: {status: 409, code: vault.sync_busy, request: none}
+    expect:
+      - api:
+          method: GET
+          path: "operations/${op}"
+          expect: {status: 200, operation: [{path: status, equals: failed}, {path: error_code, equals: vault.mass_delete_refused}]}
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: operation.engine_owner, equals: rust}

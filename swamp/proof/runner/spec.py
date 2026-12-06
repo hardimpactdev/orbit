@@ -38,6 +38,8 @@ STEPS = {
     'vault_fixture': (('setup',), set(), set()),
     'vault_credentials': (('setup',), set(), set()),
     'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
+    'vault_items': (('setup', 'expect'), set(), {'passwords', 'expect', 'save'}),
+    'vault_plant': (('setup', 'act'), set(), {'collection', 'item', 'share', 'edit', 'trash'}),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -342,7 +344,7 @@ def bound_names(steps, extra):
     for step in steps:
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
-        if step.name in ('cli', 'api', 'mcp'):
+        if step.name in ('cli', 'api', 'mcp', 'vault_items'):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
