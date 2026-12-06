@@ -17,10 +17,12 @@
   ansible.builtin.stat: { path: /etc/orbit/agent/secret, checksum_algorithm: sha256 }
   register: agent_secret
   no_log: true
+# The current verifier, then a rekey's pending verifier when one is unsettled: either key may be on the Node.
 - name: Require the admitted verifier
   when: *manual_only
   ansible.builtin.assert:
-    that: [agent_secret.stat.checksum | default('') == secrets.agent_verifier]
+    that:
+      - agent_secret.stat.checksum | default('') in secrets.agent_verifier.split(',')
     quiet: true
   no_log: true
 - name: Protect the existing agent secret

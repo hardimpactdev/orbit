@@ -46,7 +46,7 @@ Destroy an app when no Instance uses it:
 orbit websocket:app:destroy hauzer
 ```
 
-The Gateway deletes the app, saves a new registry revision, and returns an Operation (202). Each Reverb process stops accepting the app and closes only that app's sockets with code `4001`.
+The Gateway deletes the app, saves a new registry revision, and returns an Operation (202). Each Reverb process stops accepting the app and closes only that app's sockets with code `4001`. A new connection with the old key gets `pusher:error` `4001`. A later create of the same name makes a new app ID, key and secret.
 
 The `gateway` app returns `websocket.app_reserved` (409). An app still attached to an Instance returns `websocket.app_in_use` (409); remove it from every Instance first. The CLI prompts for confirmation unless `--force` is passed; see [`websocket:app:destroy`](/cli/websocket/app-destroy).
 
@@ -164,6 +164,12 @@ During convergence, the agent stages a new release, activates it, waits up to 30
 
 `websocket:sync` observes the current revision independently and never blocks or supersedes app mutations.
 
+### Create or destroy without Reverb
+
+A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create` and `websocket.app_destroy` return HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
+
+The refused change stores nothing: no app change, no registry revision and no Operation. The check runs after validation, the access checks and the idempotency replay. For a destroy it also runs after the guards. So a wrong request still gets its own 422, 404 or 409, and a retry with an earlier key gets its first Operation. Repeat a refused change when Reverb runs.
+
 ## Deploy and recover
 
 Run `orbit node:role:add <node> websocket --converge` only for server or role upgrades, inside an announced reconnect window, and confirm a fresh process report and Gateway realtime before closing the window. After rolling back between pinned Gateway releases, converge the websocket role again so the running Reverb server matches the Gateway's pinned commit.
@@ -181,8 +187,10 @@ Reverb app endpoints and Operations return these error codes:
 | `websocket.app_in_use` | 409 | An Instance still holds the app. |
 | `websocket.attachment_missing` | 404 | The Instance does not hold the named app. |
 | `websocket.attachments_changed` | 409 | Instance attachments changed concurrently; retry. |
-| `websocket.idempotency_conflict` | 409 | The idempotency key was reused with different parameters. |
+| `operation.idempotency_conflict` | 409 | The `Idempotency-Key` was reused for the same command with a different target or body. A retry with the same key and body answers the first Operation. |
+| `websocket.idempotency_conflict` | 409 | The caller's key already belongs to another registry change (another kind or app), such as a create's key reused for a rotate. |
 | `websocket.gateway_missing` | 409 | The Gateway Node record is missing. |
+| `websocket.runtime_unavailable` | 409 | No Reverb process serves the registry (`error.details.reason` `no_runtime`). Nothing was stored; repeat when Reverb runs. |
 | `websocket.route_inspection_failed` | 409 | Laravel route collision inspection failed or timed out after 60 seconds. |
 | `websocket.registry_superseded` | Operation | A later registry revision replaced this change before confirmation. |
 | `websocket.registry_pending` | Operation | Required Reverb processes did not confirm the revision within five minutes. |

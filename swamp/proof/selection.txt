@@ -43,6 +43,7 @@ apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:w
 apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
 apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
+apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
 apps/gateway-rust/src/families/database/create.rs  database:create
@@ -74,6 +75,8 @@ tools/swamp-proof-guest/vault-facts.php                    vault:setup
 tools/swamp-proof-guest/vault-seed.mjs                     vault:setup
 swamp/ansible/files/gateway-web/orbit-bw-install           vault:setup
 swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
+swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
+swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove
 apps/cli/app/Support/CommandVocabulary/firewall.php        firewall:allow firewall:deny firewall:list firewall:remove
@@ -125,6 +128,7 @@ packages/php-sdk/src/Requests/Instances/MigrateInstanceRequest.php  instance:mig
 swamp/ansible/tasks/node-ufw.yml                          node:converge
 swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
+swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
 swamp/proof/node/list.cases.yaml                          node:list
 apps/cli/app/Commands/Nodes/**                               node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key
 apps/cli/app/Support/CommandVocabulary/node.php              node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key

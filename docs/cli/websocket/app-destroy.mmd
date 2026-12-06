@@ -23,6 +23,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - the app is not `gateway` (`websocket.app_reserved`)
   %%> - no Instance uses the app (`websocket.app_in_use`); remove it with `instance:websocket:remove` first
+  %%> - a Reverb process serves the registry: a required runtime reported in the last 15 s; otherwise 409 `websocket.runtime_unavailable` (`no_runtime`) and nothing is stored
   %%> What it does:
   %%> - deletes the app and its encrypted secret, and saves registry revision 20, in one transaction
   %%> - records task #5151, which waits for revision 20

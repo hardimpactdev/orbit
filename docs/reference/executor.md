@@ -250,11 +250,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.kernel.read` | The running kernel release of the machine | Built; [its contract](#the-machine-boot-id) | Fleet reboot assessment |
 | `machine.reboot` | One reboot of that machine, once for the step reference its order carries | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
-| `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `mysql.dump` | One snapshot file of one MySQL database | Built | The database copy of `instance.clone` |
-| `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `mysql.restore` | One MySQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
-| `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `netns.ensure` | One privately owned Linux network namespace pin, present or absent | Built | Isolate a network path observation |
 | `nft.chain.read` | Compare the base policy and first rule of one inet chain in a guest | Built; [its contract](#one-nftables-table) | The nested app-account guard |
 | `nft.counter.read` | The anonymous counters on the rules of one nftables table, read only | Built; [its contract](#one-nftables-table) | The counter reads of the model forwarder |
@@ -273,19 +270,16 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `postgres.database.availability.read` | The OIDs and availability of selected databases in one exact container run | Built | The availability check of `instance.restore` |
 | `postgres.database.create` | Create one fresh database for an OID-bound owner in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.database.drop` | One OID-bound PostgreSQL database in one exact container run | Built | |
-| `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
 | `postgres.database.guard` | Identity and blockers of one PostgreSQL database and its login owner | Built | |
 | `postgres.database.journal.clear` | Matching drop-fence journal entries for admitted live databases | Built ([contract](#database-actions-bound-to-a-container-run)) | Clear stale fences before a Gateway database upgrade |
 | `postgres.database.read` | Read the OID or absence of one database in an identified PostgreSQL cluster | Built ([contract](#database-actions-bound-to-a-container-run)) | |
 | `postgres.dump` | One snapshot file of one PostgreSQL database | Built | The database copy of `instance.clone` |
-| `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
 | `postgres.login.read` | Fresh SCRAM login on one identified PostgreSQL database | Built | |
 | `postgres.plain.load` | One empty PostgreSQL database loaded from a bounded plain pg_dump | Built | |
 | `postgres.restore` | One PostgreSQL database replaced from a snapshot file | Built | The database install of `instance.clone` |
 | `postgres.role.create` | PostgreSQL fresh role and its issued OID | Built | |
 | `postgres.role.credential.ensure` | PostgreSQL SCRAM credential of one identified role | Built | |
 | `postgres.role.drop` | One OID-bound PostgreSQL login role in one exact container run | Built | |
-| `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `postgres.role.read` | One PostgreSQL role in one exact container run | Built | |
 | `postgres.row.update` | One integer column of one PostgreSQL row in one exact container run | Built | |
 | `postgres.schema_acl.read` | One PostgreSQL schema and its bounded relation inventory | Built | |
@@ -416,7 +410,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
-| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
+| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain, in-process (rcgen); folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
 
@@ -602,22 +596,16 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's `operation` value and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for that step. See [The machine boot id](#the-machine-boot-id). |
-| `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
 | `mysql.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
-| `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `mysql.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
-| `mysql.role.ensure` | The session fields, `role`, `state`, and `credential_file` when `present` | Creates the account locked, installs that credential, then unlocks it, or drops it. See [Databases](#databases). |
 | `netns.ensure` | Absolute pin path, owner, state and optional prior identity | Claims or removes one owned namespace pin. See [Network observation](#network-observation). |
 | `nft.chain.read` | Guest `at`, inet `table`, `chain`, and the expected numeric `base` and `first_rule` lines | Reports `{"matched":true}` only when both lines match in order. Other rule text stays on the Node. |
 | `nft.counter.read` | `family` `inet` and `table` | Reads the anonymous counters of that table and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. See [One nftables table](#one-nftables-table). |
 | `nft.table.ensure` | `family` `inet`, `table`, and `state` `present` or `absent`. Present adds `chains` and may add `sets` | Converges that one table, or deletes it. A repeat answers `0`. See [One nftables table](#one-nftables-table). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
-| `postgres.database.ensure` | The session fields, `database`, `state`, `owner` when `present`, and optional `expected_owner` | Creates the database, transfers it only when `expected_owner` matches, or drops it. See [Databases](#databases). |
 | `postgres.dump` | The session fields, `server`, `connection`, `database` and `path` | Writes one snapshot of that database and answers its digest and size. See [Databases](#databases). |
-| `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
 | `postgres.restore` | The session fields, `server`, `connection`, `database`, `source`, `path` and `sha256` | Replaces that database after the digest, engine, server, connection and source match. See [Databases](#databases). |
-| `postgres.role.ensure` | The session fields, `role`, `state`, and optional `expected_role` | Creates the role, changes its rights only when `expected_role` matches, or drops it. See [Databases](#databases). |
 | `program.version.read` | Guest `at`, `trusted_root`, executable `path`, account `home`, `uid`, `gid`, and `budget_seconds` from 1 to 30 | Runs `--version` as that account from the verified read-only mount. Returns one version line, up to 512 bytes. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
@@ -729,7 +717,9 @@ The WireGuard link read returns zero for a disabled mark and null for `public_ke
 
 The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
 
-The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with a 32-byte raw X25519 private key. The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with an X25519 private key. The file holds either the 32 raw bytes or those bytes in padded standard base64 (44 characters) with at most one trailing newline, the format converge writes to the [database recipient key](#the-database-recipient-key). The executor refuses any other content with `file.sealed_failed` and never logs or returns the key. An executor that accepts the base64 format advertises `file.sealed.ensure_recipient_base64`; an older one opens only the raw bytes.
+
+The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
 
 Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
@@ -1054,48 +1044,31 @@ Each meets the [five conditions](#what-a-primitive-may-be). It is one cgroup, th
 
 #### Databases
 
-`mysql.database.ensure`, `mysql.role.ensure` and `mysql.grant.ensure` each converge one MySQL object. `postgres.database.ensure`, `postgres.role.ensure` and `postgres.grant.ensure` do the same for PostgreSQL. The object is present or absent. Each action is receipt-fenced and targets the Node. The Gateway names the object and the session that reaches the server. The executor runs `mysql` or `psql` with a fixed argument list.
+`mysql.dump`, `mysql.restore`, `postgres.dump` and `postgres.restore` each run one sqlx session in the executor's own process. No `mysql` or `psql` client and no other program starts. Each action is receipt-fenced and targets the Node. The Gateway names the session that reaches the server and the database.
 
-The session is `host`, `port`, `user`, `password_file` and `catalog`. `host` is a host name or address of at most 253 bytes and does not start with `-`. `port` is from 1 to 65535. `user`, `catalog`, and every database, role and owner are one unquoted identifier: a letter or `_`, then letters, digits or `_`. A MySQL name holds at most 64 bytes and a PostgreSQL name at most 63. Any other name, a second field, or an unknown field fails `host.input_invalid` before a client starts.
+The session is `host`, `port`, `user`, `password_file` and `catalog`. `host` is a host name or address of at most 253 bytes and does not start with `-`. `port` is from 1 to 65535. `user`, `catalog`, and every database are one unquoted identifier: a letter or `_`, then letters, digits or `_`. A MySQL name holds at most 64 bytes and a PostgreSQL name at most 63. Any other name, a second field, or an unknown field fails `host.input_invalid` before a session opens. The session opens on the named database. It uses TLS when the server offers it (`PREFERRED` for MySQL, `prefer` for PostgreSQL). Each session is limited to 30 seconds.
 
-The password file is an absolute path. The executor opens it nonblocking, without following a link, and reads it only when that descriptor is a regular file, at most 4096 bytes, dropping one trailing newline. It passes those bytes as `MYSQL_PWD` or `PGPASSWORD` and clears every other variable except the inherited `PATH`. The password stays out of the argument list, the receipt, the result and the log. A missing file, a link, a FIFO, an empty file, or any other kind fails `mysql.password_unreadable` or `postgres.password_unreadable` before a client starts.
+The password file is an absolute path. The executor opens it nonblocking, without following a link, and reads it only when that descriptor is a regular file, at most 4096 bytes, dropping one trailing newline. The password stays in the executor's memory: it is never an argument, never in a child's environment, and never in the receipt, the result or the log. A missing file, a link, a FIFO, an empty file, or any other kind fails `mysql.password_unreadable` or `postgres.password_unreadable` before a session opens.
 
-`mysql` runs as `mysql --no-defaults --skip-commands --skip-system-command --protocol=TCP --host <host> --port <port> --user <user> --database <catalog> --batch --skip-column-names`. `psql` runs as `psql --no-psqlrc --host <host> --port <port> --username <user> --dbname <catalog> --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1`. The statement is the client's standard input. Each call is limited to 30 seconds. `--skip-commands` and `--skip-system-command` keep MySQL from running client commands, and `--no-psqlrc` keeps psql from reading a startup file. The statements are fixed in Rust.
+Every statement is fixed in Rust and sent as text through the simple query protocol. A statement that fails ends the session, and the server rolls back any open transaction. The failure's detail names what failed and the server's SQLSTATE, never the server's text, which can quote a row.
 
-| Action | Present | Absent |
-| --- | --- | --- |
-| `mysql.database.ensure` | The named database exists | The named database is gone |
-| `mysql.role.ensure` | The account `role` at host `%` exists, holds a credential, and is unlocked | That account is gone |
-| `mysql.grant.ensure` | The role holds exactly the named privileges on that database | The role holds none of the managed privileges on that database |
-| `postgres.database.ensure` | The named database exists and `owner` owns it | The named database is gone |
-| `postgres.role.ensure` | The role can log in, and it is not a superuser and cannot create databases, create roles or replicate | The role is gone |
-| `postgres.grant.ensure` | The role holds exactly the named database privileges | The role holds none of `CONNECT`, `CREATE` and `TEMPORARY` on that database |
-
-A MySQL grant names a non-empty subset of `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `REFERENCES`, `INDEX`, `ALTER`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE VIEW`, `SHOW VIEW`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT` and `TRIGGER`, with no duplicates. A PostgreSQL grant names a non-empty subset of `CONNECT`, `CREATE` and `TEMPORARY`. An absent grant names no privilege list. The read compares the held set with the named set, grants what is missing, revokes what is extra, and reads the set again.
-
-A MySQL role that is `present` also names `credential_file`, an absolute path read like the session password. The account is created locked, or kept locked, until that file's credential is installed. Only then does the action unlock it. The credential is the file the Gateway names, sent on standard input in the account statement, and it is never an argument or a second store. A failed install or unlock leaves the account locked. A retry reads that lock and continues. `absent` drops the account and names no credential file.
-
-An existing PostgreSQL database whose owner is not `owner` stays as it is unless `expected_owner` names that current owner. The action then transfers ownership and reads it back. When that owner is someone else, a missing or different `expected_owner` fails `postgres.name_conflict` before any change. A role that already exists with different rights stays as it is unless `expected_role` names those rights, as five `t` or `f` flags: login, superuser, createdb, createrole, replication. A mismatch fails `postgres.name_conflict` before any change. Creating a missing database or role needs no expected field. PostgreSQL role statements set no password.
-
-A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. A PostgreSQL object held under another owner or other rights answers `postgres.name_conflict`. The detail stays in the log.
-
-A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be). It is one database, one role, or one privilege set on one database for one role. The name describes that object. The Gateway sends every host, port, user, path and name. The action reads, changes only where the object differs, and reads it back. The client and the statements are fixed in Rust.
+The executor once had `mysql.database.ensure`, `mysql.role.ensure`, `mysql.grant.ensure`, `postgres.database.ensure`, `postgres.role.ensure` and `postgres.grant.ensure`, which ran the `mysql` and `psql` clients. No operation used them after `database.create` and `database.destroy` moved to the [actions bound to a container run](#database-actions-bound-to-a-container-run), and they are gone. An order that names one is an unknown action.
 
 ##### Snapshots
 
-`mysql.dump` and `postgres.dump` each write one snapshot of one database through one client session. MySQL sets that transaction to `REPEATABLE READ` before it reads, so a server whose default is `READ COMMITTED` cannot mix two commits in the file. PostgreSQL reads in one `REPEATABLE READ` transaction. The dump only reads, so the source database stays as it was.
+`mysql.dump` and `postgres.dump` each write one snapshot of one database through one session. MySQL sets that transaction to `REPEATABLE READ` before it reads, so a server whose default is `READ COMMITTED` cannot mix two commits in the file. PostgreSQL reads in one `REPEATABLE READ` transaction. The dump only reads, so the source database stays as it was.
 
 The file begins `DBSNAP 1`, then the engine, the source server, the source connection, the source database, and each base table. `server` and `connection` are the slugs of the Database server and the connection the Gateway admitted. A slug is lowercase letters, digits and single hyphens, at most 63 bytes. A table records its collation, then each column's name, plain type and collation, then each row. A field is lowercase hex, or `\N` for null, and each row line starts with its field count, so an empty string is not an empty line.
 
-The file mode is `0600`. The answer is the SHA-256, the size and `changes`: 0 when that same file already held those bytes at mode `0600`. The dump opens an existing path once, without following a link, and reads the type, the mode and the bytes from that descriptor. A snapshot `psql` adds `--field-separator` set to a tab and `--set=VERBOSITY=verbose`.
+The file mode is `0600`. The answer is the SHA-256, the size and `changes`: 0 when that same file already held those bytes at mode `0600`. The dump opens an existing path once, without following a link, and reads the type, the mode and the bytes from that descriptor.
 
 A dump refuses a schema it cannot restore, before it writes the file, with `mysql.schema_unsupported` or `postgres.schema_unsupported`. A key, a constraint, a default, an identity, a domain, or a type modifier is refused. An admitted column is nullable and has none of those. MySQL keeps the source table collation and each text column collation. MySQL admits `tinyint`, `smallint`, `mediumint`, `int`, `bigint`, `text`, `tinytext`, `mediumtext`, `longtext`, `date`, `datetime` and `timestamp`, and only on InnoDB. PostgreSQL admits `smallint`, `integer`, `bigint`, `boolean`, `text`, `date` and `timestamp without time zone`, and only in `public`.
 
 Every PostgreSQL read and write names `public`. A snapshot holds at most 8 MiB, 128 tables, 32 columns and 10000 rows. Removing the file is `file.ensure` with `state` `absent`.
 
-`mysql.restore` and `postgres.restore` take `server`, `connection` and `source`. Those are the server slug, the connection slug and the database the dump read. The file is opened only after the SHA-256, the engine and those three match. A mismatch, a link, or a file that is not the snapshot fails before a client starts. Those failures are `mysql.source_mismatch`, `postgres.source_mismatch`, `mysql.engine_mismatch`, `postgres.engine_mismatch`, `mysql.digest_mismatch`, `postgres.digest_mismatch`, `mysql.artifact_corrupt` and `postgres.artifact_corrupt`.
+`mysql.restore` and `postgres.restore` take `server`, `connection` and `source`. Those are the server slug, the connection slug and the database the dump read. The file is opened only after the SHA-256, the engine and those three match. A mismatch, a link, or a file that is not the snapshot fails before a session opens. Those failures are `mysql.source_mismatch`, `postgres.source_mismatch`, `mysql.engine_mismatch`, `postgres.engine_mismatch`, `mysql.digest_mismatch`, `postgres.digest_mismatch`, `mysql.artifact_corrupt` and `postgres.artifact_corrupt`.
 
-Restore loads staging tables and checks the admitted schema before it replaces the destination. MySQL creates each InnoDB stage with the source collation and reads it back before one rename. PostgreSQL uses one transaction and rolls it back on failure. A failure before the MySQL rename, or a PostgreSQL rollback, leaves the destination as it was, and a later restore can replace it. A repeat that already holds the snapshot answers 0. A client failure reports a status, or a SQLSTATE taken from the client error header. The log and the receipt copy no row text.
+Restore loads staging tables and checks the admitted schema before it replaces the destination. MySQL creates each InnoDB stage with the source collation and reads it back before one rename. PostgreSQL uses one transaction and rolls it back on failure. A failure before the MySQL rename, or a PostgreSQL rollback, leaves the destination as it was, and a later restore can replace it. A repeat that already holds the snapshot answers 0. A session failure reports what failed and the server's SQLSTATE. The log and the receipt copy no row text.
 
 ##### Database actions bound to a container run
 
@@ -1110,6 +1083,8 @@ The Node's converge makes the key pair and enrolls it. The executor install in t
 The converge reports the public half in its result. The Gateway records it on the Node (`nodes.executor_database_recipient`) and leaves it out of the public Operation result. The Node holds the private key, so its report wins: a changed key replaces the record. The executor intent carries the recorded key, so a Node without one never skips the agent phase by its digest.
 
 Every database operation that seals a secret for the executor reads the recipient from the Node record. A Node with no record answers `409 database.executor_unavailable` before anything is recorded. Run `orbit node:converge <node> --base` to enroll a Node. If the key file on a Node is lost while the record stays, sealed orders fail on the Node. Run `orbit node:converge <node> --base --full`, which makes a new key and records it.
+
+`node.agent_rekey` seals the new agent secret to the same recipient. Its `file.sealed.ensure` names `/etc/orbit/executor/database.key` as `recipient_path`, and the Gateway sends it only to an executor that reports `file.sealed.ensure_recipient_base64` ([Agent secret](/reference/node-agent#agent-secret)).
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
@@ -1920,7 +1895,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
@@ -1996,9 +1971,9 @@ A validation failure leaves the live entry in place. A reload failure leaves the
 
 An executor with the `route` family reports the `tls.csr_input` feature. With it, `tls.ensure_csr` takes `directory`, `key`, `user`, `group`, `directory_mode`, `key_mode` and `subject`; the Gateway sends `<directory>/key.pem`, root, `caddy`, `0750`, `0640` and `/CN=Orbit`.
 
-It keeps a key that `openssl pkey` reads as PEM or DER, and puts its owner and mode right. A file that is decisively not a key (empty, or holding no PEM block of any kind and failing DER) is replaced once, as on main, and the request goes on.
+The action runs in-process and starts no program: the folder through the file system, the key and the request through rcgen on aws-lc-rs. It makes the version folder (its parents as `install -d` did) and sets its owner and mode through a descriptor that never follows a link. A missing key is a new RSA 2048 key in PKCS #8 PEM, written through a file the action creates exclusively, never through a link, then moved in place. The request is PKCS #10, signed with SHA-256 (`sha256WithRSAEncryption`), with the input's subject (`CN`, `O`, `OU`, `C`, `ST` and `L`; any other attribute refuses the input with `route.input_invalid`) and exactly one subject name, `DNS:<domain>`.
 
-Deviation from main, for safety: a file with a PEM block openssl cannot read (encrypted, a certificate only, other), or an inspection that times out or cannot start, fails the request with `app-dev.certificate_request_failed` and keeps the file. Main replaced these; Orbit never writes such keys. A missing key is made new through a file the action creates exclusively, never through a link. A Route whose leaf Node lacks the feature runs on Swamp.
+An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS #1 PEM (a certificate before it is skipped), or DER. A file that holds no RSA key the action can read (empty, broken, encrypted, a certificate only, or another key type) fails the request with `app-dev.certificate_request_failed` and is never replaced: replacing it could destroy a key that a signed certificate matches. Orbit never writes such files. A Route whose leaf Node lacks the feature runs on Swamp.
 
 #### `http.probe`'s options
 
