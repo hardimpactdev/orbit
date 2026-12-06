@@ -1062,13 +1062,19 @@ fn resolve(
                 .as_slice()
             {
                 [] => settled("not_applied", &Value::Null, Some("vault.sync_failed")),
-                [item] => settled("confirmed", &item["id"], None),
+                [item] => {
+                    let mut confirmed = settled("confirmed", &item["id"], None);
+                    confirmed["written_revision"] = item["revisionDate"].clone();
+                    confirmed
+                }
                 _ => settled("not_applied", &Value::Null, Some("vault.effect_ambiguous")),
             }
         }
         Some("edit") => match inventory.by_id(cipher) {
             Some((item, false)) if item["revisionDate"] != effect["revision"] => {
-                settled("confirmed", &effect["cipher"], None)
+                let mut confirmed = settled("confirmed", &effect["cipher"], None);
+                confirmed["written_revision"] = item["revisionDate"].clone();
+                confirmed
             }
             Some((_, false)) => {
                 settled("not_applied", &effect["cipher"], Some("vault.sync_failed"))
@@ -1118,8 +1124,19 @@ fn merged_ledger(run: &Run, observed: &BTreeMap<String, (String, String)>) -> Ve
                 rows.remove(source);
             }
             Some("create" | "edit" | "adopt") => {
+                // Without the final read, a confirmed write keeps the revision it wrote, an adopted item the one it was adopted at,
+                // and an edit at worst the row's earlier one: the ledger never stores a missing revision.
+                let fallback = effect["written_revision"]
+                    .as_str()
+                    .or_else(|| effect["revision"].as_str())
+                    .or_else(|| {
+                        rows.get(source)
+                            .and_then(|row| row["revision_date"].as_str())
+                    })
+                    .unwrap_or_default()
+                    .to_owned();
                 let (cipher, revision) = observed.get(source).map_or_else(
-                    || (effect["cipher"].clone(), Value::Null),
+                    || (effect["cipher"].clone(), json!(fallback)),
                     |(cipher, revision)| (json!(cipher), json!(revision)),
                 );
                 rows.insert(
@@ -1144,6 +1161,16 @@ fn merged_ledger(run: &Run, observed: &BTreeMap<String, (String, String)>) -> Ve
 }
 
 /// More than 5 removals that are also more than half the ledger look like a lost catalogue, not deleted databases.
+/// Turns every removal into a `vault.mass_delete_held` skip when `hold` is set; creates, edits and adoptions still run.
+fn hold_removals(plan: Vec<(String, Step)>, hold: bool) -> Vec<(String, Step)> {
+    plan.into_iter()
+        .map(|(source, step)| match step {
+            Step::Trash(..) | Step::Drop if hold => (source, Step::Skip("vault.mass_delete_held")),
+            step => (source, step),
+        })
+        .collect()
+}
+
 fn mass_delete(removals: usize, ledger: usize) -> bool {
     removals > 5 && removals * 2 > ledger
 }
@@ -1213,9 +1240,10 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
             .filter(|(_, effect)| matches!(effect["action"].as_str(), Some("trash" | "drop")))
             .count();
     let ledger_size = run.configuration["ledger"].as_array().map_or(0, Vec::len);
-    if mass_delete(removals, ledger_size) {
-        return Ok(Outcome::Refused("vault.mass_delete_refused"));
-    }
+    // Too many removals at once look like a lost catalogue: hold only the removals, list them, and sync everything else. An
+    // operator confirms them with `confirm_deletes`.
+    let hold = mass_delete(removals, ledger_size) && run.configuration["confirm_deletes"] != true;
+    let plan = hold_removals(plan, hold);
     let mut skipped = Vec::new();
     for (source, step) in plan {
         if let Some(stop) = run.stop().await? {
@@ -1238,6 +1266,9 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
             Step::Adopt(id) => {
                 let mut effect = claim("adopt", Some(&id), None);
                 effect["phase"] = json!("confirmed");
+                effect["written_revision"] = inventory
+                    .by_id(&id)
+                    .map_or(Value::Null, |(item, _)| item["revisionDate"].clone());
                 if !put_effect(run, &source, effect, false).await? {
                     return run.refusal("operation.cancelled").await;
                 }
@@ -1273,30 +1304,31 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
                     return run.refusal("operation.cancelled").await;
                 }
                 let sent = match (&write, payload) {
-                    (Step::Create, Some(payload)) => session
-                        .write(&["create", "item"], &payload)
-                        .await
-                        .map(|item| item["id"].clone()),
+                    (Step::Create, Some(payload)) => {
+                        session.write(&["create", "item"], &payload).await
+                    }
                     (Step::Edit(id), Some(mut payload)) => {
                         payload["revisionDate"] = json!(reply);
-                        session
-                            .write(&["edit", "item", id], &payload)
-                            .await
-                            .map(|item| item["id"].clone())
+                        session.write(&["edit", "item", id], &payload).await
                     }
                     (Step::Trash(id, _), _) => session
                         .command(&["delete", "item", id])
                         .await
-                        .map(|()| json!(id)),
+                        .map(|()| json!({"id": id})),
                     _ => Err("vault.intent_changed"),
                 };
-                // Only a reply naming the item confirms the write; anything else stays issued for the inventory to settle.
-                if let Ok(Value::String(id)) = sent
-                    && uuid::Uuid::parse_str(&id).is_ok()
+                // Only a reply naming the item confirms the write (with the revision it wrote, for a create or an edit); anything
+                // else stays issued for the inventory to settle.
+                if let Ok(item) = sent
+                    && let Some(id) = item["id"]
+                        .as_str()
+                        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                     && (matches!(write, Step::Create) || effect["cipher"] == id)
+                    && (matches!(write, Step::Trash(..)) || revision_of(&item).is_ok())
                 {
                     effect["phase"] = json!("confirmed");
                     effect["cipher"] = json!(id);
+                    effect["written_revision"] = item["revisionDate"].clone();
                     put_effect(run, &source, effect, true).await?;
                 }
             }
@@ -1883,11 +1915,76 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_ends_before_its_final_read_keeps_every_confirmed_revision() {
+        let effect = |action: &str, cipher: &str, revision: Option<&str>, written: Option<&str>| json!({"action": action, "phase": "confirmed", "cipher": cipher, "revision": revision, "written_revision": written});
+        let run = Run {
+            id: 9,
+            kind: "vault.sync".into(),
+            lock: "vault:1".into(),
+            input: json!({}),
+            state: json!({"engine": {"vault_effects": {
+                "database-connection:1": effect("edit", A, Some("r1"), Some("r2")),
+                "database-connection:2": effect("trash", B, Some("r1"), None),
+                "database-connection:3": effect("create", "cccccccc-cccc-4ccc-8ccc-cccccccccccc", None, Some("r3")),
+                "database-connection:4": effect("adopt", "dddddddd-dddd-4ddd-8ddd-dddddddddddd", None, Some("r4")),
+            }}}),
+            configuration: json!({
+                "ledger": [
+                    {"source": "database-connection:1", "cipher_id": A, "revision_date": "r1", "fingerprint": "old"},
+                    {"source": "database-connection:2", "cipher_id": B, "revision_date": "r1", "fingerprint": "old"},
+                ],
+                "wanted": [
+                    {"source": "database-connection:1", "fingerprint": "f1"},
+                    {"source": "database-connection:3", "fingerprint": "f3"},
+                    {"source": "database-connection:4", "fingerprint": "f4"},
+                ],
+            }),
+            ledger_end: None,
+            skipped: json!([]),
+        };
+        let rows = merged_ledger(&run, &BTreeMap::new());
+        let by_source: BTreeMap<&str, &Value> = rows
+            .iter()
+            .map(|row| (row["source"].as_str().unwrap(), row))
+            .collect();
+        assert_eq!(by_source.len(), 3);
+        assert!(!by_source.contains_key("database-connection:2"));
+        assert_eq!(by_source["database-connection:1"]["revision_date"], "r2");
+        assert_eq!(by_source["database-connection:1"]["fingerprint"], "f1");
+        assert_eq!(by_source["database-connection:3"]["revision_date"], "r3");
+        assert_eq!(by_source["database-connection:4"]["revision_date"], "r4");
+        assert!(rows.iter().all(|row| row["revision_date"].is_string()));
+    }
+
+    #[test]
     fn the_mass_delete_guard_needs_more_than_five_and_more_than_half() {
         assert!(!mass_delete(5, 6));
         assert!(!mass_delete(6, 12));
         assert!(mass_delete(6, 11));
         assert!(mass_delete(47, 47));
+    }
+
+    #[test]
+    fn a_held_mass_delete_skips_only_the_removals_and_keeps_syncing_the_rest() {
+        let plan = || {
+            vec![
+                (
+                    "a".to_owned(),
+                    Step::Trash("id-a".to_owned(), "r".to_owned()),
+                ),
+                ("b".to_owned(), Step::Drop),
+                ("c".to_owned(), Step::Create),
+                ("d".to_owned(), Step::Edit("id-d".to_owned())),
+            ]
+        };
+        let held = hold_removals(plan(), true);
+        assert!(matches!(held[0].1, Step::Skip("vault.mass_delete_held")));
+        assert!(matches!(held[1].1, Step::Skip("vault.mass_delete_held")));
+        assert!(matches!(held[2].1, Step::Create));
+        assert!(matches!(held[3].1, Step::Edit(_)));
+        let confirmed = hold_removals(plan(), false);
+        assert!(matches!(confirmed[0].1, Step::Trash(..)));
+        assert!(matches!(confirmed[1].1, Step::Drop));
     }
 
     #[tokio::test]

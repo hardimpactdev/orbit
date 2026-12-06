@@ -41,7 +41,7 @@ sequenceDiagram
   %%> - create a missing item, rewrite a changed or hand-edited one, adopt this installation's one marked item in Orbit's collection
   %%> - trash the item of a source whose record is gone; keep the item of an incomplete source; replace an item a person trashed
   %%> - skip a source whose item is also in another collection (`vault.item_shared`) or is ambiguous (`vault.effect_ambiguous`); the others go on
-  %%> - more than 5 removals that are also more than half the ledger: `vault.mass_delete_refused`, nothing changes
+  %%> - more than 5 removals that are also more than half the ledger: the removals are held (`vault.mass_delete_held`) and the other sources go on; a sync with `confirm_deletes` removes them
   loop each source with a write, one at a time
     GW->>VW: Create, rewrite or trash<br/>journalled first
     %%> What it does:
