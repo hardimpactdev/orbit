@@ -13,5 +13,6 @@ inputs = [
   "swamp/ansible/requirements.yml",
   "swamp/ansible/shape-gate-requirements.txt",
   "swamp/ansible/tasks/node-role-runtime.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/ansible/tasks/swamp-start-cache.yml",
 ]

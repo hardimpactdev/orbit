@@ -1,0 +1,8 @@
+---
+# The end of the current phase on the host's own clock, `orbit_phase_end`, which the shared folders' fetch reads (instance-folder.yml):
+# the module compares it with the same clock, so the controller's clock never counts. `phase_seconds` is the phase's `timeout`.
+- name: Read the host's clock
+  ansible.builtin.setup: { gather_subset: ["!all", "!min", date_time], filter: ansible_date_time }
+- name: Keep the end of the phase
+  ansible.builtin.set_fact:
+    orbit_phase_end: "{{ (ansible_date_time.epoch | int) + (phase_seconds | int) }}"

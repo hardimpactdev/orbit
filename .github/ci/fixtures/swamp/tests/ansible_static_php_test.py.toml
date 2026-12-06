@@ -23,4 +23,5 @@ inputs = [
   "swamp/ansible/shape-gate-requirements.txt",
   "swamp/ansible/tasks/instance-container-files.yml",
   "swamp/ansible/tasks/instance-folder.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
 ]
