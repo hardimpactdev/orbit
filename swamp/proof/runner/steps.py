@@ -1861,7 +1861,12 @@ def rows_of(rows, family):
     if family is None:
         return rows
     if rows and 'family' in rows[0]:
-        return [row for row in rows if row['family'] in (None, int(family))]
+        kept = [row for row in rows if row['family'] in (None, int(family))]
+        if int(family) != 6:
+            return kept
+        # ufw spells the IPv6 twin of a rule from anywhere `<port>/<proto> (v6)` from `Anywhere (v6)`; an inet rule without an
+        # address is both twins at once.
+        return [{**row, 'to': row['to'] + ' (v6)', 'from': 'Anywhere (v6)'} if row['from'] == 'Anywhere' else row for row in kept]
     return family_rows(rows, family)
 
 
@@ -1911,16 +1916,16 @@ def narrowest_network(addresses):
 
 def rule(run, args):
     """A firewall rule made through the product API (`firewall:allow` or `firewall:deny`), bound under `as` for `rules` and `rule_delete`.
-    `sources` names Nodes: the rule's source is then the smallest network that holds their addresses, which sits above the proof
-    network's broader allowance and below a rule for one of them."""
+    `sources` names Nodes: the rule's source is then the smallest network that holds their addresses (their IPv6 ones with
+    `family: 6`), which sits above the proof network's broader allowance and below a rule for one of them."""
     node, port, action = args['on'], str(args['port']), args['action']
     protos = protocols(args)
     name = args.get('as') or 'rule'
     if args.get('sources'):
         sources = nodes_of(run, 'rule sources', args['sources'])
-        source = str(narrowest_network([run.value(f'{source}.src') for source in sources]))
-        if source.endswith('/32'):
-            source = source[:-3]
+        key = 'src6' if str(args.get('family', 4)) == '6' else 'src'
+        network = narrowest_network([run.value(f'{source}.{key}') for source in sources])
+        source = str(network.network_address) if network.prefixlen == network.max_prefixlen else str(network)
     else:
         source = args.get('from', 'any')
     # Both protocols: the API takes no `protocol` at all (it records `any`).

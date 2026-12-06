@@ -50,7 +50,7 @@ STEPS = {
     'ufw_concurrency': (('expect',), {'on'}, set()),
     'ufw_delete': (('setup', 'negative'), {'on', 'to'}, {'from'}),
     'rules': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
-    'rule': (('setup',), {'on', 'action', 'proto', 'port'}, {'as', 'from', 'sources'}),
+    'rule': (('setup',), {'on', 'action', 'proto', 'port'}, {'as', 'from', 'sources', 'family'}),
     'rule_delete': (('setup', 'negative'), {'on', 'to'}, {'from', 'as'}),
     'rule_add': (('setup',), {'on', 'action', 'proto', 'port', 'comment'}, {'from'}),
     'firewall_migrate': (('setup',), {'nodes'}, {'soak_seconds'}),

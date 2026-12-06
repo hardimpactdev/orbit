@@ -21,7 +21,7 @@ fixtures:
     params: {proto: [tcp], family: 4}
     steps:
       - listener: {on: app-dev, proto: "${proto}", family: "${family}", ports: [port, control]}
-      - rule: {as: deny, on: app-dev, action: deny, proto: "${proto}", port: "${port}", sources: "${sources}"}
+      - rule: {as: deny, on: app-dev, action: deny, proto: "${proto}", port: "${port}", sources: "${sources}", family: "${family}"}
       - probe: {from: "${sources}", to: app-dev, family: "${family}", proto: "${proto}", port: "${control}", expect: connect}
       - probe: {from: "${sources}", to: app-dev, family: "${family}", proto: "${proto}", port: "${port}", expect: blocked}
   reachable-port:
@@ -361,7 +361,7 @@ cases:
           forms: [json, human]
           expect: {exit: 0, status: succeeded, skipped: firewall.rule_exists, human: "Skipped — already applied (firewall.rule_exists)"}
     expect:
-      - record: {list: firewall:list, node: app-dev, where: {port: "${port}"}, count: 1}
+      - record: {list: firewall:list, node: app-dev, where: {port: "${port}", action: allow}, count: 1}
       - record: {list: firewall:list, node: app-dev, where: {port: "${port}", action: allow, protocol: tcp, source: "${gateway.src}", label: revised, status: active}, count: 1}
       - rules: {on: app-dev, family: 4, rows: [{to: "${port}/tcp", action: ALLOW, from: "${gateway.src}"}, {ref: deny}]}
       - probe: {id: gateway-connects, from: gateway, to: app-dev, port: "${port}", expect: connect}
