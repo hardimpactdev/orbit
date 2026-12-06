@@ -402,8 +402,9 @@ try {
         'gateway_still_served' => $gatewayStillServed->status() === 200,
         'unrelated_retained' => file_get_contents('/etc/orbit/metrics-fixture-unrelated') === 'unrelated sentinel',
         'firewall_cleared' => $rules->successful() && ! preg_match('/\b(?:3000|9100|9102|9103|9114)\/tcp\b/', $rules->output()),
-        'exporter_removed' => ! str_starts_with($exporter->output(), 'ii')
-            && ! file_exists('/usr/local/bin/orbit-cadvisor')
+        // The package stays unless the Gateway records that Orbit installed it (ExporterPackageOwnership); Orbit's own files go.
+        'exporter_package_retained' => str_starts_with($exporter->output(), 'ii'),
+        'exporter_files_removed' => ! file_exists('/usr/local/bin/orbit-cadvisor')
             && ! file_exists('/etc/systemd/system/orbit-cadvisor.service')
             && ! file_exists('/etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf'),
         'exporter_directories_retained' => is_dir('/etc/systemd/system/prometheus-node-exporter.service.d')
