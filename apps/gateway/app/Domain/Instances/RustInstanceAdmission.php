@@ -9,13 +9,16 @@ use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
+use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Operations\OperationBudgetTable;
 use App\Domain\Operations\OperationRunBudgets;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustEngineWorker;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -25,6 +28,8 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
+use RuntimeException;
 use Throwable;
 
 /** Binds worker ownership within stock Instance admission, before the queued intent can dispatch. */
@@ -36,7 +41,7 @@ final readonly class RustInstanceAdmission
 
     public static function select(Request $request, Route $route): void
     {
-        if (! $route->named('instance:setup', 'instance:sleep', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register', 'instance:restore', 'instance:clone', 'instance:create', 'instance:transfer', 'instance:migrate')) {
+        if (! $route->named('instance:setup', 'instance:wake', 'instance:complete', 'instance:unregister', 'instance:register', 'instance:restore', 'instance:clone', 'instance:create', 'instance:transfer', 'instance:migrate')) {
             return;
         }
         if (! $route->named('instance:complete') || app(RustEngineWorker::class)->supportsLocalPlan(self::CompletePlan)) {
@@ -50,12 +55,62 @@ final readonly class RustInstanceAdmission
     }
 
     /** @param array<string, mixed> $input */
-    public function power(string $action, Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): ?Operation
+    public function sleep(Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): Operation
     {
-        if (! self::selected('instance:'.$action) || $runtime->incus_project !== 'orbit-instances'
+        $node = $instance->node_id;
+        $lock = OperationStore::lockKey('instance', $instance->id);
+        if (Operation::query()->where('lock_key', $lock)->exists()) {
+            throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
+        }
+        $schedules = ContainerSchedulePower::sleepSchedules($instance, $runtime);
+        $bus = app(EngineBus::class);
+        $receipts = app(RustReceiptPlan::class);
+        $actions = ['incus.instance.read', 'executor.journal.read'];
+        $features = [];
+        if ($schedules->isNotEmpty()) {
+            $actions[] = 'systemd.unit.ensure';
+            $features = ['systemd.unit.ensure_at', 'systemd.unit.ensure_uuid', 'systemd.unit.ensure_reset_failed'];
+        }
+        if ($runtime->node_id !== $node || $runtime->container_name !== 'instance-'.$instance->id
+            || ! in_array($runtime->incus_project, ['orbit-instances', InstancePlacement::NestedProject], true)
+            || ! $receipts->available(InstanceSleep::Kind, $node, $actions, $features, owned: true)
+            || ! in_array('sleep', $bus->nodeActions($node), true)) {
+            throw self::sleepUnavailable();
+        }
+        try {
+            $bus->ensureNode($node);
+        } catch (RuntimeException) {
+            throw self::sleepUnavailable();
+        }
+
+        $guest = ['project' => $runtime->incus_project, 'name' => $runtime->container_name];
+        $found = $receipts->read($node, ['guest' => ['incus.instance.read', [...$guest, 'timeout_seconds' => 3]]]);
+        $config = $found['guest']['config'] ?? null;
+        $uuid = is_array($config) ? ($config['volatile.uuid'] ?? null) : null;
+        if (($found['guest']['state'] ?? null) !== 'present' || ! is_string($uuid) || ! Str::isUuid($uuid)) {
+            throw self::sleepUnavailable();
+        }
+        $guest['uuid'] = $uuid;
+        $operation = app(StartOperationAction::class)->execute(InstanceSleep::Kind, 'instance', $instance->id, $node,
+            [...$input, ExecutorPowerIntent::Managed => true, 'container_schedule_power' => $schedules->isNotEmpty(),
+                'sleep_plan' => [...$guest, 'runtime_id' => $runtime->id, 'power_state' => $runtime->power_state->value]],
+            $caller, $requestId, lockKey: $lock, start: false);
+        $receipts->bind($operation, ContainerSchedulePower::sleepSteps($instance->id, $guest, $schedules, $input['route'] === true));
+
+        return $operation;
+    }
+
+    private static function sleepUnavailable(): ResourceOperationException
+    {
+        return new ResourceOperationException('instance.executor_unavailable', 'The Node executor cannot run this Instance sleep.', 409);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function wake(Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): ?Operation
+    {
+        if (! self::selected('instance:wake') || $runtime->incus_project !== 'orbit-instances'
             || $runtime->container_name !== 'instance-'.$instance->id || ! ($input['route'] ?? $instance->routes()->where('sites_published', true)->exists())
-            || ($action === 'wake' && (! is_array(data_get($input, 'container.web_config'))
-                || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null))) {
+            || ! is_array(data_get($input, 'container.web_config')) || ExecutorPowerIntent::frozenSleep($instance, $runtime) === null) {
             return null;
         }
         $binding = ['schema' => 1, 'operation_version' => 1, 'node_id' => $instance->node_id,
@@ -66,7 +121,7 @@ final readonly class RustInstanceAdmission
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(3)
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
                 ->withHeaders(['X-Orbit-Ingress-Peer' => request()->server->getString('REMOTE_ADDR')])
-                ->acceptJson()->post('http://127.0.0.1/api/v1/private/instance-power/'.$action.'/admit', $binding);
+                ->acceptJson()->post('http://127.0.0.1/api/v1/private/instance-power/wake/admit', $binding);
         } catch (ConnectionException) {
             throw self::unavailable();
         }
@@ -76,14 +131,14 @@ final readonly class RustInstanceAdmission
         if ($reply->status() !== 204) {
             throw self::unavailable();
         }
-        $operation = app(StartOperationAction::class)->execute('instance.'.$action, 'instance', $instance->id, $instance->node_id,
-            [...$input, 'route' => true, 'signed_power' => true, 'rust_'.$action => $binding], $caller, $requestId,
+        $operation = app(StartOperationAction::class)->execute('instance.wake', 'instance', $instance->id, $instance->node_id,
+            [...$input, 'route' => true, 'signed_power' => true, 'rust_wake' => $binding], $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id), start: false);
         if ($operation->wasRecentlyCreated) {
-            OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $action, 'node_id' => $instance->node_id,
-                'action' => $action, 'target' => (string) $instance->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
-                'budget_ms' => $action === 'wake' ? 36_000 : 90_000, 'resend_ms' => 1000, 'on_failure' => false, 'optional' => false]);
-            $this->bind($operation, [], wakeBoot: $action === 'wake');
+            OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => 'wake', 'node_id' => $instance->node_id,
+                'action' => 'wake', 'target' => (string) $instance->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
+                'budget_ms' => 36_000, 'resend_ms' => 1000, 'on_failure' => false, 'optional' => false]);
+            $this->bind($operation, [], wakeBoot: true);
         }
 
         return $operation;

@@ -1,0 +1,330 @@
+"""Live guest, receipt and fault checks for the instance:sleep proof job."""
+
+import json
+import shlex
+import time
+
+import registry
+from clone_lifecycle import anonymous_origin, require, wait_for
+from conn_renew import RenewLane
+from steps import (
+    Failed,
+    Infra,
+    api_from,
+    capabilities_wait,
+    check_json,
+    events,
+    fleet_module,
+    json_value,
+    subscribe_events,
+)
+
+
+def lane_for(run):
+    lane = getattr(run, 'clone_lane', None)
+    if lane is None or not hasattr(lane, 'renewed'):
+        raise Infra('sleep needs its product fixture first')
+    return lane
+
+
+def facts(run, args, data):
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(data, path)
+    run.evidence_text(f'sleep-facts-{run.calls}.json', json.dumps(data, indent=2))
+    run.calls += 1
+    return check_json(data, args.get('expect') or [])
+
+
+class SleepLane(RenewLane):
+    def setup_nested(self, repository, branch):
+        self.enable_conn()
+        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-package',
+                                                              'repository_url': anonymous_origin(repository),
+                                                              'default_branch': branch, 'root': self.ROOT})
+        require(code == 201, f'nested Project admission: HTTP {code} {error}')
+        self.project = int(project['id'])
+        code, _, error = self.api('PATCH', f'projects/{self.project}', {'nested_fleet': True})
+        require(code == 200, f'nested fleet setting: HTTP {code} {error}')
+        self.default = self.instance('default', seed=True)
+        self.renewed = self.instance('sleep-nested')
+        self.container = self.runtime(self.renewed)
+        require(self.container['incus_project'] == 'orbit-instances-nested', 'the product did not provision a nested guest')
+        return {'instance': self.renewed}
+
+
+@registry.step('sleep_fixture', ('setup',), {'repository', 'branch'}, {'web', 'nested', 'save'}, lock='global')
+def sleep_fixture(run, args):
+    lane = SleepLane(run, fleet_module)
+    run.clone_lane = lane
+    if args.get('nested'):
+        names = lane.setup_nested(args['repository'], args['branch'])
+    else:
+        web = args.get('web')
+        names = lane.setup(args['repository'], args['branch'],
+                           project_type='laravel-app' if web else 'laravel-package', root='public' if web else None)
+    return facts(run, args, names)
+
+
+@registry.step('sleep_facts', ('setup', 'expect'), set(), {'operation', 'timer', 'save', 'expect'})
+def sleep_facts(run, args):
+    lane = lane_for(run)
+    instance = lane.renewed
+    project, name = (lane.container[key] for key in ('incus_project', 'container_name'))
+    guest = json.loads(lane.guest(lane.node, 'incus', 'query', f'/1.0/instances/{name}?project={project}&recursion=1'))
+    pid = int((guest.get('state') or {}).get('pid') or 0)
+    marker = f'/data/caddy/orbit/hibernation/app-instance-{instance}.asleep'
+    data = {'status': guest['status'], 'uuid': guest['config']['volatile.uuid'], 'pid': pid, 'project': project,
+            'marker': run.fleet.sh(lane.node, f'test -f {marker}').returncode == 0}
+    if pid:
+        path = lane.guest(lane.node, 'cat', f'/proc/{pid}/cgroup').split('::', 1)[1]
+        # The init can run in a systemd scope below the Incus payload root.
+        parent, marker, leaf = path.partition('/lxc.payload.')
+        if not marker:
+            raise Infra('the guest init is outside its Incus payload cgroup')
+        root = '/sys/fs/cgroup' + parent + marker + leaf.split('/', 1)[0]
+        data['cgroup'] = root
+        data['freeze'] = lane.guest(lane.node, 'cat', root + '/cgroup.freeze')
+        data['swap_max'] = lane.guest(lane.node, 'cat', root + '/memory.swap.max')
+    if 'timer' in args and pid:
+        timer = f'orbit-schedule-{args["timer"]}.timer'
+        target = f'/proc/{pid}/root/etc/systemd/system/timers.target.wants/{timer}'
+        data['timer_enabled'] = run.fleet.sh(lane.node, 'test -L ' + shlex.quote(target)).returncode == 0
+    data.update(lane.db(f'SELECT id AS runtime_id,power_state,fleet_start_pending FROM instance_runtimes WHERE instance_id={instance}')[0])
+    if 'operation' in args:
+        op = int(args['operation'])
+        row = lane.db(f"""SELECT status, error_code, triggered_by, parent_operation_id, lock_key,
+            json_extract(state,'$.engine.owner') AS owner,
+            json_extract(input,'$.sleep_plan.uuid') AS signed_uuid,
+            json_extract(result,'$.t3_turn') AS t3_turn,
+            json_extract(result,'$.executor.delivery') AS delivery,
+            json_extract(result,'$.executor.receipt.residual_anon_bytes') AS residual_anon_bytes,
+            json_extract(result,'$.executor.receipt.reclaim_us') AS reclaim_us,
+            json_extract(result,'$.sleep') AS sleep
+            FROM operations WHERE id={op} AND kind='instance.sleep' AND target_id={instance}""")
+        if len(row) != 1:
+            raise Failed(f'Operation {op} does not own sleep of Instance {instance}')
+        data['operation'] = row[0]
+        data['steps'] = [dict(step, output=None) for step in lane.steps(op)]
+        journal = [line for line in lane.journal(op) if line['action'] == 'sleep']
+        data['open_count'] = sum(line['record'] == 'open' for line in journal)
+        data['done_count'] = sum(line['record'] == 'done' for line in journal)
+    return facts(run, args, data)
+
+
+@registry.step('sleep_route', ('setup',), set(), {'save'})
+def sleep_route(run, args):
+    lane = lane_for(run)
+    domain = f'{lane.prefix}.proof.test'
+    operation = int(lane.admitted('POST', 'routes', {'instance_id': lane.renewed, 'domain': domain}, 'sleep-route')['id'])
+    lane.terminal(operation, seconds=250)
+    published = lane.db(f"SELECT id, sites_published FROM routes WHERE domain='{domain}'")
+    require(len(published) == 1 and published[0]['sites_published'] == 1, 'the sleep Route was not published')
+    return facts(run, args, {'domain': domain})
+
+
+@registry.step('sleep_missing_route_rule', ('act',), set(), {'save'})
+def sleep_missing_route_rule(run, args):
+    """Case input: the owning Node's loaded Caddy config lacks this guest's marker check."""
+    lane = lane_for(run)
+    marker = f'/app-instance-{lane.renewed}.asleep'
+    config = lane.guest(lane.node, 'curl', '--fail', '--silent', 'http://127.0.0.1:2019/config/')
+    require(marker in config, 'the published Caddy config lacks the marker before the fault')
+
+    def load(body):
+        lane.guest(lane.node, 'curl', '--fail', '--silent', '--header', 'Content-Type: application/json',
+                   '--data-binary', '@-', 'http://127.0.0.1:2019/load', stdin=body)
+
+    try:
+        load(config.replace(marker, marker + '.proof-fault'))
+        op = int(lane.admitted('POST', f'instances/{lane.renewed}/sleep', {}, 'unready-route')['id'])
+        failed = lane.terminal(op, expect='failed')
+        require(failed['error_code'] == 'instance.sleep_route_unready', f'route refusal was {failed["error_code"]}')
+    finally:
+        load(config)
+    return facts(run, args, {'operation': op})
+
+
+def fault_command(lane, *args):
+    cmd = 'cd ' + shlex.quote(lane.gateway_app) + ' && exec ' + shlex.join([
+        'runuser', '-u', 'orbit', '--', 'php', lane.node_checkout + '/tools/swamp-proof-guest/instance-sleep-fault.php',
+        *map(str, args),
+    ])
+    result = lane.run.fleet.sh('gateway', cmd)
+    if result.returncode:
+        raise Infra(f'failed sleep case input {args[0]}: {result.stderr.strip()[-300:]}')
+    return result.stdout.strip()
+
+
+def consumer(lane, verb, stream):
+    fault_command(lane, verb, stream, lane.node_id)
+
+
+@registry.step('sleep_receipt_fault', ('act',), {'fault'}, {'save'})
+def sleep_receipt_fault(run, args):
+    """Case input: hold receipts to drop the exact result, or hold the order until after expiry."""
+    lane = lane_for(run)
+    path = f'instances/{lane.renewed}/sleep'
+    fault = args['fault']
+    if fault not in ('drop', 'expire'):
+        raise Infra('sleep_receipt_fault requires drop or expire')
+    stream = 'receipts' if fault == 'drop' else 'orders'
+    consumer(lane, 'pause', stream)
+    try:
+        op = int(lane.admitted('POST', path, {}, fault + '-receipt')['id'])
+        pending = None
+        if fault == 'drop':
+            captured = wait_for(lambda: lane.helper('drop-receipt', lane.node_id, op, lane.renewed, 'sleep', 'sleep'),
+                                'sleep did not leave its receipt on JetStream', 60, interval=0.25)
+            require(not captured.get('kept'), 'sleep did not freeze before its receipt was dropped')
+        else:
+            pending = wait_for(lambda: lane.helper('pending-order', lane.node_id, op, lane.renewed, 'sleep', 'sleep'),
+                               'sleep did not publish its signed order', 30, interval=0.25)
+            # The signed admission read has finished. Suspend the executor across the first journal read to prove unknown
+            # keeps the hold, then resume while the order consumer is still paused to prove absence after expiry.
+            unit = 'orbit-executor.service'
+            lane.systemctl(lane.node, 'kill', '--kill-whom=main', '--signal=STOP', unit)
+            try:
+                def rescheduled():
+                    row = lane.db(f"SELECT first_sent_ms, resend_at_ms FROM operation_engine_steps WHERE operation_id={op} AND name='sleep'")[0]
+                    return row if row['resend_at_ms'] > row['first_sent_ms'] + 90_000 else None
+
+                captured = wait_for(rescheduled, 'missing journal read did not leave a recovery deadline', 120, interval=1)
+            finally:
+                lane.systemctl(lane.node, 'kill', '--kill-whom=main', '--signal=CONT', unit)
+        held = lane.db(f'SELECT status, lock_key FROM operations WHERE id={op}')[0]
+        replay = lane.admitted('POST', path, {}, fault + '-receipt')
+        require(held['status'] == 'running' and held['lock_key'] == f'instance:{lane.renewed}'
+                and replay['id'] == op, 'the operation lost its fence or replay record while the receipt was missing')
+        require(lane.api('POST', path, {}, 'beside')[:3:2] == (409, 'operation.target_busy'), 'another sleep could take the hold')
+        if fault == 'expire':
+            failed = lane.terminal(op, expect='failed', seconds=45)
+            require(failed['error_code'] == 'engine.order_not_run', 'sleep absence did not settle the order')
+    finally:
+        consumer(lane, 'resume', stream)
+    if fault == 'drop':
+        saved = run.event_capture, run.event_listener
+        try:
+            subscribe_events(run, f'private-operation.{op}')
+            lane.terminal(op, seconds=150)
+            failures = events(run, {'has': [{'event': 'operation.updated', 'where': [
+                {'path': 'channel', 'equals': f'private-operation.{op}'},
+                {'path': 'data.id', 'equals': op},
+                {'path': 'data.data.status', 'equals': 'succeeded'},
+            ]}]})
+            if failures:
+                return failures
+        finally:
+            run.event_capture, run.event_listener = saved
+    return facts(run, args, {'operation': op, 'order': pending, 'observation': captured, 'held': held})
+
+
+@registry.step('sleep_refusal', ('act',), {'code'}, {'as', 'no_activity'})
+def sleep_refusal(run, args):
+    lane = lane_for(run)
+    instance = lane.renewed
+    before = lane.db(f"SELECT count(*) AS n FROM operations WHERE kind='instance.sleep' AND target_id={instance}")
+    if args['code'] == 'instance.executor_unavailable' and not capabilities_wait(run, lane.node, has=False, action='sleep'):
+        raise Infra('the executor still reports power')
+    request = {'method': 'POST', 'path': f'/api/v1/instances/{instance}/sleep', 'headers': {}}
+    response = api_from(run, args['as'], request) if args.get('as') else run.fleet.api(request)
+    run.evidence_text('sleep-refusal.json', json.dumps(response, indent=2))
+    error = (response.get('body') or {}).get('error') or {}
+    require(response['status'] == (403 if args['code'] == 'node_access.required' else 409) and error.get('code') == args['code'],
+            f'sleep refused with HTTP {response["status"]} {error.get("code")}')
+    request_id = response.get('request_id')
+    require(request_id, 'sleep refusal returned no X-Orbit-Request-Id')
+    require(before == lane.db(f"SELECT count(*) AS n FROM operations WHERE kind='instance.sleep' AND target_id={instance}"),
+            'sleep refusal recorded an Operation')
+    if args.get('no_activity'):
+        require(not lane.db(f"SELECT id FROM activity_log WHERE request_id='{request_id}' AND command='instance:sleep'"),
+                'sleep refusal recorded Activity')
+    return []
+
+
+@registry.step('sleep_timer', ('setup',), set(), {'save'})
+def sleep_timer(run, args):
+    lane = lane_for(run)
+    body = {'target_type': 'instance', 'target_id': lane.renewed, 'name': 'sleep-proof',
+            'calendar': '*-*-* 03:00:00', 'command': '/usr/bin/true', 'start': True}
+    op = int(lane.admitted('POST', 'schedules', body, 'sleep-timer')['id'])
+    lane.terminal(op, seconds=240)
+    row = lane.db(f"SELECT id,trigger,desired_timer_state FROM schedules WHERE target_id={lane.renewed} AND name='sleep-proof'")
+    require(len(row) == 1 and row[0]['trigger'] == 'container' and row[0]['desired_timer_state'] == 'enabled',
+            'the product did not create an enabled container Schedule')
+    return facts(run, args, {'timer': row[0]['id']})
+
+
+@registry.step('sleep_reclaim_fault', ('act',), {'cgroup'}, {'save'})
+def sleep_reclaim_fault(run, args):
+    """Case input: writes to this guest's memory.reclaim fail after the guest freezes."""
+    lane = lane_for(run)
+    cgroup = str(args['cgroup'])
+    leaf = f'lxc.payload.{lane.container["incus_project"]}_{lane.container["container_name"]}'
+    if not cgroup.startswith('/sys/fs/cgroup/') or cgroup.rsplit('/', 1)[1] != leaf:
+        raise Infra('refusing to alter reclaim outside the fixture guest')
+    path = cgroup + '/memory.reclaim'
+    lane.guest(lane.node, 'mount', '--bind', '/dev/full', path)
+    try:
+        op = int(lane.admitted('POST', f'instances/{lane.renewed}/sleep', {}, 'reclaim-fault')['id'])
+        result = lane.terminal(op, expect='failed')
+        require(result['error_code'] == 'instance.container_sleep_incomplete', f'incomplete freeze was {result["error_code"]}')
+    finally:
+        lane.guest(lane.node, 'umount', path)
+    return facts(run, args, {'operation': op})
+
+
+@registry.step('sleep_held_anon', ('setup',), set(), set())
+def sleep_held_anon(run, args):
+    """Case input: 48 MiB of guest anonymous memory stays resident when the executor reclaims memory."""
+    lane = lane_for(run)
+    name = 'orbit-proof-held-anon'
+    program = """import ctypes, mmap, time
+size = 48 << 20
+pages = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+for offset in range(0, size, 4096):
+    pages[offset] = 1
+address = ctypes.addressof(ctypes.c_char.from_buffer(pages))
+if ctypes.CDLL(None).mlock(ctypes.c_void_p(address), ctypes.c_size_t(size)):
+    raise SystemExit(1)
+print('resident', flush=True)
+time.sleep(300)
+"""
+    lane.guest(lane.node, 'incus', '--project', lane.container['incus_project'], 'exec', lane.container['container_name'], '--',
+               'systemd-run', f'--unit={name}', '--property=LimitMEMLOCK=64M', '/usr/bin/python3', '-c', program)
+    wait_for(lambda: 'resident' in lane.guest(
+        lane.node, 'incus', '--project', lane.container['incus_project'], 'exec', lane.container['container_name'], '--',
+        'journalctl', '--unit', name, '--output=cat', '--no-pager'), 'guest did not lock anonymous memory', 10)
+    return []
+
+
+@registry.step('sleep_idle_sweep', ('act',), set(), {'save'})
+def sleep_idle_sweep(run, args):
+    lane = lane_for(run)
+    instance = lane.renewed
+    call = ('orbit:runtime-hibernator', f'--instance={instance}', '--idle-seconds=60')
+    lane.gateway_php(*call)
+    time.sleep(61)
+    lane.gateway_php(*call)
+    row = lane.db(f"""SELECT id FROM operations WHERE kind='instance.sleep'
+        AND target_id={instance} AND triggered_by='hibernation-sweep' ORDER BY id DESC LIMIT 1""")
+    require(len(row) == 1, 'the idle sweep did not admit its sleep')
+    lane.terminal(row[0]['id'])
+    return facts(run, args, {'operation': row[0]['id']})
+
+
+@registry.step('sleep_caller_input', ('act',), {'state'}, {'save'})
+def sleep_caller_input(run, args):
+    """Case input: a stale active task or a cancelled Conn launch with an already settled owned wake."""
+    lane = lane_for(run)
+    state = args['state']
+    if state not in ('active-task', 'conn-restore'):
+        raise Infra('sleep_caller_input requires active-task or conn-restore')
+    result = json.loads(fault_command(lane, state, lane.renewed))
+    if state == 'conn-restore':
+        launch = int(result['launch'])
+        op = wait_for(lambda: lane.db(f"""SELECT id FROM operations WHERE kind='instance.sleep'
+            AND target_id={lane.renewed} AND idempotency_key LIKE 'conn-launch:{launch}:restore-wake:%'"""),
+                      'the Conn cleanup worker did not admit its restore-wake sleep', 15)[0]['id']
+        lane.terminal(op)
+        result['operation'] = op
+    return facts(run, args, result)

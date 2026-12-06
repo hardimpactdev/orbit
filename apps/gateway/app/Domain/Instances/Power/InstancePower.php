@@ -106,6 +106,13 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
         }
 
         return DB::transaction(function () use ($instance, $caller, $requestId, $guard): ?Operation {
+            if ($this->kind() === InstanceSleep::Kind) {
+                // SQLite's lockForUpdate is a no-op. Reserve the writer before rechecking the guard and runtime.
+                DB::table('instances')->where('id', 0)->update(['id' => 0]);
+                if (($replay = app(OperationIdempotency::class)->replay($this->kind())) !== null) {
+                    return $replay;
+                }
+            }
             $instance = Instance::query()->with(['node', 'project'])->lockForUpdate()->findOrFail($instance->id);
             if ($guard !== null && ! $guard($instance)) {
                 return null;
@@ -116,7 +123,8 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
             }
 
             return $this->admit($instance, $runtime,
-                ['container' => app(InstanceContainer::class)->intent($instance, $runtime), 'marker' => self::markerPath($instance), ...$this->intent($instance)],
+                [...($this->kind() === InstanceSleep::Kind ? [] : ['container' => app(InstanceContainer::class)->intent($instance, $runtime)]),
+                    'marker' => self::markerPath($instance), ...$this->intent($instance)],
                 $caller, $requestId);
         });
     }

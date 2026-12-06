@@ -46,6 +46,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\ProcessDefinition;
+use Tests\Support\InstanceSleepFixture;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionCommitting;
 use Illuminate\Database\QueryException;
@@ -279,6 +280,9 @@ function copyLaunchFixtureToFile(string $path): void
 }
 
 beforeEach(function (): void {
+    if (str_contains($this->name(), 'restores_only_a_launch_owned_wake') || str_contains($this->name(), 'orders_wake_restoration')) {
+        InstanceSleepFixture::install();
+    }
     Queue::fake();
     Http::preventStrayRequests();
     app(ExtensionStore::class)->set('conn', true);
@@ -1303,7 +1307,8 @@ describe('launch control and progress', function (): void {
         $times->readable = true;
         $settlement->advance($launch->refresh());
         $sleep = Operation::query()->where('kind', InstanceSleep::Kind)->sole();
-        expect($sleep->target_id)->toBe($this->instance->id)->and($sleep->triggered_by)->toBe('node:'.$this->phone->id);
+        expect($sleep->target_id)->toBe($this->instance->id)->and($sleep->triggered_by)->toBe('node:'.$this->phone->id)
+            ->and(data_get($sleep->state, 'engine.owner'))->toBe('rust');
         $settlement->advance($launch->refresh());
         callLaunchApi($this->desktop, 'GET', "conn/launches/{$id}")->assertOk()->assertJsonPath('data.phase', 'cancelling');
 

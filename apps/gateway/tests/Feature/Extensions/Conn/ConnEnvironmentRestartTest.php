@@ -17,6 +17,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use Carbon\CarbonImmutable;
+use Tests\Support\InstanceSleepFixture;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
@@ -36,6 +37,9 @@ require_once __DIR__.'/../../Domain/Instances/ContainerInstanceHelpers.php';
 const RestartRun = '6a0f3c2e-1b4d-4e8a-9c7f-5d2e8b1a0c43';
 
 beforeEach(function (): void {
+    if (str_contains($this->name(), 'answers_busy_with_the_refusal_when_other_work_holds_the_Instance')) {
+        InstanceSleepFixture::install();
+    }
     Queue::fake();
     Carbon\Carbon::setTestNow('2026-11-14 12:00:00.250');
     Http::preventStrayRequests();
