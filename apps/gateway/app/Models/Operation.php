@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Domain\Fleet\FleetPublicationLease;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RoutePublicationHolds;
@@ -163,6 +164,12 @@ final class Operation extends Model
                     RoutePublicationHolds::tracks($operation->kind) => RouteWriteNodes::of($operation->input ?? []),
                     default => null,
                 };
+            }
+        });
+        // The same save releases a Node publication lease. OperationStore::change is not the only writer of a terminal status.
+        self::saved(static function (self $operation): void {
+            if ($operation->wasChanged('status') && $operation->status->terminal()) {
+                app(FleetPublicationLease::class)->settle($operation);
             }
         });
     }
