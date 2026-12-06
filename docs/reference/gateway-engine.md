@@ -249,9 +249,11 @@ The worker holds the server fence and inspects the exact Docker run. `database.r
 
 ## SQL query and database import
 
-The `database` family routes the full SQL query endpoint through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. For a query, the private Rust worker reads credentials and commits the protected intent, Operation and native Swamp start together.
+The `database` family routes the full SQL query endpoint and the catalog reads (`tables`, `schema` and `describe`) through Rust. The `database_import` family routes the import endpoint, which runs on the engine ([Managed database import](#managed-database-import)). The Rust listener checks access, validates the request and owns idempotent admission. The private Rust worker reads the credentials and commits the protected intent and the Operation.
 
-The existing query workflows execute on the admitted Node, or on the Swamp Node for external SQL connections. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
+A read (`database.read`) on a managed PostgreSQL or MySQL server runs on the engine: an exact-run container read, then `database.sql.read` on the server Node's executor ([Database reads](/reference/executor#database-reads)). A query's SQL waits encrypted in the execution intent and reaches only the order's sealed secret.
+
+SQLite files and registered external databases answer `database.executor_unavailable` (409) for now. A write (`database.write`) still starts its native Swamp workflow on the admitted Node, or on the Swamp Node for an external SQL connection. Imports run in the executor on the Database server's Node, which streams the plain or gzip dump into the database over the server's published port ([Managed database import](#managed-database-import)). Operation progress and Activity use the same public channels and payloads throughout settlement.
 
 The private Rust worker can stage execution copies in Swamp over the authenticated vault transport. It reads the current run credential from the Gateway environment file for each copy, so credential renewal takes effect without a restart. The worker reads the [forge and registry origins](/reference/gateway-environment#forge-and-registry-origins) from the same file at each use. The public Rust listener does not receive the credential or the environment file path.
 
@@ -259,7 +261,31 @@ The private Rust worker can stage execution copies in Swamp over the authenticat
 
 Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
 
-Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+For a routine, Rust records the Operation and native workflow start together, and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
+### project.detect
+
+An inspection runs in the Gateway's own Rust plan, with no Swamp run and no executor order. Rust admission records it on the Gateway Node with a 900-second budget and publishes its start. PHP admits the hourly Schedule's inspections the same way, never with `open`.
+
+- **`open` refused:** `open=true` answers `project.open_unavailable`. Nothing is recorded.
+- **No worker refused:** an engine worker that cannot run `project.detect` gives `project.executor_unavailable`. Invalid [forge origins](/reference/gateway-environment#forge-and-registry-origins) give the same code. Nothing is recorded.
+
+The run reads and settles like this:
+
+- **Reads:** the worker mints a repository-scoped `contents: read` token. It reads the commit, its tree, the changed blobs and the registry facts.
+- **No lock while reading:** it holds neither `engine::WRITER` nor a database transaction during those reads.
+- **Off the bus delivery:** the run goes on in the worker, once per Operation. The start event's delivery answers at once.
+- **Redelivery:** a redelivered start event finds the run going and changes nothing.
+- **One short transaction:** settlement checks that the Operation still runs and is not cancelled. It writes `project_inspections` and the facts it fetched, then settles.
+- **Kept parts:** a part whose step did not run keeps its stored value.
+- **Run failures:** `project.maintenance_not_configured`, `operation.github_token_unavailable` and `project.scan_failed`. A run past its budget fails with `operation.timed_out`.
+
+A run that a worker loses still ends:
+
+- **Worker restart:** the engine's recovery sweep publishes the start of an open inspection again every 5 seconds. A restarted worker then runs the inspection again.
+- **Run still going:** the worker ignores the repeated start.
+- **Deadline:** admission schedules a deadline event one second after the budget ends. That event, or any later start, settles the inspection as `operation.timed_out`.
+- **Panic:** a run that panics fails the inspection with `project.scan_failed`, and the worker can run it again.
 
 ## Task checks
 
@@ -1016,7 +1042,9 @@ A kind that implements `EngineWait` names the time before which a Gateway step m
 
 A kind that implements `EngineRepeat` polls a Node read. After each receipt that settles the step, the flow names the time at which the step is sent again, or none. With a time, the engine puts the step back to sent, keeps the time as its `resend_at_ms` and schedules its deadline. The deadline, or the reconciler's nudge, sends the next order. No process waits between two polls, and each poll is one order. Without a time, the receipt settles the step as recorded.
 
-The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. A cancel or a receipt-bound run repeats nothing. Only a read repeats: a read-only primitive runs outside the executor's journal, so a resend of the same step reads again. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
+The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. Polling stops on cancellation. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
+
+In a Rust receipt plan, a missing reply from an action the executor catalogue runs outside the journal triggers a fresh signed read at the receipt deadline. Each attempt keeps the step identity and gets a new nonce. The first send starts the step budget. The earlier of the step and Operation deadlines ends retrying with `engine.step_budget_exceeded`, or the flow's own typed timeout. A cleanup read can use its own step budget after the Operation deadline. Published writes and reads that journal their first answer use the plan's existing journal recovery rules.
 
 ### Unneeded steps
 

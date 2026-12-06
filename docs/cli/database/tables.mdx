@@ -15,3 +15,5 @@ orbit database:tables <slug> [--json]
 ```bash
 orbit database:tables app
 ```
+
+The read runs on the Database server Node's executor as the connection's user. A SQLite file or a registered external database returns `database.executor_unavailable` for now.

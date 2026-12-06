@@ -182,6 +182,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `database.removal.drop` | The databases and users a removal read found Orbit's, dropped by OID behind a journaled connection fence (PostgreSQL) or after a fresh check in the same session (MySQL) | Built ([contract](#managed-database-removal)) | The fence, drop, check and restore batches of the `operation-database-destroy` workflow |
 | `database.removal.read` | The classification of one connection's owner, extra users and databases, and what still uses them, on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-removal)) | The blocker query of the `operation-database-destroy` drop batch |
 | `database.schema.create` | The planned databases of one owner and their grants on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The database and grant part of the `operation-database-create` batch |
+| `database.sql.read` | One bounded read as the connection's user in a `READ ONLY` transaction on one exact PostgreSQL or MySQL run, answered as text | Built ([contract](#database-reads)) | `database.read` (query, tables, schema, describe) |
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
 | `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
@@ -1334,6 +1335,26 @@ On PostgreSQL the drop checks each database's OID and owner. It inserts the data
 
 Any failure with a known outcome, a timeout included, gives each surviving fenced database its journaled value back and clears its journal row. A failed restore answers `database.write_outcome_unknown`, which the Gateway resumes as `resume-drop`. A drop that leaves a name fails with `database.destroy_incomplete`.
 
+
+##### Database reads
+
+`database:query` (without `write`), `database:tables`, `database:schema` and `database:describe` start a `database.read` that runs `database.sql.read` on the server Node's executor, after the usual exact-run container read. No `psql` or `mysql` client runs.
+
+`database.sql.read` (read only, sealed to the database recipient) takes `driver`, `run` (as above, with the connection's user as `run.user`), `database`, `mode` (`query`, `tables`, `schema` or `describe`) and `table` (for `describe`). The sealed secret holds the connection's password and, for a query, the caller's SQL. The Gateway stores that SQL only encrypted, so it never enters the order input. The action:
+
+1. checks the input again:
+   - the database is one identifier;
+   - a `describe` table follows the table rule;
+   - a query is one non-empty statement of at most 16,384 bytes;
+2. attaches to the exact run and logs in as the connection's user at the published port: PostgreSQL with TLS preferred, MySQL over TLS;
+3. runs the read inside a `READ ONLY` transaction with a 30-second statement limit, then rolls it back;
+4. answers `columns`, `rows` and `truncated`. It stops at 500 rows or 64 KiB of values.
+
+Values are the server's text: PostgreSQL's simple query protocol and MySQL's text protocol. A MySQL value that is not UTF-8 has each invalid byte sequence replaced by U+FFFD. SQL NULL is `null`. An empty PostgreSQL result still names its columns: the action prepares the statement without running it. The Gateway shapes the answer into the Operation's result and redacts the password and credential-shaped text from it. A refused or failed read fails the Operation with `database.query_failed`, and an unknown table with `database.table_missing`.
+
+Each read takes its own fence (`database_read:<id>`), so reads of one connection run side by side.
+
+The action runs outside the journal and the target lock: the Node keeps no answer, and a resend is a fresh read. The rows travel only in the in-flight receipt, which the receipts stream (WorkQueue) deletes once the Gateway acknowledges it. The step row keeps only the counts (`row_count`, `truncated` and the number of columns). The rows are stored only in the Operation's result.
 
 ##### Managed database import
 

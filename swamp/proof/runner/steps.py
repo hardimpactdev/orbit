@@ -1320,6 +1320,153 @@ def clone_step(method):
     return step
 
 
+# The project:maintenance:inspect proof (swamp/proof/project/maintenance-inspect.cases.yaml): a stub forge and registry inside the nested
+# Gateway, the fixture Project of the checked-in policy, and the facts an inspection leaves.
+DETECT_PROJECT = 900001
+DETECT_REPOSITORY = 'https://github.com/orbit--proof/detect-fixture.git'
+DETECT_STATE = '/run/orbit-forge-stub'
+DETECT_FACTS = 'tools/swamp-proof-guest/detect-facts.php'
+DETECT_ORIGINS = ('--github-api=http://127.0.0.1:18080', '--packagist=http://127.0.0.1:18081', '--npm-registry=http://127.0.0.1:18082')
+
+
+def detect_helper(run, request, what):
+    """One call of tools/swamp-proof-guest/detect-facts.php in the nested Gateway, as its managed user: its JSON answer."""
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               f'php {fleet_module.NODE_CHECKOUT}/{DETECT_FACTS}')
+    done = run.fleet.sh('gateway', command, timeout=120, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    try:
+        return json.loads(lines[-1])
+    except json.JSONDecodeError:
+        raise Infra(f'{what}: not a JSON answer: {done.stdout.strip()[-300:]}') from None
+
+
+def detect_artisan(run, words, what):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', 'artisan', '--no-ansi', '--no-interaction', *words]))
+    done = run.fleet.sh('gateway', command, timeout=120)
+    run.calls += 1
+    run.evidence_text(f'artisan-{run.calls}.txt', f'$ php artisan {shlex.join(words)}\nexit {done.returncode}\n{done.stdout}{done.stderr}')
+    if done.returncode:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return done.stdout
+
+
+def detect_stub(run, head, releases, reset_log):
+    """Start the stub forge once (case input, an outside service) and set the head and release set it serves."""
+    checkout = fleet_module.NODE_CHECKOUT
+    state = json.dumps({'head': head, 'releases': releases})
+    command = f"""set -eu
+install -d -o orbit -g orbit -m 0755 {DETECT_STATE}
+install -d -m 0755 /var/lib/orbit-proof
+install -d -o orbit -g orbit -m 0700 /var/lib/orbit-proof/detect
+printf '%s' {shlex.quote(state)} > {DETECT_STATE}/state.json
+{'rm -f ' + DETECT_STATE + '/requests.log' if reset_log else ':'}
+touch {DETECT_STATE}/requests.log
+if ! ss -ltn | grep -q '127.0.0.1:18080 '; then
+  nohup python3 {checkout}/swamp/proof/runner/forge_stub.py {checkout}/swamp/proof/project/detect {DETECT_STATE} > {DETECT_STATE}/stub.out 2>&1 &
+  for i in $(seq 1 50); do ss -ltn | grep -q '127.0.0.1:18080 ' && exit 0; sleep 0.1; done
+  echo 'the stub forge did not start'; cat {DETECT_STATE}/stub.out; exit 1
+fi"""
+    done = run.fleet.sh('gateway', command, timeout=60)
+    if done.returncode:
+        raise Infra(f'detect_fixture stub: {(done.stdout + done.stderr).strip()[-300:]}')
+
+
+@registry.step('detect_fixture', ('setup',), set(), {'head', 'releases', 'reset_log', 'credentials'}, lock='global')
+def detect_fixture(run, args):
+    """Setup for the inspection cases. Product paths: the `project` family and the project.detect engine kind on the nested Gateway
+    (base selection, as metrics_fixture selects its family), the forge origins through `php artisan gateway:forges`, and maintenance
+    turned on through POST projects/{id}/maintenance/enable. Case inputs (labelled in the cases file): the stub forge and registry
+    (`head`, `releases`), Orbit's GitHub App as the stub knows it (unless `credentials: false`), and the fixture Project row of the
+    checked-in policy (ID 900001, a repository no real Project can match). Saves `project`."""
+    changed = fleet_module.database_environment(('project',))
+    changed = fleet_module.engine_kinds_environment(('project.detect',)) or changed
+    if changed:
+        fleet_module.restart_rust_gateway('selecting the project family and project.detect')
+    detect_stub(run, args.get('head', 'a'), args.get('releases', 'p2'), args.get('reset_log', True))
+    if args.get('credentials', True):
+        detect_helper(run, {'app': {'plant': f'{DETECT_STATE}/app.pem'}}, 'detect_fixture app')
+        run.detect_app = True
+    if not getattr(run, 'detect_forges', False):
+        detect_artisan(run, ['gateway:forges', *DETECT_ORIGINS], 'detect_fixture gateway:forges')
+        run.detect_forges = True
+    detect_helper(run, {'project': {'id': DETECT_PROJECT, 'repository': DETECT_REPOSITORY, 'branch': 'main', 'check': 'composer check'}},
+                  'detect_fixture project')
+    answer = run.fleet.api({'method': 'POST', 'path': f'/api/v1/projects/{DETECT_PROJECT}/maintenance/enable', 'body': None,
+                            'headers': {}, 'follow': None, 'seconds': 30})
+    if answer.get('status') != 200:
+        raise Infra(f"detect_fixture: maintenance enable answered {answer.get('status')}")
+    run.names['project'] = DETECT_PROJECT
+    return []
+
+
+@registry.step('detect_plant', ('setup',), set(), {'age', 'app', 'project'}, lock='global')
+def detect_plant(run, args):
+    """Case inputs, labelled in the cases file: `age` makes the inspection's registry check and some cached facts that many days old
+    (historical: a day passed); `app: clear` removes the App credentials (a Gateway whose App was removed); `project` plants another
+    Project row with that ID and turns its maintenance on through the API (a Project the checked-in policy does not name)."""
+    if 'age' in args:
+        detect_helper(run, {'age': {'project': DETECT_PROJECT, **args['age']}}, 'detect_plant age')
+    if args.get('app') == 'clear':
+        detect_helper(run, {'app': {'clear': True}}, 'detect_plant app')
+        run.detect_app = True
+    if 'project' in args:
+        project_id = int(args['project'])
+        detect_helper(run, {'project': {'id': project_id, 'repository': f'https://github.com/orbit--proof/unlisted-{project_id}.git',
+                                        'branch': 'main', 'check': 'composer check'}}, 'detect_plant project')
+        answer = run.fleet.api({'method': 'POST', 'path': f'/api/v1/projects/{project_id}/maintenance/enable', 'body': None,
+                                'headers': {}, 'follow': None, 'seconds': 30})
+        if answer.get('status') != 200:
+            raise Infra(f"detect_plant: maintenance enable answered {answer.get('status')}")
+    return []
+
+
+def detect_requests(run):
+    """The stub's request log since the fixture reset it, as counts and names a case can assert."""
+    done = run.fleet.sh('gateway', f'cat {DETECT_STATE}/requests.log 2>/dev/null || :', timeout=30)
+    rows = [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    paths = [(row['service'], row['method'], row['path'].split('?')[0], row['credential']) for row in rows]
+    packagist = sorted(path[len('/p2/'):-len('.json')] for service, method, path, _ in paths if service == 'packagist' and path.startswith('/p2/'))
+    return {
+        'count': len(rows),
+        'token_mints': sum(1 for service, method, path, _ in paths if path.endswith('/access_tokens')),
+        'commit_reads': sum(1 for _, _, path, _ in paths if '/commits/' in path),
+        'tree_reads': sum(1 for _, _, path, _ in paths if '/git/trees/' in path),
+        'blob_reads': sum(1 for _, _, path, _ in paths if '/git/blobs/' in path),
+        'packagist_packages': packagist,
+        'advisory_reads': sum(1 for service, _, path, _ in paths if service == 'packagist' and path == '/api/security-advisories/'),
+        'npm_reads': sum(1 for service, _, _, _ in paths if service == 'npm'),
+        'unauthenticated_repository_reads': sum(1 for service, _, path, credential in paths
+                                                if service == 'github' and path.startswith('/repos/') and not path.endswith('/installation')
+                                                and credential != 'token'),
+    }
+
+
+@registry.step('detect_facts', ('setup', 'expect'), set(), {'project', 'expect', 'save'}, lock='read')
+def detect_facts(run, args):
+    """What an inspection left: the fixture Project's `project_inspections` row (commit, sources, targets, blocked, times), the
+    registry facts cache, and the stub's requests since the fixture reset its log. `expect` checks paths; `save` binds them."""
+    facts = detect_helper(run, {'read': {'project': args.get('project', DETECT_PROJECT)}}, 'detect_facts')
+    facts['requests'] = detect_requests(run)
+    run.calls += 1
+    run.evidence_text(f'detect-facts-{run.calls}.json', json.dumps(facts, indent=2))
+    for path, saved in (args.get('save') or {}).items():
+        run.names[saved] = json_value(facts, path)
+    return check_json(facts, args.get('expect') or [])
+
+
+def restore_detect(run):
+    if getattr(run, 'detect_forges', False):
+        detect_artisan(run, ['gateway:forges', '--reset'], 'detect cleanup gateway:forges --reset')
+        run.detect_forges = False
+    if getattr(run, 'detect_app', False):
+        detect_helper(run, {'app': {'restore': True}}, 'detect cleanup app')
+        run.detect_app = False
+
+
 def cleanup(run):
     """End what a case started on its own. The held write goes on when its lock ends, and the next case must not meet its Operation:
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
@@ -1329,6 +1476,7 @@ def cleanup(run):
         restore_caddy(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restore_detect(run)
     restore_agent_verifiers(run)
     restart_grafana(run)
     restart_prometheus(run)
