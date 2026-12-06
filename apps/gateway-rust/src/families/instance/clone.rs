@@ -21,11 +21,15 @@ const ENVIRONMENT_GROUP: &str = "clone-env-group-read";
 const ACCOUNT_BEFORE: &str = "clone-account-before";
 /// The root-owned release-layout marker of this target (`/var/lib/orbit/app-instance-sources/<id>/release-layout`).
 const MARKER: &str = "clone-marker-read";
-/// The target checkout's profile, read after the checkout: `composer.json` (first range) and the framework entry point.
-const TARGET_COMPOSER: &str = "clone-target-composer";
+/// The target checkout's profile, read after the checkout: `composer.json` in ranges (`clone-target-composer-<k>`) and the
+/// framework entry point, then checked as one file.
+const TARGET_COMPOSER: &str = "clone-target-composer-";
 const TARGET_ENTRY: &str = "clone-target-entry";
-/// The first range of `composer.json` the profile reads; a larger file is refused (`app-dev.source_metadata_unsafe`).
+const PROFILE_CHECK: &str = "clone-target-profile-check";
+/// One `file.read` range (the action's most), and as many as 1 MiB takes: the largest `composer.json` a source profile reads.
 const COMPOSER_RANGE: u32 = 32 * 1024;
+const COMPOSER_RANGES: u64 = 32;
+const COMPOSER_MOST: u64 = COMPOSER_RANGES * COMPOSER_RANGE as u64;
 /// The candidate profile paths that may be present: `composer.json` (index 0) and, read apart, the entry point. Any other is
 /// a Node.js or Vite+ manifest, which this plan does not prepare.
 const PROFILE_ALLOWED: usize = 1;
@@ -135,8 +139,17 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
         Action::GitConfigEnsure,
     );
     append(&mut steps, destination, CHECKOUT, Action::GitCheckout);
-    append(&mut steps, destination, TARGET_COMPOSER, Action::FileRead);
+    // Every range is a step; one past the end of the file sends nothing (`order` answers none) and is recorded done.
+    for range in 0..COMPOSER_RANGES {
+        append(
+            &mut steps,
+            destination,
+            &format!("{TARGET_COMPOSER}{range}"),
+            Action::FileRead,
+        );
+    }
     append(&mut steps, destination, TARGET_ENTRY, Action::FileRead);
+    local(&mut steps, PROFILE_CHECK, "clone.profile.check");
     append(
         &mut steps,
         destination,
@@ -285,8 +298,23 @@ pub(crate) fn order(
         }
         ACCOUNT_BEFORE => json!({"user": user}),
         MARKER => json!({"path": format!("{state}/release-layout")}),
-        TARGET_COMPOSER => json!({"path": format!("{application}/composer.json"),
-            "content": {"offset": 0, "length": COMPOSER_RANGE}}),
+        name if name.starts_with(TARGET_COMPOSER) => {
+            let range = name[TARGET_COMPOSER.len()..]
+                .parse::<u64>()
+                .map_err(|_| invalid())?;
+            if range > 0 {
+                let first = observation(outputs, &format!("{TARGET_COMPOSER}0"))?;
+                let size = first["size"].as_u64().unwrap_or_default();
+                if first["state"] != "present"
+                    || first["type"] != "file"
+                    || size <= range * u64::from(COMPOSER_RANGE)
+                {
+                    return Ok(None);
+                }
+            }
+            json!({"path": format!("{application}/composer.json"),
+                "content": {"offset": range * u64::from(COMPOSER_RANGE), "length": COMPOSER_RANGE}})
+        }
         TARGET_ENTRY => json!({"path": format!("{application}/{}", text(direct, "entry_point")?)}),
         "clone-account" => json!({"state": "present", "user": user, "group": user,
             "assign": true, "home": home, "shell": "/usr/sbin/nologin"}),
@@ -363,13 +391,17 @@ pub(crate) async fn local_step(
                     "instance.clone_candidate_source_invalid",
                 ));
             }
-            for name in (PROFILE_ALLOWED..PROFILE_PATHS.len()).map(|i| format!("clone-profile-{i}")) {
+            for name in (PROFILE_ALLOWED..PROFILE_PATHS.len()).map(|i| format!("clone-profile-{i}"))
+            {
                 if observation(outputs, &name)?["state"] != "absent" {
                     return Err(route_engine::invalid(
                         "instance.clone_profile_outside_scope",
                     ));
                 }
             }
+        }
+        PROFILE_CHECK => {
+            composer_bytes(outputs)?;
         }
         "clone-adopt-check" => adopt_check(
             &observation(outputs, ACCOUNT_BEFORE)?,
@@ -473,7 +505,7 @@ pub(crate) async fn plan(
             "clone-env-install" => &["file.ensure.account"],
             "clone-env-protect" => &["file.ensure_metadata"],
             "clone-env-link-read" => &["file.read_entries"],
-            TARGET_COMPOSER => &["file.read_content"],
+            name if name.starts_with(TARGET_COMPOSER) => &["file.read_content"],
             name if name.ends_with("-caddy") => &[route_caddy::FEATURE],
             _ if step.action == Action::TlsEnsureCsr.name() => &["tls.csr_input"],
             _ if step.action == Action::PosixAclEnsure.name() => &[
@@ -546,6 +578,7 @@ pub(in crate::families) async fn execute(
                     "instance.clone_environment_link_conflict",
                     "instance.clone_environment_check_failed",
                     "instance.clone_account_conflict",
+                    "app-dev.source_metadata_unsafe",
                 ]
                 .into_iter()
                 .find(|code| reason.contains(code))
@@ -619,7 +652,9 @@ async fn record(
 pub(in crate::families) fn report(input: &Value, outputs: &Outputs) -> laravel::Result<Value> {
     let candidate = observation(outputs, CANDIDATE)?;
     let checkout = observation(outputs, CHECKOUT)?;
-    let composer = observation(outputs, TARGET_COMPOSER)?;
+    use base64::Engine as _;
+    let composer = observation(outputs, &format!("{TARGET_COMPOSER}0"))?;
+    let bytes = composer_bytes(outputs)?;
     let entry = observation(outputs, TARGET_ENTRY)?;
     Ok(json!({
         "ready": true,
@@ -631,12 +666,49 @@ pub(in crate::families) fn report(input: &Value, outputs: &Outputs) -> laravel::
         "laravel": false,
         "profile": {
             "composer": {"state": composer["state"], "type": composer["type"], "size": composer["size"],
-                "base64": composer["content"]["base64"]},
+                "base64": bytes.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))},
             "entry": {"state": entry["state"], "type": entry["type"]},
         },
         "vp_environment": null,
         "environment_keys": input["rust_clone"]["environment_keys"],
     }))
+}
+
+/// The whole `composer.json` from its ranges, or `None` when it is absent or not a plain file (the projection classifies those).
+/// Every range must come from the one file the first read found, by its digest and size, and the file must fit 1 MiB.
+fn composer_bytes(outputs: &Outputs) -> laravel::Result<Option<Vec<u8>>> {
+    use base64::Engine as _;
+    let unsafe_profile = || route_engine::invalid("app-dev.source_metadata_unsafe");
+    let first = observation(outputs, &format!("{TARGET_COMPOSER}0"))?;
+    if first["state"] != "present" || first["type"] != "file" {
+        return Ok(None);
+    }
+    let size = first["size"].as_u64().ok_or_else(unsafe_profile)?;
+    if size > COMPOSER_MOST {
+        return Err(unsafe_profile());
+    }
+    let mut bytes = Vec::new();
+    for range in 0..size.div_ceil(u64::from(COMPOSER_RANGE)).max(1) {
+        let read = observation(outputs, &format!("{TARGET_COMPOSER}{range}"))?;
+        if read["sha256"] != first["sha256"]
+            || read["size"] != first["size"]
+            || read["content"]["offset"].as_u64() != Some(range * u64::from(COMPOSER_RANGE))
+        {
+            return Err(unsafe_profile());
+        }
+        let chunk = read["content"]["base64"]
+            .as_str()
+            .ok_or_else(unsafe_profile)?;
+        bytes.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk)
+                .map_err(|_| unsafe_profile())?,
+        );
+    }
+    if bytes.len() as u64 != size {
+        return Err(unsafe_profile());
+    }
+    Ok(Some(bytes))
 }
 
 fn same_branch(input: &Value) -> bool {
@@ -702,7 +774,9 @@ mod tests {
         assert_eq!(step("clone-adopt-check").after, [MARKER]);
         assert_eq!(step("clone-state").after, ["clone-adopt-check"]);
         assert_eq!(step("clone-account").after, ["clone-layout"]);
-        assert_eq!(step(TARGET_ENTRY).after, [TARGET_COMPOSER]);
+        assert_eq!(step(&format!("{TARGET_COMPOSER}0")).after, [CHECKOUT]);
+        assert_eq!(step(TARGET_ENTRY).after, [format!("{TARGET_COMPOSER}31")]);
+        assert_eq!(step(PROFILE_CHECK).after, [TARGET_ENTRY]);
         assert!(step("clone-ready").after.contains(&CANDIDATE.to_owned()));
         assert_eq!(step("clone-env-link").after, ["clone-env-link-check"]);
         assert_eq!(step("site-2-read-trust").after, ["clone-env-check"]);
@@ -772,15 +846,44 @@ mod tests {
         use sha2::Digest as _;
         let marked = json!({"state":"present","type":"file","sha256":hex::encode(sha2::Sha256::digest(b"layout"))});
         let account = json!({"state":"present","user":"app","home":"/home/app"});
-        adopt_check(&json!({"state":"absent"}), &json!({"state":"absent"}), &direct()).expect("absent: create");
+        adopt_check(
+            &json!({"state":"absent"}),
+            &json!({"state":"absent"}),
+            &direct(),
+        )
+        .expect("absent: create");
         adopt_check(&account, &marked, &direct()).expect("this target's retry: adopt");
         let conflict = |account: &Value, marker: &Value| {
-            adopt_check(account, marker, &direct()).expect_err("refused").to_string().contains("instance.clone_account_conflict")
+            adopt_check(account, marker, &direct())
+                .expect_err("refused")
+                .to_string()
+                .contains("instance.clone_account_conflict")
         };
-        assert!(conflict(&account, &json!({"state":"absent"})), "a foreign account without the marker");
-        assert!(conflict(&account, &json!({"state":"present","type":"file","sha256":"0".repeat(64)})), "another layout");
-        assert!(conflict(&account, &json!({"state":"present","type":"symlink","sha256":marked["sha256"]})), "a link as marker");
-        assert!(conflict(&json!({"state":"present","user":"app","home":"/srv/elsewhere"}), &marked), "another home");
+        assert!(
+            conflict(&account, &json!({"state":"absent"})),
+            "a foreign account without the marker"
+        );
+        assert!(
+            conflict(
+                &account,
+                &json!({"state":"present","type":"file","sha256":"0".repeat(64)})
+            ),
+            "another layout"
+        );
+        assert!(
+            conflict(
+                &account,
+                &json!({"state":"present","type":"symlink","sha256":marked["sha256"]})
+            ),
+            "a link as marker"
+        );
+        assert!(
+            conflict(
+                &json!({"state":"present","user":"app","home":"/srv/elsewhere"}),
+                &marked
+            ),
+            "another home"
+        );
     }
 
     #[test]
@@ -788,15 +891,26 @@ mod tests {
         let input = json!({"instance_id":41, "route_id":null, "route_create":null, "branch":"main",
             "candidate":{"node_id":1,"branch":"main"}, "direct_provisioning":{"node_id":2}});
         let graph = build(&input).expect("graph without a Route");
-        assert!(graph.iter().all(|step| !step.name.starts_with("site-") && step.name != "probe-0"));
+        assert!(
+            graph
+                .iter()
+                .all(|step| !step.name.starts_with("site-") && step.name != "probe-0")
+        );
         assert_eq!(graph.last().expect("a step").name, "clone-env-check");
-        assert!(build(&json!({"route_id":42, "route_create":null, "branch":"main",
-            "candidate":{"node_id":1}, "direct_provisioning":{"node_id":2}})).is_err(), "a Route id without its plan");
+        assert!(
+            build(&json!({"route_id":42, "route_create":null, "branch":"main",
+            "candidate":{"node_id":1}, "direct_provisioning":{"node_id":2}}))
+            .is_err(),
+            "a Route id without its plan"
+        );
     }
 
     #[tokio::test]
     async fn another_branch_is_pinned_to_its_fetch_and_names_no_candidate_commit() {
-        let record = |value: Value| route_engine::StepOutput { output: Some(value.to_string()), done_ms: None };
+        let record = |value: Value| route_engine::StepOutput {
+            output: Some(value.to_string()),
+            done_ms: None,
+        };
         let input = json!({"instance_id":41, "branch":"release", "candidate":{"branch":"main"},
             "rust_clone":{"environment_keys":["APP_ENV"]}});
         let step = Step::local("clone-verify-fetch", "clone.fetch.check", vec![], 1);
@@ -804,16 +918,94 @@ mod tests {
             (CANDIDATE.into(), record(json!({"head":"1".repeat(40)}))),
             (FETCH.into(), record(json!({"commit":"2".repeat(40)}))),
         ]);
-        local_step(&input, &step, &outputs).await.expect("another branch takes its own head");
+        local_step(&input, &step, &outputs)
+            .await
+            .expect("another branch takes its own head");
         outputs.insert(FETCH.into(), record(json!({"commit":null})));
-        assert!(local_step(&input, &step, &outputs).await.is_err(), "a missing branch is refused");
-        outputs.insert(CHECKOUT.into(), record(json!({"branch":"release","head":"2".repeat(40)})));
-        outputs.insert(TARGET_COMPOSER.into(), record(json!({"state":"present","type":"file","size":12,"content":{"base64":"e30="}})));
+        assert!(
+            local_step(&input, &step, &outputs).await.is_err(),
+            "a missing branch is refused"
+        );
+        outputs.insert(
+            CHECKOUT.into(),
+            record(json!({"branch":"release","head":"2".repeat(40)})),
+        );
+        outputs.insert(
+            format!("{TARGET_COMPOSER}0"),
+            record(
+                json!({"state":"present","type":"file","size":2,"sha256":"d",
+            "content":{"offset":0,"base64":"e30="}}),
+            ),
+        );
         outputs.insert(TARGET_ENTRY.into(), record(json!({"state":"absent"})));
         let result = report(&input, &outputs).expect("report");
         assert_eq!(result["candidate_commit"], Value::Null);
         assert_eq!(result["commit"], "2".repeat(40));
         assert_eq!(result["profile"]["composer"]["base64"], "e30=");
         assert_eq!(result["profile"]["entry"]["state"], "absent");
+    }
+
+    #[test]
+    fn composer_json_is_read_in_ranges_up_to_one_mebibyte_from_one_file() {
+        use base64::Engine as _;
+        let record = |value: Value| route_engine::StepOutput {
+            output: Some(value.to_string()),
+            done_ms: None,
+        };
+        let range = u64::from(COMPOSER_RANGE);
+        let body = vec![b'x'; usize::try_from(range).expect("fits") + 5];
+        let chunk = |k: u64, sha: &str| {
+            let start = usize::try_from(k * range).expect("fits");
+            let end = body
+                .len()
+                .min(start + usize::try_from(range).expect("fits"));
+            record(
+                json!({"state":"present","type":"file","size":body.len(),"sha256":sha,
+                "content":{"offset":k * range,"base64":base64::engine::general_purpose::STANDARD.encode(&body[start..end])}}),
+            )
+        };
+        let direct = json!({"application":"/app"});
+        let input = json!({"direct_provisioning": direct});
+        let mut outputs = Outputs::from([(format!("{TARGET_COMPOSER}0"), chunk(0, "s"))]);
+        let step = |k: u64| {
+            Step::host(
+                &format!("{TARGET_COMPOSER}{k}"),
+                2,
+                Action::FileRead,
+                vec![],
+                1,
+                1,
+            )
+        };
+        let second = order(&input, &step(1), &outputs)
+            .expect("order")
+            .expect("a second range");
+        assert_eq!(second["content"]["offset"], range);
+        assert!(
+            order(&input, &step(2), &outputs).expect("order").is_none(),
+            "nothing past the end of the file"
+        );
+        outputs.insert(format!("{TARGET_COMPOSER}1"), chunk(1, "s"));
+        assert_eq!(
+            composer_bytes(&outputs).expect("one file").expect("bytes"),
+            body
+        );
+        outputs.insert(format!("{TARGET_COMPOSER}1"), chunk(1, "changed"));
+        assert!(
+            composer_bytes(&outputs).is_err(),
+            "a range from another file is refused"
+        );
+        outputs.insert(format!("{TARGET_COMPOSER}0"),
+            record(json!({"state":"present","type":"file","size":COMPOSER_MOST + 1,"sha256":"s","content":{"offset":0,"base64":""}})));
+        assert!(
+            composer_bytes(&outputs).is_err(),
+            "larger than 1 MiB is refused"
+        );
+        outputs.insert(
+            format!("{TARGET_COMPOSER}0"),
+            record(json!({"state":"absent"})),
+        );
+        assert_eq!(composer_bytes(&outputs).expect("absent"), None);
+        assert!(order(&input, &step(1), &outputs).expect("order").is_none());
     }
 }
