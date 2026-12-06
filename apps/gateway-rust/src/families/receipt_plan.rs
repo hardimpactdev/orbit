@@ -1148,7 +1148,7 @@ pub(super) async fn advance_plan(
                 input = json!({"power_check": spec["power_check"], "input": input});
             }
             if spec["seal_environment"] == true {
-                // analytics.update: the Process environment travels only in the order's sealed box.
+                // analytics.update and process.create: the Process environment travels only in the order's sealed box.
                 let signed = analytics_update::sign_sealed(id, &step, input).await;
                 let fence = fence
                     .as_deref()

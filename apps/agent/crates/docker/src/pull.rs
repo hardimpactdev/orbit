@@ -69,8 +69,12 @@ pub fn image_pull(input: &Value) -> Result<Value, Failure> {
     Ok(json!({"changes": u32::from(before.as_deref() != Some(id.as_str())), "reference": reference}))
 }
 
-/// The repository and the tag or digest of an image reference, as `docker pull` splits it.
+/// The repository and the tag or digest of an image reference, as `docker pull` splits it. Docker refuses a repository
+/// name with an upper-case letter.
 fn split(image: &str) -> Option<(&str, &str)> {
+    if image.split(['@', ':']).next().is_some_and(|name| name.bytes().any(|byte| byte.is_ascii_uppercase())) {
+        return None;
+    }
     if let Some((name, digest)) = image.rsplit_once('@') {
         return (repository_ok(name) && digest_ok(digest)).then_some((name, digest));
     }
@@ -159,7 +163,7 @@ mod split_tests {
         assert_eq!(split("localhost:5000/app:dev"), Some(("localhost:5000/app", "dev")));
         let pinned = format!("redis@{DIGEST}");
         assert_eq!(split(&pinned), Some(("redis", DIGEST)));
-        for bad in ["", "redis:", "redis:-x", "Redis A:1", "redis@sha256:00", "redis:7@x", "../x:1"] {
+        for bad in ["", "redis:", "redis:-x", "Redis:1", "ghcr.io/Acme/app:1", "redis@sha256:00", "redis:7@x", "../x:1"] {
             assert_eq!(split(bad), None, "{bad}");
         }
     }
