@@ -440,15 +440,28 @@ const RUNTIME_FRESH_SECONDS: i64 = 15;
 /// within `RUNTIME_FRESH_SECONDS`. A runtime that has not reported in that window counts as none.
 async fn runtime_serves() -> laravel::Result<bool> {
     let serving = gateway_db()?
-        .query(
-            "select exists (select 1 from node_roles where role = 'websocket')
-                and exists (select 1 from websocket_runtimes where required = 1
-                            and reported_at >= datetime('now', ?))",
-        )
-        .bind(format!("-{RUNTIME_FRESH_SECONDS} seconds"))
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
         .scalar::<i64>()
         .await?;
     Ok(serving == Some(1))
+}
+
+/// `runtime_serves` inside an admission transaction, where a destroy's guards run first.
+async fn runtime_serves_in(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+    let serving = tx
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
+        .scalar::<i64>()
+        .await?;
+    Ok(serving == Some(1))
+}
+
+const RUNTIME_SERVES: &str = "select exists (select 1 from node_roles where role = 'websocket')
+    and exists (select 1 from websocket_runtimes where required = 1 and reported_at >= datetime('now', ?))";
+
+fn runtime_window() -> String {
+    format!("-{RUNTIME_FRESH_SECONDS} seconds")
 }
 
 fn runtime_unavailable() -> Answer {
@@ -799,6 +812,11 @@ async fn record(
         Ok(pending) => pending,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // A destroy's guards (404, the reserved app, an attached app) and replays answer first; only a real removal needs a
+    // Reverb process to apply it.
+    if matches!(pending, RegistryIntent::Remove(_)) && !runtime_serves_in(tx).await? {
+        return Ok(Err(runtime_unavailable()));
+    }
     let gateway = tx.query("select n.id from nodes n where n.status = 'active' and exists
                             (select 1 from node_roles r where r.node_id = n.id and r.role = 'gateway' and r.status = 'active')
                             order by n.id limit 1")
@@ -836,13 +854,13 @@ async fn record(
     Ok(Ok((data, false)))
 }
 
-/// The state a new Operation starts with. A create records that the Rust Gateway admitted it (`engine.owner`); no engine
-/// loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it. The other changes keep the
-/// empty state until their own phase 1 move.
+/// The state a new Operation starts with. A create or destroy records that the Rust Gateway admitted it (`engine.owner`);
+/// no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it. The other changes
+/// keep the empty state until their own phase 1 move.
 fn admitted_state(change: Change<'_>) -> Value {
     match change {
-        Change::Create(_) => json!({"engine": {"owner": "rust"}}),
-        Change::Sync | Change::Destroy(_) | Change::Rotate(_) => json!([]),
+        Change::Create(_) | Change::Destroy(_) => json!({"engine": {"owner": "rust"}}),
+        Change::Sync | Change::Rotate(_) => json!([]),
     }
 }
 
@@ -983,12 +1001,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_create_starts_owned_by_rust() {
-        assert_eq!(
-            admitted_state(Change::Create("app"))["engine"]["owner"],
-            "rust"
-        );
-        for change in [Change::Sync, Change::Destroy("app"), Change::Rotate("app")] {
+    fn creates_and_destroys_start_owned_by_rust() {
+        for change in [Change::Create("app"), Change::Destroy("app")] {
+            assert_eq!(admitted_state(change)["engine"]["owner"], "rust");
+        }
+        for change in [Change::Sync, Change::Rotate("app")] {
             assert_eq!(admitted_state(change), json!([]));
         }
     }
@@ -1037,6 +1054,15 @@ mod tests {
             sqlx::query(statement).execute(&mut db).await?;
             let found = app.scope(async || runtime_serves().await).await?;
             assert_eq!(found, serves, "after {statement}");
+            let in_tx = app
+                .scope(async || {
+                    let mut tx = gateway_db()?.begin().await?;
+                    let found = runtime_serves_in(&mut tx).await?;
+                    tx.rollback().await?;
+                    Ok::<_, laravel::Error>(found)
+                })
+                .await?;
+            assert_eq!(in_tx, serves, "in a transaction after {statement}");
         }
         Ok(())
     }
