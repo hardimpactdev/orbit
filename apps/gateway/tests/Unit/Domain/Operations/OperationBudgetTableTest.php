@@ -7,6 +7,7 @@ use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
 use App\Domain\Proof\ProofSelection;
+use App\Domain\Proof\ProofSelectionList;
 use Symfony\Component\Yaml\Yaml;
 
 it('gives each kind a fixed number of seconds or the captured admission field', function (): void {
@@ -25,7 +26,7 @@ it('selects no proof for a budget-only change even when budgeted commands have c
     $root = dirname(base_path(), 2);
     $files = array_map(static fn (string $file): string => substr($file, strlen($root) + 1),
         glob($root.'/swamp/proof/*/*.cases.yaml') ?: []);
-    $selected = ProofSelection::select((string) file_get_contents($root.'/swamp/proof/selection.txt'),
+    $selected = ProofSelection::select((string) ProofSelectionList::checkoutText($root),
         new ProofChangedFiles(str_repeat('a', 40), [new ProofChangedFile('apps/gateway/app/Domain/Operations/OperationBudgetTable.php', 'modified')], true),
         false, ProofSelection::casesFiles($files), fn (string $file): array => Yaml::parseFile($root.'/'.$file));
 
@@ -41,8 +42,10 @@ it('lets serve run the longest proof shard, whose budget the table does not hold
 
 it('holds every batch of instance:destroy at its own deadline within one proof.verify run', function (): void {
     $root = dirname(base_path(), 2);
-    $batches = Yaml::parseFile($root.'/swamp/proof/batches.yaml')['batches'];
-    $cases = Yaml::parseFile($root.'/swamp/proof/instance/destroy.cases.yaml')['cases'];
+    $file = Yaml::parseFile($root.'/swamp/proof/instance/destroy.cases.yaml');
+    // A cases file's own batches follow the shared ones (docs/reference/verification-cases.mdx#file-keys).
+    $batches = Yaml::parseFile($root.'/swamp/proof/batches.yaml')['batches'] + ($file['batches'] ?? []);
+    $cases = $file['cases'];
     $used = array_values(array_unique(array_column($cases, 'batch')));
     $deadlines = array_sum(array_map(static fn (string $batch): int => $batches[$batch]['budget_seconds'] ?? 4680,
         array_filter($used, static fn (string $batch): bool => $batch !== 'fleet-deferred')));

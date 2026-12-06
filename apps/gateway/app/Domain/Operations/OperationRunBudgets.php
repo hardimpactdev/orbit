@@ -8,6 +8,7 @@ use App\Domain\Engine\RustLocalOperation;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Proof\ProofChildStarts;
+use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
@@ -108,7 +109,7 @@ final class OperationRunBudgets
         if (($binding = RustLocalOperation::binding($operation)) !== null) {
             return CarbonImmutable::createFromTimestampMs($binding['deadline_ms']);
         }
-        if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || ProofChildStarts::held($operation) || TaskEnd::waitsForDestroy($operation)) {
+        if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || ProofChildStarts::held($operation) || TaskEnd::waitsForDestroy($operation) || TaskCheckBase::waits($operation)) {
             return null;
         }
         $release = ! isset($operation->state['swamp_run_id']) && $operation->attempts === 0 ? ProofChildStarts::releasedAt($operation) : null;

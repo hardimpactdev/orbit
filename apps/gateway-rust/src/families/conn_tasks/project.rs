@@ -164,6 +164,8 @@ fn lowercase_hex(sha: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+crate::families::engine_handler!(ENGINE_HANDLER);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -624,6 +624,10 @@ final readonly class RecordCommandActivity
     private function activityInput(Request $request): array
     {
         $command = $request->route()?->getName();
+        if ($command === 'analytics:credentials:set') {
+            return [];
+        }
+
         if (in_array($command, ['operation:direct:private-material', 'operation:direct:secret-output', 'operation:direct:certificate-sign', 'operation:direct:github-token', 'operation:direct:executor-sign'], true)) {
             return [];
         }

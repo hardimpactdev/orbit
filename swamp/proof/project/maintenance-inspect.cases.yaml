@@ -24,6 +24,16 @@ sources: [gateway]
 baseline: [operations]
 parallel: 1
 
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  detect:
+    summary: >-
+      As database. The cases' own setup (detect_fixture) selects the project family and the project.detect engine kind, starts the stub
+      forge and registry in the nested Gateway, points the forge origins at it with gateway:forges and plants the fixture Project. The
+      cases run in file order on that one Project.
+    # Nine inspections against a loopback stub take seconds each; the bound covers the family selection's Gateway restart.
+    budget_seconds: 1800
+
 uncovered:
   "case:open-groups": "Opening maintenance groups from an inspection (open=true admitting a group) is slice B; this job proves its refusal."
   "case:truncated-tree": "Needs a tree GitHub cannot answer in one request; project.scan_failed for it is covered by the Rust unit tests."

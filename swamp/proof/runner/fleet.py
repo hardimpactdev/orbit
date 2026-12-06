@@ -696,12 +696,19 @@ def prepare_observers():
 # fixture changes nothing.
 DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
-# The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
-DATABASE_FAMILIES = ('database', 'database_import')
-# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families, websocket
-# (websocket:app:create, whose Operations Reverb's registry reports close) and analytics (analytics:update on the executor,
-# swamp/proof/analytics/update.cases.yaml).
-RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket', 'analytics')
+# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the union of the `rust_families`
+# of every cases file, so a command adds its family in its own file (docs/reference/verification-cases.mdx#file-keys).
+PROOF_ROOT = Path(__file__).resolve().parents[1]
+
+
+def rust_families(root=PROOF_ROOT):
+    import spec
+
+    return tuple(sorted({family for path in sorted(root.glob('*/*.cases.yaml'))
+                         for family in spec.rust_families(spec.read_yaml(path), path)}))
+
+
+RUST_FAMILIES = rust_families()
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'

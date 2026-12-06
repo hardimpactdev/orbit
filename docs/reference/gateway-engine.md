@@ -282,6 +282,15 @@ The worker runs the steps in order:
 
 The observe step carries `poll_while`. While its answer still matches, the worker reads it again every 3 s, one guest call each time. The step's own budget is 3,720 s; past it the step fails with `engine.poll_timed_out`. A cancel or failure after the start runs the stop and recovery steps. PHP projects the outcome from the step answers.
 
+A handoff check is a dynamic plan (`tasks.check.r2`). PHP binds it once the check's child `tasks.sync` has ended, with the planner's input in the Operation's `plan`. The worker's planner appends one step at a time from the answers so far:
+
+1. It merges the default head, or snapshots the tree when the base is unavailable.
+2. It runs the Project command, reads the receipt, and runs each command deliverable.
+3. It snapshots the tree, and decides.
+4. Only on a pass, it commits and pins the candidate. Then it clears the scratch.
+
+The planner owns the pass decision and records it, with its reasons, as `engine.receipt_result`. PHP projects that decision and never decides pass again. An appended step keeps its own `budget_ms`. When the run stops, the planner is asked again and only stops a unit that may still run and clears the scratch.
+
 ## Task pull request plans
 
 PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.
@@ -317,6 +326,16 @@ The development receipt plan for `conn.environment_restart` binds to the admitte
 ## PostgreSQL reader creation in the development spike
 
 The `database_user` entry in `ORBIT_RUST_FAMILIES` selects the public Database User create route. The Rust listener validates MySQL and PostgreSQL requests and calls the private worker to seal the password and commit the Operation. The existing Swamp workflow applies the user permissions and projects the result. Keep the worker available until its admitted Operations drain when switching the route back to PHP.
+
+## Where a Rust kind is declared
+
+Each Rust operation declares itself in its own module, so parallel changes never edit one shared list:
+
+- `crate::families::engine_handler!(HANDLER)` registers its engine handler. The `instance`, `instance_fleet`, `node_tool` and `conn_tasks` families declare their handlers this way.
+- `crate::families::local_plan!(PLAN)` adds a plan to the engine worker's `/engine/local-plans`.
+- `crate::firewall_notices::activity_command!("family:verb")` makes Rust stage the command's Activity notices (see [Rust development worker](#rust-development-worker)).
+
+The engine looks a kind up across the families in `FAMILY_ORDER` (`apps/gateway-rust/src/families/mod.rs`). Within a family, its fixed `ENGINE_HANDLERS` come first, then the handlers its modules declared, in module path order. The first handler whose `supports` accepts the kind runs it. A kind that no handler accepts answers `503 engine.kind_unregistered`.
 
 ## Which kinds run on the engine
 
@@ -1042,7 +1061,7 @@ Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for suppo
 
 For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording.
 
-With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for the firewall writes, `database:create`, `database:destroy`, `database:import`, `websocket:app:create`, `websocket:app:destroy`, `websocket:app:rotate` and `websocket:sync` (`activity_hooks` in `firewall_notices.rs`). PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
+With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for each command its module declares with `activity_command!` (`activity_hooks` in `firewall_notices.rs`): today the firewall writes, `database:create`, `database:destroy`, `database:import`, the three WebSocket app writes, `websocket:sync`, `vault:setup`, `analytics:update`, `metrics:credentials:reset` and `conn:environment:renew`. PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
 
 The subscriber publishes each notice's `orbit` event to the machine bus (NATS `EVENTS`) once, in id order, whatever Reverb does. It deletes a notice only after the serving Reverb also took it. A refused broadcast stays and is sent again, after the notices before it, so an Operation's events keep their order on Reverb. After a refusal only Reverb rests, for 10 seconds; the bus keeps receiving later notices.
 

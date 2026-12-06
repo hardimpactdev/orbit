@@ -371,6 +371,8 @@ async fn admit(
 /// The run budget of one inspection: GitHub reads, changed blobs and the registry check of every stale package.
 const DETECT_BUDGET_SECONDS: i64 = 900;
 
+crate::firewall_notices::activity_command!("project:maintenance:inspect");
+
 fn executor_unavailable() -> Answer {
     error(
         StatusCode::CONFLICT,
