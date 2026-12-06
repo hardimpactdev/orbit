@@ -19,7 +19,6 @@ gateway.release
 instance.clone
 instance.deploy
 instance.destroy
-instance.env_import
 instance.register
 instance.restore
 instance.rollback
@@ -57,6 +56,5 @@ tasks.pr_merge
 tasks.pr_ready
 tasks.publish
 tasks.sync
-vault.setup
 vault.sync
 vault.teardown

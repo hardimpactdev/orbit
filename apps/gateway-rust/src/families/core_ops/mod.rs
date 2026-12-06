@@ -165,19 +165,31 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
         on_receipt: |_, _| Box::pin(async { Ok(()) }),
     },
     super::EngineHandler {
-        supports: |kind| {
-            matches!(
-                kind,
-                "analytics.update" | "ai_router.task_guard" | "ai_router.model_forwarder"
-            )
+        supports: |kind| kind == analytics_update::KIND,
+        advance: |id, deadline| {
+            Box::pin(super::receipt_plan::advance_plan(
+                id,
+                deadline,
+                Some(analytics_update::next),
+            ))
         },
+        on_receipt: |node, line| {
+            Box::pin(super::receipt_plan::on_receipt_plan(
+                node,
+                line,
+                Some(analytics_update::next),
+            ))
+        },
+    },
+    super::EngineHandler {
+        supports: |kind| matches!(kind, "ai_router.task_guard" | "ai_router.model_forwarder"),
         advance: |id, deadline| Box::pin(super::receipt_plan::advance(id, deadline)),
         on_receipt: |node, line| Box::pin(super::receipt_plan::on_receipt(node, line)),
     },
     super::EngineHandler {
         supports: metrics_credentials_worker::for_kind,
         advance: |id, deadline| Box::pin(metrics_credentials_worker::advance(id, deadline)),
-        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+        on_receipt: |node, line| Box::pin(metrics_credentials_worker::on_receipt(node, line)),
     },
     super::EngineHandler {
         supports: metrics_exporter::for_kind,

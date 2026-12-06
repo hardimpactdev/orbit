@@ -46,7 +46,7 @@ Destroy an app when no Instance uses it:
 orbit websocket:app:destroy hauzer
 ```
 
-The Gateway deletes the app, saves a new registry revision, and returns an Operation (202). Each Reverb process stops accepting the app and closes only that app's sockets with code `4001`.
+The Gateway deletes the app, saves a new registry revision, and returns an Operation (202). Each Reverb process stops accepting the app and closes only that app's sockets with code `4001`. A new connection with the old key gets `pusher:error` `4001`. A later create of the same name makes a new app ID, key and secret.
 
 The `gateway` app returns `websocket.app_reserved` (409). An app still attached to an Instance returns `websocket.app_in_use` (409); remove it from every Instance first. The CLI prompts for confirmation unless `--force` is passed; see [`websocket:app:destroy`](/cli/websocket/app-destroy).
 
@@ -142,7 +142,9 @@ Use `orbit node:remove <node> --offline --force` or `orbit node:role:remove <nod
 
 ### Rotate an app secret
 
-`websocket:app:rotate` keeps the app key, generates a new secret, increments the credential generation, and updates attached Instances' stored environments in the same transaction. Each Reverb process closes that app's existing sockets with code `4201` when it applies the revision while other apps stay connected. Run `env:sync` on attached Instances to apply the new secret to `.env`.
+`websocket:app:rotate` keeps the app key, generates a new secret, increments the credential generation, and updates attached Instances' stored environments in the same transaction. Each Reverb process closes that app's existing sockets with code `4201` when it applies the revision while other apps stay connected. From then on it refuses a signature made with the old secret. There is no overlap: a process accepts the old secret only until it applies the revision. Run `env:sync` on attached Instances to apply the new secret to `.env`.
+
+A second rotation before every process confirmed the first supersedes it. The first Operation then fails with `websocket.registry_superseded`, and the second carries the current secret.
 
 ### Server upgrades
 
@@ -164,11 +166,11 @@ During convergence, the agent stages a new release, activates it, waits up to 30
 
 `websocket:sync` observes the current revision independently and never blocks or supersedes app mutations.
 
-### Create without Reverb
+### Change an app without Reverb
 
-A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create` returns HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
+A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate` and `websocket.sync` return HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
 
-The refused create stores nothing: no app, no registry revision and no Operation. The check runs after validation, the access checks and the idempotency replay. So a wrong request still gets its own 422, and a retry with an earlier key gets its first Operation. Repeat a refused create when Reverb runs.
+The refused request stores nothing: no app change, no registry revision and no Operation. A sync changes nothing anyway, but without Reverb its Operation could only fail after five minutes. The check runs after validation, the access checks and the idempotency replay. For a destroy or a rotation it also runs after the guards. A refused rotation leaves every attached Instance's stored environment as it was. So a wrong request still gets its own 422, 404 or 409, and a retry with an earlier key gets its first Operation. Repeat a refused change when Reverb runs.
 
 ## Deploy and recover
 

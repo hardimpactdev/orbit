@@ -85,6 +85,9 @@ additionalFiles:
   - ansible/files/gateway-web/orbit-gateway-rust-start.php
   - ansible/files/gateway-web/orbit-gateway-rust.service
   - ansible/files/gateway-web/orbit-gateway-rust-worker.service
+  - ansible/files/gateway-web/orbit-bw-install
+  - ansible/files/gateway-web/orbit-bw/package.json
+  - ansible/files/gateway-web/orbit-bw/package-lock.json
   - ansible/files/gateway-release-guest.py
   - ansible/files/gateway-release-infrastructure.py
   - ansible/files/instance-container-power.py

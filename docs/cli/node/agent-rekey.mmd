@@ -1,6 +1,6 @@
 sequenceDiagram
   %% Target design: ADR 0244 task, DECISIONS R2-R4; docs/reference/node-agent.md#agent-secret; ADR 0271 and docs/reference/gateway-engine.md (execution).
-  %% Engine flow (phase 1): the Rust engine runs the four steps on the Node's executor over NATS. Admission requires the Node's enrolled executor database recipient and a current executor report of the four actions and file.sealed.ensure_recipient_base64; otherwise the command fails with node.executor_unavailable before anything is recorded. No Swamp path.
+  %% Engine flow (phase 1): the Rust engine runs five steps (two agent reads 10 s apart) on the Node's executor over NATS. Admission requires the Node's enrolled executor database recipient and a current executor report of the four actions, file.sealed.ensure_recipient_base64 and systemd.unit.read_stability; otherwise the command fails with node.executor_unavailable before anything is recorded. No Swamp path.
   %% status: draft
   %% command: orbit:node-agent-rekey
   %% kind: node.agent_rekey
@@ -27,7 +27,7 @@ sequenceDiagram
   Note over GW: Check, seal the key<br/>task #5134 · lock node 12
   %%> Requirements:
   %%> - Node 12 is an active, managed Linux Node with a recorded agent verifier (`node.agent_rekey_ineligible`)
-  %%> - its converge enrolled the executor database recipient, and its executor reports the four actions (`node.executor_unavailable`)
+  %%> - its converge enrolled the executor database recipient, and its executor reports the four actions and `systemd.unit.read_stability` (`node.executor_unavailable`)
   %%> - no other Node operation holds the Node (`operation.target_busy`)
   %%> What it does:
   %%> - makes 32 random bytes as 64 hex characters, the new key, and seals it to the Node's recipient
@@ -55,6 +55,9 @@ sequenceDiagram
   GW->>N: Check the Node agent<br/>systemd.unit.read
   %%> What it does:
   %%> - fails unless `orbit-agent` is active again
+  %%> - reads it twice, 10 s apart: both reads must be `active` with the same systemd restart count
+  %%> Why twice:
+  %%> - a crash-looping agent reads `active` right after the restart; one read cannot tell it from a running one
   GW->>N: Check the new key<br/>file.private.match
   %%> What it does:
   %%> - answers only whether the file's SHA-256, owner and mode match

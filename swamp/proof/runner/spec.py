@@ -32,17 +32,39 @@ STEPS = {
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
     'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
-    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'expect', 'save'}),
+    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'env', 'within', 'since', 'expect', 'save'}),
+    'websocket_hold': (('setup',), {'app', 'as'}, set()),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
+    'env_host_fixture': (('setup',), {'name', 'save'}, {'env', 'owner', 'laravel'}),
+    'env_prod_fixture': (('setup',), {'save'}, set()),
+    'env_values': (('expect',), {'instance'}, {'expect'}),
+    'metrics_fixture': (('setup',), {'on'}, {'enabled'}),
+    'grafana_credential': (('setup',), {'save'}, set()),
+    'grafana_login': (('setup', 'expect'), {'on', 'password', 'expect'}, set()),
+    'grafana_down': (('setup',), {'on'}, set()),
+    'grafana_up': (('act',), {'on'}, set()),
+    'analytics_fixture': (('setup',), {'on'}, set()),
+    'plausible_facts': (('setup', 'expect'), {'on'}, {'expect', 'save'}),
+    'plausible_fault': (('setup', 'act', 'expect'), {'on', 'do'}, set()),
+    'vault_fixture': (('setup',), set(), set()),
+    'vault_credentials': (('setup',), set(), set()),
+    'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
     'artisan': (('setup', 'act'), {'run'}, {'expect', 'save'}),
     'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
+    'agent_verifier_plant': (('setup',), {'on'}, set()),
+    'caddy_validate_fault': (('setup', 'act'), {'on'}, {'clear'}),
+    'file_text': (('setup', 'expect'), {'on', 'path'}, {'has', 'lacks'}),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
     'service': (('setup', 'act', 'expect'), {'on', 'name', 'state'}, set()),
+    # A systemd unit on a Node as process:create leaves it: its loaded, active and boot state, User=, and its file with Orbit's
+    # X-Orbit-Process-ID marker; `unit_plant` is an outside change to that file (a labelled case input).
+    'unit_facts': (('setup', 'expect'), {'on', 'unit'}, {'expect', 'marker'}),
+    'unit_plant': (('setup', 'act'), {'on', 'unit', 'kind'}, set()),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),
@@ -66,6 +88,9 @@ STEPS = {
     'executor_power': (('act', 'expect'), {'on', 'instance', 'operation'}, {'action'}),
     'executor_lost_result': (('act', 'expect'), {'on', 'operation'}, set()),
     'clone_fixture': (('setup',), {'repository', 'branch'}, set()),
+    # conn:environment:renew: a clone whose create registered its server (names `env`, `instance`), and the facts a renewal changes.
+    'renew_fixture': (('setup',), {'repository', 'branch'}, set()),
+    'renew_facts': (('setup', 'expect'), set(), {'expect', 'after', 'cleanup_seconds', 'save'}),
     'clone_create': (('act',), {'name', 'via'}, set()),
     'clone_create_failed': (('act',), {'name'}, set()),
     'clone_destroy': (('act',), {'name', 'via', 'sibling'}, {'fault'}),
@@ -123,6 +148,8 @@ STEPS = {
     'production_fixture': (('setup',), set(), set()),
     'prod_executor': (('act',), set(), set()),
     'prod_refused': (('act',), {'name'}, set()),
+    'production_release': (('setup', 'act'), {'as'}, {'candidate', 'name', 'preview', 'steps', 'health'}),
+    'production_route': (('act', 'expect'), {'release'}, {'health'}),
     'restart_fixture': (('setup',), set(), set()),
     'process_restart': (('act',), {'name', 'via'}, {'sibling', 'on_demand', 'key'}),
     'restart_replay': (('act',), {'name'}, {'sibling'}),
@@ -133,13 +160,13 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'firewall_migrate', 'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
-READ_STEPS = {'probe', 'ufw', 'rules', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key'}
+GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'env_host_fixture', 'env_prod_fixture', 'executor_key', 'firewall_migrate', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
+READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_values', 'file_text', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'rules', 'ufw', 'unchanged', 'websocket_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant', 'caddy_validate_fault', 'file_text'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 
@@ -338,6 +365,10 @@ def placeholders(value):
     return set()
 
 
+# The names `vault_credentials` binds (steps.py): the Vault fixture account a case sends.
+VAULT_NAMES = tuple(f'vault_{key}' for key in ('url', 'client_id', 'client_secret', 'master_password', 'organization', 'collection'))
+
+
 def bound_names(steps, extra):
     """Names the listener steps bind, plus the names the case brings."""
     names = set(extra)
@@ -350,8 +381,22 @@ def bound_names(steps, extra):
             names.add(f"{step.args['as']}.comment")
         if step.name == 'rule' and step.args.get('as'):
             names.add(f"{step.args['as']}.source")
+        if step.name in ('env_host_fixture', 'env_prod_fixture'):
+            names.add(step.args['save'])
+        if step.name == 'renew_fixture':
+            names.update(('env', 'instance'))
+        if step.name == 'renew_facts':
+            names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
+        if step.name == 'production_release':
+            names.update(f"{step.args['as']}.{part}" for part in ('instance', 'domain', 'release', 'commit', 'home'))
+        if step.name == 'analytics_fixture':
+            names.update(('plausible', 'analytics_node', 'analytics_health'))
+        if step.name == 'plausible_facts':
+            names.update((step.args.get('save') or {}).values())
+        if step.name == 'vault_credentials':
+            names.update(VAULT_NAMES)
         if step.name == 'listener':
             names.update(step.args.get('ports') or [])
             if step.args.get('block'):

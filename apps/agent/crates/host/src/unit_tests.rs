@@ -240,6 +240,14 @@ impl Units {
 }
 
 impl System for Units {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -788,7 +796,6 @@ fn stability_reads_are_independent_and_require_a_complete_host_service_answer() 
         json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "runtime": true}),
         json!({"unit": "web.service", "budget_ms": 5000, "stability": null}),
         json!({"unit": "web.service", "budget_ms": 5000, "stability": false}),
-        json!({"unit": "web.service", "budget_ms": 5000, "stability": true, "at": {"instance": {"project": "test", "name": "guest"}}}),
     ] {
         let units = Units::new("loaded", "active", "enabled");
         assert_eq!(unit_read(&units, &input).unwrap_err().code, "host.input_invalid");

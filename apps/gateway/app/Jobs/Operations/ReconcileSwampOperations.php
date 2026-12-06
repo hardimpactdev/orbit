@@ -76,7 +76,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
 
     private function pass(SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): int
     {
-        $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
+        $kinds = self::kinds();
         $operations = 0;
         $started = microtime(true);
         $cancellation = app(NativeRunCancellation::class);
@@ -145,12 +145,25 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     }
 
     /**
+     * The kinds a pass reads: every direct declaration, the receipt-only kinds that run only as a Rust receipt plan, and the
+     * firewall engine kinds.
+     *
+     * @return list<string>
+     */
+    private static function kinds(): array
+    {
+        $direct = app(DirectOperation::class);
+
+        return array_values(array_unique([...array_keys($direct->definitions()), ...$direct->receiptKinds(), ...array_keys(FirewallEngineFlow::Binding)]));
+    }
+
+    /**
      * The prompt settlement of one Operation whose run ended ({@see ProjectEndedNativeRun}): the same read and projection as a pass,
      * for this Operation only, then its recorded cancel if one waits. An Operation that a pass would not read is left alone.
      */
     public function settleOne(int $operationId, SwampCommandStep $step, ExpireOperationAction $expire): void
     {
-        $kinds = array_keys(app(DirectOperation::class)->definitions() + FirewallEngineFlow::Binding);
+        $kinds = self::kinds();
         $operation = self::open($kinds, includeReleasedTimeouts: true)->whereKey($operationId)->first();
         if (! $operation instanceof Operation || RustLocalOperation::owns($operation)) {
             return;
@@ -174,7 +187,8 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
      */
     private function settle(Operation $operation, SwampCommandStep $step, ExpireOperationAction $expire, OperationReconcileHealth $health): Operation
     {
-        if (! FirewallEngineFlow::owns($operation) && app(DirectOperation::class)->definition($operation) === null) {
+        if (! FirewallEngineFlow::owns($operation) && app(DirectOperation::class)->definition($operation) === null
+            && ! app(DirectOperation::class)->receiptOnly($operation->kind)) {
             return $operation;
         }
         $completedAt = null;
@@ -251,7 +265,8 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
     /** @param Closure(CarbonImmutable):void $onTerminal */
     private function reconcile(Operation $operation, SwampCommandStep $step, ExpireOperationAction $expire, Closure $onTerminal): Operation
     {
-        if (FirewallEngineFlow::owns($operation)) {
+        // A receipt-only kind has no Swamp run: only its engine budget and a lost start or order need the reconciler.
+        if (FirewallEngineFlow::owns($operation) || app(DirectOperation::class)->receiptOnly($operation->kind)) {
             return $this->reconcileEngine($operation, $expire);
         }
         $direct = app(DirectOperation::class);

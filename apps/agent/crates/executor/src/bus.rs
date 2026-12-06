@@ -824,6 +824,7 @@ mod tests {
             "systemd.unit.read_guest_processes",
             "systemd.unit.read_template",
             "systemd.unit.read_stability",
+            "systemd.unit.read_stability_at",
             "file.download.ensure_expected_digest",
             "systemd.unit.read_guest_diagnostics",
             "systemd.unit.read_effective",
@@ -848,6 +849,7 @@ mod tests {
             "file.read_guest_prefix",
             "file.ensure_metadata",
             "file.ensure.path_guard",
+            "file.ensure.owner_line",
             "file.sealed.ensure_numeric_owner",
             "file.sealed.ensure_recipient_base64",
             "file.private.match_numeric_owner",
@@ -918,6 +920,7 @@ mod tests {
             "systemd.manager.ensure_force",
             "systemd.manager.ensure_force_at",
             "systemd.manager.ensure_environment_at",
+            "resolved.link.ensure_revert",
         ]),
         ("git", &[
             "git.host_account",
@@ -942,6 +945,8 @@ mod tests {
             "docker.container.expected_id",
             "docker.container.read_presence",
             "docker.container.read_membership",
+            "docker.volume.ensure_unlabelled",
+            "docker.container.read_runtime",
         ]),
         ("git", &[
             "git.history.ref",

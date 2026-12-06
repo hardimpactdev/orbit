@@ -12,6 +12,8 @@ A check runs when its inputs change, and only then, on the pull request. The qui
 
 In progress.
 
+[ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) replaces the proof's mechanism: CI runs the standalone proof job in its own copy of the base snapshot for each changed command, and `proof:run` is retired. The rule of this decision, prove each changed operation on the pull request, stays.
+
 Steps 1 and 2 of the [build order](#build-order) are in work.
 
 Decided by the owner on 2026-11-15.

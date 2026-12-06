@@ -46,6 +46,7 @@ class Run:
         self.shimmed, self.background = set(), []
         self.role_firewall_faults = set()
         self.executor_families = {}   # Node -> the executor families file executor_families changed, put back at cleanup
+        self.agent_verifiers = {}   # Node ID -> the raw verifier columns agent_verifier_plant replaced, put back at cleanup
         self.database_recipients = {}   # Node -> the database recipient database_recipient_clear took off its record, put back at cleanup
         self.event_capture = None   # the file events_listen keeps the case's Reverb events in, on the nested Gateway
         self.failed_calls = []   # steps.failed_call of each CLI call whose expectation failed
@@ -58,11 +59,11 @@ class Run:
         try:
             result = self.fleet.cli(args, timeout=timeout, form=form, **({'node': node} if node else {}))
         except subprocess.TimeoutExpired as error:
-            if fleet_module.node_operation(args):
+            if fleet_module.long_operation(args):
                 raise OperationTimeout(f'{args[0]} CLI timed out after {error.timeout} seconds; Operation may still be running; batch stopped') from error
             raise
         finally:
-            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.node_operation(args):
+            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.long_operation(args):
                 self.operation_wait += time.monotonic() - started
         return self.keep(result, 'json' if form == 'json' else 'txt')
 
@@ -200,7 +201,7 @@ def execute(case, fleet, spec, evidence, negative=False):
         result['failed'] = failures
         if run.failed_calls:
             result['calls'] = run.failed_calls[:CALL_LIMIT]
-    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': run.names, 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
+    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': steps.redacted_names(run.names), 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
     return result, receipt
 
 
@@ -588,14 +589,30 @@ def command_job(args, env=os.environ):
         if unknown:
             raise spec_module.SpecError(f'no case of {args.operation} is in batch {unknown[0]}')
         planned = [batch for batch in planned if batch['batch'] in args.batch]
+    if args.case:
+        # Case-level selection (CI runs only the added or changed cases and the users of a changed fixture): each named case must be
+        # runnable and inside the batches chosen so far. A batch keeps only its named cases; a batch with none of them is dropped.
+        wanted = list(dict.fromkeys(args.case))
+        held = {case_id for batch in planned for case_id in batch['cases']}
+        for case_id in wanted:
+            if case_id in spec.waiting:
+                raise spec_module.SpecError(f'case {case_id} of {args.operation} waits ({spec.waiting[case_id].waits}); it cannot run')
+            if case_id not in held:
+                where = ' in the chosen batches' if args.batch else ''
+                raise spec_module.SpecError(f'no case {case_id} of {args.operation}{where}')
+        planned = [{**batch, 'cases': [case_id for case_id in batch['cases'] if case_id in wanted]} for batch in planned]
+        planned = [batch for batch in planned if batch['cases']]
+    selected = {batch['batch']: batch['cases'] for batch in planned}
     root, verdict_path = settings['evidence'], settings['verdict']
     root.mkdir(parents=True, exist_ok=True)
     verdict = {'job': args.operation, 'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
                'orbit': checkout_identity(), 'snapshot': settings['snapshot'], 'incus_project': settings['incus_project'],
                'evidence': str(root), 'started_at': started_at, 'agent': None, 'secs': {}, 'batches': [], 'cases': [],
                'waiting': [{'id': case.id, 'reason': case.waits} for case in spec.waiting.values()],
-               # A run of some batches (--batch) proves only those: `partial` and the full plan's count keep a partial pass from reading as a full one.
-               'scope': {'partial': bool(args.batch), 'batches': [batch['batch'] for batch in planned], 'batch_filter': args.batch or None,
+               # A run of some batches (--batch) or cases (--case) proves only those: `partial` and the full plan's count keep a partial pass
+               # from reading as a full one.
+               'scope': {'partial': bool(args.batch or args.case), 'batches': [batch['batch'] for batch in planned],
+                         'batch_filter': args.batch or None, 'case_filter': list(dict.fromkeys(args.case)) if args.case else None,
                          'planned_cases': planned_cases, 'selected_cases': sum(len(batch['cases']) for batch in planned)}}
     results = []
     print(f'job {args.operation}: {sum(len(batch["cases"]) for batch in planned)} cases in {len(planned)} batches, evidence {root}', file=sys.stderr, flush=True)
@@ -613,7 +630,7 @@ def command_job(args, env=os.environ):
     host = fleet_reset.Host.local(project=settings['incus_project'])
     for batch in planned:
         name = batch['batch']
-        cases = batch_cases(spec, name)
+        cases = batch_cases(spec, name, ' '.join(selected[name]) if args.case else None)
         entry = {'batch': name, 'cases': batch['cases'], 'secs': {}}
         verdict['batches'].append(entry)
         if built:
@@ -702,6 +719,9 @@ def main(argv=None):
     job.add_argument('--file', help='the cases file; default: the swamp/proof/<family>/*.cases.yaml that declares the command')
     job.add_argument('--batch', action='append', help='run only this batch; repeat for more. The verdict then says `partial` and names the '
                                                       'full plan\'s case count')
+    job.add_argument('--case', action='append', help='run only this case (its batch still resets and sets up); repeat for more. A case that '
+                                                     'waits, or is not in the cases file (or in the --batch batches), is refused. The verdict '
+                                                     'then says `partial` and names the full plan\'s case count')
     job.add_argument('--snapshot', help=f'the snapshot the reset restores (env ORBIT_PROOF_SNAPSHOT; default {fleet_reset.SNAPSHOT})')
     job.add_argument('--incus-project', help='the inner Incus project of the nested fleet (env ORBIT_PROOF_INCUS_PROJECT; default the client\'s '
                                              'current one); the reset passes it to each of its Incus calls')

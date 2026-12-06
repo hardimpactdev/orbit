@@ -110,8 +110,13 @@ impl Run for Families {
             Action::DockerContainerConfiguredCreate => orbit_executor_docker::container_configured_create(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerContainerConfiguredHealth => orbit_executor_docker::container_configured_health(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerContainerEnsure => docker_ensure(order),
+            Action::DockerContainerOneshot => docker_sealed(order, orbit_executor_docker::container_oneshot),
+            Action::DockerContainerOwnedRead => orbit_executor_docker::container_owned_read(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
+            Action::DockerContainerProcessCreate => docker_sealed(order, orbit_executor_docker::container_process_create),
             Action::DockerContainerRead => docker_read(order),
+            Action::DockerContainerRename => orbit_executor_docker::container_rename(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
+            Action::DockerContainerSweep => orbit_executor_docker::container_sweep(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerImageEnsure => docker_image(order),
             Action::DockerPromtoolValidate => orbit_executor_docker::promtool_validate(order.input(), order.operation().as_str())
                 .map_or_else(|failure| docker_failed(order, &failure), applied),
@@ -156,6 +161,7 @@ impl Run for Families {
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitTreeRead => git(order, orbit_executor_git::tree_read),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
+            Action::GrafanaAdminPasswordRotate => database(order, |key| orbit_executor_host::grafana_admin_password_rotate(order, key)),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
             Action::HttpLocalBearerRead => host(order, orbit_executor_host::local_bearer_read, json),
             Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
@@ -169,6 +175,7 @@ impl Run for Families {
             Action::IncusInstanceLaunch => incus(order, orbit_executor_incus::instance_launch),
             Action::IncusInstancePush => incus(order, orbit_executor_incus::instance_push),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusListenerEnsure => incus(order, orbit_executor_incus::listener_ensure),
             Action::IncusListenerRead => incus_read(order, orbit_executor_incus::listener_read),
             Action::IncusNetworkEnsure => incus(order, orbit_executor_incus::network_ensure),
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
@@ -269,6 +276,7 @@ impl Run for Families {
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitExecStartRead => host(order, orbit_executor_host::unit_exec_start_read, output),
             Action::SystemdUnitExecutableRead => host(order, orbit_executor_host::unit_executable_read, output),
+            Action::SystemdUnitActiveList => host(order, orbit_executor_host::unit_active_list, json),
             Action::SystemdUnitFailedList => host(order, orbit_executor_host::unit_failed_list, json),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
@@ -841,6 +849,27 @@ fn incus(order: &VerifiedOrder, primitive: fn(&serde_json::Value) -> Result<u32,
 /// its name from the input. A failure's code goes to the Gateway, its detail only to the log.
 fn docker_ensure(order: &VerifiedOrder) -> Outcome {
     orbit_executor_docker::container_ensure(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied)
+}
+
+/// A docker primitive whose order may carry a sealed environment box (`docker.container.oneshot`,
+/// `docker.container.process.create`): the box opens with the Node's recipient key, bound to this exact order, and its
+/// values reach only the primitive. A failure to open it answers its code and nothing else.
+fn docker_sealed(
+    order: &VerifiedOrder,
+    primitive: fn(&serde_json::Value, &[String]) -> Result<serde_json::Value, orbit_executor_docker::Failure>,
+) -> Outcome {
+    let env = if order.input().get("sealed").is_some() {
+        match orbit_executor_host::sealed_environment(order, &std::path::Path::new(KEYS_PATH).with_file_name("database.key")) {
+            Ok(env) => env,
+            Err(failure) => {
+                log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
+                return Outcome::failed(failure.code);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    primitive(order.input(), &env).map_or_else(|failure| docker_failed(order, &failure), json)
 }
 
 /// `docker.container.read` of the docker family (ADR 0271 N3): one container's run, status and image as JSON in the receipt's

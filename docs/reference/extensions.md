@@ -83,6 +83,7 @@ Core calls extensions exclusively through these typed interfaces:
 | `App\Domain\DatabaseConnections\DatabaseConnectionUpdateHook` | [`database:update`](/cli/database/update) | Validate updates and run post-commit hooks (`ai-router` cache, core SQL guard). |
 | `App\Domain\DatabaseConnections\DatabaseConnectionRemovalGuard` | [`database:destroy`](/cli/database/destroy) | Refuse deleting connections owned by an extension or core feature. |
 | `App\Domain\Operations\DirectOperationContribution` | Direct-start Operation registry | Contribute workflow and projection declarations (`conn`, `vault`, `ai-router`). |
+| `App\Domain\Operations\DirectReceiptContribution` | Receipt-only Operation registry | Name a kind that runs only as a Rust receipt plan, with no Swamp workflow, and the projection that settles its executor receipt (`conn`: `conn.environment_renew`). |
 | `App\Domain\Operations\OperationSecretSource` | Private Operation secret resolver | Resolve extension-owned execution secrets (`vault`, `conn`). |
 | `App\Domain\Operations\OperationRecordCoordinator` | Operation admission & lifecycle | Coordinate extension-owned Operation records (`conn`). |
 | `App\Domain\Gateway\ExactRequestBody` | Request body size middleware | Preserve exact input and enforce route-specific limits after authorization, within the [Gateway web limit](/reference/gateway-recovery#move-the-gateway-to-release-containers) (`documents`, core `mcp`/`mcp/search`). |

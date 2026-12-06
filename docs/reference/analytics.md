@@ -65,7 +65,15 @@ To prevent ClickHouse's default system log tables and background merges from exh
 
 ### Update Plausible
 
-`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`), requires an active role and running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409), runs `createdb` and `migrate`, replaces the container, and checks `/api/health`. If replacement or health fails, Orbit restores the previous container definition (database migrations are not reversed) and leaves the version pin unchanged.
+`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`). It requires an active role and a running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409). It never downgrades: a version older than the pinned one is refused (`analytics.version_downgrade`, 422), because migrations are not reversed.
+
+The Gateway pins the version's image by its index digest. A version the registry lacks is `analytics.version_unknown`. A registry that cannot be reached or answers an error is `analytics.registry_unavailable`. While an earlier update's `migrate` still runs on the Node, the update is refused with `analytics.migration_running` (409).
+
+The analytics Node's executor then runs `createdb` and `migrate`, moves the running container aside, starts the new one and checks `/api/health`. A Node whose executor cannot run the update is refused with `analytics.executor_unavailable` (409) before anything is recorded. Converge it with `orbit node:converge <node> --base`.
+
+The registry lookup honours the `HTTPS_PROXY` and `NO_PROXY` of the Gateway's `/etc/environment`, and only that lookup does; without them it connects directly.
+
+If the new container or its health fails, Orbit removes the container it made, puts the previous container back and checks it again; the version pin stays unchanged and database migrations are not reversed. On success the Process stores the pinned `repository@digest` image. An update to the version that already runs only checks health. A run interrupted after the move is settled by the next update, which restores or keeps the healthy container first. See [`analytics.update`](/reference/gateway-engine#analyticsupdate).
 
 ### Remove the role
 

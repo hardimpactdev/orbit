@@ -42,8 +42,12 @@ pub(in crate::families) fn recovery_ready(steps: &[StepRow]) -> bool {
             .iter()
             .any(|step| step.name == name && step.first_order_expires_ms.is_none())
     };
+    // A plan bound before the stability pair has no `verify-restored-host-process-stable` step: its absence is satisfied.
+    let absent_or_done = |name| steps.iter().all(|step| step.name != name) || done(name);
     route_restored(steps)
-        && (never_sent("stop-migration-host-process") || done("verify-restored-host-process"))
+        && (never_sent("stop-migration-host-process")
+            || (done("verify-restored-host-process")
+                && absent_or_done("verify-restored-host-process-stable")))
         && done("verify-migration-guest-removed")
         && done("release-migration-acl")
 }
@@ -575,6 +579,42 @@ mod tests {
             on_failure: 0,
             success: None,
         }
+    }
+
+    #[test]
+    fn a_restored_host_process_counts_only_once_it_stays_up() {
+        let mut stop = step("stop-migration-host-process", "systemd.unit.ensure", None);
+        stop.first_order_expires_ms = Some(1);
+        let restored = [
+            stop,
+            step("verify-restored-host-process", "systemd.unit.read", None),
+            step(
+                "verify-migration-guest-removed",
+                "incus.instance.read",
+                None,
+            ),
+            step("release-migration-acl", "incus.network_acl.ensure", None),
+        ];
+        // A plan bound before the stability pair has no stable step.
+        assert!(recovery_ready(&restored));
+        let mut stable = step(
+            "verify-restored-host-process-stable",
+            "systemd.unit.read",
+            None,
+        );
+        for (status, ready) in [("failed", false), ("pending", false), ("done", true)] {
+            stable.status = status.into();
+            let mut steps = restored.to_vec();
+            steps.push(stable.clone());
+            assert_eq!(recovery_ready(&steps), ready, "{status}");
+        }
+        // A host Process that was never stopped needs no restored read.
+        let mut unsent = restored.to_vec();
+        unsent[0].first_order_expires_ms = None;
+        unsent[1].status = "failed".into();
+        stable.status = "failed".into();
+        unsent.push(stable);
+        assert!(recovery_ready(&unsent));
     }
 
     #[test]

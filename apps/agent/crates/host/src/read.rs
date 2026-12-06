@@ -2,8 +2,9 @@
 //! never follows a final link: the Gateway sends the digest back as a guard (`from_sha256`) on the write that follows, and
 //! joins the ranges of a file larger than one reply against that one digest.
 //!
-//! With `at`, the path is inside one Incus instance on the Node, read through `incus file` alone ([`crate::at`]): what the
-//! entry itself is, and a plain file's digest, owner, mode and range from one `--archive` copy.
+//! With `at`, the path is inside one Incus instance on the Node, read through `incus file` ([`crate::at`]): what the entry
+//! itself is, and a plain file's digest, owner, mode and range from one `--archive` copy. A FIFO, socket or device in a
+//! verified local container answers its type, owner and mode from its `O_PATH` descriptor instead, and is never opened.
 
 use std::fs as stdfs;
 use std::io::Read as _;
@@ -16,8 +17,6 @@ use crate::at::{At, Kind};
 use crate::fs::NOFOLLOW;
 use crate::{absolute, invalid, parse, Failure, System};
 
-/// `O_PATH`: the descriptor names the path itself, a link included, and opens nothing for reading.
-const PATH: i32 = 0o10_000_000;
 /// `O_NONBLOCK`: a pipe swapped in for the file never holds the open.
 const NONBLOCK: i32 = 0o4000;
 /// `O_NOATIME`: reading the bytes leaves the access time as it was. The kernel refuses it (`EPERM`) to a caller that neither
@@ -199,23 +198,24 @@ pub enum Read {
         /// Matched names, sorted and never truncated.
         names: Vec<String>,
     },
-    /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
-    /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
+    /// Something is at the path inside an instance (`at`), the entry itself. A plain file has a digest, owner, group and
+    /// mode; a FIFO, socket or device an owner, group and mode; a folder or a link its type alone, since no `incus file`
+    /// subcommand reads their owner.
     #[serde(rename = "present")]
     Inside {
-        /// `file`, `directory` or `symlink`; a device or a pipe reads as a file.
+        /// `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`.
         #[serde(rename = "type")]
         kind: &'static str,
         /// The SHA-256 of a plain file's bytes, in lower-case hex.
         #[serde(skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
-        /// A plain file's numeric owner inside the instance.
+        /// The numeric owner inside the instance of a plain file, FIFO, socket or device.
         #[serde(skip_serializing_if = "Option::is_none")]
         uid: Option<u32>,
-        /// A plain file's numeric group inside the instance.
+        /// The numeric group inside the instance of a plain file, FIFO, socket or device.
         #[serde(skip_serializing_if = "Option::is_none")]
         gid: Option<u32>,
-        /// A plain file's octal permission bits.
+        /// The octal permission bits of a plain file, FIFO, socket or device.
         #[serde(skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
         /// The asked range of a plain file, read from the copy that `sha256` digests.
@@ -464,7 +464,7 @@ fn guest_prefix(system: &impl System, at: &At, path: &str, prefix: &[u8]) -> Res
 /// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no
 /// link on the way and no mount crossed, and the entry itself is read with [`crate::guest::read_plain`], never followed and
 /// only as a regular file of at most 1 MiB, so a link, device, FIFO or folder at the path is refused and nothing else is read.
-/// It answers no owner or mode.
+/// It answers the owner and group as the instance sees them, and the mode.
 fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
     let (parent, leaf) = crate::guest::split(shown).ok_or_else(|| failed("not a file".to_owned()))?;
@@ -474,13 +474,24 @@ fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Ran
         Some(folder) => crate::guest::read_plain(&folder, leaf, SEALED_BOUND).map_err(failed)?,
     };
     at.still(system, &guest).map_err(failed)?;
-    let bytes = match found {
+    let plain = match found {
         crate::guest::Found::Absent => return Ok(Read::Absent),
         crate::guest::Found::Other(kind) => return Err(failed(format!("content of a {kind}"))),
-        crate::guest::Found::Plain(plain) => plain.bytes,
+        crate::guest::Found::Plain(plain) => plain,
     };
-    let (sha256, content, size) = pass(&mut bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
-    Ok(Read::Inside { kind: "file", sha256: Some(sha256), uid: None, gid: None, mode: None, content, size })
+    let (sha256, content, size) = pass(&mut plain.bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
+    // The owner and group as the instance sees them (`account.read` with `at` answers the same ids), and the mode, of the
+    // descriptor the bytes came from: a caller can require the file's owner as a Node guard does.
+    let (uid, gid) = guest.guest_ids(plain.uid, plain.gid).map_err(failed)?;
+    Ok(Read::Inside {
+        kind: "file",
+        sha256: Some(sha256),
+        uid: Some(uid),
+        gid: Some(gid),
+        mode: Some(format!("{:04o}", plain.mode)),
+        content,
+        size,
+    })
 }
 
 /// The read with its range's bytes sealed to `key`, and their clear form dropped.
@@ -499,7 +510,7 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let guard_unmet = || Failure::new("file.read_guard_unmet", "the file did not meet the read guard");
     let path = system.path(shown);
-    let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
+    let held = match crate::fs::open_path(&path) {
         Ok(held) => held,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
         Err(error) => return Err(failed(error)),
@@ -606,7 +617,7 @@ fn read_guest_entries(system: &impl System, at: &At, path: &str, pattern: &str) 
 fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
-    let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
+    let held = match crate::fs::open_path(&path) {
         Ok(held) => held,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
         Err(error) => return Err(failed(error)),
@@ -792,17 +803,26 @@ fn read_in_listed(system: &impl System, at: &At, path: &str, entries: &Entries) 
     }
 }
 
-/// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or
-/// `present` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with
-/// `incus file pull --archive` into a private folder on the Node, and its digest, numeric owner, mode and asked range come
-/// from that one copy; a folder or a link answers its type alone. Each pull writes at most [`STAGED`] bytes on the Node.
+/// Reads what the entry at `path` inside the instance is, itself, and changes nothing there: `absent`, or `present` with its
+/// `type`. A final link is never followed. A FIFO, socket or device in a verified local container ([`special_in`]) answers
+/// its type, owner, group and mode from its `O_PATH` descriptor, and is never opened. Anything else is read with
+/// [`At::kind`]: a plain file is copied once with `incus file pull --archive` into a private folder on the Node, and its
+/// digest, numeric owner, mode and asked range come from that one copy; a folder or a link answers its type alone. Each pull
+/// writes at most [`STAGED`] bytes on the Node.
 ///
 /// # Errors
 ///
 /// `file.read_failed` for a failed `incus file` call, a copy that is not a plain file or that reaches [`STAGED`] bytes, a
-/// staged copy whose owner or bytes cannot be read, and `content` on a folder or a link.
+/// staged copy whose owner or bytes cannot be read, a FIFO, socket or device whose owner cannot be read, and `content` on
+/// anything but a plain file.
 fn read_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
+    if let Some((kind, uid, gid, mode)) = special_in(system, at, shown).map_err(failed)? {
+        if range.is_some() {
+            return Err(failed(format!("content of a {kind}")));
+        }
+        return Ok(Read::Inside { kind, sha256: None, uid: Some(uid), gid: Some(gid), mode: Some(format!("{mode:04o}")), content: None, size: None });
+    }
     let kind = match at.kind_within(system, shown, Some(STAGED)).map_err(failed)? {
         None => return Ok(Read::Absent),
         Some(Kind::File) => "file",
@@ -825,6 +845,31 @@ fn read_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) ->
         .map_err(failed)?;
     // The entry went between the two calls: nothing is there now.
     Ok(read.unwrap_or(Read::Absent))
+}
+
+/// The type, owner and group inside the instance, and permission bits, of a FIFO, socket or device at `path` in a verified
+/// local container ([`At::guest`]). The entry opens `O_PATH | O_NOFOLLOW` with `openat2(RESOLVE_BENEATH |
+/// RESOLVE_NO_SYMLINKS)` and is only `fstat`ed: `incus file pull` would open it for reading, which fails on a socket, waits
+/// on a FIFO with no writer, and reads a device as a file. `None` for any other entry, and when the container cannot be
+/// verified or the entry cannot be opened this way, so the `incus file` read answers as before.
+fn special_in(system: &impl System, at: &At, path: &str) -> Result<Option<(&'static str, u32, u32, u32)>, String> {
+    use rustix::fs::FileType;
+    let Ok(guest) = at.guest(system) else {
+        return Ok(None);
+    };
+    let Ok(Some(entry)) = guest.entry_across_mounts(path) else {
+        return Ok(None);
+    };
+    let Ok(info) = rustix::fs::fstat(&entry) else {
+        return Ok(None);
+    };
+    let kind = FileType::from_raw_mode(info.st_mode);
+    if !matches!(kind, FileType::Fifo | FileType::Socket | FileType::CharacterDevice | FileType::BlockDevice) {
+        return Ok(None);
+    }
+    let (uid, gid) = guest.seen_ids(info.st_uid, info.st_gid)?;
+    at.still(system, &guest)?;
+    Ok(Some((crate::guest::kind_name(kind), uid, gid, info.st_mode & 0o7777)))
 }
 
 /// The digest of every byte of `stream`, the asked range of them, and with a range the length read.

@@ -11,6 +11,8 @@
 //! - [`promtool_validate`] (`docker.promtool.validate`): one configuration checked with a pinned local image.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //! - [`volume_read`] (`docker.volume.read`): one named volume and the ownership labels ordered by the Gateway.
+//! - [`container_process_create`], [`container_oneshot`], [`container_rename`], [`container_sweep`] and [`container_owned_read`]:
+//!   the primitives of a Process container's replacement (`analytics.update`); see the `process` module.
 //!
 //! The Gateway sends every container name, image name and volume name. The socket is the Docker default unless the input
 //! names another one. A restart's record lives in the executor's journal, which hands it to the primitive, so this crate
@@ -21,6 +23,7 @@ mod configured;
 mod container;
 mod create;
 mod image;
+mod process;
 mod promtool;
 mod volume;
 
@@ -34,6 +37,9 @@ pub use container::{
     Container, Restart,
 };
 pub use image::image_ensure;
+pub use process::{
+    container_oneshot, container_owned_read, container_process_create, container_rename, container_sweep,
+};
 pub use promtool::promtool_validate;
 pub use volume::{volume_dedicated, volume_ensure, volume_read, DedicatedVolume};
 
@@ -91,6 +97,19 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
             7,
             "docker.container.read",
             &["docker.container.read_membership"],
+        ),
+        // `docker.volume.ensure` with `absent` takes `unlabelled`: an older Orbit volume of the exact name without labels.
+        (
+            7,
+            "docker.volume.ensure",
+            &["docker.volume.ensure_unlabelled"],
+        ),
+        // `docker.container.read` with `presence` takes `runtime`: whether the run runs, its main process ID and its restart
+        // count, from the same inspect.
+        (
+            7,
+            "docker.container.read",
+            &["docker.container.read_runtime"],
         ),
     ]
 }

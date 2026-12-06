@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
+import { assert } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 import { Environment } from "npm:@marcbachmann/cel-js@7.6.1";
 
@@ -33,22 +33,6 @@ function endCheckRuns(workflow: string, end: string, paths: Record<string, { int
         }
     }
 }
-
-Deno.test("conn.environment_renew reports on every path, also when the Node step never ran", () => {
-    endCheckRuns("workflow-operation-conn-environment-renew.yaml", "Report the renewal", {
-        "a session issued, a refusal on the Node": { steps: { "Issue the Gateway session": { status: "succeeded" } } },
-        "an unreachable Node": { steps: { "Issue the Gateway session": { status: "failed" } } },
-        "a failed private folder": { steps: { "Create the private folder": { status: "failed" }, "Issue the Gateway session": { status: "skipped" } } },
-    });
-    // The report that now runs on that path names the code the Gateway records for it.
-    const flow = parse(Deno.readTextFileSync(new URL("../workflows/workflow-operation-conn-environment-renew.yaml", import.meta.url))) as {
-        jobs: { steps: (Step & { task: { inputs: { env: Record<string, string> } } })[] }[];
-    };
-    const report = flow.jobs.flatMap((job) => job.steps).find((step) => step.name === "Report the renewal")!.task.inputs.env.ORBIT_RENEW_REPORT;
-    const steps = { "Create the private folder": { status: "failed" }, "Issue the Gateway session": { status: "skipped" } };
-    const value = cel.evaluate(report.trim().replace(/^\$\{\{/, "").replace(/\}\}$/, "").trim(), { inputs: {}, steps, run: { id: "run-1" } });
-    assertEquals(JSON.parse(value as string), { outcome: "failed", error_code: "conn.node_unreachable" });
-});
 
 Deno.test("tasks.dependency_merge confirms on every path, also after a failed mint", () => {
     endCheckRuns("workflow-operation-dependency-merge.yaml", "Confirm the merge", {

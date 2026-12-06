@@ -52,6 +52,23 @@ pub(crate) async fn environment_import_available(node: i64) -> laravel::Result<b
     .await
 }
 
+/// Whether a Node can serve an import inside its serving production release container: sealed and guest file reads, the
+/// `live` link's revision, clear content for the release records, the guest account, and the container's identity.
+pub(crate) async fn release_environment_import_available(node: i64) -> laravel::Result<bool> {
+    let actions = ["account.read", "file.read", "incus.instance.read"];
+    for feature in [
+        "file.read_at",
+        "file.read_sealed",
+        "file.read_link_revision",
+        "file.read_content",
+    ] {
+        if !node_supports(node, feature, &actions).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn node_supports(node: i64, feature: &str, actions: &[&str]) -> laravel::Result<bool> {
     let report = serde_json::from_value::<NodeCapabilities>(node_report(node).await?)
         .map_err(|_| laravel::abort_with(503, "engine.instance_plan_mismatch"))?;

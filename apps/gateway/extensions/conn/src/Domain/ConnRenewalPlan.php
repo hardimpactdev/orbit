@@ -28,15 +28,17 @@ final readonly class ConnRenewalPlan
 
     public function __construct(private RustReceiptPlan $plans, private CurrentRecipe $recipe) {}
 
-    /** @return array{action: string, input: array{binary: string, ...}, receipt_expect: array<string, mixed>}|null */
-    public function step(InstanceRuntime $runtime, Node $node, ConnEnvironment $environment): ?array
+    /**
+     * The one step of a renewal, on the executor of the Instance's Node. A renewal has no other path: a Node that does not report
+     * the action refuses with 409 `conn.executor_unavailable` before anything is recorded.
+     *
+     * @return array{action: string, input: array{binary: string, ...}, receipt_expect: array<string, mixed>}
+     */
+    public function step(InstanceRuntime $runtime, Node $node, ConnEnvironment $environment): array
     {
         $kind = AdmitConnRenewalAction::Kind;
-        if (! in_array($kind, config()->array('orbit.rust_receipt_plans'), true)) {
-            return null;
-        }
-        if (OperationVersions::admit($kind) !== 1 || ! $this->plans->available($kind, $node->id, [self::Action], [])) {
-            throw new ResourceOperationException('conn.renewal_unavailable', 'The Gateway or Instance Node cannot run signed session renewal.', 503);
+        if (OperationVersions::admit($kind) !== 1 || ! $this->plans->available($kind, $node->id, [self::Action], [], owned: true)) {
+            throw new ResourceOperationException('conn.executor_unavailable', "The Instance's Node cannot run the session renewal on its executor.", 409);
         }
         $folders = $this->recipe->currentRecipe()->instances;
         $server = $runtime->server();

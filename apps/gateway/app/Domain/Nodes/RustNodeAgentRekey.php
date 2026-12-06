@@ -8,6 +8,7 @@ use App\Actions\Operations\StartOperationAction;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
@@ -46,7 +47,7 @@ final readonly class RustNodeAgentRekey
     {
         $recipient = is_string($node->executor_database_recipient) ? base64_decode($node->executor_database_recipient, true) : false;
         if ($recipient === false || strlen($recipient) !== SODIUM_CRYPTO_BOX_PUBLICKEYBYTES
-            || ! $this->worker->available(self::Kind, $node->id, self::Actions, [self::RecipientFeature], owned: true)) {
+            || ! $this->worker->available(self::Kind, $node->id, self::Actions, [self::RecipientFeature, UnitStability::Feature], owned: true)) {
             throw new ResourceOperationException('node.executor_unavailable', 'The Node executor cannot rekey the agent. Run orbit node:converge <node> --base to enroll its recipient and actions.', 409);
         }
 
@@ -94,13 +95,15 @@ final readonly class RustNodeAgentRekey
 
         $file = ['path' => self::Path, 'sha256' => $verifier];
         $unit = ['unit' => self::Unit, 'budget_ms' => 30_000];
+        // A crash-looping agent reads `active` right after the restart: the second read must see the same restart count.
         $this->worker->bind($operation, [
             'write-agent-key' => ['action' => 'file.sealed.ensure', 'input' => [
                 ...$file, 'recipient_path' => self::RecipientPath, 'from_sha256' => $current,
                 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600'],
             ]],
             'restart-agent' => ['action' => 'systemd.unit.restart', 'input' => $unit, 'receipt_expect' => ['state' => 'restarted']],
-            'verify-agent' => ['action' => 'systemd.unit.read', 'input' => $unit, 'expect' => ['active_state' => 'active']],
+            'verify-agent' => UnitStability::first($unit),
+            'verify-agent-stable' => UnitStability::second('verify-agent', $unit),
             'verify-key' => ['action' => 'file.private.match', 'input' => $file, 'expect' => ['matches' => true]],
         ]);
 

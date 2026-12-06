@@ -159,19 +159,15 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     app.scope(async || laravel::task::spawn(crate::families::core_ops::vault_public::drain_copies()))
                         .await;
                 }
-                if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
+                // The private Task cancel writer runs in the worker: the same account, database and ORBIT_HOME as PHP.
+                if !forward_peer
+                    && let Some(socket) = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|path| !path.is_empty())
+                {
+                    let main = std::path::PathBuf::from(std::env::var_os("DB_DATABASE").unwrap_or_else(|| "gateway.sqlite".into()));
+                    let home = std::path::PathBuf::from(std::env::var_os("ORBIT_HOME").unwrap_or_else(|| "/var/lib/orbit".into()));
                     app.scope(async || laravel::task::spawn(async move {
-                        let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {
-                            tracing::error!("The Swamp execution copy transport is unavailable");
-                            return;
-                        };
-                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        loop {
-                            tick.tick().await;
-                            if crate::swamp_execution_copies::drain(&transport).await.is_err() {
-                                tracing::error!("The Swamp execution copy handoff drain failed");
-                            }
+                        if let Err(error) = crate::task_cancel::listen(std::path::Path::new(&socket), &main, home.join("locks/task-execution")).await {
+                            tracing::error!(%error, "The private Task cancel writer stopped");
                         }
                     })).await;
                 }

@@ -426,7 +426,9 @@ fn container_body(state: &State, name: &str) -> Value {
             .or_insert_with(|| secret.clone());
     }
     let mut body = json!({"Id": found.id, "Name": format!("/{name}"), "Image": found.image,
-        "State": {"Status": found.status, "StartedAt": found.started_at},
+        "State": {"Status": found.status, "StartedAt": found.started_at, "Running": found.status == "running",
+                  "Pid": if found.status == "running" { 4242 } else { 0 }},
+        "RestartCount": 2,
         "HostConfig": {"AutoRemove": found.auto_remove},
         "Mounts": mounts,
         "NetworkSettings": {"Networks": networks, "IPAddress": found.secret.clone().unwrap_or_else(|| "172.17.0.2".to_owned())},
@@ -1045,6 +1047,28 @@ fn presence_read_distinguishes_a_missing_container_from_an_inspect_failure() {
         .insert("json", (500, None, None));
     assert_eq!(read(), Err("docker.api_failed"));
     assert_eq!(fake.changing().len(), 0);
+}
+
+#[test]
+fn presence_runtime_read_adds_the_run_process_and_restart_count() {
+    let fake = Fake::new();
+    let input = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 3, "presence": true, "runtime": true});
+    let read = || crate::container_read_presence(&input).map_err(|error| error.code);
+    assert_eq!(read(), Ok(None));
+
+    fake.with("web-1", &"a".repeat(64), "running");
+    let runtime = read().unwrap().unwrap().runtime.unwrap();
+    assert_eq!((runtime.running, runtime.pid, runtime.restart_count), (true, 4242, 2));
+    let answer = serde_json::to_value(read().unwrap().unwrap()).unwrap();
+    assert_eq!(answer["runtime"], json!({"running": true, "pid": 4242, "restart_count": 2}));
+
+    let plain = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 3, "presence": true});
+    assert!(crate::container_read_presence(&plain).unwrap().unwrap().runtime.is_none());
+    for bad in [json!(false), json!("yes"), Value::Null] {
+        let mut order = input.clone();
+        order["runtime"] = bad;
+        assert_eq!(crate::container_read_presence(&order).map_err(|error| error.code), Err("docker.input_invalid"));
+    }
 }
 
 #[test]
@@ -3370,4 +3394,34 @@ fn an_image_without_create_or_parity_is_still_refused() {
     let order = json!({"socket": fake.socket, "name": "web-1", "state": "running", "timeout_seconds": 3, "image": DIGEST});
     assert_eq!(ensure_code(&order), Err("docker.input_invalid"));
     assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn unlabelled_absent_takes_an_older_orbit_volume_and_keeps_another_owners() {
+    // No labels at all, or labels outside the order's keys: Orbit's older volume of the exact name goes.
+    for labels in [Value::Null, json!({"owner": "else"})] {
+        let fake = Fake::new();
+        fake.keep_sentinel("data", "sentinel", "older", &labels);
+        let mut order = fake.volume_order("absent");
+        order["unlabelled"] = json!(true);
+        assert_eq!(volume_code(&order), Ok(1), "{labels}");
+        assert_eq!(fake.volume_data("data"), None, "{labels}");
+        assert_eq!(volume_code(&order), Ok(0), "a repeat");
+    }
+    // One of the order's keys names another owner: it stays.
+    for labels in [
+        json!({"com.orbit.managed": "metrics"}),
+        json!({"com.orbit.managed": "metrics", "com.orbit.metrics.volume": "other"}),
+    ] {
+        let fake = Fake::new();
+        fake.keep_sentinel("data", "sentinel", "survives", &labels);
+        let mut order = fake.volume_order("absent");
+        order["unlabelled"] = json!(true);
+        assert_eq!(volume_code(&order), Err("docker.volume_label_mismatch"), "{labels}");
+        assert_eq!(fake.file("data", "sentinel").as_deref(), Some("survives"), "{labels}");
+    }
+    let fake = Fake::new();
+    let mut order = fake.volume_order("present");
+    order["unlabelled"] = json!(true);
+    assert_eq!(volume_code(&order), Err("docker.input_invalid"));
 }

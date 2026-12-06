@@ -9,6 +9,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Schedule;
@@ -160,6 +161,7 @@ final readonly class RustInstanceTransfer
                 'http.probe' => ['http.probe.request'],
                 'systemd.unit.ensure' => ['systemd.unit.strict', 'systemd.unit.strict_parity'],
                 'systemd.manager.ensure' => ['systemd.manager.ensure_force'],
+                'systemd.unit.read' => UnitStability::features($spec),
                 default => [],
             };
             $features[$node] = [...($features[$node] ?? []), ...$needed];

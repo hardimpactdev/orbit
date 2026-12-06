@@ -67,7 +67,9 @@ final class RecordEventBroadcaster
         DB::afterCommit(function () use ($type, $id, $data, $channel): void {
             // The envelope, with its `at`, is made at the commit; only its delivery waits for the response.
             $event = new RecordBroadcast($type, $id, $data, $channel);
-            $this->whenSending(fn () => $this->deliver($event, ['type' => $type->value, 'id' => $id]));
+            $this->whenSending(function () use ($event, $type, $id): void {
+                $this->deliver($event, ['type' => $type->value, 'id' => $id]);
+            });
         });
     }
 
@@ -102,40 +104,54 @@ final class RecordEventBroadcaster
     }
 
     /**
-     * Sends one event now to every Reverb server that holds clients. A failure is logged with `$context` and never thrown.
+     * Sends one event now to every Reverb server that holds clients. A failure is logged with `$context` and never thrown; the
+     * answer says whether the serving server took it, so a durable relay can keep the event for a retry.
      *
      * @param  array<string, mixed>  $context
      */
-    public function deliver(RecordBroadcast $event, array $context): void
+    public function deliver(RecordBroadcast $event, array $context): bool
     {
-        $this->deliverReverb($event, $context);
+        $served = $this->deliverReverb($event, $context);
+        $this->publishBus($event);
+
+        return $served;
+    }
+
+    /** Publishes an `orbit` record event to the machine bus (NATS `EVENTS`); other channels have no bus copy. */
+    public function publishBus(RecordBroadcast $event): void
+    {
         if ($event->channel === 'orbit') {
             app(EngineBus::class)->publishEvent($event->type, $event->id, $event->at, $event->data);
         }
     }
 
     /** @param array<string, mixed> $context */
-    private function deliverReverb(RecordBroadcast $event, array $context): void
+    /**
+     * Whether the serving server took the event; the old server of a move is only tried.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    public function deliverReverb(RecordBroadcast $event, array $context): bool
     {
         try {
             $connections = $this->realtime->all();
         } catch (Throwable $exception) {
             $this->failed($context, $exception);
 
-            return;
+            return false;
         }
 
         if ($connections === []) {
             // Best-effort: when no websocket role is active this leaves the default `null` connection in
             // place, and the event still fires but broadcasts nowhere.
-            $this->send(static fn () => event($event), $context);
-
-            return;
+            return $this->send(static fn () => event($event), $context);
         }
+
+        $served = false;
 
         foreach ($connections as $index => $connection) {
             if ($index === 0) {
-                $this->send(function () use ($connection, $event): void {
+                $served = $this->send(function () use ($connection, $event): void {
                     $this->realtime->configureBroadcasting($connection);
                     event($event);
                     if (getenv('ORBIT_TRACE_RECORD_BROADCAST') === '1') {
@@ -173,6 +189,8 @@ final class RecordEventBroadcaster
             // Later broadcasts in this request start again from the serving server.
             Broadcast::purge('reverb');
         }
+
+        return $served;
     }
 
     /**

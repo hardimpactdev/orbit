@@ -24,6 +24,11 @@ EXECUTOR_UNIT = 'orbit-executor.service'
 EXECUTOR_BATCH = '/run/orbit-proof-executor-batch'
 ENGINE_UNIT = 'orbit-gateway-engine.service'
 NATS_UNIT = 'nats-server.service'
+# What a fleet that already runs the bus holds on its nested Gateway (a migration clone: converge installed NATS, the engine and the
+# keys). A fleet without any of it (a CI proof-pool fleet) gets the fixture's own bus; one with only part of it is refused.
+BUS_PATHS = ('/etc/nats', '/usr/local/bin/nats-server', '/var/lib/nats', '/etc/systemd/system/' + NATS_UNIT,
+             '/etc/systemd/system/' + ENGINE_UNIT)
+BUS_KEYS = ('NATS_SEED', 'ENGINE_KINDS', 'EXECUTOR_PUBLIC_KEYS', 'EXECUTOR_SIGNING_KEY')
 POOL = 'orbit-instances'
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
 CREATE_STEPS = {'clone', 'fetch', 'prepare', 'start', 'checkout', 't3'}
@@ -169,6 +174,9 @@ class CloneLane:
         # Only the clone and route fixtures (steps.py) name their repository by anonymous_origin; a task sync needs a GitHub origin.
         self.anonymous_source = False
         self.installed = False
+        # True when the fleet already ran the bus and the fixture took it as it was (adopt): cleanup then puts back only the .env
+        # and the executor settings, never the fleet's NATS server, engine, user or bus guard.
+        self.adopted = False
         self.closed = False
         self.taken = []   # the Nodes whose batch executor this fixture configures (take_executor)
         self.firewall_added = False
@@ -272,10 +280,12 @@ class CloneLane:
         """Take the executor the batch setup installed and configured on `node` for this fixture: it must run the delivery, and its
         settings are kept aside for `give_back_executor`."""
         self.executor_digests(node)
-        self.guest(node, 'sh', '-eu', '-c', '''
-            test ! -e "$1"
+        # On a fleet without a bus the executor must not be on one yet; an adopted fleet's executor already is, with its own guard.
+        fresh = '' if self.adopted else '''
             test ! -e /etc/orbit/executor/nats.json
-            if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi
+            if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi'''
+        self.guest(node, 'sh', '-eu', '-c', '''
+            test ! -e "$1"''' + fresh + '''
             install -d -m 0700 "$1"
             cp -a /etc/orbit/executor "$1/executor"
             cp -a /etc/systemd/system/orbit-executor.service "$1/unit"
@@ -284,9 +294,11 @@ class CloneLane:
 
     def give_back_executor(self, node):
         """Put back the batch setup's executor settings on `node` and run it again, as the next case of the batch expects."""
+        # The bus guard is the fixture's own only on a fleet it gave a bus; an adopted fleet's guard stays.
+        guard = '' if self.adopted else '''
+            nft delete table inet orbit_bus_guard 2>/dev/null || :'''
         self.guest(node, 'sh', '-eu', '-c', '''
-            systemctl stop orbit-executor.service 2>/dev/null || :
-            nft delete table inet orbit_bus_guard 2>/dev/null || :
+            systemctl stop orbit-executor.service 2>/dev/null || :''' + guard + '''
             rm -rf /etc/orbit/executor
             cp -a "$1/executor" /etc/orbit/executor
             cp -a "$1/unit" /etc/systemd/system/orbit-executor.service
@@ -297,9 +309,28 @@ class CloneLane:
         ''', 'sh', EXECUTOR_BATCH)
         self.taken.remove(node)
 
+    def bus_state(self):
+        """`(found, missing)`: the parts of a running bus (BUS_PATHS, the `nats` user, the BUS_KEYS with a value in the Gateway's
+        .env) that the nested Gateway holds, and those it lacks."""
+        found = set(self.guest('gateway', 'sh', '-c', '''
+            env=$1; shift
+            if getent passwd nats >/dev/null; then echo user:nats; fi
+            for key in NATS_SEED ENGINE_KINDS EXECUTOR_PUBLIC_KEYS EXECUTOR_SIGNING_KEY; do
+                if grep -qE "^ORBIT_${key}=." "$env"; then echo "env:$key"; fi
+            done
+            for path; do if test -e "$path"; then echo "path:$path"; fi; done
+        ''', 'sh', self.gateway_app + '/.env', *BUS_PATHS).split())
+        wanted = {'user:nats', *(f'env:{key}' for key in BUS_KEYS), *(f'path:{path}' for path in BUS_PATHS)}
+        return found & wanted, wanted - found
+
     def install(self):
-        gateway_paths = (GUEST_STATE, '/etc/nats', '/usr/local/bin/nats-server', '/var/lib/nats',
-                         '/etc/systemd/system/' + NATS_UNIT, '/etc/systemd/system/' + ENGINE_UNIT)
+        found, missing = self.bus_state()
+        if found:
+            require(not missing, 'the nested Gateway runs only part of a bus, so the fixture can neither adopt it nor install its own: '
+                    f'it has {", ".join(sorted(found))} but lacks {", ".join(sorted(missing))}')
+            self.adopt()
+            return
+        gateway_paths = (GUEST_STATE, *BUS_PATHS)
         self.guest('gateway', 'sh', '-eu', '-c', 'user=$1; shift; if getent passwd "$user" >/dev/null; then exit 1; fi; for path; do test ! -e "$path"; done',
                    'sh', 'nats', *gateway_paths)
         self.guest('gateway', 'sh', '-eu', '-c', '''
@@ -353,6 +384,60 @@ class CloneLane:
         self.gateway_php('orbit:engine-setup')
         self.systemctl('gateway', 'start', ENGINE_UNIT)
         self.systemctl('gateway', 'restart', *APP_SERVICES)
+
+    def adopt(self):
+        """Take the bus a fleet already runs (a migration clone): its NATS server, engine and keys stay as converge made them. They
+        must be healthy and agree with what the Gateway renders; the fixture adds only the lane's engine kinds the fleet lacks, and keeps
+        the .env aside so that cleanup puts it back exactly."""
+        for unit in (NATS_UNIT, ENGINE_UNIT):
+            state = self.guest('gateway', 'sh', '-c', 'systemctl is-active "$1" || :', 'sh', unit)
+            require(state == 'active', f'the fleet runs a bus, but its {unit} is {state or "unknown"}')
+        env = self.gateway_app + '/.env'
+        facts = dict(line.split('=', 1) for line in self.guest('gateway', 'sh', '-c', '''
+            printf 'state=%s\\n' "$(if test -e "$2"; then echo present; else echo absent; fi)"
+            printf 'destroy=%s\\n' "$(grep -cE '^ORBIT_INSTANCES_DEFAULT_DESTROY_PROJECTS=' "$1" || :)"
+            printf 'lines=%s\\n' "$(grep -cE '^ORBIT_ENGINE_KINDS=' "$1" || :)"
+            printf 'kinds=%s\\n' "$(sed -n 's/^ORBIT_ENGINE_KINDS=//p' "$1" | head -n 1)"
+        ''', 'sh', env, GUEST_STATE).splitlines())
+        require(facts.get('state') == 'absent', f'{GUEST_STATE} is left from an earlier fixture')
+        require(facts.get('destroy') == '0', 'the Gateway .env already names ORBIT_INSTANCES_DEFAULT_DESTROY_PROJECTS')
+        require(facts.get('lines') == '1', 'the Gateway .env names ORBIT_ENGINE_KINDS more than once')
+        current = [kind for kind in facts.get('kinds', '').split(',') if kind]
+        self.guest('gateway', 'sh', '-eu', '-c', 'install -d -m 0711 "$2"; install -m 0600 "$1" "$2/gateway-env"', 'sh', env, GUEST_STATE)
+        self.installed = True
+        self.adopted = True
+        self.take_executor(self.node)
+        self.kinds_added = [kind for kind in self.KINDS if kind not in current]
+        if self.kinds_added:
+            # The file keeps its owner and mode: the new content is written into it, not moved over it.
+            self.guest('gateway', 'sh', '-eu', '-c', '''
+                next=$(mktemp "$1.XXXXXX")
+                grep -vE '^ORBIT_ENGINE_KINDS=' "$1" > "$next" || :
+                printf 'ORBIT_ENGINE_KINDS=%s\\n' "$2" >> "$next"
+                cat "$next" > "$1"
+                rm -f "$next"
+            ''', 'sh', env, ','.join(current + self.kinds_added))
+            self.gateway_php('config:clear')
+            self.systemctl('gateway', 'restart', ENGINE_UNIT, *APP_SERVICES)
+        settings = self.helper('configuration')
+        self.routes = settings['routes']
+        require(set(self.KINDS) <= set(self.routes), f'the engine does not route the lane\'s kinds {list(self.KINDS)}: {self.routes}')
+        self.check_executor(self.node, self.node_id, settings)
+        self.nats_identity = {'version': self.guest('gateway', '/usr/local/bin/nats-server', '--version'),
+                              'binary_sha256': self.guest('gateway', 'sha256sum', '/usr/local/bin/nats-server').split()[0],
+                              'adopted': True, 'kinds_added': self.kinds_added}
+
+    def check_executor(self, node, node_id, settings):
+        """An adopted fleet's executor on `node` must trust every key the Gateway signs with, name its own Node and reach the
+        Gateway's bus. Its gateway.pub may hold more: the batch setup pins the proof key's public half beside the Gateway's keys."""
+        held = set(self.guest(node, 'cat', '/etc/orbit/executor/gateway.pub').split())
+        missing = [key for key in settings['executor_keys'].split() if key not in held]
+        require(settings['executor_keys'].split() and not missing,
+                f'{node}: the executor\'s gateway.pub lacks {len(missing)} of the Gateway\'s ORBIT_EXECUTOR_PUBLIC_KEYS (mismatched keys)')
+        require(self.guest(node, 'cat', '/etc/orbit/executor/node') == str(node_id), f'{node}: the executor does not name Node {node_id}')
+        bus = json.loads(self.guest(node, 'cat', '/etc/orbit/executor/nats.json'))
+        require(bus.get('url') == json.loads(settings['executor_bus'])['url'],
+                f'{node}: the executor\'s bus {bus.get("url")} is not the Gateway\'s')
 
     def set_capability(self, enabled):
         if self.capability is not enabled:
@@ -1523,6 +1608,13 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
     def uninstall(self):
         for node in list(self.taken):
             self.give_back_executor(node)
+        if self.adopted:
+            # Only what the fixture changed goes back: the .env (the lane's engine kinds, a cleanup's destroy projects). The fleet's
+            # NATS server, engine, user and firewall rule stay.
+            self.guest('gateway', 'sh', '-eu', '-c', 'cat "$1/gateway-env" > "$2/.env"; rm -rf "$1"', 'sh', GUEST_STATE, self.gateway_app)
+            self.gateway_php('config:clear')
+            self.systemctl('gateway', 'restart', ENGINE_UNIT, *APP_SERVICES)
+            return
         if self.firewall_added:
             self.guest('gateway', 'ufw', '--force', 'delete', 'allow', 'in', 'on', 'orbit', 'from', self.node_ip,
                        'to', self.gateway_address, 'port', 4222, 'proto', 'tcp')

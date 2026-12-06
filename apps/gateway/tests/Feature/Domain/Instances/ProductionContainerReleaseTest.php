@@ -2,15 +2,18 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
 use App\Actions\Instances\ListInstanceReleasesAction;
 use App\Actions\Instances\StartInstanceDeployAction;
 use App\Actions\Instances\StartInstanceEnvironmentImportAction;
 use App\Actions\Instances\StartInstanceEnvironmentSyncAction;
 use App\Actions\Instances\StartInstanceRollbackAction;
 use App\Domain\DatabaseConnections\DatabaseConnectionEnvProjection;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\ContainerProcessCommands;
 use App\Domain\Instances\Deployment\AutomaticDeployFailure;
 use App\Domain\Instances\Deployment\ContainerHostPaths;
+use App\Domain\Instances\Deployment\InstanceRollbackProjection;
 use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\Deployment\ProductionContainerUnits;
 use App\Domain\Instances\Deployment\SharedPaths;
@@ -158,6 +161,38 @@ describe('production container deployments', function (): void {
         expect($first->refresh()->production_release['live'])->toBe($a)->and($first->production_release['old'])->toBe($b);
     });
 
+    it('reports a Rust rollback restore: restored when the live release came back, unstable when it crash-loops', function (string $code, ?array $receipt, ?bool $restored, string $step): void {
+        $instance = appProdReleasePlacement($this->prod, 'restore-'.substr(md5($code.json_encode($receipt)), 0, 8));
+        $deploy = app(StartInstanceDeployAction::class);
+        [$a, $b] = [str_repeat('a', 40), str_repeat('b', 40)];
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $a));
+        appProdReleaseReceipt($deploy->execute($instance, 'operator', null, $b));
+        $before = $instance->refresh()->production_release;
+        $back = app(StartInstanceRollbackAction::class)->execute($instance, substr($a, 0, 12), 'operator', null);
+        $now = now()->getTimestampMs();
+        $back->forceFill(['state' => [...$back->state, 'swamp_run_id' => EngineRun::runIdOf($back->id), 'engine' => [
+            'owner' => 'rust', 'started_ms' => $now - 100, 'finished_ms' => $now,
+            'receipt_plan' => ['kind' => 'instance.rollback', 'fence' => $back->lock_key],
+            'receipt_outcome' => ['status' => 'failed', 'timed_out' => false, 'error_code' => $code],
+            'receipt_result' => $receipt === null ? [] : [...$receipt, 'live' => $b, 'old' => $a, 'artifact' => $before['artifact']],
+        ]]])->save();
+        app(InstanceRollbackProjection::class)->applyReceipt($back);
+
+        $back->refresh();
+        $row = InstanceDeployment::findOrFail($back->state['deployment_id']);
+        expect($back->status->value)->toBe('failed')
+            ->and($back->error_code)->toBe($code)
+            ->and($back->result['failed_step'])->toBe($step)
+            ->and($back->result['restored'] ?? null)->toBe($restored)
+            ->and($row->failed_step)->toBe($step)
+            ->and($row->selected_release)->toBe($code === 'deployment.restore_unstable' ? null : substr($b, 0, 12))
+            ->and($instance->refresh()->production_release)->toBe($before);
+    })->with([
+        'restored after a failed switch' => ['deployment.not_ready', ['restored' => true], true, 'Check the Instance candidate'],
+        'restore crash-loops' => ['deployment.restore_unstable', null, false, 'Restore the serving release'],
+        'failed before the switch' => ['deployment.not_ready', [], null, 'Check the Instance candidate'],
+    ]);
+
     it('dispatches one private input to the admitted Instance and refuses changed placement material', function (): void {
         $instance = appProdReleasePlacement($this->prod, 'private-material');
         foreach (['DB_CONNECTION' => 'sqlite', 'DB_DATABASE' => '/home/orbit-app-'.$instance->project_id.'/database.sqlite'] as $key => $value) {
@@ -290,9 +325,24 @@ describe('production container deployments', function (): void {
         $schedule = app(ScheduleTargetResolver::class)->placement(ScheduleTargetType::Instance, $instance->id);
         expect($schedule->container)->toBe($target)->and($schedule->workingDirectory)->toBe('/srv/workspace/current')
             ->and($schedule->user)->toBe('orbit');
+        config(['orbit.rust_families' => 'instance', 'orbit.rust_socket' => '/test/rust.sock', 'orbit.rust_engine_socket' => '/test/engine.sock',
+            'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+        $bus = $this->mock(MachineBus::class);
+        $bus->shouldReceive('nodeFeatures')->with($instance->node_id)->andReturn([]);
+        $bus->shouldReceive('nodeActions', 'nodeTargetActions')->with($instance->node_id)->andReturn(['account.read', 'file.read', 'incus.instance.read']);
+        expect(fn () => app(StartInstanceEnvironmentImportAction::class)->execute($instance, true))
+            ->toThrow(fn (ResourceOperationException $exception) => expect($exception->errorCode)->toBe('env.executor_unavailable'));
+        expect(Operation::query()->where('kind', 'instance.env_import')->exists())->toBeFalse();
+        $bus = $this->mock(MachineBus::class);
+        $bus->shouldReceive('nodeFeatures')->with($instance->node_id)->andReturn(['file.read_at', 'file.read_sealed', 'file.read_link_revision', 'file.read_content']);
+        $bus->shouldReceive('nodeActions', 'nodeTargetActions')->with($instance->node_id)->andReturn(['account.read', 'file.read', 'incus.instance.read']);
+        $bus->shouldReceive('publishStart')->once();
         $import = app(StartInstanceEnvironmentImportAction::class)->execute($instance, true);
+        expect($import->input)->toMatchArray(['replace' => true, 'production_control' => $target,
+            'direct_import' => ['node_id' => $instance->node_id, 'base' => '/srv/workspace/current', 'user' => 'orbit']])
+            ->and($import->state['engine'])->toMatchArray(['owner' => 'rust', 'instance_plan' => 'instance.env_import.host'])
+            ->and($import->state)->not->toHaveKey('swamp_start');
         $projection = app(NativeInstanceEnvironmentImportProjection::class);
-        expect($projection->input($import)['intent'])->toMatchArray(['base' => '/srv/workspace/current', 'user' => 'orbit', 'production_control' => $target]);
         $import->update(['lock_key' => null, 'status' => 'succeeded']);
         $sync = app(StartInstanceEnvironmentSyncAction::class)->execute($instance);
         expect($sync->input['production_control'])->toBe($target)

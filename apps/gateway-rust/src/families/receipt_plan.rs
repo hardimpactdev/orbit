@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
 use super::core_ops::analytics_enable;
+use super::core_ops::analytics_update;
 use super::core_ops::schedule_run;
 use super::fleet::{cli_converge, conn_server_rollout, rollout};
 use super::gateway::release;
@@ -1041,6 +1042,7 @@ pub(super) async fn advance_plan(
                         state["engine"]["receipt_outcome"]["targets"] =
                             json!(seed_copy::reports(&row, &steps)?);
                     }
+                    let projected = (row.kind == analytics_update::KIND).then(|| state.clone());
                     engine::change(
                         &mut tx,
                         id,
@@ -1049,6 +1051,10 @@ pub(super) async fn advance_plan(
                         vec![state],
                     )
                     .await?;
+                    if let Some(state) = projected {
+                        analytics_update::project(&mut tx, &row, &state, &steps, &plan["intent"])
+                            .await?;
+                    }
                 }
                 None
             };
@@ -1141,9 +1147,20 @@ pub(super) async fn advance_plan(
             if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
                 input = json!({"power_check": spec["power_check"], "input": input});
             }
-            engine::put_content(step.node_id, &mut input).await?;
-            if !receipt_bound::publish_plan_step(id, &step, input, fence.as_deref()).await? {
-                return Ok(());
+            if spec["seal_environment"] == true {
+                // analytics.update: the Process environment travels only in the order's sealed box.
+                let signed = analytics_update::sign_sealed(id, &step, input).await;
+                let fence = fence
+                    .as_deref()
+                    .ok_or_else(|| engine::fail("engine.fence_missing"))?;
+                if !receipt_bound::publish_signed_step(id, &step, signed, fence, i64::MAX).await? {
+                    return Ok(());
+                }
+            } else {
+                engine::put_content(step.node_id, &mut input).await?;
+                if !receipt_bound::publish_plan_step(id, &step, input, fence.as_deref()).await? {
+                    return Ok(());
+                }
             }
         } else {
             if !read(
@@ -1858,6 +1875,37 @@ mod tests {
             &prepared,
             r#"{"active_state":"active","n_restarts":3}"#
         ));
+    }
+
+    /// A unit with `ExecStart=/bin/false` and `Restart=always` reads `active/running` with `n_restarts` 0 right after
+    /// `systemctl restart` (systemd 259). Only the pinned second read tells it from a running service.
+    #[test]
+    fn stability_pair_fails_a_crash_looping_service() {
+        let spec = json!({
+            "action": "systemd.unit.read", "expect": {"active_state": "active"},
+            "delay_after": "verify-agent", "delay_ms": 10000,
+            "expect_from": {"step": "verify-agent", "field": "n_restarts"}
+        });
+        let first = r#"{"active_state":"active","n_restarts":0}"#;
+        assert!(evidence(
+            &json!({"expect": {"active_state": "active"}}),
+            first
+        ));
+        let mut captured = step(2, "verify-agent", Some(first));
+        captured.done_ms = Some(1000);
+        let prepared = prepare(&spec, &step(3, "verify-agent-stable", None), &[captured])
+            .unwrap()
+            .unwrap();
+        for (second, stable) in [
+            (r#"{"active_state":"active","n_restarts":0}"#, true),
+            (r#"{"active_state":"activating","n_restarts":2}"#, false),
+            (r#"{"active_state":"activating","n_restarts":0}"#, false),
+            (r#"{"active_state":"active","n_restarts":1}"#, false),
+            (r#"{"active_state":"failed","n_restarts":5}"#, false),
+            (r#"{"active_state":"active"}"#, false),
+        ] {
+            assert_eq!(evidence(&prepared, second), stable, "{second}");
+        }
     }
 
     #[test]
