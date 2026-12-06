@@ -177,7 +177,13 @@ fn unresolved_reference(spec: &Value, step: &StepRow, steps: &[StepRow]) -> Opti
         let value = serde_json::from_str::<Value>(output)
             .ok()
             .and_then(|data| data.get(field).cloned())
-            .filter(|value| if text { value.is_string() } else { !value.is_null() });
+            .filter(|value| {
+                if text {
+                    value.is_string()
+                } else {
+                    !value.is_null()
+                }
+            });
         if value.is_none() {
             return Some("engine.evidence_invalid");
         }
@@ -1940,7 +1946,8 @@ mod tests {
     fn a_reference_to_a_finished_step_without_its_value_fails_at_once() {
         let read = step(3, "read", None);
         let expect = json!({"expect_from": {"step": "create", "field": "id"}});
-        let input = json!({"input_from": {"step": "create", "field": "id", "target": "expected_id"}});
+        let input =
+            json!({"input_from": {"step": "create", "field": "id", "target": "expected_id"}});
         let mut empty = step(2, "create", None);
         empty.status = "done".into();
         for spec in [&expect, &input] {
@@ -1968,7 +1975,11 @@ mod tests {
             for status in ["pending", "sent"] {
                 let mut running = step(2, "create", None);
                 running.status = status.into();
-                assert_eq!(unresolved_reference(spec, &read, &[running]), None, "{status}");
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[running]),
+                    None,
+                    "{status}"
+                );
             }
             assert_eq!(unresolved_reference(spec, &read, &[]), None);
             let created = step(2, "create", Some(r#"{"id":"c1"}"#));
@@ -1979,11 +1990,7 @@ mod tests {
             assert!(prepare(spec, &read, &[created]).unwrap().is_some());
         }
         assert_eq!(
-            unresolved_reference(
-                &input,
-                &read,
-                &[step(2, "create", Some(r#"{"id":7}"#))]
-            ),
+            unresolved_reference(&input, &read, &[step(2, "create", Some(r#"{"id":7}"#))]),
             Some("engine.evidence_invalid")
         );
         assert_eq!(unresolved_reference(&json!({}), &read, &[empty]), None);
