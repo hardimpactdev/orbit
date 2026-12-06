@@ -1718,6 +1718,12 @@ AGENT_PLANTS = {
     # keeps running; a converge writes the unit again.
     'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
                    "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
+    # The agent starts, runs 3 s and exits, and systemd restarts it 1 s later, from the next start on: a crash loop that reads
+    # `active` right after a restart. The running agent keeps running; a converge writes the unit again.
+    'crash_loop': "sed -i -e 's|^ExecStart=.*|ExecStart=/bin/sh -c \"sleep 3; exit 1\"|' -e '/^Restart=/d' -e '/^RestartSec=/d' "
+                  "-e '/^\\[Service\\]$/a Restart=always\\nRestartSec=1' "
+                  "/etc/systemd/system/orbit-agent.service "
+                  "&& grep -qx 'Restart=always' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
     # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
     'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
                    '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
@@ -1725,7 +1731,8 @@ AGENT_PLANTS = {
 
 
 def agent_plant(run, args):
-    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start) or
+    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start),
+    `crash_loop` (an outside change that makes the agent exit 3 s after each start while systemd restarts it) or
     `foreign_key` (someone else's key in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
     node = nodes_of(run, 'agent_plant', args['on'])[0]
     script = AGENT_PLANTS.get(args['kind'])

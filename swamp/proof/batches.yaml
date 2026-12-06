@@ -42,6 +42,9 @@ batches:
       node:agent-rekey that leave app-dev's agent healthy run here, one after another.
   agent-rekey-broken:
     summary: As agent-rekey. A case breaks app-dev's agent unit until a converge writes it again, so no other case may share it.
+  agent-rekey-crashloop:
+    summary: As agent-rekey. A case makes systemd restart app-dev's agent every few seconds until a converge writes the unit again, so
+      no other case may share it.
   agent-rekey-foreign:
     summary: As agent-rekey. A case puts someone else's key in app-dev's agent key file, so no other case may share it.
   database-foreign-owner:
