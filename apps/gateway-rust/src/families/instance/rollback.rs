@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Next;
+use super::stability::{self, Stability};
 use crate::engine::{StepRow, fail};
 
 const INVALID: &str = "deployment.selection_invalid";
@@ -331,6 +332,20 @@ impl Cutover<'_> {
             };
             let expected = worker["desired"] == "running";
             if unit_policy(&unit) != Some((expected, expected)) {
+                return self.restore(
+                    &policy,
+                    web_policy,
+                    autostart,
+                    &changed_upstream,
+                    workers,
+                    "deployment.not_ready",
+                );
+            }
+        }
+        match retained_stability(material, steps, &selected_at, web, workers)? {
+            None | Some(Stability::Stable) => {}
+            Some(Stability::Read(next)) => return Ok(next),
+            Some(Stability::Restarted) => {
                 return self.restore(
                     &policy,
                     web_policy,
@@ -1051,6 +1066,33 @@ fn prepare_units(
     Ok(None)
 }
 
+/// The retained web and its running workers must keep their restart counts before the switch. Rollbacks admitted before the
+/// stability pair carry no `stability` marker and keep their single reads.
+fn retained_stability(
+    material: &Value,
+    steps: &[StepRow],
+    at: &Value,
+    web: &str,
+    workers: &[Value],
+) -> laravel::Result<Option<Stability>> {
+    if material["stability"] != true || done(steps, "inventory-published") {
+        return Ok(None);
+    }
+    let mut started = vec![web.to_owned()];
+    for worker in workers
+        .iter()
+        .filter(|worker| worker["desired"] == "running")
+    {
+        started.push(
+            worker["name"]
+                .as_str()
+                .ok_or_else(|| fail(INVALID))?
+                .to_owned(),
+        );
+    }
+    stability::pair(steps, "stable-retained", at, &started).map(Some)
+}
+
 fn unit_read(name: &str, at: &Value, unit: &str) -> Next {
     read(
         name,
@@ -1354,6 +1396,97 @@ fn sha(value: &Value) -> laravel::Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observed(name: &str, output: Value) -> StepRow {
+        StepRow {
+            id: 1,
+            name: name.into(),
+            node_id: 3,
+            action: "systemd.unit.read".into(),
+            target: "3".into(),
+            after: "[]".into(),
+            status: "done".into(),
+            sends: 1,
+            budget_ms: 5000,
+            resend_ms: 1000,
+            first_sent_ms: Some(1000),
+            resend_at_ms: None,
+            done_ms: Some(2000),
+            output: Some(output.to_string()),
+            error_code: None,
+            first_order_expires_ms: None,
+            optional: 0,
+            on_failure: 0,
+            success: None,
+        }
+    }
+
+    #[test]
+    fn retained_units_must_stay_up_before_the_switch() {
+        let at = guest("instance-17-aaaaaaaaaaaa");
+        let web = "orbit-frankenphp.service";
+        let workers = [
+            json!({"name": "orbit-process-1-worker.service", "desired": "running"}),
+            json!({"name": "orbit-process-2-cron.service", "desired": "stopped"}),
+        ];
+        let marked = json!({"stability": true});
+        // A rollback admitted before the pair keeps its single reads.
+        assert!(
+            retained_stability(&json!({}), &[], &at, web, &workers)
+                .unwrap()
+                .is_none()
+        );
+        let Some(Stability::Read(Next::Step { name, spec })) =
+            retained_stability(&marked, &[], &at, web, &workers).unwrap()
+        else {
+            panic!("expected the first stability read");
+        };
+        assert_eq!(
+            (name.as_str(), &spec["input"]["unit"]),
+            ("stable-retained-restarts-0", &json!(web))
+        );
+
+        let running = json!({"active_state": "active", "n_restarts": 0});
+        let mut steps = vec![
+            observed("stable-retained-restarts-0", running.clone()),
+            observed("stable-retained-restarts-1", running.clone()),
+            observed("stable-retained-stable-0", running.clone()),
+        ];
+        let Some(Stability::Read(Next::Step { name, spec })) =
+            retained_stability(&marked, &steps, &at, web, &workers).unwrap()
+        else {
+            panic!("expected the running worker's second read");
+        };
+        assert_eq!(
+            (name.as_str(), &spec["input"]["unit"]),
+            (
+                "stable-retained-stable-1",
+                &json!("orbit-process-1-worker.service")
+            )
+        );
+
+        let mut looping = steps.clone();
+        looping.push(observed(
+            "stable-retained-stable-1",
+            json!({"active_state": "activating", "n_restarts": 1}),
+        ));
+        assert!(matches!(
+            retained_stability(&marked, &looping, &at, web, &workers).unwrap(),
+            Some(Stability::Restarted)
+        ));
+        steps.push(observed("stable-retained-stable-1", running));
+        assert!(matches!(
+            retained_stability(&marked, &steps, &at, web, &workers).unwrap(),
+            Some(Stability::Stable)
+        ));
+        // After the switch the pair is no longer read.
+        steps.push(observed("inventory-published", json!({})));
+        assert!(
+            retained_stability(&marked, &steps, &at, web, &workers)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn guest_listing_captures_the_systemd_worker_names() {

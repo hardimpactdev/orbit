@@ -34,6 +34,8 @@ The worker settles the stored readback. A cancel recorded before the deadline wi
 
 Plans prove that a started or restarted service keeps running with a pair of `systemd.unit.read` steps with `stability: true` (`UnitStability`): the first captures `n_restarts`, the second waits 10 s (`delay_after`, `delay_ms`) and must read `active` with the same count (`expect_from`). For example, a service that exits at once while `Restart=` is set reads `active` right after its start. Node agent rekey, Transfer, Migrate and Fleet Rollout use the pair. Complete's own engine gives `check-unit-stable` a `stable_after` read with the same rule.
 
+The dynamic Instance start and retained rollback planners use the same rule without engine fields: `instance/stability.rs` returns the next read (`not_before_ms` 10 s after its first read) or the result. Start pairs every unit it booted or restarted and the fleet tunnel; rollback pairs the retained web and running workers before the switch. Each admission writes a `stability` marker, so Operations admitted before the pair keep their single reads.
+
 ## Read-only macOS enrollment candidate
 
 PHP validates and admits the ordinary queued `node.add` request, binding the worker owner and Node hold before start. The worker scans the bootstrap host key, checks the approved pin, then reads the platform, managed login and tunnel over pinned SSH. These reads use the Swamp identity and send zero executor orders.

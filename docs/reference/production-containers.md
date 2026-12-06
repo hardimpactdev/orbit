@@ -53,6 +53,8 @@ Draining waits up to 600 seconds for queued send bytes to clear before stopping 
 
 An already converted Instance without database listeners, a separate testing environment or scheduled timers can use the opt-in Rust rollback plan. Before serving the retained release, the plan checks the live selector, release inventory, upstream, and sealed guest identities. It keeps the same Instance hold and confirms the selected release from fresh Node observations after handover.
 
+After it points traffic at the retained release and before it records the new inventory, it reads the retained web unit and each running worker twice, 10 s apart. A unit that systemd restarted between the reads restores the live release, its workers and its publication with `deployment.not_ready`.
+
 Orbit checks the retained release's full commit and sealed artifact before serving it. The former live release stops after the Route check and connection drain. The final inventory records that release as `old`.
 
 ## Sleep and wake
