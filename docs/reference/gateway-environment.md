@@ -48,7 +48,7 @@ Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [re
 
 Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and its local writer to enable [record-only Router removal](/reference/gateway-engine#record-only-router-removal). The setting defaults to empty.
 
-For the [scoped Node receipt plans](/reference/node-agent#agent-secret), set `ORBIT_NODE_AGENT_REKEY_RECIPIENTS` to a JSON object mapping Node IDs to base64 X25519 public keys. Set `ORBIT_NODE_CONVERGE_BUNDLE` to the absolute path of the deployed Swamp bundle. The Gateway runs the stock materializer with cached Deno dependencies. Include `node.agent_rekey` or `node.converge` in `ORBIT_RUST_RECEIPT_PLANS` to select its plan.
+For the [base Converge receipt plan](/reference/node-agent#agent-secret), set `ORBIT_NODE_CONVERGE_BUNDLE` to the absolute path of the deployed Swamp bundle. The Gateway runs the stock materializer with cached Deno dependencies. Include `node.converge` in `ORBIT_RUST_RECEIPT_PLANS` to select its plan. `node.agent_rekey` always runs on the Rust engine and needs no setting.
 
 ### Project worker
 

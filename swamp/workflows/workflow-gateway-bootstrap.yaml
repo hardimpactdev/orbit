@@ -36,7 +36,7 @@ jobs:
       inputs:
         hosts: name:target
         sudo: true
-        argv: '${{ ["timeout", "900", "apt-get", "-o", "DPkg::Lock::Timeout=300"] + (has(inputs.intent.apt_proxy) && inputs.intent.apt_proxy != null ? ["-o", "Acquire::http::Proxy=" + inputs.intent.apt_proxy, "-o", "Acquire::http::Pipeline-Depth=0", "-o", "Acquire::https::Proxy=DIRECT"] : []) + ["install", "--yes", "--no-install-recommends", "ca-certificates", "curl", "git", "python3-pip", "python3-venv"] }}'
+        argv: '${{ ["timeout", "900", "apt-get", "-o", "DPkg::Lock::Timeout=300"] + (has(inputs.intent.apt_proxy) && inputs.intent.apt_proxy != null ? ["-o", "Acquire::http::Proxy=" + inputs.intent.apt_proxy, "-o", "Acquire::http::Pipeline-Depth=0", "-o", "Acquire::https::Proxy=DIRECT"] : []) + ["install", "--yes", "--no-upgrade", "--no-install-recommends", "ca-certificates", "curl", "git", "python3-pip", "python3-venv"] }}'
         timeoutSec: 905
 # The release checkout: its swamp/ folder is the Swamp repository of this Gateway, and its swamp/ansible/ holds the pins.
 - name: release

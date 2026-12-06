@@ -61,11 +61,12 @@ it('keeps task cancellation snapshots together until the idle relay can claim th
     app(RustTaskCancelEffects::class)->relay();
     app(RustFirewallNotices::class)->relay();
 
+    // The claim runs the Task effects; the engine subscriber's own notice relay then sends the released Operation snapshots.
     expect($events)->toBe([
+        ['task_group.updated', 'orbit'],
         ['operation.created', 'orbit'],
         ['operation.updated', 'operation.7'],
         ['operation.updated', 'orbit'],
-        ['task_group.updated', 'orbit'],
     ])->and(DB::table('rust_task_cancel_effects')->count())->toBe(0)
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });

@@ -440,15 +440,28 @@ const RUNTIME_FRESH_SECONDS: i64 = 15;
 /// within `RUNTIME_FRESH_SECONDS`. A runtime that has not reported in that window counts as none.
 async fn runtime_serves() -> laravel::Result<bool> {
     let serving = gateway_db()?
-        .query(
-            "select exists (select 1 from node_roles where role = 'websocket')
-                and exists (select 1 from websocket_runtimes where required = 1
-                            and reported_at >= datetime('now', ?))",
-        )
-        .bind(format!("-{RUNTIME_FRESH_SECONDS} seconds"))
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
         .scalar::<i64>()
         .await?;
     Ok(serving == Some(1))
+}
+
+/// `runtime_serves` inside an admission transaction, where a destroy's guards run first.
+async fn runtime_serves_in(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+    let serving = tx
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
+        .scalar::<i64>()
+        .await?;
+    Ok(serving == Some(1))
+}
+
+const RUNTIME_SERVES: &str = "select exists (select 1 from node_roles where role = 'websocket')
+    and exists (select 1 from websocket_runtimes where required = 1 and reported_at >= datetime('now', ?))";
+
+fn runtime_window() -> String {
+    format!("-{RUNTIME_FRESH_SECONDS} seconds")
 }
 
 fn runtime_unavailable() -> Answer {
@@ -799,6 +812,10 @@ async fn record(
         Ok(pending) => pending,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if needs_runtime(change, &pending) && !runtime_serves_in(tx).await? {
+        // Rolling back undoes everything the intent wrote, a rotation's Instance environments included.
+        return Ok(Err(runtime_unavailable()));
+    }
     let gateway = tx.query("select n.id from nodes n where n.status = 'active' and exists
                             (select 1 from node_roles r where r.node_id = n.id and r.role = 'gateway' and r.status = 'active')
                             order by n.id limit 1")
@@ -836,13 +853,27 @@ async fn record(
     Ok(Ok((data, false)))
 }
 
-/// The state a new Operation starts with. A create records that the Rust Gateway admitted it (`engine.owner`); no engine
-/// loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it. The other changes keep the
-/// empty state until their own phase 1 move.
+/// Whether this admission changes the registry and so needs a Reverb process to apply it: a destroy that removes an app, or
+/// a rotation that issued a new credential. Guards (404, the reserved app, an attached app, an Instance that cannot take the
+/// environment write) and replayed receipts answer before this check, so they never meet the refusal. Creates check before
+/// the credential worker.
+fn needs_runtime(change: Change<'_>, pending: &RegistryIntent) -> bool {
+    matches!(
+        (change, pending),
+        (Change::Destroy(_), RegistryIntent::Remove(_))
+            | (Change::Rotate(_), RegistryIntent::Issued(_))
+    )
+}
+
+/// The state a new Operation starts with. A create, destroy or rotation records that the Rust Gateway admitted it
+/// (`engine.owner`); no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it.
+/// A sync keeps the empty state until its own phase 1 move.
 fn admitted_state(change: Change<'_>) -> Value {
     match change {
-        Change::Create(_) => json!({"engine": {"owner": "rust"}}),
-        Change::Sync | Change::Destroy(_) | Change::Rotate(_) => json!([]),
+        Change::Create(_) | Change::Destroy(_) | Change::Rotate(_) => {
+            json!({"engine": {"owner": "rust"}})
+        }
+        Change::Sync => json!([]),
     }
 }
 
@@ -983,14 +1014,59 @@ mod tests {
     }
 
     #[test]
-    fn only_a_create_starts_owned_by_rust() {
-        assert_eq!(
-            admitted_state(Change::Create("app"))["engine"]["owner"],
-            "rust"
-        );
-        for change in [Change::Sync, Change::Destroy("app"), Change::Rotate("app")] {
-            assert_eq!(admitted_state(change), json!([]));
+    fn app_changes_start_owned_by_rust() {
+        for change in [
+            Change::Create("app"),
+            Change::Destroy("app"),
+            Change::Rotate("app"),
+        ] {
+            assert_eq!(admitted_state(change)["engine"]["owner"], "rust");
         }
+        assert_eq!(admitted_state(Change::Sync), json!([]));
+    }
+
+    #[test]
+    fn only_new_removals_and_rotations_need_a_runtime() {
+        let version = || RegistryVersion {
+            epoch: "e".into(),
+            revision: 1,
+        };
+        let receipt = || RegistryReceipt {
+            id: "r".into(),
+            kind: "rotate".into(),
+            app_name: Some("app".into()),
+            epoch: "e".into(),
+            revision: 2,
+            credential_generation: Some(2),
+            result: "{}".into(),
+        };
+        let app = || App {
+            id: 1,
+            name: "app".into(),
+            app_id: "a".into(),
+            key: "k".into(),
+        };
+        assert!(needs_runtime(
+            Change::Rotate("app"),
+            &RegistryIntent::Issued(receipt())
+        ));
+        assert!(needs_runtime(
+            Change::Destroy("app"),
+            &RegistryIntent::Remove(app())
+        ));
+        // A replayed receipt answers its first Operation, with or without a runtime.
+        assert!(!needs_runtime(
+            Change::Rotate("app"),
+            &RegistryIntent::Recorded(receipt())
+        ));
+        assert!(!needs_runtime(
+            Change::Destroy("app"),
+            &RegistryIntent::Recorded(receipt())
+        ));
+        assert!(!needs_runtime(
+            Change::Sync,
+            &RegistryIntent::Observe(version())
+        ));
     }
 
     #[tokio::test]
@@ -1037,6 +1113,15 @@ mod tests {
             sqlx::query(statement).execute(&mut db).await?;
             let found = app.scope(async || runtime_serves().await).await?;
             assert_eq!(found, serves, "after {statement}");
+            let in_tx = app
+                .scope(async || {
+                    let mut tx = gateway_db()?.begin().await?;
+                    let found = runtime_serves_in(&mut tx).await?;
+                    tx.rollback().await?;
+                    Ok::<_, laravel::Error>(found)
+                })
+                .await?;
+            assert_eq!(in_tx, serves, "in a transaction after {statement}");
         }
         Ok(())
     }

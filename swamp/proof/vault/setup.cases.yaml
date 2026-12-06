@@ -1,0 +1,408 @@
+# The cases of vault:setup. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result and who ran it, what the Gateway stored (the
+# encrypted configuration, read back on the nested Gateway), what Vaultwarden holds after the setup probe, the Activity row and the
+# Reverb events. Every case that sends the account's secrets also checks that they appear in no table, journal line, kept event or
+# log of the nested Gateway. The same cases prove the PHP or the Rust Gateway.
+#
+# The `vault` batch's setup (fleet.py `vault_fixture`) selects the vault family on the Rust Gateway and enables the extension through
+# the API. Case input, someone else's service: a Vaultwarden on app-dev's loopback and its disposable account, organization and
+# collection, which an operator would point vault:setup at. Orbit reaches it through a private Route made with POST /api/v1/routes.
+# The pinned CLI the worker runs comes from the Rust Gateway's install (swamp/ansible/files/gateway-web/orbit-bw-install).
+# The cases share the one Vault and its setup, so they run one at a time, in this order.
+command: vault:setup
+chart: vault/setup
+target: gateway
+sources: [gateway]
+parallel: 1
+
+uncovered:
+  "code:vault.worker_unavailable": "Both reasons need a Gateway without its CLI or without the engine worker's plan, which the product install always provides. The Rust tests prove them: vault_public::tests::setup_without_the_cli_is_refused_and_records_nothing (409, details.reason cli_unavailable, no Operation and no snapshot), vault_public::tests::worker_refusals_name_their_reason and vault_session::tests::only_the_pinned_executable_cli_is_available."
+  "code:vault.gateway_missing": "Needs a fleet without an active Gateway Node; the nested fleet's Gateway serves the request."
+  "code:vault.items_published": "Needs items that a vault:sync published; that is vault.sync's own phase 1 proof."
+  "code:vault.collection_read_only": "The fixture account owns its collection; a read-only collection needs a second account that shares it."
+  "code:vault.kdf_unsupported": "The fixture account uses PBKDF2, as Vaultwarden registers it; an Argon2id account needs a second seed."
+  "code:vault.effect_ambiguous": "Needs an item with the probe's own name, which only a fault between the create and its readback leaves."
+  "code:vault.setup_cleanup_failed": "Needs fault injection between the probe's delete and its readback."
+  "path:cancelled": "Needs a cancel between admission and the worker's first effect; the worker starts within a second."
+
+cases:
+
+  - id: setup-configures
+    batch: vault
+    covers: [main, succeeded]
+    summary: >-
+      The Rust engine worker runs the setup with the pinned CLI: it stores the account encrypted, removes its probe item, records the
+      Activity with both secrets redacted, and a repeat with the same key answers the same Operation.
+    setup:
+      - vault_credentials: {}
+      - events_listen: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          key: vault-proof-setup
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: vault.setup}
+              - {path: data.status, equals: queued}
+              - {path: data.input.intent.url, equals: "${vault_url}"}
+              - {path: data.input.intent.organization, equals: "${vault_organization}"}
+              - {path: data.input.intent.client_secret, absent: true}
+              - {path: data.input.intent.master_password, absent: true}
+              - {path: data.input.execution_secrets, absent: true}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.data.backend, equals: configured}
+              - {path: result.data.email, equals: vault-proof@example.test}
+              - {path: result.data.organization_name, equals: "${vault_organization}"}
+              - {path: result.data.collection_name, equals: "${vault_collection}"}
+    expect:
+      - vault_facts:
+          operation: "${op}"
+          activity: latest
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: operation.local_plan, equals: vault.setup.r1}
+            - {path: operation.swamp_run, equals: false}
+            - {path: operation.status, equals: succeeded}
+            - {path: operation.lock_key, equals: null}
+            - {path: configuration.encrypted, equals: true}
+            - {path: configuration.keys, equals: 10}
+            - {path: configuration.url, equals: "${vault_url}"}
+            - {path: configuration.client_id, equals: "${vault_client_id}"}
+            - {path: configuration.email, equals: vault-proof@example.test}
+            - {path: configuration.organization_name, equals: "${vault_organization}"}
+            - {path: configuration.collection_name, equals: "${vault_collection}"}
+            - {path: configuration.device_identifier, equals: true}
+            - {path: configuration.client_secret_matches, equals: true}
+            - {path: configuration.master_password_matches, equals: true}
+            - {path: last_verified_at, equals: null}
+            - {path: snapshots, equals: 0}
+            - {path: vault_items, equals: 0}
+            - {path: vault_devices, equals: 2}
+            - {path: activity.client_secret, equals: "[REDACTED]"}
+            - {path: activity.master_password, equals: "[REDACTED]"}
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+            - {path: leaks.events, equals: false}
+            - {path: leaks.logs, equals: false}
+      - api:
+          method: GET
+          path: vault
+          expect:
+            status: 200
+            json:
+              - {path: data.configured, equals: true}
+              - {path: data.url, equals: "${vault_url}"}
+              - {path: data.email, equals: vault-proof@example.test}
+      - api:
+          method: PUT
+          path: vault
+          key: vault-proof-setup
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: orbit-proof-replayed-master-password
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data.id, equals: "${op}"}
+      - api:
+          method: PUT
+          path: vault
+          key: vault-proof-setup
+          body:
+            url: https://other-vault.orbit
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          expect: {status: 409, code: operation.idempotency_conflict, request: none}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "vault:setup"}]}
+
+  - id: login-failed
+    batch: vault
+    covers: [main, failed]
+    summary: >-
+      A wrong master password fails the Operation with vault.login_failed, records the last error and keeps the earlier setup in force.
+    setup:
+      - vault_credentials: {}
+      - events_listen: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: orbit-proof-wrong-master-password
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: vault.login_failed}
+              - {path: result.error_code, equals: vault.login_failed}
+    expect:
+      - vault_facts:
+          operation: "${op}"
+          wrong: [orbit-proof-wrong-master-password]
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: operation.lock_key, equals: null}
+            - {path: last_error.code, equals: vault.login_failed}
+            - {path: configuration.client_secret_matches, equals: true}
+            - {path: configuration.master_password_matches, equals: true}
+            - {path: snapshots, equals: 0}
+            - {path: vault_items, equals: 0}
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+            - {path: leaks.events, equals: false}
+            - {path: leaks.logs, equals: false}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: failed}]}
+
+  - id: organization-missing
+    batch: vault
+    covers: [main, failed]
+    summary: An organization the account does not belong to fails the Operation with vault.organization_missing and writes nothing to Vaultwarden.
+    setup:
+      - vault_credentials: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: Orbit proof missing organization
+            collection: "${vault_collection}"
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: vault.organization_missing}
+    expect:
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: last_error.code, equals: vault.organization_missing}
+            - {path: vault_items, equals: 0}
+            - {path: snapshots, equals: 0}
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+
+  - id: collection-missing
+    batch: vault
+    covers: [main, failed]
+    summary: A collection the organization does not hold fails the Operation with vault.collection_missing.
+    setup:
+      - vault_credentials: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: Orbit proof missing collection
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: vault.collection_missing}
+    expect:
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: last_error.code, equals: vault.collection_missing}
+            - {path: vault_items, equals: 0}
+            - {path: leaks.tables, equals: []}
+
+  - id: busy
+    batch: vault
+    covers: [refused]
+    summary: A second setup while the first one runs is refused with vault.sync_busy and starts nothing; the first one still succeeds.
+    setup:
+      - vault_credentials: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body: &valid
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          save: {data.id: op}
+          expect: {status: 202}
+      - api:
+          method: PUT
+          path: vault
+          body: *valid
+          expect: {status: 409, code: vault.sync_busy, request: none}
+    expect:
+      - api:
+          method: GET
+          path: "operations/${op}"
+          expect:
+            status: 200
+            operation:
+              - {path: status, equals: succeeded}
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: vault_items, equals: 0}
+            - {path: snapshots, equals: 0}
+
+  - id: mcp-setup
+    batch: vault
+    covers: [main, succeeded]
+    summary: The MCP tool vault-setup starts the same Rust setup and answers the Operation to poll.
+    setup:
+      - vault_credentials: {}
+    act:
+      - mcp:
+          tool: vault-setup
+          arguments:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: vault.setup}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.data.backend, equals: configured}
+    expect:
+      - vault_facts:
+          operation: "${op}"
+          expect:
+            - {path: operation.engine_owner, equals: rust}
+            - {path: configuration.client_secret_matches, equals: true}
+            - {path: vault_items, equals: 0}
+            # The seed's device and Orbit's one stored device, after every setup of this batch.
+            - {path: vault_devices, equals: 2}
+            - {path: leaks.tables, equals: []}
+            - {path: leaks.journal, equals: false}
+            - {path: leaks.logs, equals: false}
+
+  - id: url-not-orbit
+    batch: vault
+    covers: [refused]
+    summary: >-
+      A URL outside .orbit is refused with 422 naming url, starts nothing, and the refused request's Activity row stores both secrets
+      as [REDACTED].
+    setup:
+      - vault_credentials: {}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: https://vault.example.com
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: "error.details.url[0]", equals: "The url must be an HTTPS origin on a .orbit host, such as https://vault.orbit."}
+    expect:
+      - vault_facts:
+          activity: latest
+          expect:
+            - {path: activity.error_code, equals: validation.failed}
+            - {path: activity.client_secret, equals: "[REDACTED]"}
+            - {path: activity.master_password, equals: "[REDACTED]"}
+            - {path: leaks.tables, equals: []}
+
+  - id: fields-missing
+    batch: vault
+    covers: [refused]
+    summary: A body without the six fields is refused with 422 naming each of them and starts nothing.
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body: {}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: "error.details.url[0]", equals: The url field is required.}
+              - {path: "error.details.client_secret[0]", equals: The client secret field is required.}
+              - {path: "error.details.master_password[0]", equals: The master password field is required.}
+              - {path: "error.details.collection[0]", equals: The collection field is required.}
+    expect:
+      - vault_facts:
+          activity: latest
+          expect:
+            - {path: activity.error_code, equals: validation.failed}
+
+  - id: extension-disabled
+    batch: vault
+    covers: [refused]
+    summary: With the vault extension off, a setup is refused with extension.disabled and starts nothing.
+    setup:
+      - vault_credentials: {}
+      - api: {method: POST, path: extensions/vault/disable, body: {}, expect: {status: 200}}
+    act:
+      - api:
+          method: PUT
+          path: vault
+          body:
+            url: "${vault_url}"
+            client_id: "${vault_client_id}"
+            client_secret: "${vault_client_secret}"
+            master_password: "${vault_master_password}"
+            organization: "${vault_organization}"
+            collection: "${vault_collection}"
+          expect: {status: 409, code: extension.disabled, request: none}
+    expect:
+      - api: {method: POST, path: extensions/vault/enable, body: {}, expect: {status: 200}}
