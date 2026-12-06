@@ -2035,61 +2035,67 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         test_app(&file)
             .scope(async || {
-                admit_test_plan("instance.test", json!({
+                let spec = json!({
                     "action":"file.read", "input":{"path":"/tmp/test"}, "observe":true
-                })).await?;
-                    let mut orders = Vec::new();
-                    for sends in [1, 2] {
-                        advance_with_transport(
-                            1,
-                            sends > 1,
-                            None,
-                            async |id, step, spec, context| {
-                                assert_eq!(step.sends, sends);
-                                assert_eq!(
-                                    context.budget,
-                                    step.first_sent_ms.map(|at| at + step.budget_ms)
-                                );
-                                orders.push(engine::order_payload(
-                                    id,
-                                    &step.name,
-                                    step.node_id,
-                                    &step.action,
-                                    &step.target,
-                                    spec["input"].clone(),
-                                )?);
-                                let reply = (sends == 2).then(|| {
-                                    read_result(spec, &json!({"status":"output","stdout":"{}"}))
-                                });
-                                record_read(id, step, reply, None, false).await
-                            },
-                            unexpected_schedule,
-                        )
-                        .await?;
-                        if sends == 1 {
-                            let (step, state) = current_plan().await?;
-                            assert_eq!(step.status, "sent");
-                            assert_eq!(state["engine"]["finished_ms"], Value::Null);
+                });
+                admit_test_plan("instance.test", spec).await?;
+                let mut orders = Vec::new();
+                for sends in [1, 2] {
+                    advance_with_transport(
+                        1,
+                        sends > 1,
+                        None,
+                        async |id, step, spec, context| {
+                            assert_eq!(step.sends, sends);
+                            assert_eq!(
+                                context.budget,
+                                step.first_sent_ms.map(|at| at + step.budget_ms)
+                            );
+                            orders.push(engine::order_payload(
+                                id,
+                                &step.name,
+                                step.node_id,
+                                &step.action,
+                                &step.target,
+                                spec["input"].clone(),
+                            )?);
+                            let reply = (sends == 2).then(|| {
+                                read_result(spec, &json!({"status":"output","stdout":"{}"}))
+                            });
+                            record_read(id, step, reply, None, false).await
+                        },
+                        unexpected_schedule,
+                    )
+                    .await?;
+                    if sends == 1 {
+                        let (step, state) = current_plan().await?;
+                        assert_eq!(step.status, "sent");
+                        assert_eq!(state["engine"]["finished_ms"], Value::Null);
                         let db = gateway_db()?;
                         let publication = json!({"step":"check","expires_ms":1,"sends":1});
-                        db.query("update operation_engine_steps set resend_at_ms=0,first_order_expires_ms=1")
-                                .statement()
-                                .await?;
-                        db.query("update operations set state=json_set(state,
-                            '$.engine.receipt_publication',json(?),'$.engine.receipt_journal',json(?))")
-                            .bind(publication.to_string())
-                            .bind(json!({"publication":publication,"result":"absent"}).to_string())
-                            .statement().await?;
-                        }
+                        db.query(
+                            "update operation_engine_steps set resend_at_ms=0,first_order_expires_ms=1",
+                        )
+                        .statement()
+                        .await?;
+                        db.query(
+                            "update operations set state=json_set(state,
+                            '$.engine.receipt_publication',json(?),'$.engine.receipt_journal',json(?))",
+                        )
+                        .bind(publication.to_string())
+                        .bind(json!({"publication":publication,"result":"absent"}).to_string())
+                        .statement()
+                        .await?;
                     }
-                    let (step, state) = current_plan().await?;
-                    assert_eq!(step.status, "done");
-                    assert_eq!(state["engine"]["receipt_outcome"]["status"], "succeeded");
-                    assert_eq!(orders[0].operation, orders[1].operation);
-                    assert_ne!(orders[0].nonce, orders[1].nonce);
-                    Ok::<_, laravel::Error>(())
-                })
-                .await
+                }
+                let (step, state) = current_plan().await?;
+                assert_eq!(step.status, "done");
+                assert_eq!(state["engine"]["receipt_outcome"]["status"], "succeeded");
+                assert_eq!(orders[0].operation, orders[1].operation);
+                assert_ne!(orders[0].nonce, orders[1].nonce);
+                Ok::<_, laravel::Error>(())
+            })
+            .await
     }
 
     #[tokio::test]
@@ -2098,9 +2104,11 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         test_app(&file)
             .scope(async || {
-                admit_test_plan("instance.test", json!({
-                "action":"http.probe", "input":{"url":"http://127.0.0.1/health","budget_ms":90_000}
-            })).await?;
+                let spec = json!({
+                    "action":"http.probe",
+                    "input":{"url":"http://127.0.0.1/health","budget_ms":90_000}
+                });
+                admit_test_plan("instance.test", spec).await?;
                 let db = gateway_db()?;
                 let now = engine::now_ms();
                 db.query("update operations set status='running'")
@@ -2108,7 +2116,7 @@ mod tests {
                     .await?;
                 db.query(
                     "update operation_engine_steps set status='sent',sends=1,first_sent_ms=?,
-                first_order_expires_ms=?,budget_ms=90000",
+                     first_order_expires_ms=?,budget_ms=90000",
                 )
                 .bind(now - 30_000)
                 .bind(now - 22_000)
@@ -2117,8 +2125,10 @@ mod tests {
 
                 on_receipt(
                     1,
-                    json!({"operation":"1:check","action":"http.probe","target":"1",
-                "status":"applied","changes":0}),
+                    json!({
+                        "operation":"1:check","action":"http.probe","target":"1",
+                        "status":"applied","changes":0
+                    }),
                 )
                 .await?;
 
