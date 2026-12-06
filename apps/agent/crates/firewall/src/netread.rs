@@ -4,7 +4,8 @@
 //!
 //! The parsers are pure and take the kernel's message payloads; the Linux functions only send the dump requests.
 //! `wireguard.device.read` never copies a private or preshared key: the kernel sends the device's private key in the same
-//! answer, so the parser skips that attribute and the receive buffer is zeroed after the read.
+//! answer, so the parser skips that attribute and parses each payload in place; every copy of the dump is zeroed when it
+//! drops, on the error paths too.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -452,10 +453,10 @@ fn route(payload: &[u8], index: u32) -> Result<Option<Route>, &'static str> {
 /// # Errors
 ///
 /// A malformed message.
-pub fn link_from(name: &str, links: &[Vec<u8>], addresses: &[Vec<u8>], routes: &[Vec<u8>]) -> Result<LinkRead, &'static str> {
+pub fn link_from<P: AsRef<[u8]>>(name: &str, links: &[P], addresses: &[P], routes: &[P]) -> Result<LinkRead, &'static str> {
     let mut found = None;
     for payload in links {
-        let (index, link_name, flags, mtu, kind) = link(payload)?;
+        let (index, link_name, flags, mtu, kind) = link(payload.as_ref())?;
         if link_name == name {
             found = Some((index, flags, mtu, kind));
         }
@@ -463,11 +464,11 @@ pub fn link_from(name: &str, links: &[Vec<u8>], addresses: &[Vec<u8>], routes: &
     let Some((index, flags, mtu, kind)) = found else { return Ok(LinkRead::Absent) };
     let mut owned = Vec::new();
     for payload in addresses {
-        owned.extend(address(payload, index)?);
+        owned.extend(address(payload.as_ref(), index)?);
     }
     let mut through = Vec::new();
     for payload in routes {
-        through.extend(route(payload, index)?);
+        through.extend(route(payload.as_ref(), index)?);
     }
     if owned.len() > 256 || through.len() > 4096 {
         return Err("link listing too large");
@@ -566,14 +567,14 @@ fn allowed_ip(value: &[u8]) -> Result<Option<String>, &'static str> {
 /// # Errors
 ///
 /// A malformed message, a peer without a public key, or more than 4096 peers or allowed IPs.
-pub fn device_from(payloads: &[Vec<u8>]) -> Result<DeviceRead, &'static str> {
+pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'static str> {
     let mut public_key = None;
     let mut listen_port = 0;
     let mut fwmark = 0;
     let mut peers: BTreeMap<String, Peer> = BTreeMap::new();
     let mut allowed = 0usize;
     for payload in payloads {
-        let attrs = nl::attrs(payload)?;
+        let attrs = nl::attrs(payload.as_ref())?;
         if let Some(value) = nl::find(&attrs, 4) {
             public_key = key(value);
         }
@@ -618,6 +619,8 @@ pub fn device_from(payloads: &[Vec<u8>]) -> Result<DeviceRead, &'static str> {
 mod kernel {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use zeroize::Zeroizing;
+
     use super::{device_from, input, link_from, ruleset_digest, static_sets, DeviceRead, LinkRead, NftMessage, RulesetDigest, GETFLOWTABLE, GETOBJ, GETSET};
     use crate::nft;
     use crate::nl::{self, Socket, Writer};
@@ -636,16 +639,20 @@ mod kernel {
         SEQ.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// One answer's payload, zeroed when it is dropped: a `WireGuard` dump carries the device's private key and each peer's
+    /// preshared key.
+    type Payload = Zeroizing<Vec<u8>>;
+
     /// Each answer's message kind and payload; None for a missing object.
-    type Answers = Option<Vec<(u16, Vec<u8>)>>;
+    type Answers = Option<Vec<(u16, Payload)>>;
 
     /// The answers of one dump request: each message's kind and payload. A missing object (`ENOENT`, `ENODEV`) is an empty
-    /// answer. The receive buffer is zeroed before it is dropped: a `WireGuard` dump carries the device's private key.
+    /// answer. The receive buffer and every payload copy are zeroed when they drop, on the error paths too.
     fn dump(protocol: i32, request: &[u8]) -> std::io::Result<Answers> {
         let socket = Socket::open(protocol)?;
         socket.send(request)?;
-        let mut out = Vec::new();
-        let mut recv = vec![0u8; 1 << 17];
+        let mut out: Vec<(u16, Payload)> = Vec::new();
+        let mut recv: Payload = Zeroizing::new(vec![0u8; 1 << 17]);
         let result = loop {
             let n = match socket.recv(&mut recv) {
                 Ok(n) => n,
@@ -667,7 +674,7 @@ mod kernel {
                             errno => Err(std::io::Error::from_raw_os_error(errno)),
                         });
                     }
-                    kind => out.push((kind, message.payload.to_vec())),
+                    kind => out.push((kind, Zeroizing::new(message.payload.to_vec()))),
                 }
                 if done.is_some() {
                     break;
@@ -677,8 +684,6 @@ mod kernel {
                 break done;
             }
         };
-        recv.fill(0);
-        std::hint::black_box(&recv);
         result.map(|found| found.map(|()| out))
     }
 
@@ -713,7 +718,7 @@ mod kernel {
         ruleset_digest(&messages).map_err(|e| read(&e))
     }
 
-    fn route_dump(kind: u16, header: &[u8]) -> Result<Vec<Vec<u8>>, Failure> {
+    fn route_dump(kind: u16, header: &[u8]) -> Result<Vec<Payload>, Failure> {
         let mut w = Writer::new();
         w.begin(kind, nl::F_REQUEST | nl::F_DUMP, seq(), header);
         w.end();
@@ -770,13 +775,9 @@ mod kernel {
         let Some(answers) = dump(NETLINK_GENERIC, &w.finish()).map_err(|e| failed("wireguard.read_failed", e))? else {
             return Ok(DeviceRead::Absent);
         };
-        let mut payloads: Vec<Vec<u8>> = answers.into_iter().filter_map(|(_, payload)| payload.get(4..).map(<[u8]>::to_vec)).collect();
-        let device = device_from(&payloads).map_err(|e| failed("wireguard.read_failed", e));
-        for payload in &mut payloads {
-            payload.fill(0);
-        }
-        std::hint::black_box(&payloads);
-        device
+        // Parsed in place after each `genlmsghdr`: no further copy of a key exists, and `answers` zeroes its payloads on drop.
+        let payloads: Vec<&[u8]> = answers.iter().filter_map(|(_, payload)| payload.get(4..)).collect();
+        device_from(&payloads).map_err(|e| failed("wireguard.read_failed", e))
     }
 }
 

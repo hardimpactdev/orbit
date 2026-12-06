@@ -3748,7 +3748,7 @@ Objects sort by kind, family, table and name. Rules keep their order inside thei
 
 `network.link.read` answers one link's kind, MTU and administrative state, its addresses, and the routes whose output interface is the link in every routing table. Numbers stay numbers: `table`, `scope`, `protocol` and `kind` are the kernel's values.
 
-`wireguard.device.read` answers the device's public key, listen port and firewall mark, and each peer's allowed IPs, keepalive and endpoint. The kernel sends the device's private key and each peer's preshared key in the same answer. The parser never copies either, and the executor zeroes the receive buffers after the read.
+`wireguard.device.read` answers the device's public key, listen port and firewall mark, and each peer's allowed IPs, keepalive and endpoint. The kernel sends the device's private key and each peer's preshared key in the same answer. The parser reads each payload in place and never copies either key. Every copy of the dump, the receive buffer and each message's payload, is zeroed when it drops, also when the read fails.
 
 ## Network observation
 
