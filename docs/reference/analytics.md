@@ -48,6 +48,22 @@ Role convergence publishes ClickHouse configuration files and adds local Docker-
 
 Do not create an unrelated Process named `plausible` on the Analytics Node, and do not remove `plausible` or either storage Process while the role is assigned (`process.required_by_analytics`). Open `https://analytics.orbit` over WireGuard right after setup to register the owner account, then store a Stats API key on the Gateway with `orbit analytics:credentials --set`.
 
+## Credentials
+
+`PUT /api/v1/analytics/credentials` encrypts the supplied credentials in Gateway settings. Send at least one credential. Omitted fields keep their stored values. The MCP tool `analytics-credentials-set` accepts the same fields.
+
+| Field | Value |
+| --- | --- |
+| `api_key` | Plausible Stats API key, 8 to 512 characters. |
+| `management_email` | Plausible management account email, up to 254 characters. |
+| `management_password` | Plausible management account password, up to 4096 bytes. |
+| `plugins_domain` | Site domain for the token. Use a DNS name without a scheme, port, or path. |
+| `plugins_token` | Token from that Plausible site's settings, up to 4096 printable ASCII characters without spaces. |
+
+Send `plugins_domain` and `plugins_token` together. Orbit lowercases the domain and replaces only that site's token. Invalid input returns HTTP 422 with `validation.failed`.
+
+The response includes `data.configured` for the Stats API key, `data.driver`, and `meta.request_id`. Credential values stay private. A GET to the same endpoint reports Stats key status, and a DELETE clears the Stats key.
+
 ## ClickHouse configuration
 
 To prevent ClickHouse's default system log tables and background merges from exhausting memory on small Nodes, role convergence writes Plausible's four standard ClickHouse configuration files (`0644`, `root`) on the ClickHouse Node:

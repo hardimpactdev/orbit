@@ -22,6 +22,7 @@ use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RetiredOperationSettlement;
 use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Models\Operation;
 use App\Models\TaskPullRequestMergeQueue;
@@ -57,6 +58,7 @@ final readonly class CancelOperationAction
                     || (! isset($operation->state['swamp_run_id']) && ($operation->attempts === 0
                         || (ExecutorWake::owns($operation) && ! isset($operation->state[ExecutorWake::PublishedAt])))))
                 && ! ($operation->status === OperationStatus::Running && isset($operation->state['swamp_start']))) {
+                $waitingCheck = TaskCheckBase::waits($operation);
                 $provisioning = $operation->kind === 'instance.create'
                     ? ValidatedData::object($operation->input['direct_provisioning'] ?? []) : [];
                 $recovery = is_array($container = $provisioning['container'] ?? null)
@@ -72,6 +74,10 @@ final readonly class CancelOperationAction
                     'status' => OperationStatus::Cancelled, 'finished_at' => now(), 'error_code' => null,
                     'current_step' => null, 'failed_step' => null, 'lock_key' => null,
                     ...($recovery === null ? [] : ['result' => [...($operation->result ?? []), 'recovery' => $recovery]])]);
+                // A handoff check that waits for its base sync takes the sync with it.
+                if ($waitingCheck) {
+                    app(TaskCheckBase::class)->cancelled($operation);
+                }
                 if ($operation->kind === OperationKinds::TasksPrMerge) {
                     TaskPullRequestMergeQueue::query()
                         ->where('operation_id', $operation->id)

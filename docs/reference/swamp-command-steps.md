@@ -192,6 +192,8 @@ The reconciler reads late migrate finishes, including an uncertain start with no
 
 `ReconcileSwampOperations` is the one place that settles an Operation with its Swamp run. The scheduler runs it every minute, and the event observer asks for a pass when it sees a run end. When a root run ends, the observer also queues the prompt projection of that Operation ([How an operation runs](/reference/operations#how-an-operation-runs)); the pass stays its retry. Polling stays: the datastore is format 2, which has no commit feed. The same pass frees the Nodes of a Route write that ended without a release and starts the Route writes that wait for them ([One Route write per Node](/reference/operations#one-route-write-per-node)).
 
+The pass also binds each handoff check whose child sync another worker ended ([The handoff check merges main first](/reference/tasks#the-handoff-check-merges-main-first)).
+
 A pass also reads the [receipt-only kinds](/reference/operations#swamp-execution) (`conn.environment_renew`), which have no Swamp run. For them it enforces only the engine budget, and it publishes again a start or an order that was lost between the commit and its publish.
 
 Each pass also ends a [task copy's cancel](/reference/tasks#cancel-a-stuck-task) that waits for a copy destroy which has ended, when the worker that recorded that end did not end the cancel, as during a release's worker handover. A succeeded destroy then also cancels the task.

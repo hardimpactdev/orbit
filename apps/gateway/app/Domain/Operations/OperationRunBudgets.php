@@ -7,6 +7,7 @@ namespace App\Domain\Operations;
 use App\Domain\Engine\RustLocalOperation;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
 use App\Domain\Instances\RustInstanceAdmission;
+use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Models\Operation;
 use Carbon\CarbonImmutable;
@@ -107,7 +108,7 @@ final class OperationRunBudgets
         if (($binding = RustLocalOperation::binding($operation)) !== null) {
             return CarbonImmutable::createFromTimestampMs($binding['deadline_ms']);
         }
-        if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || TaskEnd::waitsForDestroy($operation)) {
+        if (RoutePublicationHolds::waitsForNodes($operation) || DeferredMigrationScheduleRuns::waiting($operation) || TaskEnd::waitsForDestroy($operation) || TaskCheckBase::waits($operation)) {
             return null;
         }
         $start = $operation->started_at ?? $operation->created_at;

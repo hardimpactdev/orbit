@@ -292,6 +292,24 @@ Pest commands executed inside a task check inherit CI's bounded execution timeou
 
 Before running a handoff check (`phase: handoff`), `task-instance-check` runs `task-copy-base` and merges `refs/remotes/origin/<default>` if clean; merge conflicts fail the check with conflicting paths.
 
+On a Node with the [handoff check actions](/reference/executor#handoff-check-writes), the check runs on the executor instead, with engine owner `rust`.
+
+The check first admits a child `tasks.sync` of the copy and waits for it without the copy's lock. Its result names that sync as `base_operation_id`. The sync's end sets the base:
+
+- A succeeded sync gives `base: merged`. Then `git.merge` merges the default head if Git merges it cleanly.
+- A conflict ends the check with `tasks.check_conflict` before any command, and changes nothing. The result names `conflicting_paths`, at most 100 paths in 3,000 bytes, and `conflicting_more`.
+- A failed sync gives `base: unavailable` and `base_reason`, the sync's error code. Then the check runs on the tree as it is.
+
+The Project command and each command deliverable run in their own units, as in the [baseline check](#baseline-check). Then the planner decides the check:
+
+- The tree must not move, and the Project command and every command deliverable must pass.
+- Every file deliverable's glob must match a change in the diff from the start.
+- The decision and its reasons are the run's result. The Gateway projects it and never decides again.
+
+Only a passed check is committed (`git.commit`) and pinned at `refs/orbit/check-operations/<operation>`. A failed check makes no commit. A cancel of a waiting check cancels its sync. A cancel or failure during a command stops its unit, and then the scratch is cleared.
+
+Setup steps, hosted CI, `fails_on_base` and commands over 1,024 bytes or with a line break still run through Swamp.
+
 The check's commit phase records the merge facts of the commit it wraps in the check's `merge_facts`. They are:
 
 - its parents, and which of them the merged default head holds;

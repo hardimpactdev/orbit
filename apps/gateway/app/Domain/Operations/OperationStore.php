@@ -15,6 +15,7 @@ use App\Domain\Nodes\NodeConvergePhaseDigest;
 use App\Domain\Nodes\RustWorkerKnownHosts;
 use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskLifecycle;
 use App\Jobs\Operations\ReconcileSwampOperations;
@@ -217,6 +218,10 @@ final readonly class OperationStore
             // expired budget. A task's copy moves its group on when it is active or failed; an Instance that no task owns changes nothing.
             if (in_array($operation->kind, ['instance.create', 'instance.complete'], true) && ! $current->status->terminal() && $operation->status->terminal()) {
                 app(TaskLifecycle::class)->createEnded($operation);
+            }
+            // Every end of a sync reaches here too: a handoff check that admitted it binds its own plan (TaskCheckBase).
+            if ($operation->kind === OperationKinds::TasksSync && ! $current->status->terminal() && $operation->status->terminal()) {
+                app(TaskCheckBase::class)->syncEnded($operation);
             }
             if ($operation->kind === 'instance.destroy' && $operation->status->terminal()
                 && ($current->status !== $operation->status || $current->error_code !== $operation->error_code)) {
