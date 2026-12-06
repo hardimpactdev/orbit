@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     activity_http::{self, Answer, error, gateway_db},
+    credential_admission::{self, Replay},
     engine::{self, StepRow},
     public_http::{self, CommandAudit},
     route_engine, route_publication,
@@ -99,6 +100,15 @@ fn unavailable() -> Answer {
     conflict(
         "analytics.executor_unavailable",
         "A publication Node cannot run this withdrawal. Converge the Node and try again.",
+    )
+}
+
+fn missing_instance() -> Answer {
+    error(
+        StatusCode::NOT_FOUND,
+        "http.404",
+        "The Instance does not exist.",
+        json!({}),
     )
 }
 
@@ -192,15 +202,7 @@ async fn admit(
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     let Some(node) = owning_node(&mut tx, instance).await? else {
-        return Ok((
-            error(
-                StatusCode::NOT_FOUND,
-                "http.404",
-                "The Instance does not exist.",
-                json!({}),
-            ),
-            None,
-        ));
+        return Ok((missing_instance(), None));
     };
     let target = Some(node);
     if let Some(answer) = access(&caller, node).await? {
@@ -210,26 +212,73 @@ async fn admit(
         Ok(key) => key,
         Err(answer) => return Ok((answer, target)),
     };
-    let fingerprint = key.map(|_| {
-        public_http::operation_fingerprint_preserving_fractions(
+    let replay = key.map(|key| Replay {
+        key: key.to_owned(),
+        fingerprint: public_http::operation_fingerprint_preserving_fractions(
             None,
             &json!({"instance":instance}).to_string(),
             bytes,
-        )
+        ),
     });
-    let identity = key.zip(fingerprint.as_deref());
+    tx.rollback().await?;
+    let answer = if crate::worker_rpc::public_listener() {
+        credential_admission::send(&credential_admission::Request {
+            request_id: request.to_owned(),
+            caller: caller.id,
+            replay,
+            operation: credential_admission::Operation::AnalyticsDisable { instance },
+        })
+        .await
+        .ok_or_else(|| engine::fail("Analytics disable admission worker unavailable"))?
+    } else {
+        commit(request, caller.id, replay, instance).await?
+    };
+    Ok((answer, target))
+}
+
+/// Admission needs the worker's trusted CA and publication sources. The public listener has neither.
+pub(crate) async fn commit(
+    request: &str,
+    caller: i64,
+    replay: Option<Replay>,
+    instance: i64,
+) -> laravel::Result<Answer> {
+    let db = gateway_db()?;
+    let mut tx = db.begin().await?;
+    let Some(caller) = tx
+        .query("select id,name from nodes where id=? and status='active'")
+        .bind(caller)
+        .select_one_as::<activity_http::NodeRow>()
+        .await?
+    else {
+        return Ok(error(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+            json!({}),
+        ));
+    };
+    let Some(node) = owning_node(&mut tx, instance).await? else {
+        return Ok(missing_instance());
+    };
+    if let Some(answer) = access(&caller, node).await? {
+        return Ok(answer);
+    }
+    let identity = replay
+        .as_ref()
+        .map(|request| (request.key.as_str(), request.fingerprint.as_str()));
     if let Some((key, digest)) = identity
         && let Some(answer) =
             public_http::replay_operation_answer(&mut tx, KIND, key, digest, request).await?
     {
-        return Ok((answer, target));
+        return Ok(answer);
     }
     let fence = format!("instance_analytics:{instance}");
     let Some(inventory) = publication::inventory(&mut tx, instance).await? else {
-        return Ok((unavailable(), target));
+        return Ok(unavailable());
     };
     if occupied(&mut tx, instance, &fence, &inventory).await? {
-        return Ok((busy(), target));
+        return Ok(busy());
     }
     tx.rollback().await?;
 
@@ -245,7 +294,7 @@ async fn admit(
         .await
         .contains(&false)
     {
-        return Ok((unavailable(), target));
+        return Ok(unavailable());
     }
     let contributions = publication::contributions(&inventory).await?;
     let writer = engine::WRITER.lock().await;
@@ -254,27 +303,24 @@ async fn admit(
         .statement()
         .await?;
     if owning_node(&mut tx, instance).await? != Some(node) {
-        return Ok((
-            conflict(
-                "analytics.tracking_changed",
-                "The admitted tracking ownership or placement changed.",
-            ),
-            target,
+        return Ok(conflict(
+            "analytics.tracking_changed",
+            "The admitted tracking ownership or placement changed.",
         ));
     }
     if let Some(answer) = access(&caller, node).await? {
-        return Ok((answer, target));
+        return Ok(answer);
     }
     if let Some((key, digest)) = identity
         && let Some(answer) =
             public_http::replay_operation_answer(&mut tx, KIND, key, digest, request).await?
     {
-        return Ok((answer, target));
+        return Ok(answer);
     }
     if publication::inventory(&mut tx, instance).await?.as_ref() != Some(&inventory)
         || occupied(&mut tx, instance, &fence, &inventory).await?
     {
-        return Ok((busy(), target));
+        return Ok(busy());
     }
     let binding = binding(&mut tx, instance).await?;
     let site = binding
@@ -351,7 +397,7 @@ async fn admit(
     if !empty && engine::publish_start(id).await.is_err() {
         tracing::warn!(operation = id, "Analytics disable start remains pending");
     }
-    Ok((answer, target))
+    Ok(answer)
 }
 
 async fn binding(tx: &mut AnyTransaction<'_>, instance: i64) -> laravel::Result<Option<String>> {

@@ -105,7 +105,7 @@ A step that takes its input or expectation from an earlier step (`input_from`, `
 
 ## analytics.disable
 
-The Rust Gateway checks access to the Instance's owning Node and returns any authorized keyed replay first. For a new request it snapshots tracking Route identities and placements, checks live executor capabilities and takes the Instance analytics fence plus the publication holds in one transaction. With an empty inventory it detaches the binding in the same transaction.
+The public Rust listener checks access to the Instance's owning Node and forwards the request to the private worker. The worker rechecks access and returns any authorized keyed replay before planning a new withdrawal. It snapshots tracking Route identities and placements, checks live executor capabilities and takes the Instance analytics fence plus the publication holds in one transaction. With an empty inventory it detaches the binding in the same transaction.
 
 For a withdrawal, the engine uses signed reads to guard whole private DNS and Caddy files. A live file must match the rendered preimage, the desired digest, or trusted evidence for that Node and artifact. Earlier failed Analytics Operations supply evidence only when all their admitted tracking Routes are among this withdrawal's Routes. The engine saves each confirmed write digest in Operation state. A missing receipt leaves the step and publication holds open for recovery.
 

@@ -8,7 +8,7 @@ from pathlib import Path
 import registry
 from clone_lifecycle import wait_for
 from route_lifecycle import RouteLane
-from steps import Infra, check_json, fleet_module, newest_operation
+from steps import Infra, api_from, check_json, fleet_module, newest_operation
 
 CADDY = '/etc/caddy/Caddyfile'
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
@@ -76,15 +76,26 @@ def provider(run, helper, site):
         return
     email = f'proof-{secrets.token_hex(5)}@example.test'
     password, key = secrets.token_hex(20), secrets.token_hex(24)
+    rows = helper.db(f"""SELECT json_extract(runtime_config, '$.environment') AS environment
+        FROM processes WHERE id={process} AND name='plausible' AND runtime='docker' AND owner_id={helper.node_id}""")
+    if len(rows) != 1 or not rows[0]['environment']:
+        raise Infra('the Plausible Process has no stored environment')
+    # PATCH replaces the environment map. Preserve the role's storage and runtime values.
+    environment = json.loads(rows[0]['environment'])
+    environment.update(FIXTURE_EMAIL=email, FIXTURE_PASSWORD=password, FIXTURE_STATS_KEY=key)
+    require_operation(call(run, 'PATCH', f'processes/{process}', {'environment': environment},
+                           follow='data.id', seconds=330), 'Plausible fixture Process update')
+    health = shlex.join(['curl', '--noproxy', '*', '--max-time', '5', '-fsS', '-o', '/dev/null',
+                         run.names['analytics_health']])
+    wait_for(lambda: run.fleet.sh('app-dev', health, timeout=8).returncode == 0,
+             'the updated Plausible Process did not become healthy', 90, interval=2)
+    has_fixture_env = 'IO.puts(Enum.all?(~w(FIXTURE_EMAIL FIXTURE_PASSWORD FIXTURE_STATS_KEY), &System.get_env/1))'
+    if helper.guest('app-dev', 'docker', 'exec', container, '/app/bin/plausible', 'rpc', has_fixture_env) != 'true':
+        raise Infra('the running Plausible VM did not receive the fixture environment')
     source = (Path(fleet_module.CHECKOUT) / 'apps/gateway-rust/swamp/analytics/enable/fixture/provider.exs').read_text()
     source = source.replace('shop.fixture.test', site)
-    cmd = (
-        'read -r FIXTURE_EMAIL && read -r FIXTURE_PASSWORD && read -r FIXTURE_STATS_KEY '
-        '&& export FIXTURE_EMAIL FIXTURE_PASSWORD FIXTURE_STATS_KEY '
-        '&& exec /app/bin/plausible rpc "$(cat)"'
-    )
-    result = helper.guest('app-dev', 'docker', 'exec', '-i', container, 'sh', '-ec', cmd,
-                          stdin=f'{email}\n{password}\n{key}\n{source}', timeout=55)
+    result = helper.guest('app-dev', 'docker', 'exec', '-i', container, 'sh', '-ec',
+                          'exec /app/bin/plausible rpc "$(cat)"', stdin=source, timeout=55)
     if result != 'provider seeded':
         raise Infra('Plausible could not seed the historical provider account')
     answer = call(run, 'PUT', 'analytics/credentials', {
@@ -253,21 +264,18 @@ def analytics_disable_access(run, args):
     target = int(run.names['analytics_instance'])
     peer = int(run.fleet.nodes['app-prod']['node_id'])
     access_path = f'nodes/{helper.node_id}/access/{peer}'
+    # Use the same App Prod profile and pinned CA as firewall:list.
+    run.fleet.prepare_node_cli('app-prod')
     if call(run, 'PUT', access_path).get('status') != 200:
         raise Infra('the product grant to the Instance’s Node failed')
-    script = (Path(fleet_module.CHECKOUT) / 'tools/swamp-proof-guest/api_call.py').read_text()
     key = f'analytics-access-{target}'
 
     def peer_request():
-        request = {
-            'url': f'https://{fleet_module.NESTED_GATEWAY}', 'ca': '/etc/ssl/certs/ca-certificates.crt',
+        return api_from(run, 'app-prod', {
+            'ca': fleet_module.NESTED_CA,
             'method': 'DELETE', 'path': f'/api/v1/instances/{target}/analytics',
             'headers': {'Idempotency-Key': key},
-        }
-        done = run.fleet.sh('app-prod', shlex.join(['python3', '-I', '-c', script]), stdin_text=json.dumps(request))
-        if done.returncode:
-            raise Infra('app-prod could not send the scoped request')
-        return json.loads(done.stdout)
+        })
 
     try:
         accepted = peer_request()
