@@ -53,6 +53,10 @@ Draining waits up to 600 seconds for queued send bytes to clear before stopping 
 
 An already converted Instance without database listeners, a separate testing environment or scheduled timers can use the opt-in Rust rollback plan. Before serving the retained release, the plan checks the live selector, release inventory, upstream, and sealed guest identities. It keeps the same Instance hold and confirms the selected release from fresh Node observations after handover.
 
+After it points traffic at the retained release and before it records the new inventory, it reads the retained web unit and each running worker twice, 10 s apart. A unit that systemd restarted between the reads restores the live release, its workers and its publication with `deployment.not_ready`.
+
+After a restore switches traffic back, the plan reads the live release's restored web unit and each running worker twice, 10 s apart. When they stay up, the Operation fails with the original error and `result.restored: true`. When one of them restarts between the reads, the Operation fails with `deployment.restore_unstable`, `result.restored: false` and `result.failed_step: Restore the serving release`. Traffic stays on the live release, and its record (`production_release`) is unchanged. The deployment row in [`instance:deployment:list`](/cli/instance/deployment-list) and [`instance:deployment:show`](/cli/instance/deployment-show) shows the same failed step with no selected release, so history never names it as confirmed. Fix the cause, then deploy again.
+
 Orbit checks the retained release's full commit and sealed artifact before serving it. The former live release stops after the Route check and connection drain. The final inventory records that release as `old`.
 
 ## Sleep and wake
@@ -161,6 +165,7 @@ Production container deploys and rollbacks report these error codes:
 | `deployment.host_path_unsupported` | Command or environment references an unmapped host path |
 | `deployment.node_capacity` | Insufficient RAM, swap, or storage pool headroom on the Node, or a preparation or live container whose memory cannot be measured |
 | `deployment.not_ready` | Candidate failed private readiness checks |
+| `deployment.restore_unstable` | A rollback switched traffic back to the live release, but a restored unit restarted within 10 s; `result.restored` is `false` |
 | `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted, or the commit is already retained as `live` or `old`: a new deploy needs a distinct commit, and `instance:rollback` selects `old` |
 | `deployment.selection_unconfirmed` | Gateway has no confirmed release receipt after recovery; re-run `instance:deploy` |
 | `deployment.step_failed` | A deploy step failed |

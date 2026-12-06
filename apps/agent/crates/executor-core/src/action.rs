@@ -334,6 +334,9 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Rotate one Grafana administrator password on this machine over loopback, both generations sealed to its recipient key:
+    /// a change only after a definite refusal of the pending one, then a confirming login. Its target is the Node.
+    GrafanaAdminPasswordRotate = "grafana.admin_password.rotate", Host, Node, fenced, at_most_once;
     /// Read one guest thread and the run attributed to a selected message.
     T3ThreadRead = "guest.thread.read", Incus, Node, read_only;
     /// Interrupt the run attributed to one exact guest thread message.
@@ -552,6 +555,8 @@ actions! {
     SystemdTransientExecStart = "systemd.transient.exec.start", Host, Node, fenced, once_per_order;
     /// Stop one previously identified transient service invocation and verify it stopped.
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
+    /// List the active services that match one to eight service globs, within a time and size budget.
+    SystemdUnitActiveList = "systemd.unit.active_list", Host, Node, read_only;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.

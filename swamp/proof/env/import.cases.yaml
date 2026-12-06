@@ -10,6 +10,8 @@
 #   from the API and its own folder and `.env` on app-dev.
 # - Development containers: refused with 503 operation.kind_unavailable, unchanged by phase 1 (not a regression; supporting them is a
 #   feature).
+# - Serving release container: product path. `production_release` clones the default onto app-prod, records the composer deploy
+#   step and deploys, so a release container serves the Instance; the import reads `.env` inside that container.
 command: env:import
 chart: env/import
 target: app-dev
@@ -18,7 +20,6 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:release-container": "The serving production release container: the nested fleet's production deploy fails its production Route health check (deployment.not_ready, a separate fix item), so no release serves there. The release read (the before and after selection, the container identity, the folder walk and the guarded guest read) is covered by the Rust unit tests in instance_fleet/env_import.rs and its admission by ProductionContainerReleaseTest."
   "case:rewritten-mid-read": "Needs a .env rewritten between two 32 KiB range reads. Every range must name the first range's size and digest (instance_fleet/env_import.rs `File::matches`), or the import fails env.import_unconfirmed."
   "case:root-placement": "A placement whose execution user is root needs a Node whose SSH user is root. The Rust read guards uid 0 as any other owner; host_placement's unit test covers the admitted root placement."
 
@@ -186,6 +187,37 @@ cases:
           expect:
             - {path: engine_owner, equals: rust}
             - {path: swamp_run, equals: false}
+
+  - id: release-container
+    batch: env-import-release
+    covers: [main, succeeded]
+    timeout: 1800
+    summary: "A production Instance that a release container serves imports the .env inside that container: the engine reads the release selection before and after, checks the container's identity and reads the file through a guarded guest read."
+    setup:
+      - production_release: {as: prod}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod.instance}/environment/import"
+          body: {replace: true}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.env_import}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
 
   - id: executor-unavailable-refused
     batch: env-import

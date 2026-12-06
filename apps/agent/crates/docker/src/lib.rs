@@ -98,5 +98,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
             "docker.container.read",
             &["docker.container.read_membership"],
         ),
+        // `docker.container.read` with `presence` takes `runtime`: whether the run runs, its main process ID and its restart
+        // count, from the same inspect.
+        (
+            7,
+            "docker.container.read",
+            &["docker.container.read_runtime"],
+        ),
     ]
 }

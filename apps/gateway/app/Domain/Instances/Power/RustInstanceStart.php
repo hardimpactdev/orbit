@@ -13,6 +13,7 @@ use App\Domain\Instances\NestedFleetClubKey;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -49,7 +50,7 @@ final readonly class RustInstanceStart
                 'incus.instance.read_expanded', 'incus.instance.read_last_used_at', 'incus.instance.read_ready', 'incus.socket_root',
                 'systemd.manager.ensure_environment_at', 'systemd.unit.ensure_try_restart_at',
                 'systemd.unit.read_at', 'systemd.unit.read_guest_active_services', 'systemd.unit.read_guest_runtime',
-                'systemd.unit.restart_at', 'systemd.unit.restart_reset_failed',
+                'systemd.unit.restart_at', 'systemd.unit.restart_reset_failed', UnitStability::GuestFeature,
             ]) || ! in_array('discard', $this->bus->nodeActions($node), true)) {
             return null;
         }
@@ -114,6 +115,8 @@ final readonly class RustInstanceStart
             $plan['intent'] = ['rust_start' => [
                 'target' => (string) $current->target_id, 'club_target' => (string) $node,
                 'app_guard' => InstanceImage::NestedAppGuard,
+                // The planner reads each started guest unit twice, 10 s apart (UnitStability); older Operations lack the marker.
+                'stability' => true,
                 'bridge_admitted_at' => gmdate('Y-m-d\TH:i:s', intdiv(ValidatedData::integer($container['bridge_admitted_at']), 1_000_000)),
                 'club' => [
                     'project' => $container['project'], 'name' => $container['name'],

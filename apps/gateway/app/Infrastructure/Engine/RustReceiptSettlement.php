@@ -84,7 +84,8 @@ final readonly class RustReceiptSettlement
 
             return;
         }
-        $projection = $this->direct->projection($operation);
+        // A kind that runs only as a receipt plan has no Swamp declaration; its contribution names the projection.
+        $projection = $this->direct->receiptProjection($operation) ?? $this->direct->projection($operation);
         if ($projection instanceof DirectOperationReceiptProjection) {
             $projection->applyReceipt($operation);
 

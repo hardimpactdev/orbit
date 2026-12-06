@@ -503,7 +503,11 @@ The cancel holds no lock and blocks no other admission of the task while it wait
 
 Its result names the destroy as `destroy_operation_id`. A stop request on the waiting cancel fails with HTTP 409 `tasks.cancel_waits_for_destroy` and names the destroy. See [`task:cancel`](/cli/task/cancel).
 
-In the development spike, the Gateway can send cancellation of an untouched group with no workspace to a private Rust writer. The Gateway still admits the request and a retry with the same `Idempotency-Key` can recover its committed result. The group update goes out first. The cancel Operation's own events follow through the durable notice relay on the engine's next tick, which retries a failed broadcast. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
+The Gateway sends the cancel of a group whose cancel only ends records to the private Rust Task cancel writer in the engine worker. Such a group is top-level and still open, and holds no task copy. It has no open or held Operation, no reviewed or approved work, no open question or assistance request, no PR and no maintenance. The writer cancels the group and its open subtasks, and records the cancel Operation with engine owner `rust`.
+
+Every other group, and every cancel while no writer accepts the socket, takes the PHP path. The cancel names the serving Gateway Node, or else the single active gateway-role Node. With neither, it refuses with HTTP 409 `tasks.gateway_node_missing`. The Gateway still admits the request and a retry with the same `Idempotency-Key` can recover its committed result.
+
+The group update goes out first. A group that ends while its copy's destroy settles also sends `task_group.updated`. The cancel Operation's own events follow through the durable notice relay on the engine's next tick, which retries a failed broadcast. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
 
 ## Metrics and insights
 

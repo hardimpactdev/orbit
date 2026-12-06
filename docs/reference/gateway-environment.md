@@ -37,7 +37,9 @@ A Node Caddy build publishes through the native `route.caddy_converge` by defaul
 
 ### Task cancel writer
 
-Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the private exchange. Set `ORBIT_RUST_TASK_CANCEL_STORE` on PHP to the writable SQLite file's `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`. Both settings default to empty.
+The Rust engine worker serves the private Task cancel writer. Its start script sets `ORBIT_RUST_TASK_CANCEL_SOCKET` to `task-cancel.sock` in the worker's runtime directory, for the worker only. PHP's `ORBIT_RUST_TASK_CANCEL_SOCKET` defaults to `/run/orbit-gateway-rust-worker/task-cancel.sock` when the worker unit is installed, and to empty otherwise. When nothing accepts that socket (the worker is not serving), PHP records the cancel itself. A writer that took the request and failed answers `tasks.cancel_writer_unavailable` (503); it reopens its database connection for the next request.
+
+`ORBIT_RUST_TASK_CANCEL_STORE` defaults to empty. PHP then pins the writable SQLite file it has open by that file's own `device:inode`, and the writer refuses a pin that is not its own open file. Set it only to require one file, as `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`, as the worker and PHP have.
 
 ### Operation switches
 
@@ -49,7 +51,7 @@ Include `tasks.publish` in `ORBIT_RUST_RECEIPT_PLANS` to qualify stable-base pub
 
 Set `ORBIT_RUST_TASKS_SYNC=true` with `ORBIT_RUST_ENGINE_SOCKET` to select the Rust worker for eligible signed task-copy syncs. Admission uses the existing engine capability and copy checks. The flag defaults to false. [Task sync engine](/reference/gateway-engine#taskssync)
 
-Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans), including `conn.environment_renew`. The switch accepts comma-separated Operation kinds and defaults to empty.
+Use `ORBIT_RUST_RECEIPT_PLANS` with `ORBIT_RUST_ENGINE_SOCKET` to select the [receipt-bound plans](/reference/gateway-engine#receipt-bound-tool-and-router-plans). The switch accepts comma-separated Operation kinds and defaults to empty. `conn.environment_renew` always runs its plan and needs only `ORBIT_RUST_ENGINE_SOCKET`.
 
 Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and its local writer to enable [record-only Router removal](/reference/gateway-engine#record-only-router-removal). The setting defaults to empty.
 

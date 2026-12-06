@@ -20,6 +20,32 @@ $app = require __DIR__.'/../../apps/gateway/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 
+// {"node": <id>, "plant_pending": "<digest>"}: a case input, the record a rekey leaves before its key settles. The digest
+// becomes the pending verifier and a fresh random verifier the current one. Answers the raw columns it replaced, which
+// {"node": <id>, "restore": {...}} puts back. Neither verifier nor key is printed.
+if (isset($input['plant_pending'])) {
+    $node = (int) $input['node'];
+    $digest = (string) $input['plant_pending'];
+    if (preg_match('/\A[0-9a-f]{64}\z/D', $digest) !== 1) {
+        throw new InvalidArgumentException('plant_pending is a SHA-256 digest');
+    }
+    $held = DB::table('nodes')->where('id', $node)->first(['agent_secret_hash', 'agent_secret_pending_hash']);
+    $model = Node::query()->findOrFail($node);
+    $model->forceFill(['agent_secret_hash' => hash('sha256', random_bytes(32)), 'agent_secret_pending_hash' => $digest])->saveQuietly();
+    echo json_encode(['planted' => true, 'held' => ['agent_secret_hash' => $held->agent_secret_hash, 'agent_secret_pending_hash' => $held->agent_secret_pending_hash]], JSON_THROW_ON_ERROR)."\n";
+
+    exit(0);
+}
+if (isset($input['restore'])) {
+    DB::table('nodes')->where('id', (int) $input['node'])->update([
+        'agent_secret_hash' => $input['restore']['agent_secret_hash'] ?? null,
+        'agent_secret_pending_hash' => $input['restore']['agent_secret_pending_hash'] ?? null,
+    ]);
+    echo json_encode(['restored' => true], JSON_THROW_ON_ERROR)."\n";
+
+    exit(0);
+}
+
 // {"node": <id>, "settle_seconds": <n>} only waits, up to n seconds, until the Node has no pending key, and answers whether it settled.
 if (isset($input['settle_seconds'])) {
     $deadline = microtime(true) + max(0, min(600, (int) $input['settle_seconds']));

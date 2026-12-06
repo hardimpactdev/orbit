@@ -102,6 +102,7 @@ mod line;
 mod lock;
 mod nft;
 mod local_bearer;
+mod grafana;
 mod probe;
 mod program_version;
 mod read;
@@ -109,6 +110,7 @@ mod resolved;
 mod statfs;
 mod trust;
 mod unit;
+mod unit_active;
 mod unit_failed;
 mod unit_once;
 mod unit_executable;
@@ -218,6 +220,7 @@ pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use local_bearer::{local_bearer_read, LocalBearerStatus};
+pub use grafana::grafana_admin_password_rotate;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
@@ -225,6 +228,7 @@ pub use program_version::{php_extensions_read, program_version_read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
+pub use unit_active::{unit_active_list, ActiveUnits};
 pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_executable::{unit_exec_start_read, unit_executable_read};
@@ -567,6 +571,11 @@ pub trait System {
         orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
     }
 
+    /// The Node's own Incus through its REST API over its default socket: reads and exec without the `incus` CLI.
+    fn local_incus(&self) -> Box<dyn LocalIncus + '_> {
+        Box::new(orbit_executor_incus::Local::default())
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -853,6 +862,35 @@ impl Owner {
 /// `0644` or `644` as permission bits, at most `07777`.
 pub(crate) fn mode(value: &str) -> Option<u32> {
     (value.len() <= 4 && !value.is_empty()).then(|| u32::from_str_radix(value, 8).ok()).flatten().filter(|bits| *bits <= 0o7777)
+}
+
+/// The Node's own Incus through its REST API ([`System::local_incus`]).
+pub trait LocalIncus {
+    /// What `incus query <path>` prints: the metadata of `GET <path>` as JSON, within `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed or came too late.
+    fn query(&self, path: &str, limit: Duration) -> Result<String, String>;
+
+    /// Runs `command` inside the local instance `name` of `project` through the exec API with websockets, its output kept in
+    /// memory and never recorded to a file, within `limit`; a command still running then is killed.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed, the output went over its bound or the command still ran at the limit.
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, limit: Duration) -> Result<Exit, String>;
+}
+
+impl LocalIncus for orbit_executor_incus::Local {
+    fn query(&self, path: &str, limit: Duration) -> Result<String, String> {
+        orbit_executor_incus::Local::query(self, path, Instant::now() + limit).map(|metadata| metadata.to_string()).map_err(|failure| failure.detail)
+    }
+
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, limit: Duration) -> Result<Exit, String> {
+        let executed = orbit_executor_incus::Local::exec(self, project, name, command, Instant::now() + limit).map_err(|failure| failure.detail)?;
+        Ok(Exit { code: i32::try_from(executed.code).ok(), stdout: executed.stdout, stderr: executed.stderr })
+    }
 }
 
 /// One inner Incus, reached at a socket under a Node folder ([`System::inner_incus`]).

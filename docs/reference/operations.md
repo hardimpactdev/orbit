@@ -16,10 +16,11 @@ covers:
 
 Long-running work in Orbit (such as deployments, provisioning, Route changes, and task turns) is recorded as an **Operation** in the Gateway database. Admission returns `202 Accepted` immediately with the Operation record, and clients follow it until it reaches a terminal status. Closing a client connection never cancels an Operation; only [`operation:cancel`](#cancel-an-operation) does.
 
-Operations execute on one of four backends depending on kind and configuration:
+Operations execute on one of these backends depending on kind and configuration:
 
 - **Swamp workflows:** The default backend for most fleet, Instance, Route, and task Operations ([Swamp execution](#swamp-execution)).
 - **Gateway engine:** Runs firewall allow, deny and remove over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
+- **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 
@@ -259,6 +260,8 @@ Common Operation error codes across all kinds:
 ## Swamp execution
 
 Native workflows live under `swamp/` and are registered per family in `direct-operations.php`. Mutating external steps must declare `writes: true` (enforced by `swamp/tests/writes_declared_test.ts`) so Swamp retries only safe read-only or idempotent steps after a worker loss.
+
+A receipt-only kind has no Swamp workflow and no entry in that registry. It runs only as a Rust receipt plan on a Node's executor, and an extension names it with the projection that settles its receipt (`DirectReceiptContribution`, see [Extensions](/reference/extensions)). The Gateway admits it with no native start, and only the receipt settlement records its result. `conn.environment_renew` is one.
 
 ### Direct Swamp starts
 

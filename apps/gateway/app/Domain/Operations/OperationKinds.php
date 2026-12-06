@@ -30,6 +30,7 @@ final readonly class OperationKinds
         'firewall.remove' => ['executor' => 'gateway'],
         'instance.fleet' => ['executor' => 'gateway'],
         'instance.finalize' => ['executor' => 'gateway'],
+        'metrics.credentials_reset' => ['executor' => 'gateway'],
     ];
 
     /** The form of every kind name, `<family>.<verb>` in lower case, such as `instance.deploy`. */
@@ -91,10 +92,12 @@ final readonly class OperationKinds
     /** All operations on a task group hold the same target. */
     public const string TaskGroupTarget = 'task_group';
 
-    /** @return array<string,array<string,mixed>> */
+    /** @return array<string,array<string,mixed>> Every kind: the direct declarations, the receipt-only kinds and the Gateway jobs. */
     public static function definitions(): array
     {
-        return app(DirectOperation::class)->definitions() + self::GatewayJobs;
+        $direct = app(DirectOperation::class);
+
+        return $direct->definitions() + array_fill_keys($direct->receiptKinds(), ['receipt_only' => true]) + self::GatewayJobs;
     }
 
     /** @return array<string,mixed>|null */
@@ -112,6 +115,10 @@ final readonly class OperationKinds
     {
         if (self::gatewayJob($kind)) {
             return 'gateway';
+        }
+        // A receipt-only kind runs on a Node's executor through the Rust engine; it has no Swamp workflow.
+        if (app(DirectOperation::class)->receiptOnly($kind)) {
+            return 'engine';
         }
         app(DirectOperation::class)->writer($kind);
 
