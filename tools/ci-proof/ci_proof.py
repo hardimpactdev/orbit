@@ -184,12 +184,19 @@ def copy_name(run_id, attempt, command):
     return f'{PREFIX}{run_id}-{attempt}-{tail}'[:63].rstrip('-')
 
 
-def create_copy(incus, base, snapshot, name, stamp=None):
-    """The base snapshot and its inner Incus volume, copied under `name`, started; the copy is labelled so the janitor knows it."""
+def base_volume(incus, base):
+    """The base's inner Incus volume and its pool."""
     inner = incus.run('config', 'device', 'get', base, INNER_POOL_DEVICE, 'source').stdout.decode().strip()
     pool = incus.run('config', 'device', 'get', base, INNER_POOL_DEVICE, 'pool').stdout.decode().strip()
     if not inner or not pool:
         raise Refused('infrastructure', f'{base} has no {INNER_POOL_DEVICE} volume')
+    return inner, pool
+
+
+def create_copy(incus, base, snapshot, name, stamp=None):
+    """The base snapshot and its inner Incus volume, copied under `name`, started; the copy is labelled so the janitor knows it. The
+    caller destroys `name` (container and `inner-<name>`) on every end, so a copy that fails half way leaves nothing."""
+    inner, pool = base_volume(incus, base)
     inner_copy = f'inner-{name}'
     incus.run('storage', 'volume', 'copy', f'{pool}/{inner}/{snapshot}', f'{pool}/{inner_copy}', timeout=900)
     incus.run('copy', f'{base}/{snapshot}', name, timeout=900)
@@ -272,19 +279,49 @@ def collect(incus, name, out):
         (out / 'evidence.tar.gz').write_bytes(archive.stdout)
 
 
-def destroy_copy(incus, name):
-    """The copy and its inner volume, gone. Only names this tool makes; a missing copy is no error."""
+def destroy_copy(incus, name, pool=None):
+    """The copy and its inner volume `inner-<name>`, gone; the Club key in its /run goes with it. Only names this tool makes. A missing
+    copy or volume is no error, so this also cleans up after a create that failed between the volume copy and the container copy."""
     if not name.startswith(PREFIX):
         raise ValueError(f'{name} is no CI proof copy')
-    found = {row['name']: row for row in incus.instances()}
-    row = found.get(name)
-    if row is None:
-        return
-    inner = (row.get('config') or {}).get('user.ci-proof.inner')
-    pool = ((row.get('expanded_devices') or {}).get(INNER_POOL_DEVICE) or {}).get('pool')
-    incus.run('delete', '--force', name, check=False, timeout=300)
-    if inner and pool:
-        incus.run('storage', 'volume', 'delete', pool, inner, check=False, timeout=300)
+    row = {row['name']: row for row in incus.instances()}.get(name)
+    if row is not None:
+        pool = ((row.get('expanded_devices') or {}).get(INNER_POOL_DEVICE) or {}).get('pool') or pool
+        incus.run('delete', '--force', name, check=False, timeout=300)
+    if pool:
+        incus.run('storage', 'volume', 'delete', pool, f'inner-{name}', check=False, timeout=300)
+
+
+def sweep(incus, pool, max_age_hours, now=None):
+    """The janitor: CI proof copies older than the bound, and `inner-ci-proof-*` volumes that no copy uses and that are older than an
+    hour (a create in flight copies its volume a moment before its container). Returns the names it removed."""
+    now = now or time.time()
+    removed = []
+    rows = incus.instances()
+    for row in rows:
+        name = row.get('name', '')
+        created = (row.get('config') or {}).get('user.ci-proof.created')
+        if name.startswith(PREFIX) and created and now - int(created) > max_age_hours * 3600:
+            destroy_copy(incus, name, pool)
+            removed.append(name)
+    if pool:
+        live = {row.get('name') for row in rows} - set(removed)
+        volumes = json.loads(incus.run('storage', 'volume', 'list', pool, '--format', 'json', check=False).stdout or b'[]')
+        for volume in volumes:
+            name = str(volume.get('name', ''))
+            owner = name.removeprefix('inner-')
+            if volume.get('type') == 'custom' and name.startswith('inner-' + PREFIX) and owner not in live \
+                    and now - created_epoch(volume.get('created_at')) > 3600:
+                incus.run('storage', 'volume', 'delete', pool, name, check=False, timeout=300)
+                removed.append(name)
+    return removed
+
+
+def created_epoch(stamp):
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return time.time()
 
 
 def interrupted(signum, frame):
@@ -301,11 +338,15 @@ def command_run(args, config, incus):
         raise SystemExit('ci_proof: invalid case id')
     rust_sha = json.loads(Path(str(args.rust_bin) + '.json').read_text())['sha256']
     name = copy_name(args.run_id, args.attempt, args.command)
+    _, pool = base_volume(incus, config['base'])
+    # Copies a killed job left behind (a cancel can SIGKILL this process before its `finally`; the workflow's cleanup step and this
+    # sweep cover that). Three hours is above any job's timeout, so no running job's copy is touched.
+    sweep(incus, pool, 3)
     # A cancel (SIGTERM from the runner) unwinds like Ctrl-C, so the `finally` below still destroys the copy.
     signal.signal(signal.SIGTERM, interrupted)
     with slot(config):
         try:
-            destroy_copy(incus, name)
+            destroy_copy(incus, name, pool)
             create_copy(incus, config['base'], newest_base_snapshot(incus, config['base']), name)
             wait_fleet(incus, name)
             bring_to_head(incus, name, config['repository'], args.sha, args.ref)
@@ -317,18 +358,12 @@ def command_run(args, config, incus):
             collect(incus, name, args.out)
             return code
         finally:
-            destroy_copy(incus, name)
+            destroy_copy(incus, name, pool)
 
 
-def command_janitor(args, incus, now=None):
+def command_janitor(args, incus, pool=None, now=None):
     now = now or time.time()
-    removed = []
-    for row in incus.instances():
-        name = row.get('name', '')
-        created = (row.get('config') or {}).get('user.ci-proof.created')
-        if name.startswith(PREFIX) and created and now - int(created) > args.max_age_hours * 3600:
-            destroy_copy(incus, name)
-            removed.append(name)
+    removed = sweep(incus, pool, args.max_age_hours, now)
     print(json.dumps({'removed': removed, 'at': datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat()}))
     return 0
 
@@ -348,8 +383,12 @@ def main(argv=None, env=os.environ, incus=None):
     run.add_argument('--attempt', required=True)
     run.add_argument('--out', type=Path, required=True)
     run.add_argument('--timeout', type=int, default=3600)
-    janitor = commands.add_parser('janitor', help='destroy CI proof copies older than the bound')
+    janitor = commands.add_parser('janitor', help='destroy CI proof copies older than the bound, and unused inner volumes')
     janitor.add_argument('--max-age-hours', type=float, default=6)
+    destroy = commands.add_parser('destroy', help='destroy the copy of one run, attempt and command (the workflow\'s always-run cleanup)')
+    destroy.add_argument('--command', required=True)
+    destroy.add_argument('--run-id', required=True)
+    destroy.add_argument('--attempt', required=True)
     args = parser.parse_args(argv)
     if args.action == 'matrix':
         print(json.dumps(matrix(json.loads(args.selection.read_text())), separators=(',', ':')))
@@ -357,7 +396,12 @@ def main(argv=None, env=os.environ, incus=None):
     config = settings(env)
     incus = incus or Incus(config['project'])
     if args.action == 'janitor':
-        return command_janitor(args, incus)
+        return command_janitor(args, incus, base_volume(incus, config['base'])[1])
+    if args.action == 'destroy':
+        if not COMMAND.match(args.command):
+            raise SystemExit(f'ci_proof: invalid command {args.command!r}')
+        destroy_copy(incus, copy_name(args.run_id, args.attempt, args.command), base_volume(incus, config['base'])[1])
+        return 0
     try:
         return command_run(args, config, incus)
     except Refused as refused:

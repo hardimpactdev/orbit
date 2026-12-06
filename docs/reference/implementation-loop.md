@@ -125,7 +125,7 @@ With the variable set, `standalone-proof-binary` builds the head's Rust Gateway.
 4. pushes the Swamp Club key from the host's tmpfs cache on standard input;
 5. runs the proof job, keeps the verdict and the evidence as artifacts, and destroys the copy on every end.
 
-`ci_proof.py janitor` removes copies that a killed job left behind.
+A cancel or timeout can kill the script before it cleans up, so the job's always-run step `ci_proof.py destroy` removes the copy by its name. Each run also first removes copies older than three hours and inner volumes that no copy uses. `ci_proof.py janitor` does the same on demand. The job checks that the Rust build's `rust-gateway-version.json` names the head commit.
 
 A new push cancels the previous push's proof of the same command. The script exits with the job's own code (0, 1 or 3), or 10 for infrastructure, 11 for no capacity and 12 for a missing Club key.
 

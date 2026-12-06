@@ -111,7 +111,7 @@ PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_nam
 RUST_GATEWAY_JOBS = {
     'rust-gateway', 'rust-gateway/fmt', 'rust-gateway/clippy', 'rust-gateway/archive',
     'rust-gateway/test', 'rust-gateway/release', 'rust-gateway/release/build',
-    'main-rust-gateway', 'main-rust-gateway/build', 'standalone-proof-binary', 'standalone-proof-binary/build',
+    'main-rust-gateway', 'main-rust-gateway/build', 'standalone-proof-binary',
 }
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 

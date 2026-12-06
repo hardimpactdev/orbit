@@ -1,6 +1,7 @@
 """The standalone CI proof (tools/ci-proof/ci_proof.py, ADR 0277) against a recorded Incus: the matrix it builds, the order of the
 copy's lifecycle, the Club key only on standard input, cleanup on every end, capacity and the janitor, and the shadow job in ci.yml."""
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -30,6 +31,7 @@ class FakeIncus(ci_proof.Incus):
         self.job_exit = job_exit
         self.installed = installed
         self.copies = {}
+        self.volumes = {}   # inner volume name -> created_at
         super().__init__('orbit-ci-proof', call=self.answer)
 
     def answer(self, argv, stdin=None, timeout=600, check=True):
@@ -46,6 +48,12 @@ class FakeIncus(ci_proof.Incus):
             out = b'inner-base\n'
         elif argv[3:7] == ['config', 'device', 'get', 'ci-proof-base'] and argv[-1] == 'pool':
             out = b'orbit-instances\n'
+        elif argv[3:6] == ['storage', 'volume', 'copy']:
+            self.volumes[argv[7].split('/', 1)[1]] = '2026-12-06T12:00:00Z'
+        elif argv[3:6] == ['storage', 'volume', 'delete']:
+            self.volumes.pop(argv[7], None)
+        elif argv[3:6] == ['storage', 'volume', 'list']:
+            out = json.dumps([{'name': name, 'type': 'custom', 'created_at': at} for name, at in self.volumes.items()]).encode()
         elif argv[3:5] == ['copy', 'ci-proof-base/base-20261206-1200-bbbb']:
             self.copies[argv[5]] = {'name': argv[5], 'config': {'user.ci-proof.inner': f'inner-{argv[5]}'},
                                     'expanded_devices': {'inner-pool': {'pool': 'orbit-instances'}}}
@@ -166,7 +174,8 @@ class StandaloneProofTest(unittest.TestCase):
         incus = FakeIncus()
         code, err = self.run_proof(incus)
         self.assertEqual(code, ci_proof.EXIT['capacity'])
-        self.assertEqual(incus.calls, [])
+        # Only reads and the sweep ran: no copy was made.
+        self.assertFalse(any(' copy ' in f' {text} ' for text in incus.texts()))
 
     def test_inputs_are_validated_before_any_incus_call(self):
         incus = FakeIncus()
@@ -185,10 +194,40 @@ class StandaloneProofTest(unittest.TestCase):
         }
         args = type('Args', (), {'max_age_hours': 6})
         with contextlib.redirect_stdout(io.StringIO()):
-            ci_proof.command_janitor(args, incus, now=30000)
+            ci_proof.command_janitor(args, incus, 'p', now=30000)
         self.assertEqual(sorted(incus.copies), ['ci-proof-2-1-vault-setup', 'mig-firewall'])
         with self.assertRaises(ValueError):
             ci_proof.destroy_copy(incus, 'mig-firewall')
+
+    def test_a_create_that_fails_after_the_volume_copy_leaves_no_volume(self):
+        incus = FakeIncus(fail_on='copy ci-proof-base/')
+        code, _ = self.run_proof(incus)
+        self.assertEqual(code, ci_proof.EXIT['infrastructure'])
+        self.assertEqual((incus.copies, incus.volumes), ({}, {}))
+        self.assertIn('storage volume delete orbit-instances inner-ci-proof-99-1-firewall-allow', incus.texts()[-1])
+
+    def test_the_destroy_action_removes_the_named_copy_and_its_volume(self):
+        incus = FakeIncus()
+        name = 'ci-proof-99-1-firewall-allow'
+        incus.copies[name] = {'name': name, 'config': {}, 'expanded_devices': {'inner-pool': {'pool': 'orbit-instances'}}}
+        incus.volumes['inner-' + name] = '2026-12-06T12:00:00Z'
+        code = ci_proof.main(['destroy', '--command', 'firewall:allow', '--run-id', '99', '--attempt', '1'], env=self.env, incus=incus)
+        self.assertEqual((code, incus.copies, incus.volumes), (0, {}, {}))
+
+    def test_a_run_first_sweeps_what_killed_jobs_left_but_not_a_create_in_flight(self):
+        incus = FakeIncus()
+        old = ci_proof.time.time() - 4 * 3600
+        incus.copies['ci-proof-1-1-vault-setup'] = {'name': 'ci-proof-1-1-vault-setup', 'config': {'user.ci-proof.created': str(int(old))},
+                                                     'expanded_devices': {'inner-pool': {'pool': 'orbit-instances'}}}
+        incus.volumes['inner-ci-proof-1-1-vault-setup'] = '2026-12-01T00:00:00Z'
+        incus.volumes['inner-ci-proof-2-1-orphan'] = '2026-12-01T00:00:00Z'
+        young = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        incus.volumes['inner-ci-proof-3-1-in-flight'] = young
+        incus.volumes['inner-other'] = '2026-12-01T00:00:00Z'
+        code, _ = self.run_proof(incus)
+        self.assertEqual(code, 0)
+        self.assertEqual(incus.copies, {})
+        self.assertEqual(sorted(incus.volumes), ['inner-ci-proof-3-1-in-flight', 'inner-other'])
 
     def test_copy_names_are_unique_per_run_and_fit_incus(self):
         name = ci_proof.copy_name('123456789012', '3', 'websocket:app:rotate:' + 'x' * 80)
@@ -224,6 +263,18 @@ class ShadowJobTest(unittest.TestCase):
         required = self.jobs['required']['needs']
         for job in ('standalone-proof', 'standalone-proof-inert', 'standalone-proof-binary', 'standalone-proof-plan'):
             self.assertNotIn(job, required)
+
+    def test_a_cancel_still_destroys_the_copy_and_the_binary_must_be_the_head_build(self):
+        proof = self.jobs['standalone-proof']
+        cleanup, = [step for step in proof['steps'] if step.get('name') == 'Destroy the copy']
+        self.assertEqual(cleanup['if'], 'always()')
+        self.assertIn('ci_proof.py destroy', cleanup['run'])
+        prove, = [step for step in proof['steps'] if 'ci_proof.py run' in step.get('run', '')]
+        self.assertIn('rust-gateway-version.json', prove['run'])
+        self.assertIn('"$built" != "$SHA"', prove['run'])
+        names = [step.get('with', {}).get('name') for job in self.jobs.values() for step in job.get('steps', [])
+                 if 'upload-artifact' in str(step.get('uses'))]
+        self.assertEqual(names.count('standalone-proof-rust-gateway'), 1)
 
     def test_the_job_passes_no_secret(self):
         text = (ROOT / '.github/workflows/ci.yml').read_text()
