@@ -836,6 +836,7 @@ mod tests {
             "file.read_content",
             "file.read_link_revision",
             "file.read_root",
+            "file.read.guest_dotenv_keys",
             "http.probe.at",
             "http.probe.namespace",
             "tcp.connect.read_at",
@@ -983,6 +984,7 @@ mod tests {
             "git.config.file",
             "git.config.file_origin",
             "git.at_overridden_keys",
+            "git.worktree.tracked",
         ]),
         ("incus", &[
             "incus.acl.ensure_fenced",

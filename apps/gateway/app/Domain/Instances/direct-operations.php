@@ -9,7 +9,6 @@ use App\Domain\Instances\Deployment\ProductionContainerRelease;
 use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\DevelopmentInstanceDestroyProjection;
 use App\Domain\Instances\Environment\ContainerConnectionEnvironment;
-use App\Domain\Instances\Environment\NativeInstanceEnvironmentProjection;
 use App\Domain\Instances\InstanceCloneProjection;
 use App\Domain\Instances\InstanceCompleteProjection;
 use App\Domain\Instances\InstanceGitHubReadTokens;
@@ -71,15 +70,6 @@ return [
             ['vault' => 'orbit-control-inputs', 'key_pattern' => '^route-[a-f0-9]{16}-(?:forward|restore)-route_material_[0-9]+$'],
             // The owned server database and Valkey user: the same copies as database:create.
             ['vault' => 'orbit-control-inputs', 'key_pattern' => '^database-create-intent-[1-9][0-9]*$'], ['vault' => 'orbit-control-inputs', 'key_pattern' => '^database-create-owner-[1-9][0-9]*$']]],
-    'instance.sync_environment' => ['workflow' => 'operation-instance-environment', 'alternate_workflows' => ['production-environment-sync'], 'workflow_inputs' => true,
-        'alternate_results' => ['production-environment-sync' => ['job' => 'environment', 'step' => 'Apply the live environment', 'native' => true,
-            'captures' => ['receipt' => ['job' => 'environment', 'step' => 'Apply the live environment', 'field' => 'stdout']]]],
-        // The file behavior reports `compliant` for a file it left in place and `applied` for one it wrote.
-        'terminal_result' => ['job' => 'environment', 'step' => 'Check the written file', 'native' => true, 'captures' => [
-            'environment_write' => ['job' => 'environment', 'step' => 'Write .env, .env.testing-0', 'field' => 'status'],
-            'testing_write' => ['job' => 'environment', 'step' => 'Write .env, .env.testing-1', 'field' => 'status']]],
-        'projection' => NativeInstanceEnvironmentProjection::class,
-        'execution_copies' => [['vault' => 'orbit-control-inputs', 'key_pattern' => '^instance-environment-(?:testing-)?[1-9][0-9]*$']]],
     // env:sync on a container: only the attached connections' keys, in place, from the same vault key family as the host sync.
     'instance.connection_environment' => ['workflow' => 'operation-instance-connection-environment', 'workflow_inputs' => true,
         'projection' => ContainerConnectionEnvironment::class, 'terminal_result' => ['job' => 'environment', 'step' => 'result'],

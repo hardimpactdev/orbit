@@ -13,15 +13,22 @@ case "$case_name:$owner" in
 esac
 revision=$(git rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 source_paths=(apps/gateway packages/php-sdk swamp/.swamp.yaml
-    swamp/workflows/workflow-operation-instance-setup-direct.yaml
-    swamp/workflows/workflow-operation-instance-environment.yaml)
-if [[ $case_name == env_import && $owner == php ]]; then
-    import_workflow=swamp/workflows/workflow-operation-instance-env-import.yaml
-    if ! git cat-file -e "$revision:$import_workflow"; then
-        printf '%s\n' 'Set MIG_GATEWAY_REVISION to the archived PHP environment-import revision.' >&2
+    swamp/workflows/workflow-operation-instance-setup-direct.yaml)
+case "$case_name:$owner" in
+    env_import:php)
+        archived_workflow=swamp/workflows/workflow-operation-instance-env-import.yaml
+        source_paths+=(swamp/extensions/behaviors/operations/instance-env-import)
+        ;;
+    sync_environment:php)
+        archived_workflow=swamp/workflows/workflow-operation-instance-environment.yaml
+        ;;
+esac
+if [[ -n ${archived_workflow:-} ]]; then
+    if ! git cat-file -e "$revision:$archived_workflow"; then
+        printf '%s\n' 'Set MIG_GATEWAY_REVISION to the archived PHP workflow revision.' >&2
         exit 2
     fi
-    source_paths+=("$import_workflow" swamp/extensions/behaviors/operations/instance-env-import)
+    source_paths+=("$archived_workflow")
 fi
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 600 9 || { echo "Timed out waiting for the outer fleet lock" >&2; exit 1; }

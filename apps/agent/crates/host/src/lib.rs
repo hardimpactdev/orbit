@@ -1024,6 +1024,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content", "file.read_link_revision"]),
         (5, "file.read", &["file.read_root"]),
+        // `file.read` takes `dotenv_keys` with `at`: one plain guest file's owner, mode and dotenv names, never a value.
+        (5, "file.read", &["file.read.guest_dotenv_keys"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at", "http.probe.namespace"]),
         (5, "tcp.connect.read", &["tcp.connect.read_at", "tcp.connect.read_namespace"]),
