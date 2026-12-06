@@ -128,7 +128,8 @@ class RequiredGateTest(unittest.TestCase):
             'cargo clippy --locked --workspace --all-targets -- -D warnings': "matrix.duty == 'check and lint'",
             '../../bin/ci-runner-prerequisites dpkg-dev': "matrix.duty == 'test'",
             'scripts/check-crates test --locked': "matrix.duty == 'test'",
-            '../../bin/ci-runner-prerequisites nftables': "matrix.duty == 'test'",
+            '../../bin/ci-runner-prerequisites nftables\n'
+            '../../bin/ci-runner-prerequisites wireguard-tools\n': "matrix.duty == 'test'",
             'crates/firewall/scripts/netns-tests': "matrix.duty == 'test'",
         }, commands)
         runtimes = [step for step in agent['steps'] if step.get('uses', '').startswith(

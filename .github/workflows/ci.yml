@@ -646,9 +646,11 @@ jobs:
         if: matrix.duty == 'test'
         run: scripts/check-crates test --locked
       # Each firewall test loads real nftables tables and sends real packets in its own network namespace.
-      - name: Prepare nftables for the firewall's kernel tests
+      - name: Prepare nftables and WireGuard tools for the firewall's kernel tests
         if: matrix.duty == 'test'
-        run: ../../bin/ci-runner-prerequisites nftables
+        run: |
+          ../../bin/ci-runner-prerequisites nftables
+          ../../bin/ci-runner-prerequisites wireguard-tools
       - name: Test the firewall against the kernel in a private network namespace
         if: matrix.duty == 'test'
         run: crates/firewall/scripts/netns-tests

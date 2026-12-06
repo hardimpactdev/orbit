@@ -430,12 +430,7 @@ fn the_wireguard_listen_port_comes_from_the_kernel() {
     }
     lab();
     assert_eq!(kernel::wireguard_port("missing0").unwrap(), None);
-    let tool = Command::new("wg").arg("--version").output().is_ok_and(|o| o.status.success());
-    let made = Command::new("ip").args(["link", "add", "wgt", "type", "wireguard"]).status().unwrap();
-    if !made.success() || !tool {
-        eprintln!("skipped: no wireguard module or wg tool");
-        return;
-    }
+    sh("ip link add wgt type wireguard");
     sh("wg set wgt listen-port 51999");
     assert_eq!(kernel::wireguard_port("wgt").unwrap(), Some(51999));
 }
