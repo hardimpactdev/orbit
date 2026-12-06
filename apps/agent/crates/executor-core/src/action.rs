@@ -447,16 +447,10 @@ actions! {
     /// Request one reboot of this machine, at most once for the step reference the order carries (ADR 0271 N3).
     /// Its target is the Node.
     MachineReboot = "machine.reboot", Host, Node, fenced, once_per_order;
-    /// Converge one `MySQL` database to present or absent. Its target is the Node.
-    MysqlDatabaseEnsure = "mysql.database.ensure", Host, Node, fenced;
     /// Write one snapshot file of one `MySQL` database. Its target is the Node.
     MysqlDump = "mysql.dump", Host, Node, fenced;
-    /// Converge one privilege set of one `MySQL` role on one database to present or absent. Its target is the Node.
-    MysqlGrantEnsure = "mysql.grant.ensure", Host, Node, fenced;
     /// Replace one `MySQL` database with a snapshot file. Its target is the Node.
     MysqlRestore = "mysql.restore", Host, Node, fenced;
-    /// Converge one `MySQL` role to present or absent. Its target is the Node.
-    MysqlRoleEnsure = "mysql.role.ensure", Host, Node, fenced;
     /// Converge one privately owned network namespace pin, with optional identity guarding.
     NetnsEnsure = "netns.ensure", Host, Node, fenced;
     /// Compare one guest inet chain's base policy and first rule. Its target is the Node.
@@ -493,8 +487,6 @@ actions! {
     PostgresDatabaseCreate = "postgres.database.create", Host, Node, fenced, at_most_once;
     /// Drop one PostgreSQL database with a previously attested identity.
     PostgresDatabaseDrop = "postgres.database.drop", Host, Node, fenced, once_per_order;
-    /// Converge one `PostgreSQL` database to present or absent. Its target is the Node.
-    PostgresDatabaseEnsure = "postgres.database.ensure", Host, Node, fenced;
     /// Read live identity and blockers for one PostgreSQL database and its owner.
     PostgresDatabaseGuard = "postgres.database.guard", Host, Node, fenced, once_per_order;
     /// Check database availability and clear matching database identities in one journal.
@@ -503,8 +495,6 @@ actions! {
     PostgresDatabaseRead = "postgres.database.read", Host, Node, fenced, once_per_order;
     /// Write one snapshot file of one `PostgreSQL` database. Its target is the Node.
     PostgresDump = "postgres.dump", Host, Node, fenced;
-    /// Converge one privilege set of one `PostgreSQL` role on one database to present or absent. Its target is the Node.
-    PostgresGrantEnsure = "postgres.grant.ensure", Host, Node, fenced;
     /// Fresh SCRAM login on one identified PostgreSQL database.
     PostgresLoginRead = "postgres.login.read", Host, Node, fenced, once_per_order;
     /// Load a guarded plain dump into one empty PostgreSQL database.
@@ -517,8 +507,6 @@ actions! {
     PostgresRoleCredentialEnsure = "postgres.role.credential.ensure", Host, Node, fenced, once_per_order;
     /// Drop one PostgreSQL role with a previously attested identity.
     PostgresRoleDrop = "postgres.role.drop", Host, Node, fenced, once_per_order;
-    /// Converge one `PostgreSQL` role to present or absent. Its target is the Node.
-    PostgresRoleEnsure = "postgres.role.ensure", Host, Node, fenced;
     /// Read one PostgreSQL role identity on an exact container run.
     PostgresRoleRead = "postgres.role.read", Host, Node, fenced, once_per_order;
     /// Assign one integer column of one PostgreSQL row with durable commit evidence.

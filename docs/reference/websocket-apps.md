@@ -164,6 +164,12 @@ During convergence, the agent stages a new release, activates it, waits up to 30
 
 `websocket:sync` observes the current revision independently and never blocks or supersedes app mutations.
 
+### Create without Reverb
+
+A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create` returns HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
+
+The refused create stores nothing: no app, no registry revision and no Operation. The check runs after validation, the access checks and the idempotency replay. So a wrong request still gets its own 422, and a retry with an earlier key gets its first Operation. Repeat a refused create when Reverb runs.
+
 ## Deploy and recover
 
 Run `orbit node:role:add <node> websocket --converge` only for server or role upgrades, inside an announced reconnect window, and confirm a fresh process report and Gateway realtime before closing the window. After rolling back between pinned Gateway releases, converge the websocket role again so the running Reverb server matches the Gateway's pinned commit.
@@ -181,8 +187,10 @@ Reverb app endpoints and Operations return these error codes:
 | `websocket.app_in_use` | 409 | An Instance still holds the app. |
 | `websocket.attachment_missing` | 404 | The Instance does not hold the named app. |
 | `websocket.attachments_changed` | 409 | Instance attachments changed concurrently; retry. |
-| `websocket.idempotency_conflict` | 409 | The idempotency key was reused with different parameters. |
+| `operation.idempotency_conflict` | 409 | The `Idempotency-Key` was reused for the same command with a different target or body. A retry with the same key and body answers the first Operation. |
+| `websocket.idempotency_conflict` | 409 | The caller's key already belongs to another registry change (another kind or app), such as a create's key reused for a rotate. |
 | `websocket.gateway_missing` | 409 | The Gateway Node record is missing. |
+| `websocket.runtime_unavailable` | 409 | No Reverb process serves the registry (`error.details.reason` `no_runtime`). Nothing was stored; repeat when Reverb runs. |
 | `websocket.route_inspection_failed` | 409 | Laravel route collision inspection failed or timed out after 60 seconds. |
 | `websocket.registry_superseded` | Operation | A later registry revision replaced this change before confirmation. |
 | `websocket.registry_pending` | Operation | Required Reverb processes did not confirm the revision within five minutes. |
