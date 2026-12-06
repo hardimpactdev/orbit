@@ -155,8 +155,11 @@ final readonly class RustNodeRemovalPlan
 
         $footprints = ValidatedData::object($intent['footprints']);
         foreach (ValidatedData::stringList($footprints['units']) as $index => $unit) {
-            $read = $this->read($on, ['unit' => ['systemd.unit.read', ['unit' => $unit, 'budget_ms' => self::UnitBudgetMs, 'runtime' => true]]])['unit'];
-            if (($read['load_state'] ?? null) !== 'not-found') {
+            // A service answers its runtime state; a timer has no main process, so its Orbit unit file says whether it is there.
+            $present = str_ends_with($unit, '.service')
+                ? ($this->read($on, ['unit' => ['systemd.unit.read', ['unit' => $unit, 'budget_ms' => self::UnitBudgetMs, 'runtime' => true]]])['unit']['load_state'] ?? null) !== 'not-found'
+                : ($this->read($on, ['file' => ['file.read', ['path' => '/etc/systemd/system/'.$unit]]])['file']['state'] ?? null) !== 'absent';
+            if ($present) {
                 $add("stop-footprint-unit-{$index}", $on, ['action' => 'systemd.unit.ensure',
                     'input' => ['unit' => $unit, 'enabled' => false, 'state' => 'stopped', 'budget_ms' => self::UnitBudgetMs]]);
             }
