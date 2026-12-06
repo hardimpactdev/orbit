@@ -134,13 +134,10 @@ cases:
   - id: restart-attached-service
     batch: fresh-fleet
     covers: [docker, admitted, node-service, custom-proxy]
-    summary: A Node service and its private custom proxy still serve after one restart, with the Caddyfile untouched.
+    summary: A Node service and its private custom proxy still serve after one restart, with the Caddy and DNS files untouched.
     setup:
-      - api:
-          method: GET
-          path: instances
-          save: {"data[name=default].id": instance}
-          expect: {status: 200}
+      # Historical case input. Orbit accepts new attachments only before a checkout Instance migrates.
+      - env_host_fixture: {name: attached-service, save: instance}
       - api:
           method: POST
           path: processes
@@ -184,6 +181,16 @@ cases:
           path: /etc/caddy/Caddyfile
           save: {fingerprint: caddyfile}
           expect: [{path: type, equals: file}]
+      - path_facts:
+          on: gateway
+          path: /etc/dnsmasq.d/orbit-records.conf
+          save: {fingerprint: dns_records}
+          expect: [{path: type, equals: file}]
+      - path_facts:
+          on: gateway
+          path: /var/lib/orbit/private-dns/catalog.json
+          save: {fingerprint: dns_catalog}
+          expect: [{path: type, equals: file}]
       - events_listen: {}
     act:
       - api:
@@ -221,6 +228,14 @@ cases:
           on: app-dev
           path: /etc/caddy/Caddyfile
           expect: [{path: fingerprint, equals: "${caddyfile}"}]
+      - path_facts:
+          on: gateway
+          path: /etc/dnsmasq.d/orbit-records.conf
+          expect: [{path: fingerprint, equals: "${dns_records}"}]
+      - path_facts:
+          on: gateway
+          path: /var/lib/orbit/private-dns/catalog.json
+          expect: [{path: fingerprint, equals: "${dns_catalog}"}]
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}

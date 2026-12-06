@@ -1643,19 +1643,22 @@ def path_facts(run, args):
     path = str(args['path'])
     if not path.startswith('/') or '..' in path.split('/'):
         raise Infra(f'path_facts: not an absolute path: {path}')
+    expect = args.get('expect') or []
+    save = args.get('save') or {}
+    fingerprint = 'fingerprint' in save or any(check.get('path') == 'fingerprint' for check in expect)
     script = ('if [ -d "$1" ]; then echo Type=directory; elif [ -f "$1" ]; then echo Type=file; else echo Type=absent; exit 0; fi; '
               'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"; '
-              'if [ -f "$1" ]; then digest=$(sha256sum < "$1") && file=$(stat -Lc "%i:%y" -- "$1") '
+              'if [ "$2" = yes ] && [ -f "$1" ]; then digest=$(sha256sum < "$1") && file=$(stat -Lc "%i:%y" -- "$1") '
               '&& printf "Fingerprint=%s:%s\\n" "${digest%% *}" "$file"; fi')
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path]))
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, 'yes' if fingerprint else 'no']))
     if done.returncode:
         raise Infra(f'path_facts {node} {path}: {done.stderr.strip()[-200:]}')
     raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
     facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'fingerprint': raw.get('Fingerprint')}
-    for key, name in (args.get('save') or {}).items():
+    for key, name in save.items():
         run.names[name] = json_value(facts, key)
     run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + f'-{run.calls}.json', json.dumps(facts, indent=2))
-    return [f'path_facts {path}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+    return [f'path_facts {path}: {failure}' for failure in check_json(facts, expect)]
 
 def executor_families(run, args):
     """Restart a Node's executor without some of its families, and wait until the Gateway reads its report without ufw.ensure_rule
