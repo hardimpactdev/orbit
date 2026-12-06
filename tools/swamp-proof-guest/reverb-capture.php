@@ -45,19 +45,20 @@ function gatewayRequest(string $base, string $peer, string $path, string $ca, ?a
 }
 
 try {
-    capture($capture, $gateway, $peer, $reverbAddress, $ca);
+    capture($capture, $gateway, $peer, $reverbAddress, $ca, $argv[6] ?? '');
 } catch (Throwable $exception) {
     file_put_contents($capture.'.closed', $exception::class.': '.$exception->getMessage()."\n");
 
     throw $exception;
 }
 
-function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca): never
+function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca, string $watchKind): never
 {
     $realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
     $host = (string) parse_url($realtime['url'], PHP_URL_HOST);
     $ws = new StreamWebSocketClient;
     $ws->connect(new WebSocketEndpoint($reverbAddress, 443, $host, '/app/'.rawurlencode($realtime['key']).'?protocol=7&client=orbit-proof&version=1', $ca), 10);
+    $socket = null;
     while ($ws->isConnected()) {
         foreach ($ws->receive(0.2) as $frame) {
             $event = $frame['event'];
@@ -66,13 +67,24 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
                 $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket]);
                 $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
             } elseif ($event === 'pusher_internal:subscription_succeeded') {
-                touch($capture.'.ready');
+                $channel = $frame['channel'] ?? '';
+                if ($channel === 'private-orbit') {
+                    touch($capture.'.ready');
+                } elseif (preg_match('/\Aprivate-operation\.([1-9][0-9]*)\z/D', $channel, $match) === 1) {
+                    touch($capture.'.operation-'.$match[1].'.ready');
+                }
             } elseif ($event === 'pusher:ping') {
                 $ws->send(['event' => 'pusher:pong', 'data' => (object) []]);
             } elseif ($event === 'pusher:error') {
                 throw new RuntimeException('Reverb refused the subscription');
             } elseif (isset($frame['channel']) && ! str_starts_with($event, 'pusher')) {
                 $data = is_string($frame['data']) ? json_decode($frame['data'], true) : $frame['data'];
+                if ($watchKind !== '' && $event === 'operation.created' && $socket !== null
+                    && ($data['data']['kind'] ?? null) === $watchKind && is_int($data['id'] ?? null)) {
+                    $channel = 'private-operation.'.$data['id'];
+                    $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
+                    $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
+                }
                 file_put_contents($capture, json_encode([
                     'received_ms' => (int) (microtime(true) * 1000), 'channel' => $frame['channel'], 'event' => $event, 'data' => $data,
                 ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n", FILE_APPEND | LOCK_EX);

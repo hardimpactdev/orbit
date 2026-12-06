@@ -31,6 +31,7 @@ final readonly class OperationKinds
         'instance.fleet' => ['executor' => 'gateway'],
         'instance.finalize' => ['executor' => 'gateway'],
         'metrics.credentials_reset' => ['executor' => 'gateway'],
+        'analytics.disable' => ['executor' => 'gateway'],
     ];
 
     /** The form of every kind name, `<family>.<verb>` in lower case, such as `instance.deploy`. */

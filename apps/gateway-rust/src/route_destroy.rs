@@ -550,7 +550,7 @@ pub(crate) fn identity(plan: &Value, outputs: &Outputs) -> Result<String> {
 
 // A secondary removes complete rendered blocks. Check the names in a live top-level site address,
 // including a renamed marker or a different scheme/port. Quoted braces and comments do not nest blocks.
-fn serves(text: &str, domain: &str) -> bool {
+pub(crate) fn serves(text: &str, domain: &str) -> bool {
     let mut depth = 0_i32;
     for line in text.lines() {
         let mut bare = String::new();

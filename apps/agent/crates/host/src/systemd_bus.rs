@@ -59,6 +59,37 @@ impl Default for SystemdBus {
 }
 
 impl SystemdBus {
+    pub(crate) fn load_unit(&self, verb: &str, unit: &str, limit: Duration) -> Result<String, String> {
+        use futures_util::StreamExt as _;
+        use zbus::zvariant::OwnedObjectPath;
+
+        let method = match verb {
+            "reload" => "ReloadUnit",
+            "restart" => "RestartUnit",
+            _ => return Err("unknown config unit job".into()),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all().build().map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            tokio::time::timeout(limit, async {
+                let connection = zbus::connection::Builder::address(self.address.as_str())?.build().await?;
+                let manager = zbus::Proxy::new(&connection, DESTINATION, MANAGER_PATH, MANAGER).await?;
+                let mut finished = manager.receive_signal("JobRemoved").await?;
+                manager.call::<_, _, ()>("Subscribe", &()).await?;
+                let expected: OwnedObjectPath = manager.call(method, &(unit, "replace")).await?;
+                while let Some(signal) = finished.next().await {
+                    let body = signal.body();
+                    let (_id, path, _name, result): (u32, OwnedObjectPath, &str, &str) = body.deserialize()?;
+                    if path == expected {
+                        return if result == "done" { Ok(String::new()) } else { Err(zbus::Error::Failure(format!("manager job {result}"))) };
+                    }
+                }
+                Err(zbus::Error::Failure("the manager disconnected during the config job".into()))
+            }).await.map_err(|_| "the config job outlasted its limit".to_owned())?
+              .map_err(|error| error.to_string())
+        })
+    }
+
     /// The systemd behind `address` (a D-Bus address such as `unix:path=…`), for tests and the equivalence proof.
     #[must_use]
     pub fn at(address: &str) -> Self {
