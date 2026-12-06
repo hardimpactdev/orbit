@@ -338,6 +338,12 @@ fn comment(text: &str) -> bool {
     (1..=96).contains(&text.len()) && text.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\')
 }
 
+/// A `WireGuard` interface name as the policy and the boot unit take it: 1 to 15 bytes of `[A-Za-z0-9_.-]`.
+#[must_use]
+pub fn interface_name(name: &str) -> bool {
+    interface(name, Names::Exact)
+}
+
 /// An interface name, 1 to 15 bytes of `[A-Za-z0-9_.-]`, with an optional trailing `*` when `wildcard`.
 fn interface(name: &str, names: Names) -> bool {
     let stem = if names == Names::Wildcard { name.strip_suffix('*').unwrap_or(name) } else { name };

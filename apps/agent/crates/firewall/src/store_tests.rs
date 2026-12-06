@@ -56,7 +56,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self { dir: tempfile::tempdir().unwrap(), fake: Fake::default(), clock: Clock(Cell::new(1000)) }
+        let fake = Fake::default();
+        fake.port.set(Some(51820));
+        Self { dir: tempfile::tempdir().unwrap(), fake, clock: Clock(Cell::new(1000)) }
     }
     fn store(&self) -> Store<&Fake, &Clock> {
         Store::new(self.dir.path().join("state"), self.dir.path().join("backend"), &self.fake, &self.clock)
@@ -201,8 +203,53 @@ fn a_boot_without_an_applied_policy_loads_the_fallback_only_on_an_nft_node() {
     assert!(table.chains.iter().all(|c| c.base.is_some_and(|(_, _, drop)| drop)), "input and forward drop");
     let wireguard = table.rules.iter().filter(|r| r.comment == "floor:wireguard").count();
     assert_eq!(wireguard, 2, "the unit's port and the kernel's");
+    assert!(table.rules.iter().any(|r| r.comment == "floor:ssh-wireguard"));
     assert_eq!(table.table, "orbit_firewall");
     assert_eq!(f.store().refresh().state, "fallback");
+}
+
+#[test]
+fn a_first_unconfirmed_policy_on_an_nft_node_rolls_back_to_the_floor_not_to_nothing() {
+    let f = Fixture::new();
+    f.flag("nft");
+    f.fake.port.set(Some(51820));
+    f.store().apply(&input(1, Some(10))).unwrap();
+    f.clock.0.set(2000);
+    assert!(f.store().expire());
+    let table = f.fake.table.borrow().clone().expect("a table stays loaded");
+    assert_eq!(policy::parse_table_comment(&table.comment).map(|(g, _, h)| (g, h)), Some((0, "fallback".to_owned())));
+    assert!(table.chains.iter().all(|c| c.base.is_some_and(|(_, _, drop)| drop)));
+    assert_eq!(table.rules.iter().filter(|r| r.comment == "floor:wireguard").count(), 1);
+}
+
+#[test]
+fn an_enforcing_policy_needs_the_kernel_wireguard_port() {
+    let f = Fixture::new();
+    f.fake.port.set(None);
+    assert_eq!(code(f.store().apply(&input(1, None))), "firewall.wireguard_port_unknown");
+    assert!(f.fake.table.borrow().is_none(), "nothing loaded");
+    let mut with_ports = input(1, None);
+    with_ports["wireguard_ports"] = json!([51820]);
+    assert_eq!(code(f.store().apply(&with_ports)), "firewall.wireguard_port_unknown", "the interface itself must exist");
+    let mut shadow = input(1, None);
+    shadow["mode"] = json!("shadow");
+    assert_eq!(f.store().apply(&shadow).unwrap(), 1, "shadow drops nothing, so it may load");
+}
+
+#[test]
+fn an_executor_start_rerenders_when_the_kernel_port_moved() {
+    let f = Fixture::new();
+    f.fake.port.set(Some(51820));
+    f.store().apply(&input(1, None)).unwrap();
+    f.fake.port.set(Some(51999));
+    let loads = f.fake.loads.get();
+    f.store().recover().unwrap();
+    assert_eq!(f.fake.loads.get(), loads + 1);
+    let ports: Vec<String> = f.fake.table.borrow().as_ref().unwrap().rules.iter()
+        .filter(|r| r.comment == "floor:wireguard").map(|r| format!("{:?}", r.exprs)).collect();
+    assert_eq!(ports.len(), 2, "the saved port and the new kernel port");
+    f.store().recover().unwrap();
+    assert_eq!(f.fake.loads.get(), loads + 1, "a second start changes nothing");
 }
 
 #[test]

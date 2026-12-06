@@ -647,7 +647,7 @@ fn firewall_start() {
 /// `WireGuard` port open.
 fn firewall_restore(table: &str, interface: &str, port: &str) -> Result<(), String> {
     let port: u16 = port.parse().map_err(|_| format!("firewall-restore: port {port:?} is not a port"))?;
-    if !orbit_executor_firewall::policy::table_name(table) || interface.is_empty() || port == 0 {
+    if !orbit_executor_firewall::policy::table_name(table) || !orbit_executor_firewall::policy::interface_name(interface) || port == 0 {
         return Err("firewall-restore: usage <table> <interface> <port>".to_owned());
     }
     let unit = orbit_executor_firewall::store::Floor { table: table.to_owned(), interface: interface.to_owned(), ports: vec![port] };

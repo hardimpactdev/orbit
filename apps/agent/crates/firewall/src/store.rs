@@ -226,8 +226,10 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
     /// # Errors
     ///
     /// `firewall.input_invalid`, `firewall.generation_stale` (older than the newest the Node holds),
-    /// `firewall.generation_conflict` (the same generation with another policy), `firewall.apply_failed`,
-    /// `firewall.verify_failed`, `firewall.state_write_failed`.
+    /// `firewall.generation_conflict` (the same generation with another policy), `firewall.wireguard_port_unknown` (an
+    /// enforcing policy whose `WireGuard` interface has no kernel listen port: its floor would open no `WireGuard` port
+    /// and allow SSH on an interface that does not exist), `firewall.apply_failed`, `firewall.verify_failed`,
+    /// `firewall.state_write_failed`.
     pub fn apply(&self, input: &serde_json::Value) -> Result<u32, Failure> {
         let policy = Policy::from_input(input).map_err(Failure::from)?;
         let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -246,7 +248,11 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
                 return Err(Failure::from("firewall.generation_conflict"));
             }
         }
+        let kernel = self.net.wireguard_port(&policy.wireguard_interface);
         let ports = self.ports(&policy);
+        if policy.mode == policy::Mode::Enforce && (kernel.is_none() || ports.is_empty()) {
+            return Err(Failure::from("firewall.wireguard_port_unknown"));
+        }
         let same = |r: &Option<Record>| r.as_ref().is_some_and(|r| r.hash == hash && r.ports == ports);
         if same(&pending) || (pending.is_none() && same(&applied)) {
             let live = self.net.read(&policy.table, Detail::Summary)?;
@@ -331,7 +337,8 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
     }
 
     /// At executor start: a pending policy is rolled back (its confirm can no longer be trusted to arrive at this
-    /// process), and a live table that differs from the applied one is reloaded.
+    /// process), and a live table that differs from the applied one is reloaded, as is one rendered without the
+    /// interface's current kernel `WireGuard` port.
     ///
     /// # Errors
     ///
@@ -342,9 +349,14 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
             self.rollback(&pending, "executor_restart")?;
         } else if let Some(applied) = self.load::<Record>("applied.json") {
             let live = self.net.read(&applied.policy.table, Detail::Summary)?;
-            if !live.identity.is_some_and(|(g, _, h)| g == applied.policy.generation && h == applied.hash) {
-                let ports = self.ports(&applied.policy);
+            let kernel = self.net.wireguard_port(&applied.policy.wireguard_interface);
+            let moved = kernel.is_some_and(|port| !applied.ports.contains(&port));
+            if moved || !live.identity.is_some_and(|(g, _, h)| g == applied.policy.generation && h == applied.hash) {
+                let ports = self.ports_with_saved(&applied.policy);
                 self.net.replace(&policy::render(&applied.policy, &ports))?;
+                if moved {
+                    self.save("applied.json", &Record { ports, ..applied })?;
+                }
             }
         }
         self.refresh_locked();
@@ -376,13 +388,7 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
             "applied"
         } else if self.backend_is_nft() {
             let floor: Floor = self.load("floor.json").unwrap_or_else(|| unit.clone());
-            let mut ports = floor.ports.clone();
-            ports.extend(&unit.ports);
-            ports.extend(self.net.wireguard_port(&floor.interface));
-            ports.sort_unstable();
-            ports.dedup();
-            self.net.replace(&policy::fallback(&floor.table, &floor.interface, &ports))?;
-            self.save("floor.json", &Floor { ports, ..floor })?;
+            self.load_fallback(floor, &unit.ports)?;
             "fallback"
         } else {
             "absent"
@@ -403,6 +409,19 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
         ports
     }
 
+    /// Loads the floor alone, enforcing, with both policies drop: its saved ports, `extra`, and the kernel's.
+    fn load_fallback(&self, floor: Floor, extra: &[u16]) -> Result<(), Failure> {
+        let mut ports = floor.ports.clone();
+        ports.extend(extra);
+        ports.extend(self.net.wireguard_port(&floor.interface));
+        ports.sort_unstable();
+        ports.dedup();
+        self.net.replace(&policy::fallback(&floor.table, &floor.interface, &ports))?;
+        self.save("floor.json", &Floor { ports, ..floor })
+    }
+
+    /// Restores the applied policy. Without one, a ufw Node loses Orbit's table (ufw is still its firewall), and an
+    /// `nft` Node gets the fallback floor: removing the table there would leave it with no firewall.
     fn rollback(&self, pending: &Record, reason: &str) -> Result<(), Failure> {
         let applied: Option<Record> = self.load("applied.json");
         match &applied {
@@ -410,6 +429,14 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
                 let ports = self.ports_with_saved(&applied.policy);
                 self.net.replace(&policy::render(&applied.policy, &ports))?;
             }
+            None if self.backend_is_nft() => self.load_fallback(
+                Floor {
+                    table: pending.policy.table.clone(),
+                    interface: pending.policy.wireguard_interface.clone(),
+                    ports: pending.ports.clone(),
+                },
+                &[],
+            )?,
             None => self.net.remove(&pending.policy.table)?,
         }
         self.save("rolled-back.json", &RolledBack {

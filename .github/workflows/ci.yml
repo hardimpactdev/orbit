@@ -643,11 +643,12 @@ jobs:
         run: scripts/check-crates test --locked
       # The firewall's lockout tests load real nftables tables and send real packets, as root in a private mount and
       # network namespace, so the runner's own firewall is never touched (crates/firewall/tests/netns.rs).
+      - name: Prepare nftables for the firewall's kernel tests
+        if: matrix.duty == 'test'
+        run: ../../bin/ci-runner-prerequisites nftables
       - name: Test the firewall against the kernel in a private network namespace
         if: matrix.duty == 'test'
-        run: |
-          ../../bin/ci-runner-prerequisites nftables
-          crates/firewall/scripts/netns-tests
+        run: crates/firewall/scripts/netns-tests
       # BeautifulRust (ADR 0267 P9): the executor crates have been clippy-clean from their first commit; the observer and its
       # contract crate joined in slice B1 (#3944), which also denies unwrap() outside tests.
       - name: Lint the agent and executor crates

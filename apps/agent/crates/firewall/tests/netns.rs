@@ -25,7 +25,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use orbit_executor_firewall::kernel::{self, NodeNetfilter};
-use orbit_executor_firewall::store::{Clock, Floor, Netfilter, Store};
+use orbit_executor_firewall::nft::Ruleset;
+use orbit_executor_firewall::store::{Clock, Detail, Floor, Live, Netfilter, Store};
+use orbit_executor_firewall::Failure;
 use serde_json::json;
 
 fn guard() -> bool {
@@ -136,6 +138,25 @@ fn connects(from: &str, to: &str) -> bool {
     in_ns(from, move || TcpStream::connect_timeout(&to, Duration::from_millis(700)).is_ok())
 }
 
+/// The Node's netfilter, except that the lab's `orbit` veth stands in for a `WireGuard` interface listening on 51820.
+/// `the_wireguard_listen_port_comes_from_the_kernel` reads a real one.
+struct LabNet;
+
+impl Netfilter for LabNet {
+    fn replace(&self, ruleset: &Ruleset) -> Result<(), Failure> {
+        NodeNetfilter.replace(ruleset)
+    }
+    fn remove(&self, table: &str) -> Result<(), Failure> {
+        NodeNetfilter.remove(table)
+    }
+    fn read(&self, table: &str, detail: Detail) -> Result<Live, Failure> {
+        NodeNetfilter.read(table, detail)
+    }
+    fn wireguard_port(&self, interface: &str) -> Option<u16> {
+        if interface == "orbit" { Some(51820) } else { NodeNetfilter.wireguard_port(interface) }
+    }
+}
+
 struct Ticks(Cell<u64>);
 
 impl Clock for &Ticks {
@@ -154,8 +175,8 @@ impl Lab {
         lab();
         Self { dir: tempfile::tempdir().unwrap(), clock: Ticks(Cell::new(1_000)) }
     }
-    fn store(&self) -> Store<NodeNetfilter, &Ticks> {
-        Store::new(self.dir.path().join("state"), self.dir.path().join("backend"), NodeNetfilter, &self.clock)
+    fn store(&self) -> Store<LabNet, &Ticks> {
+        Store::new(self.dir.path().join("state"), self.dir.path().join("backend"), LabNet, &self.clock)
     }
     fn generation(&self) -> Option<u64> {
         let status = self.store().refresh();

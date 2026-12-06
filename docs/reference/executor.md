@@ -577,7 +577,7 @@ In detail:
 - SSH: TCP 22 on `wireguard_interface` only, never on another interface.
 - Each `WireGuard` port: UDP.
 
-The `WireGuard` ports are the interface's listen port, which the executor reads from the kernel over generic netlink, with `wireguard_ports` added.
+The `WireGuard` ports are the interface's listen port, which the executor reads from the kernel over generic netlink, with `wireguard_ports` added. An `enforce` policy whose interface has no kernel listen port is refused with `firewall.wireguard_port_unknown`: its floor would open no `WireGuard` port and allow SSH on an interface that does not exist. A `shadow` policy drops nothing, so it may load. At executor start, a table rendered without the interface's current kernel port is rendered again.
 
 The batch is atomic: begin, add the table (a no-op when it exists), delete it, add it with its sets, chains and rules, end. The kernel applies all of it or none, and a refused batch leaves the old table as it was (`firewall.apply_failed`). Established connections survive a replace. The table's comment, `generation=<n> mode=<mode> sha256=<hash of the policy>`, is how the executor reads the policy back (`firewall.verify_failed` when it differs after a load); rule comments name each rule. It never decodes expressions.
 
@@ -591,7 +591,7 @@ Files in `/var/lib/orbit/executor/firewall` (beside the journal):
 | `floor.json` | The table, interface and ports of the last apply, for the boot fallback |
 | `status.json` | The state the agent reports: `absent`, `applied`, `pending`, `rolled_back`, `fallback` or `drift`, the generations, the would-drop count and whether ufw's chains are loaded |
 
-A pending policy rolls back to `applied.json`, or the table is removed when there is none:
+A pending policy rolls back to `applied.json`. Without one, a ufw Node loses the table, since ufw is still its firewall, and an `nft` Node gets the floor alone with both chains' policy drop, never no firewall. It rolls back:
 
 - at its deadline, checked every second by the executor;
 - when the executor starts and finds it pending, because the confirm was sent to the old process;
