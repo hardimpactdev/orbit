@@ -31,6 +31,7 @@ use App\Domain\Nodes\GatewayPrivateDnsState;
 use App\Domain\Nodes\NativeNodeRoleRemovalInput;
 use App\Domain\Nodes\NodeConvergeDeferral;
 use App\Domain\Nodes\NodeConvergeProjection;
+use App\Domain\Nodes\NodeConvergeResult;
 use App\Domain\Nodes\NodeConvergeScope;
 use App\Domain\Nodes\NodeDesiredConvergeInput;
 use App\Domain\Nodes\NodeNetworkReservation;
@@ -874,6 +875,37 @@ it('stops reconverging a deferred T3 restart after one hour and names the open r
     expect($finding)->not->toBeNull()
         ->and($finding['summary'])->toBe('An open Conn Server run on orbit-instances/instance-7 has deferred the Node T3 restart past one hour.')
         ->and($finding['observed'])->toBe('orbit-instances/instance-7');
+});
+
+it('converges a Node on the next release after its deferral deadline passes and the open run ends', function (): void {
+    prepareReleaseTarget();
+    $this->node->forceFill(['converge_deferral' => ['since' => now()->subDays(2)->utc()->toIso8601ZuluString(),
+        'containers' => ['orbit-instances/instance-7']]])->save();
+    $release = releaseWithRow(['status' => 'pending']);
+    $fleet = app(ContinueReleaseFleetAction::class);
+
+    expect($fleet->execute($release))->toBe(10);
+    $converge = Operation::query()->where('kind', 'node.converge')->sole();
+    expect($release->refresh()->phases['fleet']['nodes'][$this->node->id]['role_operation_id'])->toBe($converge->id);
+
+    $converge->update(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => 'idle-retry']]);
+    $settled = app(NodeConvergeProjection::class)->apply($converge, [
+        'run_id' => 'idle-retry', 'status' => 'succeeded',
+        'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => [
+            'outcome' => 'succeeded', 'changed' => 0, 'elapsed_seconds' => 0, 'cleanup_complete' => true,
+            'tools' => [], 'browser_trust' => [], 'digests' => [],
+            'phases' => array_map(static fn (string $name): array => [
+                'name' => $name, 'status' => 'succeeded', 'changed' => 0, 'elapsed_seconds' => 0,
+            ], ['input', ...NodeConvergeResult::Skippable, 'check']),
+        ],
+    ]);
+
+    expect($settled->status)->toBe(OperationStatus::Succeeded)
+        ->and($this->node->refresh()->converge_deferral)->toBeNull()
+        ->and($fleet->execute($release))->toBeNull()
+        ->and($release->refresh()->phases['fleet']['nodes'][$this->node->id]['status'])->toBe('current')
+        ->and(Operation::query()->where('kind', 'node.converge')->count())->toBe(1);
 });
 
 /** A verified release whose fleet pass started now and holds one row for the target Node. */

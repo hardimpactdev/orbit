@@ -702,7 +702,6 @@ final readonly class ContinueReleaseFleetAction
         }
         $row['agent'] ??= 'unchanged';
         if (! $settled) {
-            $this->pastDeferralDeadline($node, []);
             // A busy refusal queues the converge ahead of new Instance work on the Node, for a bounded wait (NodeWorkAdmission).
             if ($inputs['gateway'] instanceof Throwable) {
                 throw $inputs['gateway'];
@@ -719,7 +718,7 @@ final readonly class ContinueReleaseFleetAction
     }
 
     /**
-     * A Node whose first T3 deferral is past its deadline is not converged again. Doctor names the open run.
+     * A pass stops if its converge still reports a T3 deferral past the deadline. Doctor names the affected containers.
      *
      * @param  list<string>  $containers
      */
