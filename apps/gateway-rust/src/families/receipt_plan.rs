@@ -1877,6 +1877,37 @@ mod tests {
         ));
     }
 
+    /// A unit with `ExecStart=/bin/false` and `Restart=always` reads `active/running` with `n_restarts` 0 right after
+    /// `systemctl restart` (systemd 259). Only the pinned second read tells it from a running service.
+    #[test]
+    fn stability_pair_fails_a_crash_looping_service() {
+        let spec = json!({
+            "action": "systemd.unit.read", "expect": {"active_state": "active"},
+            "delay_after": "verify-agent", "delay_ms": 10000,
+            "expect_from": {"step": "verify-agent", "field": "n_restarts"}
+        });
+        let first = r#"{"active_state":"active","n_restarts":0}"#;
+        assert!(evidence(
+            &json!({"expect": {"active_state": "active"}}),
+            first
+        ));
+        let mut captured = step(2, "verify-agent", Some(first));
+        captured.done_ms = Some(1000);
+        let prepared = prepare(&spec, &step(3, "verify-agent-stable", None), &[captured])
+            .unwrap()
+            .unwrap();
+        for (second, stable) in [
+            (r#"{"active_state":"active","n_restarts":0}"#, true),
+            (r#"{"active_state":"activating","n_restarts":2}"#, false),
+            (r#"{"active_state":"activating","n_restarts":0}"#, false),
+            (r#"{"active_state":"active","n_restarts":1}"#, false),
+            (r#"{"active_state":"failed","n_restarts":5}"#, false),
+            (r#"{"active_state":"active"}"#, false),
+        ] {
+            assert_eq!(evidence(&prepared, second), stable, "{second}");
+        }
+    }
+
     #[test]
     fn conn_server_dry_run_keeps_cleanup_and_later_nodes_after_failure() {
         let mut failed = step(1, "1-download", None);

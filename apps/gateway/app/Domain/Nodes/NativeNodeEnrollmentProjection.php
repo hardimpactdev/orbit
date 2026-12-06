@@ -87,7 +87,11 @@ final readonly class NativeNodeEnrollmentProjection implements DirectOperationPr
                 $node->fill(ValidatedData::object($plan['candidate']));
                 $node->architecture = ValidatedData::string($observed['architecture']);
                 if ($plan['agent_secret_hash'] !== null) {
-                    $node->agent_secret_hash = ValidatedData::string($plan['agent_secret_hash']);
+                    // Enrollment writes a new key on the Node, so any pending rekey key is void.
+                    $node->forceFill(NodeAgentPendingKey::recorded(ValidatedData::string($plan['agent_secret_hash'])));
+                    if ($node->exists) {
+                        NodeAgentPendingKey::forget($node->id);
+                    }
                     $key = $this->stdout($raw, 'Read WireGuard public key-0');
                     if (! is_string($key) || preg_match('/\A[A-Za-z0-9+\/]{43}=\z/D', trim($key)) !== 1) {
                         throw new ResourceOperationException('operation.result_invalid', 'Enrollment has no native WireGuard public key.', 422);

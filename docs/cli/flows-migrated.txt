@@ -32,7 +32,6 @@ metrics.enable
 metrics.exporter_disable
 metrics.exporter_enable
 node.add
-node.agent_rekey
 node.ssh_access_converge
 node.update
 process.create
@@ -58,6 +57,5 @@ tasks.pr_merge
 tasks.pr_ready
 tasks.publish
 tasks.sync
-vault.setup
 vault.sync
 vault.teardown

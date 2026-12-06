@@ -156,16 +156,11 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
 }
 
 /// Hold the existing work tree directory's inode under the same advisory lock as other checkout writers.
-pub(crate) fn checkout_lock(tree: &Path) -> Result<std::os::fd::OwnedFd, Failure> {
-    use std::os::fd::AsRawFd;
-    let file = crate::open_directory(tree)?;
-    // SAFETY: the live file descriptor names the work tree directory for the lifetime of the lock.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
+pub(crate) fn checkout_lock(tree: &Path) -> Result<crate::Flock<std::os::fd::OwnedFd>, Failure> {
+    crate::Flock::try_new(crate::open_directory(tree)?).map_err(|error| {
         let code = if error.kind() == std::io::ErrorKind::WouldBlock { "git.checkout_busy" } else { CODE };
-        return Err(Failure::new(code, error.to_string()));
-    }
-    Ok(file)
+        Failure::new(code, error.to_string())
+    })
 }
 
 /// What a checkout answers: the branch, its commit and the changes made.
@@ -1846,5 +1841,19 @@ fn head(system: &NodeSystem, tree: &Path) -> Result<Option<String>, Failure> {
             CODE,
             format!("rev-parse: {}", ran.stderr.trim()),
         )),
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    #[test]
+    fn checkout_lock_releases_even_if_a_child_inherited_the_descriptor() {
+        let tree = tempfile::tempdir().expect("scratch");
+        let held = super::checkout_lock(tree.path()).expect("free lock");
+        // A process forked by another thread shares this open file description until it execs.
+        let _inherited = held.try_clone().expect("duplicate descriptor");
+        assert_eq!(super::checkout_lock(tree.path()).expect_err("held").code, "git.checkout_busy");
+        drop(held);
+        assert!(super::checkout_lock(tree.path()).is_ok());
     }
 }

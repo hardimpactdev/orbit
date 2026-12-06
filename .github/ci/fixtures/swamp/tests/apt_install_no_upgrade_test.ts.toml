@@ -1,0 +1,13 @@
+order = 1560
+cases = [
+  "no workflow installs packages with the official apt model, which upgrades a held package it reads as missing",
+  "every apt-get install a workflow runs leaves installed packages as they are (--no-upgrade)",
+  "the Metrics package installs name their packages and no upgrade",
+]
+file = "swamp/tests/apt_install_no_upgrade_test.ts"
+# Parses every workflow file once; under a second locally.
+cost = 3
+# It reads every workflow, so any workflow change selects it.
+inputs = [
+  "swamp/workflows/*.yaml",
+]

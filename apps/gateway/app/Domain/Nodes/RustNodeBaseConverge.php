@@ -26,7 +26,8 @@ final readonly class RustNodeBaseConverge
     public function plan(Node $node, array $recorded, ?DesiredCliReleaseData $cli): ?array
     {
         $bundle = config('orbit.node_converge_bundle');
-        if (! is_string($bundle) || ! str_starts_with($bundle, '/') || ! is_dir($bundle)
+        // A rekey's pending key may be on the Node; the full converge checks the file against both keys.
+        if (! is_string($bundle) || ! str_starts_with($bundle, '/') || ! is_dir($bundle) || $node->agent_secret_pending_hash !== null
             || $node->architecture !== 'x86_64' || array_diff(NodeConvergeResult::Skippable, array_keys($recorded)) !== []
             || ! $this->worker->available(self::Kind, $node->id, ['platform.read', 'file.read', 'systemd.unit.read', 'symlink.digest.read'], [])) {
             return null;
