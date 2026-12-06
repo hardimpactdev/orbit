@@ -26,7 +26,7 @@ Roles add their own families, one row a role (`NodeExecutorInput::RoleFamilies`)
 | --- | --- | --- |
 | `analytics` | `docker`, `host` | The [base inventory](/reference/rollout-base-inventory)'s services reads. |
 | `app-dev` | `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `route` | Processes, Instance checkouts and task sync, Route steps, Incus instances, sleep and wake. |
-| `app-prod` | `git`, `host`, `incus`, `route` | [`env:import`](/cli/env/import) reads a production `.env` (`host`, `incus`). A production clone's signed plan writes, checks out and makes its preview request (`git`, `host`, `route`). |
+| `app-prod` | `git`, `host`, `incus`, `route` | [`env:import`](/cli/env/import) reads a production `.env` (`host`, `incus`). A production clone's signed plan writes, checks out and makes its preview request (`git`, `host`, `route`). [`env:sync`](/cli/env/sync) asks Git whether the serving release tracks `.env.testing` (`git`). |
 | `ci-runner` | `incus` | Its removal uses the `orbit-ci` project. |
 | `database` | `docker`, `host` | The base inventory's services reads. |
 | `metrics` | `docker` | Prometheus and Grafana; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. |
@@ -720,7 +720,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
-| `laravel.config.cache` | Guest `at`, or without `at` on the Node (feature `laravel.config.cache_node`), absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
+| `laravel.config.cache` | Guest `at`, or without `at` on the Node (feature `laravel.config.cache_node`), absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 120 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
 | `laravel.config.clear` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Runs `artisan config:clear` as that account with its supplementary groups. Skips missing executables or artisan files. Reports zero changes and omits command output. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
@@ -761,6 +761,10 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
+
+`file.read` with `dotenv_keys: true` and `at` (feature `file.read.guest_dotenv_keys`) reads one plain guest file through the verified parent, as a sealed guest read does. It answers the file's `uid` and `gid` as the instance sees them, its `mode`, its SHA-256, and the names its dotenv assignments set, sorted. No value leaves the Node; the digest lets a later guarded write require that exact file. A link, folder or other entry fails `file.read_failed`.
+
+`git.worktree.read` with `tracked` (feature `git.worktree.tracked`) takes 1 to 16 paths relative to the work tree and no other read option. It answers `{"state": "present", "tracked": {path: bool}}` from `git ls-files` with literal pathspecs, inside an instance with `at` too.
 
 `laravel.config.cache` without `at` (feature `laravel.config.cache_node`) refreshes a host release's cache on the Node as its account, in its application folder. `php` is `/usr/bin/php` or `/usr/bin/php<major>.<minor>`, and `timeout_seconds` is 1 to 120. A missing application folder or cache returns zero changes. The production environment sync uses it for a production home.
 
@@ -2298,6 +2302,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.read_stability_at` | `systemd.unit.read` | `stability: true` with `at` reads one guest service's activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
+| `file.read.guest_dotenv_keys` | `file.read` | `dotenv_keys: true` with `at`: a plain guest file's owner, mode and dotenv key names, never a value |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
 | `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
 | `http.probe.guest_account` | `http.probe` | `account: {uid, gid}` runs a loopback GET as the guest account |
@@ -2863,6 +2868,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.checkout.recreate` | `git.checkout` | `recreate` |
 | `git.checkout.clean_excludes` | `git.checkout` | `excludes_file` with `clean` |
 | `git.worktree.excludes_file` | `git.worktree.read` | `excludes_file` |
+| `git.worktree.tracked` | `git.worktree.read` | `tracked`: whether the index holds each of 1 to 16 named paths |
 | `git.checkout.detach` | `git.checkout` | `detach` |
 | `git.checkout.worktree` | `git.checkout` | `add` and `remove` |
 | `git.fetch.init` | `git.fetch` | `layout` with `create` |
