@@ -25,6 +25,8 @@ use crate::Failure;
 
 
 static LOCK: Mutex<()> = Mutex::new(());
+/// The most live rules a status carries.
+const MAX_LIVE_RULES: usize = 512;
 /// The most would-drop flows a read returns, so its answer fits one receipt; `flow_count` gives the total.
 const MAX_FLOWS: usize = 256;
 
@@ -47,6 +49,8 @@ pub struct Live {
     pub identity: Option<(u64, String, String)>,
     /// The rule comments of each chain, in order.
     pub rules: Vec<(String, String)>,
+    /// The Gateway's rules as the table holds them, read back from their expressions (policy::describe).
+    pub described: Vec<policy::LiveRule>,
     /// Packets counted by each chain's would-drop counter.
     pub would_drop_packets: u64,
     /// The recorded would-drop flows.
@@ -154,6 +158,8 @@ pub struct Status {
     pub ufw_loaded: bool,
     /// The last rollback.
     pub rolled_back: Option<RolledBack>,
+    /// The Gateway's rules as the live table holds them, at most 512 (the live view of `firewall:list`).
+    pub rules: Vec<policy::LiveRule>,
     /// When this status was read.
     pub at: u64,
 }
@@ -494,6 +500,7 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
             would_drop_packets: live.would_drop_packets,
             ufw_loaded: live.ufw_loaded,
             rolled_back,
+            rules: live.described.iter().take(MAX_LIVE_RULES).cloned().collect(),
             at: self.clock.now(),
         }
     }

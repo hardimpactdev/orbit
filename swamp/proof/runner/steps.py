@@ -1612,6 +1612,8 @@ FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'dat
 # negative removes one rule by hand from the table (`rule_delete`). On a ufw Node the same steps read and change ufw.
 
 NFT_TABLE = 'orbit_firewall'
+# The executor refreshes its status file every 5 s; a hand edit waits for one refresh before the agent reports it.
+NFT_STATUS_SECONDS = 6
 
 
 def node_backend(run, node):
@@ -1762,13 +1764,35 @@ def rule_delete(run, args):
     if node_backend(run, node) != 'nft':
         return ufw_delete(run, args)
     wanted = {'to': args['to'], **({'from': args['from']} if 'from' in args else {})}
-    found = [row['handle'] for row in nft_rows(run, node)[1] if matches(row, wanted)]
+    found = [row for row in nft_rows(run, node)[1] if matches(row, wanted)]
     if not found:
         raise Infra(f'rule_delete: no rule matches {wanted}')
-    for handle in found:
-        deleted = run.fleet.sh(node, f'nft delete rule inet {NFT_TABLE} input handle {int(handle)}')
+    for row in found:
+        deleted = run.fleet.sh(node, f"nft delete rule inet {NFT_TABLE} input handle {int(row['handle'])}")
         if deleted.returncode:
             raise Infra(f'rule_delete: nft failed: {deleted.stderr.strip()[-200:]}')
+    if args.get('as'):
+        run.names[f"{args['as']}.comment"] = found[0]['comment']
+    time.sleep(NFT_STATUS_SECONDS)
+    return []
+
+
+def rule_add(run, args):
+    """Add one rule to the end of the input hook of Orbit's table by hand, as an operator might: what the live view must call
+    unmanaged, or drift when it carries a recorded rule's name. Only on an `nft` Node."""
+    node, action, proto, port = args['on'], args['action'], protocols(args)[0], str(args['port'])
+    if node_backend(run, node) != 'nft':
+        raise Infra('rule_add: the Node is not on nft')
+    comment = str(args['comment'])
+    if '"' in comment or '\\' in comment:
+        raise Infra('rule_add: the comment holds no quote')
+    source = args.get('from', 'any')
+    match = '' if source == 'any' else f"{'ip6' if ':' in source else 'ip'} saddr {source} "
+    verdict = 'accept' if action == 'allow' else 'drop'
+    added = run.fleet.sh(node, f'nft add rule inet {NFT_TABLE} input {match}{proto} dport {port} counter {verdict} comment "{comment}"')
+    if added.returncode:
+        raise Infra(f'rule_add: nft failed: {added.stderr.strip()[-200:]}')
+    time.sleep(NFT_STATUS_SECONDS)
     return []
 
 
@@ -1792,4 +1816,4 @@ def firewall_migrate(run, args):
     return failures
 
 
-FUNCTIONS.update({'rules': rules, 'rule': rule, 'rule_delete': rule_delete, 'firewall_migrate': firewall_migrate})
+FUNCTIONS.update({'rules': rules, 'rule': rule, 'rule_delete': rule_delete, 'rule_add': rule_add, 'firewall_migrate': firewall_migrate})
