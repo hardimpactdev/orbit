@@ -256,7 +256,9 @@ async fn read(
 #[derive(Debug, PartialEq, Eq)]
 struct Selection {
     link_sha256: String,
-    live: Option<String>,
+    /// The whole inventory and operation record: a switch that ran and switched back still changes them.
+    inventory: Value,
+    operation: Value,
     switching: bool,
 }
 
@@ -296,7 +298,8 @@ fn selection(link: &Value, inventory: &Value, operation: &Value) -> Option<Selec
         || truthy(&operation["cleaned"]);
     Some(Selection {
         link_sha256: link["link_sha256"].as_str()?.to_owned(),
-        live: inventory["live"].as_str().map(str::to_owned),
+        inventory,
+        operation,
         switching: !settled,
     })
 }
@@ -305,7 +308,7 @@ fn selection(link: &Value, inventory: &Value, operation: &Value) -> Option<Selec
 /// and no switch is under way.
 fn serves(selection: &Selection, release: &Release) -> bool {
     selection.link_sha256 == hex::encode(Sha256::digest(release.name.as_bytes()))
-        && selection.live.as_deref() == Some(release.commit.as_str())
+        && selection.inventory["live"] == release.commit.as_str()
         && !selection.switching
 }
 

@@ -43,7 +43,7 @@ final readonly class StartInstanceEnvironmentImportAction
 
             // Phase 1: the Rust engine reads every admitted placement through the executor; admission moves to Rust in phase 2.
             // A placement or Node it cannot serve is refused before anything is recorded: there is no Swamp path.
-            if ($target !== null || ! $this->canReadSealed($context->nodeId)) {
+            if (! $this->canRead($context->nodeId, $target !== null)) {
                 throw new ResourceOperationException('env.executor_unavailable',
                     'The Instance Node\'s executor cannot read this environment. Converge the Node and try again.', 409);
             }
@@ -58,15 +58,22 @@ final readonly class StartInstanceEnvironmentImportAction
         });
     }
 
-    private function canReadSealed(int $node): bool
+    /**
+     * Whether the Node's executor reports what the read of this placement uses: on the Node, the owner-guarded sealed read and
+     * the account; inside the serving release container, the sealed and guest reads, the `live` link's revision, clear content
+     * for the release records, the guest account and the container's identity.
+     */
+    private function canRead(int $node, bool $release): bool
     {
         if (RustGatewayRouting::socket('instance') === '' || config()->string('orbit.rust_engine_socket') === '') {
             return false;
         }
         $bus = app(MachineBus::class);
-        $reads = ['account.read', 'file.read'];
+        [$reads, $features] = $release
+            ? [['account.read', 'file.read', 'incus.instance.read'], ['file.read_at', 'file.read_sealed', 'file.read_link_revision', 'file.read_content']]
+            : [['account.read', 'file.read'], ['file.read_sealed_guard']];
 
-        return in_array('file.read_sealed_guard', $bus->nodeFeatures($node), true)
+        return array_diff($features, $bus->nodeFeatures($node)) === []
             && array_diff($reads, $bus->nodeActions($node)) === []
             && array_diff($reads, $bus->nodeTargetActions($node)) === [];
     }
