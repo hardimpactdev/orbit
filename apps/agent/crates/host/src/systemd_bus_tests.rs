@@ -13,13 +13,16 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use crate::systemd_bus::{format_property, list, show, timestamp, Print, Request, SystemdBus};
 use crate::{strings, UnitBus as _};
 
-fn owned(value: Value<'_>) -> OwnedValue {
+fn owned(value: &Value<'_>) -> OwnedValue {
     value.try_to_owned().expect("an owned value")
 }
 
 fn props(entries: Vec<(&str, Value<'_>)>) -> HashMap<String, OwnedValue> {
-    entries.into_iter().map(|(name, value)| (name.to_owned(), owned(value))).collect()
+    entries.into_iter().map(|(name, value)| (name.to_owned(), owned(&value))).collect()
 }
+
+/// One row of `ListUnitsFiltered`: name, description, load, active, sub, following, path, job id, job type and job path.
+type ListedUnit = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
 
 fn job(id: u32) -> Value<'static> {
     Value::from((id, ObjectPath::try_from("/org/freedesktop/systemd1/job/7").expect("path")))
@@ -155,7 +158,7 @@ async fn serve(stream: tokio::net::UnixStream, table: Arc<HashMap<String, HashMa
             ("/org/freedesktop/systemd1", "ListUnitsFiltered") => {
                 let (states,): (Vec<String>,) = message.body().deserialize()?;
                 let none = OwnedObjectPath::try_from("/").expect("path");
-                let mut listed: Vec<(String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath)> = Vec::new();
+                let mut listed: Vec<ListedUnit> = Vec::new();
                 let mut names: Vec<&String> = table.keys().collect();
                 names.sort();
                 for name in names {
