@@ -47,8 +47,10 @@ impl Gateway {
                 status TEXT, sequence INTEGER, current_step TEXT, cancel_requested_at TEXT);
              CREATE TABLE firewall_rules (id INTEGER PRIMARY KEY);
              CREATE TABLE nodes (id INTEGER PRIMARY KEY, name TEXT, wireguard_ip TEXT, status TEXT,
-                platform TEXT, public_ssh_port INTEGER);
-             INSERT INTO nodes VALUES (1,'caller','127.0.0.1','active','linux',22);
+                platform TEXT, public_ssh_port INTEGER, firewall_backend TEXT NOT NULL DEFAULT 'ufw',
+                firewall_generation INTEGER NOT NULL DEFAULT 0, firewall_policy_sha TEXT);
+             INSERT INTO nodes (id, name, wireguard_ip, status, platform, public_ssh_port)
+                VALUES (1,'caller','127.0.0.1','active','linux',22);
              CREATE TABLE activity_log (id INTEGER PRIMARY KEY, log_name TEXT, description TEXT, event TEXT,
                 properties TEXT, request_id TEXT, command TEXT, caller_node_id INTEGER, caller_ip TEXT, status TEXT,
                 created_at TEXT, updated_at TEXT, duration_ms INTEGER, error_code TEXT, subject_type TEXT,
