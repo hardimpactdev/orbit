@@ -1234,7 +1234,7 @@ mod fingerprint_tests {
             ),
             (serde_json::json!({"actions": [7, "ufw.ensure_rule"]}), None),
         ] {
-            assert_eq!(super::refusal_reason(&report, engine::ACTION), reason, "{report}");
+            assert_eq!(super::refusal_reason(&report, crate::engine::ACTION), reason, "{report}");
         }
     }
 }
