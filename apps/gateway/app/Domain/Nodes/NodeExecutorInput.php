@@ -67,8 +67,32 @@ final readonly class NodeExecutorInput
             'docker',
             'host',
         ],
-        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate).
+        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate); its removal
+        // also removes the Metrics containers (`docker`).
         RoleName::Metrics->value => [
+            'docker',
+            'host',
+        ],
+        // node.role_remove withdraws a role's units, files and publications with host actions (`host`); a CI runner's removal
+        // also reads and, with purge_data, removes its Incus project, network and ACL (`incus`). A Router also publishes for
+        // other roles' removals. The record-only `agent` role needs none: its removal reads one firewall listing.
+        RoleName::Gateway->value => [
+            'host',
+        ],
+        RoleName::Router->value => [
+            'host',
+        ],
+        RoleName::Ingress->value => [
+            'host',
+        ],
+        RoleName::AppProd->value => [
+            'host',
+        ],
+        RoleName::CiRunner->value => [
+            'host',
+            'incus',
+        ],
+        RoleName::Swamp->value => [
             'host',
         ],
     ];

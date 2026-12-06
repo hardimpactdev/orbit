@@ -25,6 +25,7 @@ use App\Domain\Nodes\NodeRoleDirectInput;
 use App\Domain\Nodes\NodeRoleMetricsInput;
 use App\Domain\Nodes\NodeRolePublicationInput;
 use App\Domain\Nodes\NodeRoleRelocateInput;
+use App\Domain\Nodes\NodeRoleRemovalPlanner;
 use App\Domain\Nodes\NodeRoleRemovalProjection;
 use App\Domain\Nodes\NodeRoleRemoveInput;
 use App\Domain\Nodes\NodeRoleRuntimeInput;
@@ -39,10 +40,12 @@ use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Operations\RouteWriteNodes;
 use App\Domain\Processes\ProcessOwnershipClaim;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteRemovalGuard;
 use App\Domain\Routes\StaleRouterAssignment;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -219,10 +222,15 @@ final readonly class AdmitNodeRoleOperationAction
             if ($recordOnly || $assignment->neverTouchedNode()) {
                 return $this->recordRemoval($node, $assignment, $input, $requestId);
             }
+            // The Rust engine runs the removal (docs/reference/node-provisioning.md#remove-a-role); nothing starts on Swamp.
             $operation = $this->operations->execute('node.role_remove', 'node', $node->id, $node->id, $input, 'operator', $requestId,
-                lockKey: OperationStore::lockKey('node', $node->id));
+                lockKey: OperationStore::lockKey('node', $node->id), start: false);
             if (! $operation->wasRecentlyCreated) {
                 return $operation;
+            }
+            $rust = app(NodeRoleRemovalPlanner::class);
+            if (! $rust->engineAvailable()) {
+                throw new ResourceOperationException('node.executor_unavailable', 'The Gateway engine cannot remove this role.', 409);
             }
             $native = app(NativeNodeRoleRemovalInput::class);
             $before = $native->publications($node, $role);
@@ -230,7 +238,14 @@ final readonly class AdmitNodeRoleOperationAction
             $node->unsetRelation('roles');
             $snapshot = app(NodeRoleRemoveInput::class)->capture($node, $assignment, $purgeData, $offline, $deleted);
             $intent = $native->capture($node, $assignment, $before, purgeData: $purgeData);
+            $plan = $rust->plan($node, $intent, $purgeData);
+            $publishers = array_map(static fn (array $publication): int => ValidatedData::integer($publication['node_id']),
+                RouteExecutionProof::objects($intent['publications']));
+            if (! app(RoutePublicationHolds::class)->holdRun($operation, $publishers)) {
+                throw new ResourceOperationException('route.publication_held', 'A Route write holds a Node this role publishes on. Remove the role again once it ends.', 409);
+            }
             $this->bindRemoval($operation, $snapshot, $intent);
+            app(RustReceiptPlan::class)->bindAcrossNodes($operation->refresh(), $plan['steps'], $plan['participants']);
 
             return $operation;
         });

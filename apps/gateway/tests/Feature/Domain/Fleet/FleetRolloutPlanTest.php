@@ -1067,20 +1067,18 @@ it('fingerprints a base play change for the roles whose units it applies', funct
         copy($repo.'/'.$file, $root.'/'.$file);
     }
     $node = SwampNodeFixture::ensure();
-    // The control role installs no executor and applies no units, so the base play is not among its inputs.
-    $node->roles()->create(['role' => RoleName::CiRunner, 'status' => LifecycleStatus::Active]);
+    // Every converged role now installs executor families (node.role_remove withdraws it with host actions), so no role
+    // without the base play remains as a control; the record-only `agent` role has no release fingerprint.
     if ($role !== RoleName::Swamp) {
         $node->roles()->create(['role' => $role, 'status' => LifecycleStatus::Active]);
     }
     $assignment = $node->roles()->where('role', $role)->sole();
-    $database = $node->roles()->where('role', RoleName::CiRunner)->sole();
     $inputs = app(ReleaseNodeInputs::class);
     $before = $inputs->roles($node, root: $root);
     file_put_contents($root.'/'.$play, "\n# Changed unit application.\n", FILE_APPEND);
     $after = $inputs->roles($node, root: $root);
 
-    expect($after[$assignment->id])->not->toBe($before[$assignment->id])
-        ->and($after[$database->id])->toBe($before[$database->id]);
+    expect($after[$assignment->id])->not->toBe($before[$assignment->id]);
 })->with([RoleName::Swamp, RoleName::WebSocket, RoleName::Database]);
 
 it('fingerprints the effective app-dev storage folder for that role only', function (): void {
