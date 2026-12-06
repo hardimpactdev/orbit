@@ -245,7 +245,8 @@ final readonly class RustMetricsExporterAdmission
     {
         $names = array_map(static fn (Node $node): string => $node->name, $nodes);
         throw new ResourceOperationException('metrics.executor_unavailable',
-            'The executor cannot run the exporter change on '.implode(', ', $names).'. Converge it with node:converge <node> --base, then retry.',
+            'The executor cannot run the exporter change on '.implode(', ', $names).'. Run '
+            .implode(', then ', array_map(static fn (string $name): string => "node:converge {$name} --base", $names)).', then retry.',
             409, details: ['converge' => array_map(static fn (Node $node): array => ['node_id' => $node->id, 'name' => $node->name], $nodes)]);
     }
 

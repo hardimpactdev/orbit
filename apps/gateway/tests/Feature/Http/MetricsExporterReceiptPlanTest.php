@@ -92,7 +92,8 @@ it('refuses a member whose executor lacks the host actions, recording nothing an
     $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
         ->assertConflict()
         ->assertJsonPath('error.code', 'metrics.executor_unavailable')
-        ->assertJsonPath('error.details.converge.0.node_id', $this->member->id);
+        ->assertJsonPath('error.details.converge.0.node_id', $this->member->id)
+        ->assertJsonPath('error.message', 'The executor cannot run the exporter change on member, gateway. Run node:converge member --base, then node:converge gateway --base, then retry.');
 
     expect(Operation::query()->count())->toBe(0)
         ->and($this->preferences->get($this->member->id))->toBe(ExporterPreference::Disabled);
