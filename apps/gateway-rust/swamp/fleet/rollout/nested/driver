@@ -97,7 +97,7 @@ for result, intent in zip(rows, audit["intent"], strict=True):
 assert audit["owner"] == ("rust" if (base / "owner").read_text().strip() == "rust" else "php")
 if audit["owner"] == "rust":
     steps = {step["name"]: step for step in audit["steps"]}
-    assert steps["2-live-after"]["done_ms"] <= steps["3-disk-before"]["first_sent_ms"]
+    assert steps["2-live-stable"]["done_ms"] <= steps["3-disk-before"]["first_sent_ms"]
     orders = [(step["node_id"], step["action"], step["status"]) for step in steps.values()
               if step["first_order_expires_ms"] is not None]
     assert orders == [(2, "file.download.ensure", "done"), (2, "systemd.unit.restart", "done"),

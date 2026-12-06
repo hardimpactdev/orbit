@@ -98,6 +98,7 @@ final readonly class ExecutorOrderSigner
         'git.ref.push',
         'git.tree.read',
         'git.worktree.read',
+        'grafana.admin_password.rotate',
         'guest.thread.read',
         'guest.thread.run.stop',
         'guest.thread.send',

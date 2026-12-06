@@ -102,6 +102,7 @@ mod line;
 mod lock;
 mod nft;
 mod local_bearer;
+mod grafana;
 mod probe;
 mod program_version;
 mod read;
@@ -218,6 +219,7 @@ pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use local_bearer::{local_bearer_read, LocalBearerStatus};
+pub use grafana::grafana_admin_password_rotate;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
@@ -986,6 +988,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes", "systemd.unit.read_template"]),
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
+        // `stability: true` with `at`: the same observation of one service inside a running guest.
+        (5, "systemd.unit.read", &["systemd.unit.read_stability_at"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
         (5, "systemd.unit.read", &["systemd.unit.read_effective"]),

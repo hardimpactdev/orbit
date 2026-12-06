@@ -309,6 +309,10 @@ try {
         $environment['ORBIT_INSTANCE_RUNTIME_VERSION_UNSHIFTED'] = $unshifted['runtime']['version'];
         $environment['ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED'] = $unshifted['agent']['version'];
     }
+    if ($command === 'engine:worker') {
+        // The worker also serves the private Task cancel writer; PHP's task_cancel.rust_socket defaults to this path.
+        $environment['ORBIT_RUST_TASK_CANCEL_SOCKET'] = $runtime.'/task-cancel.sock';
+    }
     $environment['APP_KEY'] = config()->string('app.key');
     $environment['APP_PREVIOUS_KEYS'] = implode(',', config()->array('app.previous_keys'));
 

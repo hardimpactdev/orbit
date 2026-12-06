@@ -114,6 +114,8 @@ Unsupported platform/manager pairs return `tool.manager_unsupported` (422); abse
 
 Linux Tool Manager setup installs only the missing OS prerequisites of its manager, such as Homebrew's `build-essential procps curl file git ca-certificates`, with `apt-get install --no-upgrade`. A prerequisite installed at any version counts as present. Installed prerequisites are never upgraded, and held packages never move. apt may still upgrade an unheld dependency that a missing prerequisite needs.
 
+Orbit reads apt package state with `dpkg-query`, never with the official apt model's check, because that check reads a held package as missing. The Tool Manager's pinned apt packages count as installed at their pinned version when held. A Tool install, update or removal ends with the same `dpkg-query` read as the other managers, so a held Tool package reads as installed.
+
 Stock Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`). Stock `apt-get update` and `dpkg --remove` fail immediately when locked. The [Rust worker](/reference/gateway-engine#receipt-bound-tool-and-router-plans) checks the admitted package state under the APT frontend lock before changing the package. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
 
 ### Release Tools

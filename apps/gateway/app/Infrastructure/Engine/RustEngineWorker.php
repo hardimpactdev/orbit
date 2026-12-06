@@ -136,7 +136,7 @@ final readonly class RustEngineWorker
         if ($endpoint === 'event' && $operation->status->terminal() && $operation->lock_key === null && self::recovers($operation)) {
             return true;
         }
-        if (($endpoint === 'receipt' && RustLocalOperation::owns($operation))
+        if (($endpoint === 'receipt' && RustLocalOperation::owns($operation) && ! RustLocalOperation::receivesReceipts($operation))
             || (RustInstanceAdmission::ownsComplete($operation) && ($endpoint === 'receipt' || $operation->status->terminal()))) {
             return true;
         }

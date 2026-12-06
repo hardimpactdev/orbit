@@ -1262,6 +1262,7 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restart_grafana(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1809,6 +1810,115 @@ def restore_database_recipients(run):
     run.database_recipients.clear()
 
 
+def metrics_fixture(run, args):
+    """Batch setup only: the Metrics fixture through Orbit's own paths (fleet.metrics_fixture). `enabled: false` stops after the family
+    selection and the recipient enrollment, for the cases of a Gateway without a Metrics role."""
+    node = nodes_of(run, 'metrics_fixture', args['on'])[0]
+    enabled = args.get('enabled', True)
+    if type(enabled) is not bool:
+        raise Infra('metrics_fixture enabled is true or false')
+    try:
+        fleet_module.metrics_fixture(run.fleet, node, enabled)
+    except fleet_module.FleetError as error:
+        raise Infra(f'metrics_fixture {node}: {error}') from None
+    return []
+
+
+def grafana_password(run):
+    """The active Grafana password the Gateway stores, read through GET /api/v1/metrics/credentials. Never written to the evidence."""
+    done = run.fleet.api({'method': 'GET', 'path': '/api/v1/metrics/credentials', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    data = (done.get('body') or {}).get('data') if done.get('status') == 200 else None
+    password = data.get('password') if isinstance(data, dict) else None
+    if not isinstance(password, str) or not password:
+        raise Infra(f"cannot read the stored Grafana credential: HTTP {done.get('status')}")
+    return password
+
+
+def grafana_credential(run, args):
+    """Setup: keep the active Grafana password under a name, for a later grafana_login. It stays in memory, never in the evidence."""
+    name = args['save']
+    if not isinstance(name, str) or not name.isidentifier() or name == 'current':
+        raise Infra('grafana_credential save is a name other than current')
+    run.__dict__.setdefault('grafana_passwords', {})[name] = grafana_password(run)
+    return []
+
+
+def grafana_login(run, args):
+    """Log in to the Metrics Node's Grafana from the Gateway Node (the only source its firewall admits) with a kept password or the
+    `current` stored one: `admin` expects HTTP 200 for the administrator, `refused` expects HTTP 401. The password reaches curl on
+    stdin, never its argv, and no password is in the evidence."""
+    node = nodes_of(run, 'grafana_login', args['on'])[0]
+    if args['expect'] not in ('admin', 'refused'):
+        raise Infra('grafana_login expect is admin or refused')
+    name = args['password']
+    password = grafana_password(run) if name == 'current' else run.__dict__.get('grafana_passwords', {}).get(name)
+    if password is None:
+        raise Infra(f'grafana_login: no kept password {name}; save it with grafana_credential first')
+    listed = run.fleet.api({'method': 'GET', 'path': f"/api/v1/nodes/{run.fleet.nodes[node]['node_id']}", 'body': None, 'headers': {},
+                            'follow': None, 'seconds': 30})
+    address = ((listed.get('body') or {}).get('data') or {}).get('wireguard_ip') if listed.get('status') == 200 else None
+    if not isinstance(address, str) or not re.fullmatch(r'[0-9.]+', address):
+        raise Infra(f"grafana_login: cannot read {node}'s WireGuard address: HTTP {listed.get('status')}")
+    if any(character in password for character in '"\\\n'):
+        raise Infra('grafana_login: the stored password holds a character the curl configuration cannot carry')
+    marker = '--proof-status--'
+    command = shlex.join(['curl', '--silent', '--noproxy', '*', '--max-time', '10', '--config', '-', '--write-out', '\n' + marker + '%{http_code}',
+                          '--url', f'http://{address}:3000/api/user'])
+    done = run.fleet.sh('gateway', command, timeout=20, stdin_text=f'user = "admin:{password}"\n')
+    body, _, status = done.stdout.rpartition('\n' + marker)
+    observed = 'unreachable'
+    if status == '401':
+        observed = 'refused'
+    elif status == '200':
+        try:
+            user = json.loads(body)
+        except ValueError:
+            user = None
+        observed = 'admin' if isinstance(user, dict) and user.get('login') == 'admin' and user.get('isGrafanaAdmin') is True else 'not-admin'
+    elif status:
+        observed = f'HTTP {status}'
+    run.evidence_text(f'grafana-login-{name}.txt', f'{name}: {observed}\n')
+    return [] if observed == args['expect'] else [f"grafana_login {name}: {observed}, expected {args['expect']}"]
+
+
+GRAFANA_CONTAINER = 'orbit-metrics-grafana'
+
+
+def grafana_down(run, args):
+    """Case input, an outside fault: stop the Metrics Node's Grafana container, as an outage would. The case's cleanup starts it again."""
+    node = nodes_of(run, 'grafana_down', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['docker', 'stop', '--time', '5', GRAFANA_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'grafana_down {node}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.setdefault('grafana_stopped', set()).add(node)
+    return []
+
+
+def grafana_up(run, args):
+    """Start the Metrics Node's Grafana container again after grafana_down, and wait until it answers its health check."""
+    node = nodes_of(run, 'grafana_up', args['on'])[0]
+    start_grafana(run, node)
+    return []
+
+
+def start_grafana(run, node):
+    done = run.fleet.sh(node, shlex.join(['docker', 'start', GRAFANA_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'cannot start Grafana on {node} again: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.get('grafana_stopped', set()).discard(node)
+    # Grafana answers once its port listens and its health check, when it has one, says healthy.
+    wait = ('until [ "$(docker inspect --format \'{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}\' "$1")" = healthy ] '
+            '&& ss -ltn | grep -q ":3000 "; do sleep 2; done')
+    ready = run.fleet.sh(node, f'timeout 120 sh -c {shlex.quote(wait)} sh {GRAFANA_CONTAINER}', timeout=130)
+    if ready.returncode:
+        raise Infra(f'Grafana on {node} did not come back after grafana_up')
+
+
+def restart_grafana(run):
+    for node in sorted(run.__dict__.get('grafana_stopped', set())):
+        start_grafana(run, node)
+
+
 ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'
 
 
@@ -2098,7 +2208,8 @@ def unbuilt(name):
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
-FUNCTIONS.update({'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

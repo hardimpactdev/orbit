@@ -60,7 +60,7 @@ A development Gateway can select a receipt-bound completion for an eligible clon
 | `instance.create_fleet_failed` | The fleet step failed and left no reason. |
 | `instance.complete_launch_too_large` | The completion's one copy, the release scripts beside the Process files, is over 1 MiB. Refused before the run starts. |
 | `instance.create_workspace_failed` | The release scripts could not be staged, or the services part of the workspace failed. |
-| `instance.container_process_inactive` | A Process unit is not running. `process_failure` names it. |
+| `instance.container_process_inactive` | A Process unit is not running, or systemd restarted it within 10 s of its start (`check-unit-stable` reads the guest unit again and compares its restart count). `process_failure` names it. |
 | `instance.complete_check_failed` | The check of the clone failed for another reason. |
 | `instance.create_route_failed` | The Route publication or its TLS probe failed in this completion, after the create did not publish it. Retry with this command. |
 | `http.404` | The Instance is unknown. |
