@@ -3,6 +3,7 @@
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
 import base64
+import errno
 import importlib
 import json
 import math
@@ -750,13 +751,25 @@ RELAY = '/usr/local/libexec/orbit-executor'
 # How each caller reaches the executor's socket on the Node. Only `relay` is an allowed caller from a shell: the observer is the other.
 EXECUTOR_CALLERS = {
     'relay': f'sudo -n -u orbit-executor-relay {RELAY} relay',
-    'other_user': f'runuser -u nobody -- {RELAY} relay',
     'root_outside_observer': f'{RELAY} relay',
     'relay_other_program': ("runuser -u orbit-executor-relay -- python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); "
                             's.connect("/run/orbit-executor.sock"); s.sendall(sys.stdin.buffer.read() + b"\\n"); s.shutdown(socket.SHUT_WR); '
                             "sys.stdout.write(s.recv(65536).decode())'"),
 }
 
+
+# Report the kernel's connect result before the relay can wrap it as a generic I/O error.
+EXECUTOR_SOCKET_PROBE = shlex.join(['runuser', '-u', 'nobody', '--', 'python3', '-c', """
+import socket
+
+with socket.socket(socket.AF_UNIX) as connection:
+    try:
+        connection.connect('/run/orbit-executor.sock')
+    except OSError as error:
+        print(error.errno)
+    else:
+        print(0)
+"""])
 
 EXECUTOR_JOURNAL = '/var/lib/orbit/executor/journal'
 # A proof.noop finishes in milliseconds once the observer hands it over: after the last publish the step waits this long, once,
@@ -976,6 +989,16 @@ def executor_order(run, args):
     `refused_caller` with the executor's logged refusal code (an empty reply), or `connect: denied` for a user the socket's mode
     refuses."""
     node = nodes_of(run, 'executor_order', args['on'])[0]
+    caller = args.get('as', 'relay')
+    expect = args['expect']
+    if caller == 'other_user' and expect == {'connect': 'denied'}:
+        done = run.fleet.sh(node, EXECUTOR_SOCKET_PROBE)
+        run.evidence_text(f'executor-{caller}-{args["operation"]}.txt', done.stdout + done.stderr)
+        if done.returncode == 0 and done.stdout.strip() == str(errno.EACCES):
+            return []
+        return [f'executor {node} {caller}: expected connect EACCES, got exit {done.returncode}, errno {done.stdout.strip()!r}']
+    if caller not in EXECUTOR_CALLERS:
+        raise Infra(f'executor_order: unknown caller or expectation for {caller}')
     node_id = run.fleet.nodes[node]['node_id']
     payload = {'mode': 'order', 'node': node_id, 'operation': args['operation']}
     if 'nonce' in args:
@@ -983,16 +1006,9 @@ def executor_order(run, args):
     signed = executor_guest(run, payload)
     if 'save' in args:
         run.names[args['save']] = signed['nonce']
-    caller = args.get('as', 'relay')
-    if caller not in EXECUTOR_CALLERS:
-        raise Infra(f'executor_order: unknown caller {caller}')
     since = run.fleet.sh(node, 'date -u +%Y-%m-%dT%H:%M:%S').stdout.strip()
     done = run.fleet.sh(node, EXECUTOR_CALLERS[caller], stdin_text=signed['order'])
     run.evidence_text(f'executor-{caller}-{args["operation"]}.txt', done.stdout + done.stderr)
-    expect = args['expect']
-    if 'connect' in expect:
-        refused = done.returncode != 0 and 'ermission denied' in done.stderr
-        return [] if refused else [f'executor {node} {caller}: connect not denied: exit {done.returncode} {done.stderr[-200:]}']
     if 'refused_caller' in expect:
         failures = [] if done.stdout.strip() == '' else [f'executor {node} {caller}: a refused caller got a reply: {done.stdout[-200:]}']
         log = run.fleet.sh(node, shlex.join(['journalctl', '-u', 'orbit-executor.service', '--since', since, '--no-pager', '-o', 'cat']))
