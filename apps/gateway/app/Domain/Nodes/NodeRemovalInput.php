@@ -40,6 +40,13 @@ final readonly class NodeRemovalInput
             app(RouteRemovalGuard::class)->assertRoleRemovable($node, $role->role);
             $before[$role->id] = $nativeRoles->publications($node, $role->role, $machineDeleted);
         }
+        // The DNS before any claim: a claimed role already leaves the records, and the removal's checks need what the
+        // private DNS serves now.
+        $dns = [];
+        foreach (PrivateDnsPublicationNodes::query()->get() as $member) {
+            $dns[] = ['node_id' => $member->id, ...app(NativeCaddyPublicationInput::class)->connectionForNode($member),
+                'before' => app(NativeRoutePublicationInput::class)->dns($member)];
+        }
         foreach ($roles as $role) {
             $role->claimRemoval();
         }
@@ -54,11 +61,6 @@ final readonly class NodeRemovalInput
         }
         if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '') {
             throw new ResourceOperationException('swamp.ssh_target_unavailable', 'Removal reachability requires its recorded WireGuard address.', 503);
-        }
-        $dns = [];
-        foreach (PrivateDnsPublicationNodes::query()->get() as $member) {
-            $dns[] = ['node_id' => $member->id, ...app(NativeCaddyPublicationInput::class)->connectionForNode($member),
-                'before' => app(NativeRoutePublicationInput::class)->dns($member)];
         }
         $routerBefore = [];
         foreach (Node::query()->whereHas('roles', static fn ($q) => $q->where('role', RoleName::Router)->where('status', LifecycleStatus::Active))->get() as $router) {
