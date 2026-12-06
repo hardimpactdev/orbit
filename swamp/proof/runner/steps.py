@@ -1359,12 +1359,24 @@ def events_listen(run, args):
     command = (f'mkdir -p {CAPTURE} && chown orbit {CAPTURE} && cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/reverb-capture.php', capture, f'https://{peer}', peer, peer,
                              fleet_module.NODE_HOME + '/.orbit/ca/root.pem']))
-    run.background.append(run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready'))
+    listener = run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready {shlex.quote(capture)}.closed')
+    run.background.append(listener)
+    run.event_listener = listener
     ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {capture}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
     if ready.returncode:
         raise Infra('events_listen: the Reverb subscription did not hold')
     run.event_capture = capture
     return []
+
+
+def listener_alive(run, capture):
+    """Raise Infra when the Reverb listener of `events_listen` has ended: its process exited, or reverb-capture.php wrote why it stopped
+    to <capture>.closed. Its events after that point are missing, so the case cannot judge the product's events."""
+    listener = getattr(run, 'event_listener', None)
+    output = listener.ended() if listener is not None else None
+    closed = run.fleet.sh('gateway', f'cat {shlex.quote(capture)}.closed 2>/dev/null').stdout.strip()
+    if output is not None or closed:
+        raise Infra(f"events: the Reverb listener ended: {closed or output or 'no output'}"[:500])
 
 
 def event_matches(frame, wanted):
@@ -1404,6 +1416,7 @@ def events(run, args):
         raise Infra('events needs events_listen in the setup')
     seconds = int(args.get('seconds', EVENT_SECONDS))
     wanted = args['has']
+    listener_alive(run, capture)
     # Wait on the Node until every wanted entry matches (its name and its `where` values), not only its name: a name can arrive
     # before the matching event, such as a running update before the terminal one. The final check below decides.
     script = 'until python3 -I -c "$1" "$2" "$3"; do sleep 0.5; done'
@@ -1411,6 +1424,9 @@ def events(run, args):
                  + shlex.quote(json.dumps(wanted)), timeout=seconds + 10)
     text = run.fleet.sh('gateway', f'cat {capture}').stdout
     frames = [json_line(line) for line in text.splitlines() if line.strip()]
+    if any(not any(event_matches(frame, item) for frame in frames) for item in wanted):
+        # A listener that died during the wait kept nothing more: that is the fleet's failure, not a missing event.
+        listener_alive(run, capture)
     run.evidence_text(f'events-{run.calls}.jsonl', text)
     failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
     failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []
