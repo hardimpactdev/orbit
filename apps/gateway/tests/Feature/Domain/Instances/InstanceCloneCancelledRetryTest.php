@@ -9,6 +9,9 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
 use App\Models\Route;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+
+uses(LazilyRefreshDatabase::class);
 
 /** A clone retry admitted after a failed preview: its pending Route's published record was cleared at admission. */
 function cancelledCloneRetry(bool $wasPublished, OperationStatus $status): array
