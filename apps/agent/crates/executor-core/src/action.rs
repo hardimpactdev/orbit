@@ -271,6 +271,8 @@ actions! {
     DockerContainerSweep = "docker.container.sweep", Docker, Node, fenced;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
+    /// Pull one Docker image by tag or digest and answer its pinned repository digest. Its target is the Node.
+    DockerImagePull = "docker.image.pull", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
     DockerPromtoolValidate = "docker.promtool.validate", Docker, Node, fenced;
     /// Ensure one dedicated unused local Docker volume with exact ownership labels.

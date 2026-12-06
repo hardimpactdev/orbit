@@ -119,6 +119,7 @@ impl Run for Families {
             Action::DockerContainerSignal => orbit_executor_docker::container_signal(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerContainerSweep => orbit_executor_docker::container_sweep(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerImageEnsure => docker_image(order),
+            Action::DockerImagePull => orbit_executor_docker::image_pull(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerPromtoolValidate => orbit_executor_docker::promtool_validate(order.input(), order.operation().as_str())
                 .map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerVolumeDedicated => orbit_executor_docker::volume_dedicated(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),

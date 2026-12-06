@@ -69,6 +69,7 @@ final readonly class ExecutorOrderSigner
         'docker.container.signal',
         'docker.container.sweep',
         'docker.image.ensure',
+        'docker.image.pull',
         'docker.promtool.validate',
         'docker.volume.dedicated',
         'docker.volume.ensure',

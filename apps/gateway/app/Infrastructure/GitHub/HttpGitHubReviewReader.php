@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\GitHub;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\GitHubReview;
@@ -19,8 +20,6 @@ use Throwable;
 /** Read-only, fail-closed review transport. Links are validated, never used as request URLs. */
 final readonly class HttpGitHubReviewReader
 {
-    private const string BASE_URL = 'https://api.github.com';
-
     /** @return list<GitHubReview> */
     public function reviews(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): array
     {
@@ -61,7 +60,7 @@ final readonly class HttpGitHubReviewReader
     private function get(#[SensitiveParameter] string $token, string $path): Response
     {
         try {
-            $response = Http::baseUrl(self::BASE_URL)
+            $response = Http::baseUrl(ForgeUrls::github())
                 ->timeout(10)
                 ->withoutRedirecting()
                 ->withToken($token)
@@ -148,14 +147,7 @@ final readonly class HttpGitHubReviewReader
                 throw GitHubApiException::unavailable();
             }
             $url = parse_url($match[1]);
-            if (
-                ! is_array($url)
-                || ($url['scheme'] ?? null) !== 'https'
-                || ($url['host'] ?? null) !== 'api.github.com'
-                || isset($url['user']) || isset($url['pass'])
-                || isset($url['port']) || isset($url['fragment'])
-                || isset($links[$match[2]])
-            ) {
+            if (! is_array($url) || ! ForgeUrls::isGitHubUrl($match[1]) || isset($links[$match[2]])) {
                 throw GitHubApiException::unavailable();
             }
             $query = $url['query'] ?? '';

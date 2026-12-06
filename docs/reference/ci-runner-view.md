@@ -33,7 +33,7 @@ The view combines four read-only sources:
 | Value | Source | Freshness |
 | --- | --- | --- |
 | Runner state, service, busy flag, version | `ci-runner` [state timer](/reference/node-provisioning#runner-state-for-the-runner-view) -> node exporter -> Prometheus -> Gateway | Timer writes every 15s, Prometheus scrapes every 10s, Gateway caches 10s (stale >60s) |
-| Proof copies | Gateway Instance records owned by active [proof](/cli/proof/run) task groups | Live per request |
+| Proof copies | Gateway Instance records owned by active proof task groups ([ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires them) | Live per request |
 | CPU pressure, memory, disk | Latest [Node agent](/reference/node-agent#facts) metrics snapshot | Reported every 60s (`possibly_outdated` when offline) |
 | Self-hosted Actions jobs | GitHub Actions API via the [GitHub App](/reference/github-app) (`actions: read`, `exclude_pull_requests=true`) | Cached 60s across all viewers |
 

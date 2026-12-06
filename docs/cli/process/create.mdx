@@ -87,6 +87,11 @@ When a development Instance captures definitions, a compatible direct Process wi
 
 <div className="flow-at" data-chart="process/create"></div>
 
-A Node-owned systemd Process runs on the Node's executor instead: one signed plan that checks the unit's account, publishes the unit only when it is missing or holds this Process's own `X-Orbit-Process-ID` line, and starts and enables it, or leaves it stopped and disabled. A unit file that is not the Process's own fails with `process.unit_foreign` and stays untouched. A Node whose executor cannot run the create answers `process.executor_unavailable` (409), and nothing is recorded. Docker Processes, Instance Processes, presets, on-demand Processes and Processes with a managed environment keep the Swamp flow above for now. The nested-fleet proof is `swamp/proof/process/create.cases.yaml`.
+A Node-owned systemd or Docker Process runs on the Node's executor instead, as one signed plan.
+
+- **systemd:** the plan checks the unit's account and publishes the unit only when it is missing or holds this Process's own `X-Orbit-Process-ID` line. It then starts and enables the unit, or leaves it stopped and disabled. A unit file that is not the Process's own fails with `process.unit_foreign` and stays untouched. A managed environment, such as the AI Router collector's, is written first: sealed to the Node, into `/etc/orbit/processes/<id>` (root, 0700) as a 0600 file.
+- **Docker:** the plan pulls the image by its tag or digest and makes the container from the repository digest the pull answers, with Orbit's labels. A started container must keep one run across two reads 10 seconds apart; a stopped one is stopped and must read `exited`. The environment reaches Docker only in the create order's sealed box, so no environment file is written on the host. A container at the name without this Process's labels fails with `process.container_foreign` and stays untouched.
+
+A Node whose executor cannot run the create answers `process.executor_unavailable` (409), and nothing is recorded. Instance Processes, presets and on-demand Processes keep the Swamp flow above for now. The nested-fleet proof is `swamp/proof/process/create.cases.yaml`.
 
 <div className="flow-at" data-chart="process/engine/create"></div>

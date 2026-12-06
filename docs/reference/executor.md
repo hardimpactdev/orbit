@@ -9,7 +9,7 @@ covers:
   - apps/gateway-rust/{src/families/instance_fleet/wake.rs,swamp/executor/gateway-parity/evidence/**}
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
-  - apps/gateway/database/migrations/2027_04_06_000000_add_executor_database_recipient_to_nodes.php
+  - apps/gateway/database/migrations/{2027_04_06_000000_add_executor_database_recipient_to_nodes,2027_04_07_000000_add_schedule_transient_provisioning}.php
 ---
 
 # Executor
@@ -31,6 +31,8 @@ Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `
 | `/etc/orbit/executor/nats.json` and `bus-guard.nft` | [Machine bus](#the-machine-bus) URL and root-only nftables guard (when NATS is enabled) |
 | `/etc/orbit/executor/restore-threads` | Restore pool thread count (`32`; executor requires `16`–`256`) |
 | `/etc/orbit/executor/database.key` | The [database recipient key](#the-database-recipient-key): an X25519 private key, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient.key` | The [transient recipient key](#the-transient-recipient-key): an X25519 private key for Schedule Run input, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient-profiles.json` | The fixed transient exec profiles, byte for byte the Gateway's `resources/agent/schedule-transient-profiles.json`, root `0600` |
 | `/etc/systemd/system/orbit-executor.service` | Runs `orbit-executor serve` with `Restart=always` |
 | `/etc/sudoers.d/orbit-executor-relay` | Allows the Node user to run `orbit-executor relay` as `orbit-executor-relay` |
 
@@ -181,13 +183,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.oneshot` | One container from a pinned image, run to completion; answers only its exit code | Built; [its contract](#process-container-replacement) | `analytics.update`'s `createdb` and `migrate` |
 | `docker.container.owned.read` | The containers of one name prefix and owner label, with their state, read only | Built; [its contract](#process-container-replacement) | `analytics.update`'s check for a one-shot of another Operation |
-| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container |
+| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container; `process.create`'s container |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.rename` | One container, matched by its full ID, moved to another name, stopped before or started after | Built; [its contract](#process-container-replacement) | `analytics.update`'s move aside and restore |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.signal` | One reload signal to one running container, whose run must stay the same | Built ([contract](#the-docker-family)) | The Prometheus reload of the Metrics exporter changes |
 | `docker.container.sweep` | The stopped one-shot containers of other Operations, removed by ID | Built; [its contract](#process-container-replacement) | `analytics.update`'s leftovers |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
+| `docker.image.pull` | One Docker image pulled by tag or digest, answered as its pinned repository digest | Built; [its contract](#pull-by-tag) | `process.create`'s image for `docker.container.process.create` |
 | `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
 | `docker.volume.ensure` | One named Docker volume: present with the order's labels, or absent when those labels match and it is unused | Built; [its contract](#the-docker-family) | The named volume a flow keeps or removes |
@@ -1263,6 +1266,14 @@ The fenced `valkey.acl_file.create` order takes a dedicated `volume` identity, a
 The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields as `valkey.endpoint.read` in an `endpoint` object, plus a sealed default-user password. It checks the published binding before and after authentication and requires PONG on the authenticated socket. The receipt returns the exact run and address with `authenticated: true`.
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
+
+###### The transient recipient key
+
+The Gateway's native Schedule runs seal their command to this key, through `systemd.transient.exec.start`'s protected input. The executor install in the agent phase makes `/etc/orbit/executor/transient.key` exactly like the [database recipient key](#the-database-recipient-key): once, as 32 raw bytes in standard base64, root `0600`, made again only when it does not decode to 32 bytes. It also installs the profile catalogue `/etc/orbit/executor/transient-profiles.json` from the executor intent, root `0600`, and checks its SHA-256 against the Gateway's. A changed key or catalogue restarts the executor, which then reports `systemd.transient.exec.recipient.<sha256 of the public key>` and `systemd.transient.exec.catalogue.<sha256>`.
+
+The converge reports the public half, and the Gateway records it on the Node (`nodes.executor_transient_recipient`), out of the public Operation result. The executor intent carries the catalogue and the recorded key, so a release that changes the catalogue, or a Node without a record, never skips the agent phase by its digest.
+
+A Schedule Run goes to a Node only when the executor reports the recorded recipient's digest and the Gateway's catalogue digest. The Gateway reads the Node record first. `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS` is only a fallback for a Node that has no record yet; a Node whose record and map disagree is not certified. Run `orbit node:converge <node> --base` to enroll a Node.
 
 ##### Managed database creation
 
@@ -3376,7 +3387,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart`, `docker.image.ensure` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure`, `docker.container.restart`, `docker.image.ensure`, `docker.image.pull` and `docker.volume.ensure` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
@@ -3384,6 +3395,7 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `replay: "first"`; with `labels` (feature `docker.container.read_membership`) the label names to return | Answers `{"id", "started_at", "status", "image"}`, and with `labels` also `labels` and `networks`. Reads only, outside the journal unless `replay` asks for it. See below. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
+| `docker.image.pull` | `image` (`repository[:tag]` or `repository@sha256:<hex>`), `timeout_seconds` (1 to 600), and optionally `socket` | `{"changes", "reference"}`: pulls the image and answers its repository digest. See [Pull by tag](#pull-by-tag). |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
 
 With `absent`, `unlabelled: true` (feature `docker.volume.ensure_unlabelled`) also removes an unused volume of the exact name that carries none of the order's label keys: Orbit's older volume. A volume that names another value in one of those keys stays (`docker.volume_label_mismatch`). A role's removal with `purge_data` sends it.
@@ -3429,7 +3441,15 @@ Any status other than the ordered one runs the change, as before. A `created` co
 
 `create: true` (feature `docker.container.create`) lets `docker.container.ensure` create the named container. An executor reports the feature. An order without the field keeps the behaviour above, including `docker.container_missing` when the container is not there, and still refuses `image` as an unknown field. An order with the field needs `create: true`. It takes `name`, `state` (`running` or `stopped`), `image`, `timeout_seconds` (1 to 600), and optionally `mounts`, `env` and `socket`. It has no `absent`, `stop_seconds` or `force`. An unknown field or an explicit `null` fails `docker.input_invalid` before any request.
 
-`image` is one repository and a digest, `name@sha256:` plus 64 lower-case hex digits, with no tag. The create request sends that same reference as `Image`. Docker resolves the repository reference when the manifest digest and the config digest differ. Pulling stays with `docker.image.ensure`.
+`image` is one repository and a digest, `name@sha256:` plus 64 lower-case hex digits, with no tag. The create request sends that same reference as `Image`. Docker resolves the repository reference when the manifest digest and the config digest differ. Pulling stays with `docker.image.ensure` and `docker.image.pull`.
+
+### Pull by tag
+
+`docker.image.pull` pulls one image by the tag or digest the order names, as `docker pull` reads the reference: a repository with no tag is `latest`, and a repository name with an upper-case letter is refused. Every order asks the registry (`POST /images/create`), so a moved tag pulls its new image. The primitive then inspects the image under that tag or digest and answers `reference`, the `RepoDigests` entry of the same repository; Docker Hub's `docker.io/` and `library/` prefixes are implied. `changes` is 1 when the local image under that tag changed. A digest order answers only that digest.
+
+The pull uses the credential root's `docker login` stored for the image's registry in `/root/.docker/config.json` (`auths.<registry>.auth` or `identitytoken`), sent as `X-Registry-Auth`, as a root `docker pull` does; with no entry the pull is anonymous. A name on `docker.io`, `index.docker.io` or `registry-1.docker.io`, or with no registry, uses Docker Hub's entry, `https://index.docker.io/v1/`. A registry whose credential a credential helper or store keeps (`credHelpers`, or an `auths` entry without `auth` under `credsStore`) is refused with `docker.registry_auth_unsupported` rather than pulled anonymously, and an unreadable file or credential fails `docker.registry_auth_invalid`. No answer, failure detail or log line carries the credential.
+
+The Gateway feeds `reference` into `docker.container.process.create`'s `image` (`input_from`), so a container is always made from a pinned digest. The plan does not send a finished step again, so one Operation pins one digest even when the tag moves meanwhile. Errors: `docker.input_invalid`, `docker.pull_failed` (the registry refused; the detail omits the registry message), `docker.image_unpinned` (no repository digest of that repository, such as a locally built image), `docker.readback_mismatch`, `docker.api_failed` and `docker.timeout`.
 
 `mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
 
@@ -3541,6 +3561,8 @@ Send `presence: true` to `docker.container.read` for an authoritative presence c
 
 Send that full ID as `expected_id` on an `absent` order to `docker.container.ensure`. The executor requires the name to resolve to that ID before deletion, deletes by ID, and retains volumes. Success requires Docker HTTP 404 for both the ID and the name. An explicit `expected_id: null` checks name absence without deleting a container. A different container at the name fails with `docker.container_id_mismatch`. A container still present at either selector after the removal check fails with `docker.readback_mismatch`.
 
+With `docker.container.stop_expected`, a `stopped` order also takes a full `expected_id`: the executor stops the container only when the name resolves to that ID, so one order never stops a later run. A missing container fails `docker.container_missing`; another run at the name fails `docker.container_id_mismatch` and is left as it is. `process.create` stops a new stopped container this way, by the ID its create answered.
+
 #### Restart parity
 
 `"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
@@ -3650,6 +3672,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
+| `docker.container.stop_expected` | `docker.container.ensure` | `expected_id` on a `stopped` order: stop only that run |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 | `docker.volume.ensure_unlabelled` | `docker.volume.ensure` | `unlabelled: true` with `absent`: an older Orbit volume of the exact name without the order's labels |
@@ -3842,7 +3865,7 @@ A leased proof fixture can select the private Rust worker for one no-op or one s
 
 Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway Ed25519 key pair on the nested Gateway via `tools/swamp-proof-guest/executor-order.php` (`storage/app/private/executor-proof.key`, mode `0600`). The suite tests relay execution, order tampering, replay rejection, round-trip latency, and lost-result recovery.
 
-Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+Its `install` mode plans each proof batch's executor install. For each nested Node it answers what the nested Gateway's converge would install from its delivery (`NodeExecutorInput::intent`). The install pins the Gateway's own keys and the proof key's public half, and joins the machine bus with its guard as the converge does, so an engine order reaches the Node during a proof. The batch setup applies it with the converge's own `swamp/ansible/tasks/node-executor.yml` through `swamp/ansible/proof-executors.yml` ([the agent under test](/reference/verification-cases#the-agent-under-test)).
 
 Its answer also names the bus: `engine` (whether the Gateway holds the engine key) and `url` (the bus URL each Node gets). The `bus` mode returns only that. The batch setup reads it first and fails when the engine runs without a URL, because the executors would then take no engine order.
 

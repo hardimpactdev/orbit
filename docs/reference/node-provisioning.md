@@ -106,9 +106,9 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
-A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)). Those tasks make each Node's database recipient key, but only a converge reports it, so only a converge enrolls it with the Gateway.
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/reference/verification-cases#the-agent-under-test)). Those tasks make each Node's database and transient recipient keys and install the transient exec catalogue, but only a converge reports the keys, so only a converge enrolls them with the Gateway.
 
-`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
+`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for proof copies (each copy consumes one CI place; [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires these copies):
 
 | Classification | Requirements | Behavior |
 | --- | --- | --- |
@@ -176,7 +176,7 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes and its [database recipient key](/reference/executor#the-database-recipient-key), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor with its [recipient keys](/reference/executor#the-transient-recipient-key) and catalogue, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
@@ -215,6 +215,8 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 ### Role units at a converge
 
 Every converge (including `--base`) writes systemd unit files owned by the Node's roles (`orbit-swamp-worker@.service` for `swamp`, `orbit-websocket.service` for `websocket`) during the `agent` phase and reloads systemd if changed, without restarting running services.
+
+The `gateway` role converge also edits the shared Gateway env. It removes settings no code reads any more. It adds each [forge and registry origin](/reference/gateway-environment#forge-and-registry-origins) that is missing, with its public default, and never changes one that is present.
 
 Once a container Gateway's host serves no release, the `gateway` role keeps `nats-server.service` on the host and stops, disables and removes the host's `orbit-fleet-converge.service` and `orbit-fleet-converge.timer`. It does the same for the host's `orbit-gateway-engine.service` once the inventory records `engine: "container"`, after a release moved the engine consumer into the live container.
 
