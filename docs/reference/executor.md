@@ -3290,6 +3290,8 @@ Any status other than the ordered one runs the change, as before. A `created` co
 
 `docker.image.pull` pulls one image by the tag or digest the order names, as `docker pull` reads the reference: a repository with no tag is `latest`, and a repository name with an upper-case letter is refused. Every order asks the registry (`POST /images/create`), so a moved tag pulls its new image. The primitive then inspects the image under that tag or digest and answers `reference`, the `RepoDigests` entry of the same repository; Docker Hub's `docker.io/` and `library/` prefixes are implied. `changes` is 1 when the local image under that tag changed. A digest order answers only that digest.
 
+The pull uses the credential root's `docker login` stored for the image's registry in `/root/.docker/config.json` (`auths.<registry>.auth` or `identitytoken`), sent as `X-Registry-Auth`, as a root `docker pull` does; with no entry the pull is anonymous. A registry whose credential a credential helper or store keeps (`credHelpers`, or an `auths` entry without `auth` under `credsStore`) is refused with `docker.registry_auth_unsupported` rather than pulled anonymously, and an unreadable file or credential fails `docker.registry_auth_invalid`. No answer, failure detail or log line carries the credential.
+
 The Gateway feeds `reference` into `docker.container.process.create`'s `image` (`input_from`), so a container is always made from a pinned digest. The plan does not send a finished step again, so one Operation pins one digest even when the tag moves meanwhile. Errors: `docker.input_invalid`, `docker.pull_failed` (the registry refused; the detail omits the registry message), `docker.image_unpinned` (no repository digest of that repository, such as a locally built image), `docker.readback_mismatch`, `docker.api_failed` and `docker.timeout`.
 
 `mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
@@ -3398,6 +3400,8 @@ The read still meets the [five conditions](#what-a-primitive-may-be). It reads o
 Send `presence: true` to `docker.container.read` for an authoritative presence check. Docker HTTP 404 returns JSON `null`. HTTP 200 must identify the exact name and return its full container ID. The order can include `labels` for ownership checks and `replay: "first"` to keep the first observation across retries.
 
 Send that full ID as `expected_id` on an `absent` order to `docker.container.ensure`. The executor requires the name to resolve to that ID before deletion, deletes by ID, and retains volumes. Success requires Docker HTTP 404 for both the ID and the name. An explicit `expected_id: null` checks name absence without deleting a container. A different container at the name fails with `docker.container_id_mismatch`. A container still present at either selector after the removal check fails with `docker.readback_mismatch`.
+
+With `docker.container.stop_expected`, a `stopped` order also takes a full `expected_id`: the executor stops the container only when the name resolves to that ID, so one order never stops a later run. A missing container fails `docker.container_missing`; another run at the name fails `docker.container_id_mismatch` and is left as it is. `process.create` stops a new stopped container this way, by the ID its create answered.
 
 #### Restart parity
 
@@ -3508,6 +3512,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
 | `docker.container.create` | `docker.container.ensure` | `create`, and with it `image`, `mounts` and `env` |
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
+| `docker.container.stop_expected` | `docker.container.ensure` | `expected_id` on a `stopped` order: stop only that run |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
 | `docker.container.read_runtime` | `docker.container.read` | `runtime: true` with `presence`: whether the run runs, its main process ID and its restart count |
