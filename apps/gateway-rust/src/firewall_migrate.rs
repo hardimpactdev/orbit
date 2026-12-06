@@ -467,7 +467,7 @@ fn sort_one(rule: &Value, catalog: &[DesiredRule], rows: &[firewall_policy::Oper
         return sorted(Class::Retire, &format!("covered by {}", by.comment), None);
     }
     if comment.starts_with("orbit:") || comment == "orbit" || comment.starts_with("orbit ") {
-        return sorted(Class::Unsupported, "an Orbit rule the catalog no longer names", None);
+        return sorted(Class::Unsupported, "an Orbit rule the catalog does not render", None);
     }
     if plain && matches!(action, "allow" | "deny") && (port == "any" || port.split(':').all(|p| p.parse::<u16>().is_ok_and(|n| n > 0))) {
         let row = Adopted {
