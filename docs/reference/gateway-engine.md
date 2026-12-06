@@ -921,6 +921,10 @@ For `firewall`, only the public allow, deny and remove POST routes pass through 
 
 With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for the firewall writes, `database:create`, `database:destroy`, `database:import`, `websocket:app:create` and `websocket:app:destroy` (`activity_hooks` in `firewall_notices.rs`). PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
 
+The subscriber publishes each notice's `orbit` event to the machine bus (NATS `EVENTS`) once, in id order, whatever Reverb does. It deletes a notice only after the serving Reverb also took it. A refused broadcast stays and is sent again, after the notices before it, so an Operation's events keep their order on Reverb. After a refusal only Reverb rests, for 10 seconds; the bus keeps receiving later notices.
+
+A notice that cannot be read is logged and dropped. A notice that cannot be built, because its record lookup or snapshot fails, is reported and kept, and only its own record's later notices wait behind it. After 10 minutes it is logged and dropped.
+
 The Rust firewall, database query and database import handlers save a running Activity when they receive the request headers, before reading the body or admitting an Operation. They finish that row with the sanitized input and request outcome. Database query Activities always store an empty input list to keep SQL out of the audit. The Gateway sweeps running rows after the same age limit it uses for PHP requests and marks them `failed` with `activity.interrupted`.
 
 For a 5xx from those Rust handlers, the `orbit-gateway-rust` service journal records one error with the request ID, route, runtime and status. The record uses typed exception causes and excludes raw messages, SQL and request data.
