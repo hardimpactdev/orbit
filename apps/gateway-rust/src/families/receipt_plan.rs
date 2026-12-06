@@ -1,7 +1,6 @@
 //! Runs signed single-resource steps under the PHP-admitted Operation fence.
 use serde_json::{Value, json};
 
-use super::conn_tasks::environment_restart as restart;
 use super::core_ops::analytics_enable;
 use super::core_ops::analytics_update;
 use super::core_ops::schedule_run;
@@ -521,7 +520,6 @@ pub(super) async fn advance_plan(
                     && steps
                         .iter()
                         .any(|step| step.status == "failed" && step.optional == 0));
-            let conn_restart = row.kind == restart::KIND;
             let seed = row.kind == seed_copy::KIND;
             let transferring = row.kind == transfer::KIND;
             let migrating = row.kind == migrate::KIND;
@@ -548,11 +546,9 @@ pub(super) async fn advance_plan(
                 .await?;
                 steps[index].status = "skipped".into();
             }
-            let settled = if instance_finalize {
-                finalize::result(&steps)
-            } else {
-                conn_restart.then(|| restart::settled(&steps)).flatten()
-            };
+            let settled = instance_finalize
+                .then(|| finalize::result(&steps))
+                .flatten();
             let fleet_rollout = row.kind == rollout::KIND;
             let fleet_cli = row.kind == cli_converge::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
@@ -927,15 +923,6 @@ pub(super) async fn advance_plan(
                         }
                     }
                 }
-                if conn_restart && step.name == "restart" {
-                    let guard = restart::guard(&steps)
-                        .map_err(|_| engine::fail("conn.restart_guard_missing"))?;
-                    if let Some(fields) = guard.as_object() {
-                        for (field, value) in fields {
-                            spec["input"][field] = value.clone();
-                        }
-                    }
-                }
                 if !receipt_bound::within_replay_window(
                     step.first_order_expires_ms,
                     now + engine::EXPIRES_AFTER_MS as i64,
@@ -984,7 +971,6 @@ pub(super) async fn advance_plan(
                     Some((
                         step,
                         spec,
-                        conn_restart,
                         schedule_probe,
                         row.kind == release::KIND,
                         finalize_probe,
@@ -1129,7 +1115,6 @@ pub(super) async fn advance_plan(
         let Some((
             step,
             spec,
-            conn_restart,
             schedule_probe,
             retained_release,
             finalize_probe,
@@ -1232,7 +1217,6 @@ pub(super) async fn advance_plan(
                 id,
                 &step,
                 &spec,
-                conn_restart,
                 schedule_probe,
                 retained_release,
                 finalize_probe,
@@ -1322,15 +1306,10 @@ fn project_script(kind: &str, step: &StepRow) -> bool {
         && step.action == "instance.deploy.project_script"
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the signed order and target bindings explicit"
-)]
 async fn read(
     id: i64,
     step: &StepRow,
     spec: &Value,
-    conn_restart: bool,
     schedule_probe: Option<(bool, bool)>,
     retained_release: bool,
     finalize_probe: Option<i64>,
@@ -1338,7 +1317,7 @@ async fn read(
 ) -> laravel::Result<bool> {
     // A `poll_while` read observes again until its answer no longer matches, within the step's budget.
     let polling = !spec["poll_while"].is_null();
-    let repeated = conn_restart && step.name == "label" || finalize_probe.is_some() || polling;
+    let repeated = finalize_probe.is_some() || polling;
     let watchdog;
     let schedule = if repeated {
         watchdog = format!("{}-watchdog", step.name);
@@ -1359,8 +1338,6 @@ async fn read(
         })
     } else if project_script {
         None
-    } else if conn_restart {
-        restart::read(id, step, spec).await
     } else if let Some(deadline) = finalize_probe {
         finalize::read(id, step, spec, deadline).await
     } else {
@@ -1773,9 +1750,6 @@ fn mutation_result(
             (step.action == "systemd.unit.restart"
                 || evidence(&json!({"expect": spec["receipt_expect"]}), stdout))
                 && rollout::mutation_evidence(step, steps, stdout)
-        } else if spec["receipt_expect"]["restart_receipt"] == true {
-            restart::guard(steps)
-                .is_ok_and(|guard| restart::restart_evidence(stdout, &guard["expect_invocation"]))
         } else if step.action == "systemd.transient.exec.start" {
             schedule_run::start_evidence(stdout, &spec["input"])
         } else if step.action == "systemd.transient.exec.stop" {

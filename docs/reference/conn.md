@@ -179,11 +179,7 @@ The executor issues the session in the container and seals it to the Gateway. Th
 
 The server can report that it already issued a session for this revision (`conn.session_issued`). The Gateway keeps the previous credential while it lacks a verified replacement.
 
-### Restart for the machine name
-
-When a container Instance's presented machine name changes, `POST /api/v1/conn/instances/{instance}/t3-restart` and `POST /api/v1/conn/nodes/{node}/t3-restart` restart T3 cleanly once no active turn is running so the new machine label takes effect.
-
-A restart Operation holds the Instance lock while it checks that the container is running, the machine name is written and the service has no busy processes. On the signed executor path, Orbit binds the process check to that service invocation and requires a different active invocation before it checks the server's environment identity and label.
+Requests to the former T3 machine-name restart routes return HTTP 404. [Completed restart Operations](/reference/old-paths#t3-machine-name-restarts) remain readable.
 
 ## Pairing and revocation
 
