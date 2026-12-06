@@ -184,6 +184,12 @@ The engine reads one of three placements:
 
 **The serving release.** The engine reads the release selection before and after the `.env` read. That selection is the `live` link's target digest, plus the whole `inventory.json` and operation record. The release must be served both times: `live` names its container, `inventory.live` is its commit, and the operation record is settled. It must also be unchanged. `incus.instance.read` checks that the container is present and running and carries the release's target and commit. Each folder down to the application must be a real folder. Any mismatch fails `env.import_unconfirmed`. [Read inside an instance](/reference/executor#inside-an-instance)
 
+## Instance environment sync
+
+`POST /api/v1/instances/{instance}/environment/sync` (`env:sync`) for a host checkout or a production home runs on the engine as plan `instance.sync_environment.r1`, with no Swamp path. The serving release container keeps its control helper for now. PHP admission renders the files, reads the account, the `orbit-env` group and each target file, and binds the steps. A Node whose executor lacks an action answers `409 env.executor_unavailable`. An unreadable account, or a target that is neither absent, a link nor a plain file of the account, answers `409 env.file_unsafe`. Both refusals record nothing.
+
+The steps ensure the group, write `.env` and a planned `.env.testing` from the Node's content store as the account, set group and mode 0640, and read each file back against its SHA-256. A root account writes as root. A production home then refreshes its runtime in order: `laravel.config.cache` on the Node, `systemd.unit.signal` `SIGUSR2` to PHP-FPM, and a restart of each running Process. A failed refresh step fails `env.runtime_refresh_failed`.
+
 ## Managed database removal
 
 The `database` entry in `ORBIT_RUST_FAMILIES` routes `DELETE /api/v1/database-connections/{database_connection}` to the Rust handler. Removing a connection without a server deletes the record at once. A managed removal on a MySQL or PostgreSQL server runs on the engine with no Swamp path. Admission requires the server's running Docker Process, an enrolled recipient and a current executor report of `database.removal.read` and `database.removal.drop`. Otherwise it answers `409 database.executor_unavailable` before it records anything. A Valkey removal gets the same refusal until Valkey has a removal action.

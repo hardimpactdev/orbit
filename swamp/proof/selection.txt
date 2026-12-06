@@ -48,6 +48,8 @@ apps/gateway-rust/src/families/core_ops/websocket_admission/rotation.rs  websock
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
 apps/gateway-rust/src/families/instance_fleet/env_import.rs  env:import
+apps/agent/crates/host/src/laravel_cache.rs  env:sync
+apps/gateway/app/Domain/Instances/Environment/RustInstanceEnvironmentSync.php  env:sync
 apps/gateway/app/Actions/Instances/StartInstanceEnvironmentImportAction.php  env:import
 apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update
 apps/agent/crates/docker/src/process*.rs                      analytics:update
@@ -75,6 +77,7 @@ swamp/proof/firewall/list.cases.yaml                       firewall:list
 swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 swamp/proof/database/create.cases.yaml                     database:create
 swamp/proof/env/import.cases.yaml                          env:import
+swamp/proof/env/sync.cases.yaml                            env:sync
 swamp/proof/analytics/update.cases.yaml                    analytics:update
 swamp/proof/database/destroy.cases.yaml                    database:destroy
 swamp/proof/vault/setup.cases.yaml                         vault:setup

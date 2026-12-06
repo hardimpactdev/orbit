@@ -2301,6 +2301,7 @@ def env_host_fixture(run, args):
     planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
                         'env_host_fixture')
     run.names[args['save']] = int(planted['instance'])
+    run.names[args['save'] + '.path'] = path
     run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
     return []
 
@@ -2317,9 +2318,31 @@ def env_prod_fixture(run, args):
     instance = (cloned.get('result') or {}).get('instance_id')
     if not isinstance(instance, int):
         raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
-    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id')}))
+    home = cli_document(run, ['instance:show', instance], 'instance:show').get('production_home')
+    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id'), 'home': home}))
     run.names[args['save']] = instance
+    run.names[args['save'] + '.home'] = home
     return []
+
+
+def env_file(run, args):
+    """What a Node holds at one file, never its values: its owner, group and mode, the SHA-256 of its bytes and its dotenv key
+    names, sorted, and as `has.<KEY>`. A missing file answers `{"state": "absent"}`. `on` is the Node (default app-dev)."""
+    node = args.get('on', 'app-dev')
+    script = ('[ -e "$1" ] || { echo absent; exit 0; }; stat -c "%U %G %a %F" -- "$1"; sha256sum -- "$1" | cut -d" " -f1; '
+              'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', str(args['path'])]))
+    lines = done.stdout.splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'env_file {node}: {done.stderr.strip()[-200:]}')
+    if lines[0] == 'absent':
+        facts = {'state': 'absent'}
+    else:
+        owner, group, mode, kind = lines[0].split(' ', 3)
+        facts = {'state': 'present', 'type': kind, 'owner': owner, 'group': group, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
+    run.calls += 1
+    run.evidence_text(f'env-file-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
 
 
 def env_values(run, args):
@@ -2486,7 +2509,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'env_file': env_file, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
