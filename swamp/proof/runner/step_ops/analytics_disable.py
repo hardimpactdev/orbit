@@ -110,7 +110,7 @@ def analytics_disable_input(run, args):
         helper.db(f"""INSERT INTO settings (scope_type,scope_id,key,value,is_secret,created_at,updated_at)
             VALUES ('gateway',0,'analytics.site.{target}', '{{"domain":"historical.proof.test","timezone":"UTC","goals":[]}}',0,datetime('now'),datetime('now'))""")
         return []
-    if kind not in ('private', 'failed_enable', 'transition', 'public', 'foreign'):
+    if kind not in ('private', 'failed_enable', 'transition', 'public', 'foreign', 'canonical_dns'):
         raise Infra('unknown Analytics case input')
 
     primary = helper.db(f"""SELECT r.domain FROM routes r JOIN route_targets t ON t.route_id=r.id
@@ -146,6 +146,10 @@ def analytics_disable_input(run, args):
         helper.db(f"UPDATE routes SET transition_node_id={int(run.fleet.nodes['app-prod']['node_id'])} WHERE id={route}")
     elif kind == 'public':
         public_placement(run, helper, route)
+    elif kind == 'canonical_dns':
+        require_operation(call(run, 'POST', f'nodes/{helper.node_id}/roles',
+                               {'role': 'analytics', 'converge_existing': True},
+                               follow='data.id', seconds=900), 'Analytics role DNS publication')
     elif kind == 'foreign':
         helper.guest('app-dev', 'sh', '-ec', 'printf "\\n# foreign proof revision\\n" >> "$1"', 'sh', CADDY)
     return []
@@ -197,11 +201,16 @@ print(json.dumps({'body': host in body, 'scope': scope in body, 'loaded': f'"{ho
 import json,pathlib,subprocess,sys
 host,records,catalog=sys.argv[1:]
 lines=pathlib.Path(records).read_text().splitlines()
-data=json.loads(pathlib.Path(catalog).read_text())
+catalog_text=pathlib.Path(catalog).read_text()
+data=json.loads(catalog_text)
+def has_empty_map(value):
+    return isinstance(value, dict) and (not value or any(has_empty_map(item) for item in value.values()))
+canonical=json.dumps(data,ensure_ascii=False,sort_keys=True,separators=(',',':'))+chr(10)
 query=subprocess.run(['dig','@10.45.0.1','+short','+time=1','+tries=1',host,'A'],capture_output=True,text=True)
 print(json.dumps({'explicit': any(line.startswith(f"host-record={host},") for line in lines),
                   'record': host in data.get('records',{}),
                   'override': any(host in bucket for bucket in (data.get('overrides') or {}).values()),
+                  'canonical_empty_map': catalog_text == canonical and has_empty_map(data),
                   'answers': query.stdout.split()}))
 ''', host, RECORDS, CATALOG)
     target = int(run.names['analytics_instance'])

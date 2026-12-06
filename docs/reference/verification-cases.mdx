@@ -177,8 +177,8 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | Step | Phase | Purpose |
 | --- | --- | --- |
 | `analytics_disable_access` | `act` | Grant and revoke access through the API. A peer can detach the Instance while granted and cannot replay after revocation. |
-| `analytics_disable_facts` | `setup`, `expect` | Read the exact tracking host and leaf on its serving Nodes, the VPN records, stored ownership and provider site. |
-| `analytics_disable_input` | `setup` | Use product enable and converge for published artifacts. Label bindings from older runs, failed publications, previous placements and foreign files as inputs. |
+| `analytics_disable_facts` | `setup`, `expect` | Read the tracking host and leaf on serving Nodes, VPN records and catalog format, stored ownership and provider site. |
+| `analytics_disable_input` | `setup` | Use product enable and converge for published artifacts, including the canonical DNS catalog from role convergence. Label bindings from older runs, failed publications, previous placements and foreign files as inputs. |
 | `analytics_disable_receipt` | `act` | Hold the Caddyfile until the engine stops, drop the receipt after apply and resume the engine. The busy and drift cases use the same boundary. |
 | `analytics_fixture` | `setup` | The analytics role on the Node `on` through product APIs, as an operator assigns it ([analytics](/reference/analytics)): the `database` role, the `plausible-db` owner connection on proof-pgsql, a ClickHouse Process and then the analytics role. Runs alone. |
 | `plausible_facts` | `setup`, `expect` | Read what the analytics Node `on` runs (`docker inspect` and one GET of the health URL): the `plausible` container, a parked `-previous` one, leftover one-shot containers and the health status. `save` binds paths; `expect` checks them. No environment value is read. |

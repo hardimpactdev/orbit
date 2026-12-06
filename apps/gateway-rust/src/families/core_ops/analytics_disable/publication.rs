@@ -261,7 +261,7 @@ pub(super) struct Plan {
     root: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Artifact {
     path: String,
     desired: String,
@@ -275,6 +275,19 @@ impl Artifact {
             accepted: BTreeSet::from([digest(before), digest(&desired)]),
             desired,
         }
+    }
+
+    fn dns_catalog(before: &str, desired: String) -> laravel::Result<Self> {
+        let mut artifact = Self::new(CATALOG, before, desired);
+        let catalog: Value = serde_json::from_str(before)?;
+        // Swamp publication also writes empty maps as objects.
+        let mut canonical = catalog.clone();
+        crate::route_destroy::canonical_catalog(&mut canonical);
+        for mut variant in [catalog, canonical] {
+            variant.sort_all_objects();
+            artifact.accepted.insert(digest(&format!("{variant}\n")));
+        }
+        Ok(artifact)
     }
 }
 
@@ -403,16 +416,13 @@ pub(super) async fn capture(
                 })
             })
             .collect();
+        let catalog = Artifact::dns_catalog(&before.catalog, after.catalog)?;
         for &node in &plan.inventory.vpn {
-            let mut catalog = Artifact::new(CATALOG, &before.catalog, after.catalog.clone());
-            let mut canonical: Value = serde_json::from_str(&before.catalog)?;
-            canonical.sort_all_objects();
-            catalog.accepted.insert(digest(&format!("{canonical}\n")));
             plan.dns.insert(
                 node,
                 vec![
                     Artifact::new(RECORDS, &before.records, after.records.clone()),
-                    catalog,
+                    catalog.clone(),
                 ],
             );
         }
@@ -870,4 +880,35 @@ pub(crate) fn failure(step: &StepRow) -> (&'static str, &'static str) {
         return ("Check the hosts are gone", "route.removal_check_failed");
     }
     ("Withdraw sites, certs", "route.withdraw_failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_the_live_dns_catalog_from_either_existing_writer() {
+        let before = "{\"suffixes\":[],\"records\":{\"track.test\":\"10.45.0.2\"}}\n";
+        let artifact = Artifact::dns_catalog(before, "{\"suffixes\":[],\"records\":[]}\n".into())
+            .expect("DNS catalog");
+        for live in [
+            "{\"records\":{\"track.test\":\"10.45.0.2\"},\"suffixes\":[]}\n",
+            "{\"records\":{\"track.test\":\"10.45.0.2\"},\"suffixes\":{}}\n",
+        ] {
+            let live_digest = digest(live);
+            let outputs = Outputs::from([(
+                "dns-read".into(),
+                route_engine::StepOutput {
+                    output: Some(
+                        json!({"state":"present","type":"file","sha256":live_digest}).to_string(),
+                    ),
+                    done_ms: None,
+                },
+            )]);
+            assert_eq!(
+                preimage(&artifact, &outputs, "dns-read").unwrap(),
+                live_digest
+            );
+        }
+    }
 }

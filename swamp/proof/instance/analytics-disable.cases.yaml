@@ -11,7 +11,7 @@ batches:
     summary: Detach on an Instance with no tracking Routes, with and without a historical binding.
   analytics-withdraw:
     summary: The real Plausible role from the product fixture. Legacy enable makes tracking sites and owned certificates.
-    budget_seconds: 4800
+    budget_seconds: 6600
   analytics-public:
     summary: Distinct Router, public Ingress and VPN Nodes. Replay a historical public placement, then converge it.
     budget_seconds: 3800
@@ -165,6 +165,27 @@ cases:
       - analytics_disable_facts:
           sibling: sibling.analytics.proof.test
           expect: [{path: sibling, equals: true}]
+      - database_facts: *rust_owner
+      - events: *success_events
+
+  - id: canonical-dns-catalog-withdrawal
+    batch: analytics-withdraw
+    covers: [succeeded]
+    timeout: 1750
+    summary: Analytics role convergence publishes a canonical DNS catalog with empty maps. Disable accepts it and withdraws the tracking Route.
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - analytics_disable_input: {kind: canonical_dns, save: {instance: analytics_instance, site: analytics_site}}
+      - analytics_disable_facts:
+          expect:
+            - {path: dns.canonical_empty_map, equals: true}
+            - {path: dns.record, equals: true}
+      - events_listen: {}
+    act:
+      - api: *delete_success
+      - mcp: *mcp_success
+    expect:
+      - analytics_disable_facts: *withdrawn
       - database_facts: *rust_owner
       - events: *success_events
 
