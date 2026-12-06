@@ -1457,6 +1457,8 @@ Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH |
 - A read stops at its cap plus one byte. A larger file is refused.
 - A write creates a fresh entry in the parent with `O_CREAT | O_EXCL | O_NOFOLLOW`. A name that is there fails, whether it is a link or another hard link of some file.
 
+**Owner of a sealed guest read.** `file.read` with `seal_to` and `at` answers the file's `uid` and `gid` as the instance sees them (through its `uid_map` and `gid_map`, as `account.read` with `at` answers an account) and its `mode`, from the descriptor whose bytes it read. [`env:import`](/cli/env/import) requires that owner to be the Instance user.
+
 **Path bounds.** The path of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
 **`file.read` `filesystem: true`** (feature `file.read_filesystem`): `{"path", "filesystem": true}`, alone, with an optional `at`, and with no `content` or `seal_to`. It answers `{"state": "present", "filesystem"}`, where `filesystem` is the type that `fstatfs` reports for the path itself, opened `O_PATH | O_NOFOLLOW`. The names are `tmpfs`, `ext4`, `btrfs`, `xfs`, `zfs`, `overlayfs`, `fuse`, `proc`, `sysfs`, `cgroup2`, `devtmpfs` or `ramfs`, else the magic number in hex. A missing path answers `absent`.
