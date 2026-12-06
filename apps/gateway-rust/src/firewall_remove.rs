@@ -180,7 +180,10 @@ async fn admit(
         .bind(rule.id)
         .statement()
         .await?;
-    engine::record_start(&mut tx, id, target.id).await?;
+    if let Some(refused) = crate::firewall_policy::start(&mut tx, id, target.id).await? {
+        tx.rollback().await?;
+        return Ok((refused, None));
+    }
     let body = firewall::operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok((

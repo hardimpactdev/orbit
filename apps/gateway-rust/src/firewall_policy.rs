@@ -300,9 +300,9 @@ pub(crate) fn rules(catalog: &[DesiredRule], rows: &[OperatorRow]) -> Result<(Ve
 }
 
 /// The policy without its generation, and the hash of that content.
-pub(crate) fn content(mode: Mode, confirm: Option<u32>, input: Vec<Value>, forward: Vec<Value>) -> (Value, String) {
+pub(crate) fn content(mode: Mode, confirm: Option<u32>, ports: &[u16], input: Vec<Value>, forward: Vec<Value>) -> (Value, String) {
     let mut body = json!({
-        "table": TABLE, "mode": mode.name(), "wireguard_interface": WIREGUARD_INTERFACE,
+        "table": TABLE, "mode": mode.name(), "wireguard_interface": WIREGUARD_INTERFACE, "wireguard_ports": ports,
         "input": input, "forward": forward,
     });
     if let Some(seconds) = confirm {
@@ -332,7 +332,7 @@ pub(crate) async fn operator_rows(tx: &mut AnyTransaction<'_>, node: i64) -> lar
          and status in ('provisioning', 'active') order by id",
     )
     .bind(node)
-    .select::<OperatorRow>()
+    .select_as::<OperatorRow>()
     .await
 }
 
@@ -341,7 +341,7 @@ pub(crate) async fn operator_rows(tx: &mut AnyTransaction<'_>, node: i64) -> lar
 pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, confirm: Option<u32>) -> laravel::Result<Computed> {
     let catalog = match firewall_desired::desired_rules(tx, node).await {
         Ok(catalog) => catalog,
-        Err(DesiredError::Unhandled(error)) => return Err(error),
+        Err(DesiredError::Db(error)) => return Err(error),
         Err(other) => return Ok(Computed::Desired(other)),
     };
     let rows = operator_rows(tx, node).await?;
@@ -349,7 +349,8 @@ pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, 
         Ok(rules) => rules,
         Err(odd) => return Ok(Computed::Unrenderable(odd)),
     };
-    let (mut body, hash) = content(mode, confirm, input, forward);
+    let hub: u16 = crate::firewall::vpn_port(tx).await?.parse().unwrap_or(51820);
+    let (mut body, hash) = content(mode, confirm, &[hub], input, forward);
     #[derive(laravel::db::FromRow)]
     struct Generation {
         firewall_generation: i64,
@@ -358,10 +359,8 @@ pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, 
     let current = tx
         .query("select firewall_generation, firewall_policy_sha from nodes where id = ?")
         .bind(node)
-        .select::<Generation>()
+        .select_one_as::<Generation>()
         .await?
-        .into_iter()
-        .next()
         .ok_or_else(|| laravel::abort_with(500, "firewall.node_missing"))?;
     let generation = if current.firewall_policy_sha.as_deref() == Some(hash.as_str()) && current.firewall_generation > 0 {
         current.firewall_generation
@@ -388,11 +387,49 @@ pub(crate) async fn backend(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::
     Ok(tx
         .query("select firewall_backend from nodes where id = ?")
         .bind(node)
-        .select::<Backend>()
+        .select_one_as::<Backend>()
         .await?
-        .into_iter()
-        .next()
         .map_or_else(|| "ufw".to_owned(), |b| b.firewall_backend))
+}
+
+/// The Node's backend, read on its own connection (outside an admission).
+pub(crate) async fn backend_of(node: i64) -> laravel::Result<String> {
+    let mut tx = crate::activity_http::gateway_db()?.begin().await?;
+    let backend = backend(&mut tx, node).await?;
+    tx.commit().await?;
+    Ok(backend)
+}
+
+/// The answer for a policy that cannot be computed.
+pub(crate) fn refusal(computed: Computed) -> Option<crate::activity_http::Answer> {
+    match computed {
+        Computed::Policy(_) => None,
+        Computed::Desired(error) => Some(error.answer()),
+        Computed::Unrenderable(Unrenderable(rule)) => Some(crate::activity_http::error(
+            laravel::axum::http::StatusCode::CONFLICT,
+            "firewall.policy_unrenderable",
+            "A rule of the Node's firewall cannot be expressed on its nftables table.",
+            json!({"rule": rule}),
+        )),
+    }
+}
+
+/// Binds an admitted firewall change's run: on a ufw Node the one `ufw.ensure_rule` step, on an `nft` Node one
+/// `firewall.policy.apply` step with the Node's whole policy, computed here from the committed rows. A policy that cannot
+/// be computed refuses the change; the caller rolls the transaction back.
+pub(crate) async fn start(tx: &mut AnyTransaction<'_>, id: i64, node: i64) -> laravel::Result<Option<crate::activity_http::Answer>> {
+    if backend(tx, node).await? != "nft" {
+        crate::engine::record_start(tx, id, node).await?;
+        return Ok(None);
+    }
+    match compute(tx, node, Mode::Enforce, None).await? {
+        Computed::Policy(policy) => {
+            crate::engine::record_start_with(tx, id, node, &[("ensure-0", crate::engine::POLICY_ACTION)], Some(json!({"ensure-0": policy})))
+                .await?;
+            Ok(None)
+        }
+        other => Ok(refusal(other)),
+    }
 }
 
 #[cfg(test)]

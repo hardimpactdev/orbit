@@ -29,6 +29,8 @@ mod families;
 mod firewall;
 mod firewall_deny;
 mod firewall_desired;
+mod firewall_migrate;
+mod firewall_policy;
 mod firewall_ingress;
 mod firewall_list;
 mod firewall_notices;
