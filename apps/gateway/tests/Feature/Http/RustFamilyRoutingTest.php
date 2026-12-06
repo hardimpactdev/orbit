@@ -497,7 +497,7 @@ it('preserves a database creation hold after an ambiguous terminal result', func
     $safety->assertNoRustMutation(72);
 });
 
-it('refuses PHP deletion of a Rust create reservation with a foreign name', function (): void {
+it('protects a foreign name in a Rust create reservation', function (): void {
     $this->target->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
     $server = DatabaseServer::query()->create([
         'slug' => 'isolated', 'driver' => 'pgsql', 'node_id' => $this->target->id,
@@ -518,11 +518,12 @@ it('refuses PHP deletion of a Rust create reservation with a foreign name', func
         'state' => ['engine' => ['owner' => 'rust']],
     ]);
     $this->deleteJson('/api/v1/database-connections/foreign')
-        ->assertConflict()->assertJsonPath('error.code', 'database.ownership_unproven');
+        ->assertConflict()->assertJsonPath('error.code', 'database.executor_unavailable');
     $this->assertDatabaseHas('database_connections', ['id' => $connection->id]);
     $this->assertDatabaseMissing('operations', ['kind' => 'database.destroy']);
     $safety = app(DatabaseDestroySafety::class);
     $safety->assertAcceptsRemoval($server);
+    expect(fn () => $safety->assertOwnsConnection($connection))->toThrow(ResourceOperationException::class);
     $safety->assertOwnsConnection($sibling);
 });
 

@@ -21,6 +21,7 @@ The proof copy is the trust boundary: candidate code runs inside its disposable,
 - Installs the pinned executor on every nested Node with the same tasks used by Node converge. Every managed Linux Node enables the firewall family, including a Node with no role. Setup verifies the installed and running executor against the pinned digest.
 - Restarts observers, discards stale receipts, and waits up to 18 checks (every 5 seconds) for the nested Gateway to record matching versions, digests, and fresh host facts.
 - Enforces a 330-second hard preparation deadline (`timeout 330`) and a separate 120-second setup budget; failures stop cases as `infrastructure`.
+- Reports the step, host, and exit status or deadline when preparation stops. For a failed Ansible play, the job log and batch verdict keep the first task errors and the full host recap. The batch evidence directory also keeps `fleet-setup.log` with preparation steps, Ansible task and host status, recap rows, and the final outcome. The log keeps at most 64 KiB, dropping the oldest lines if necessary. The runner omits raw task results and command arguments, which can contain credentials.
 - Times each phase: `bus_preflight`, `delivery`, `gateway_play`, `horizon_restart`, `controller`, `collections`, `observers_play`, `discover`, `executor_plan`, `executors_play` and `executors_verify`. `runner.py setup` prints them in a `{"batch", "prepare": {"phases"}}` line, and the job keeps them in each batch's `prepare`.
 
 ### The proof-ready base
@@ -219,6 +220,8 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | `env_host_fixture` | `setup` | Plant a labelled case input: a host checkout that `instance:migrate` has not moved yet, which no current product path makes. It plants one Instance row on app-dev through `tools/swamp-proof-guest/env-import-facts.php`, under a Project from the public API. It makes the folder `/home/orbit/proof-env-<hex>-<name>` as the Node user and binds it as `<save>.path`, and with `env` a `.env` that `owner` holds (default the Node user, `root` for a foreign file). `laravel` marks the Instance as Laravel. `save` binds the Instance ID. |
 | `env_prod_fixture` | `setup` | Make a production Instance on app-prod with no release, through the public CLI only: `instance:clone` of the fleet's one active `default` Instance on app-dev. The clone makes the production account, its home and that home's `.env`. `save` binds the new Instance ID, and `<save>.home` its production home. |
 | `env_file` | `expect` | Read what a Node holds at `path` (`on`, default app-dev), never a value: its type, owner, group and mode, the SHA-256 of its bytes, and its dotenv key names, sorted and as `has.<KEY>`. A missing file answers `state: absent`. |
+| `release_env_plant` | `setup` | Plant a labelled case input: an operator's hand edit of the serving release's `.env`, which no product path makes. It appends one `KEY=value` `line` inside the container that `production_release` bound as `release`, as its `orbit` account. |
+| `release_env_facts` | `expect` | Read the serving release's `.env` inside the container that `production_release` bound as `release`, never a value: its owner and mode, its SHA-256, and its key names, sorted and as `has.<KEY>`. |
 | `env_values` | `expect` | Read what the Gateway stores for `instance` after an import (`env-import-facts.php` `values`): its key names, and the SHA-256 of each value. No value leaves the nested Gateway. `expect` checks the answer. |
 
 ### Firewall
@@ -251,6 +254,9 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | Step | Phase | Purpose |
 | --- | --- | --- |
 | `grafana_credential` | `setup` | Keep the active Grafana password under the name `save` for a later `grafana_login`. It stays in memory, never in the evidence. |
+| `exporter_disable_events` | `setup` | Subscribe to Reverb's fleet channel and follow each created exporter-disable Operation on its private channel. |
+| `exporter_disable_facts` | `setup`, `expect` | Read the package, preference, install record and, for an Operation, its Rust owner, receipt Nodes and timestamps. |
+| `exporter_disable_input` | `setup`, `act` | Supply a labelled case input. Preinstall an operator-managed service, plant an exact tagged allow from a previous Metrics installation, or rename or pause the running scraper for a controlled failure. |
 | `grafana_down`, `grafana_up` | `setup`; `act` | Case input, an outside fault: stop the Grafana container of the Metrics Node `on` (`grafana_down`, runs alone; the cleanup starts it again), or start it again and wait for its health check (`grafana_up`). |
 | `grafana_login` | `setup`, `expect` | Log in to the Grafana of the Metrics Node `on` from the Gateway Node with a kept `password` or the `current` stored one. `expect: admin` wants HTTP 200, `refused` HTTP 401. The password reaches curl on stdin, never argv or the evidence. |
 | `metrics_fixture` | Batch setup | The [Metrics fixture](#the-metrics-fixture) on `on`. `converge` names more Nodes the fixture base-converges after the role (Metrics exporter members). `enabled: false` stops after the family selection and the recipient enrollment, for the cases of a Gateway without a Metrics role. |
