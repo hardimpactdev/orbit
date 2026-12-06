@@ -1609,17 +1609,18 @@ def unit_plant(run, args):
 
 # process:create's Process containers: `container_facts` reads one by name (labels and environment names only, never a value);
 # `container_plant` replaces it with an unlabelled one (a labelled case input). `path_facts` reads one path's type, mode and owner.
-@registry.step('container_facts', ('setup', 'expect'), {'on', 'name'}, {'expect', 'env_name'})
+@registry.step('container_facts', ('setup', 'expect'), {'on', 'name'}, {'expect', 'env_name', 'spec', 'save'})
 def container_facts(run, args):
     """One Docker container on a Node, by its exact name: `container` (present or absent), and when present its `status`, the
-    `image` it was made from, `pinned` (that image is `repository@sha256:`), `restart_policy`, `restarts`, Orbit's labels under
+    `id`, `image` it was made from, `pinned` (that image is `repository@sha256:`), `restart_policy`, `restarts`, Orbit's labels under
     `labels` (`managed`, `kind`, `process_id`, `spec_set`), and `env_has`: whether its environment names `env_name`. Only names
-    are read from the environment, never a value. `expect` checks paths of those facts."""
+    are read from the environment, never a value. `spec_matches` compares the label with `spec` when given.
+    `expect` checks facts and `save` binds them."""
     node = nodes_of(run, 'container_facts', args['on'])[0]
     name = str(args['name'])
     if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,200}', name):
         raise Infra(f'container_facts: not a container name: {name}')
-    template = ('Status={{.State.Status}}\nImage={{.Config.Image}}\nRestarts={{.RestartCount}}\n'
+    template = ('Id={{.Id}}\nStatus={{.State.Status}}\nImage={{.Config.Image}}\nRestarts={{.RestartCount}}\n'
                 'RestartPolicy={{.HostConfig.RestartPolicy.Name}}\nManaged={{index .Config.Labels "orbit.managed"}}\n'
                 'Kind={{index .Config.Labels "orbit.container.kind"}}\nProcessId={{index .Config.Labels "orbit.process.id"}}\n'
                 'Spec={{index .Config.Labels "orbit.process.spec"}}')
@@ -1639,14 +1640,19 @@ def container_facts(run, args):
     facts = {'container': raw.get('Container')}
     if facts['container'] == 'present':
         image = raw.get('Image') or ''
-        facts.update({'status': raw.get('Status'), 'image': image, 'pinned': re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', image) is not None,
+        facts.update({'id': raw.get('Id'), 'status': raw.get('Status'), 'image': image, 'pinned': re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', image) is not None,
                       'restart_policy': raw.get('RestartPolicy'), 'restarts': int(raw.get('Restarts') or 0),
                       # A Process id label compares as the number a saved `${pid}` is.
                       'labels': {'managed': label('Managed'), 'kind': label('Kind'),
                                  'process_id': int(label('ProcessId')) if label('ProcessId').isdigit() else label('ProcessId'),
                                  'spec_set': label('Spec') != ''},
                       'env_has': str(args.get('env_name') or '') in names})
-    run.evidence_text(f'container-{name}.json', json.dumps(facts, indent=2))
+        if 'spec' in args:
+            facts['spec_matches'] = label('Spec') == args['spec']
+    for key, binding in (args.get('save') or {}).items():
+        run.names[binding] = json_value(facts, key)
+    evidence = f'container-{name}-{len(run.log)}.json' if 'spec' in args else f'container-{name}.json'
+    run.evidence_text(evidence, json.dumps(facts, indent=2))
     return [f'container_facts {name}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
 
 
@@ -1662,6 +1668,41 @@ def container_plant(run, args):
               'docker run -d --name "$1" --entrypoint sleep "$image" infinity >/dev/null')
     done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', name]), timeout=120)
     return [] if done.returncode == 0 else [f'container_plant {node} {name}: {done.stderr.strip()[-200:]}']
+
+
+@registry.step('historical_process_plant', ('setup',), {'process', 'save'}, set())
+def historical_process_plant(run, args):
+    """Historical case input: replace the proof's stopped app-dev container with its pre-HMAC definition and bind its spec."""
+    process = str(args['process'])
+    if not re.fullmatch(r'[1-9][0-9]*', process):
+        raise Infra('historical_process_plant needs the proof Process ID')
+    checkout = fleet_module.NODE_CHECKOUT
+    command = (f'cd {checkout}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', f'{checkout}/tools/swamp-proof-guest/historical-process-spec.php', process]))
+    digest = run.fleet.sh('gateway', command)
+    spec = digest.stdout.strip()
+    if digest.returncode or not re.fullmatch(r'[0-9a-f]{64}', spec):
+        raise Infra('historical_process_plant could not render the fixture label')
+
+    name = f'orbit-process-{process}-pc-docker-historical'
+    script = (
+        'set -eu; '
+        'test "$(docker container inspect -f "$4" -- "$1")" = "$2"; '
+        'test "$(docker container inspect -f "{{.State.Status}}" -- "$1")" = exited; '
+        'image=$(docker container inspect -f "{{.Config.Image}}" -- "$1"); '
+        'docker rm -- "$1" >/dev/null; '
+        'docker create --name "$1" --restart unless-stopped --env-file /dev/stdin '
+        '--label orbit.managed=true --label orbit.container.kind=process '
+        '--label "orbit.process.id=$2" --label "orbit.process.spec=$3" "$image" sleep infinity >/dev/null'
+    )
+    owner = '{{index .Config.Labels "orbit.process.id"}}'
+    done = run.fleet.sh('app-dev', shlex.join(['sh', '-c', script, 'sh', name, process, spec, owner]),
+                        stdin_text='PC_PROOF_VALUE=historical-fixture\n')
+    if done.returncode:
+        raise Infra('historical_process_plant could not replace the stopped fixture container')
+    run.names[args['save']['spec']] = spec
+    run.evidence_text('historical-process-input.json', json.dumps({'process': int(process), 'digest': 'sha256'}))
+    return []
 
 
 @registry.step('path_facts', ('setup', 'expect'), {'on', 'path'}, {'expect', 'save'})

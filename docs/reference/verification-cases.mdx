@@ -248,8 +248,9 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 
 | Step | Phase | Purpose |
 | --- | --- | --- |
-| `container_facts` | `setup`, `expect` | One Docker container on the Node `on`, by its exact `name`: present or absent, its status, image, whether the image is pinned by digest, restart policy and count, Orbit's labels, and whether its environment names `env_name` (names only, never a value). `expect` checks paths of those facts. |
+| `container_facts` | `setup`, `expect` | One Docker container on the Node `on`, by its exact `name`: present or absent, its ID, status, image, whether the image is pinned by digest, restart policy and count, Orbit's labels, and whether its environment names `env_name` (names only, never a value). `spec_matches` compares the installed label with the supplied `spec`. `expect` checks facts and `save` binds them. |
 | `container_plant` | `setup`, `act` | Labelled case input on the Node `on`: `kind: foreign` replaces the Process container `name` with one of the same name and image that carries none of Orbit's labels, so the Process stops owning it. |
+| `historical_process_plant` | `setup` | Replace the stopped `pc-docker-historical` proof Process container on app-dev with one carrying the SHA-256 label used before keyed digests. `save.spec` binds that synthetic fixture label for later comparisons. |
 | `http_probe` | `setup`, `expect` | Require text in a successful HTTP response from a fleet Node. |
 | `path_facts` | `setup`, `expect` | Read type, mode and owner. Save a fingerprint to compare file contents, inode and modification time after the Operation. |
 | `process_compare` | `expect` | Record the timings of the process lane's steps in the evidence. |
