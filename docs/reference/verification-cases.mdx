@@ -81,7 +81,7 @@ The `metrics-exporters` batch of `metrics:exporter:enable` acts on two members o
 1. `metrics_fixture` runs on app-prod, as for `metrics:credentials`, so app-prod's executor runs the `host` and `docker` families.
 2. In the same step, its `converge` list runs `node:converge --base` on app-dev and the gateway Node (`fleet.base_converge`), so both members' executors run the `host` family. One step keeps both inside the batch setup's deadline.
 
-Metrics enable selects both members by their roles, so Swamp installed their exporters before the cases run. The cases run in file order on that one fleet. The nested gateway Node cannot run Docker yet, so it is a member here, not the Metrics Node.
+Metrics enable selects both members by their roles, so Swamp installed their exporters before the cases run. The cases share one fleet. The runner schedules cases that hold the fleet after those that can share it. The foreign drop-in case runs last in this batch. The nested gateway Node is a member here and app-prod is the Metrics Node.
 
 The Metrics Node's rules allow its WireGuard address, so the cases name it as `${app-prod.wg}`: the address the Gateway records for the Node, not its proof-bridge source (`${app-prod.src}`).
 
