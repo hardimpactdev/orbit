@@ -218,7 +218,7 @@ Each `apt-get` and `dpkg` call of `software` that takes the dpkg lock runs as a 
 
 A call gets the seconds left before its deadline, not a fixed cap. Retrieval ends 240 s before the phase's usable time, which leaves unpacking and configuring packages their time. A fetch that stalls fails on apt's 30 s idle timeouts.
 
-A failed download waits 30 s and tries again, up to twice. A retry starts only when its wait and 30 s of work still fit before the deadline. Unpacking and configuring run afterwards, locally, with `--no-download`.
+A failed download waits 30 s and tries again, up to twice. A retry starts only when its wait and 30 s of work still fit before the deadline. Unpacking and configuring run afterwards, locally, with `--no-download`, once the Ubuntu packages, the file packages and their dependencies are all downloaded. Before each call starts its service, the seconds left are counted again, after any leftover service is stopped.
 
 ### Role units at a converge
 
