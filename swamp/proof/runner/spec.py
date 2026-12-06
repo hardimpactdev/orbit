@@ -341,15 +341,15 @@ def build_case(raw, file_vars, fixtures, static, batches):
 
 def check_read_only(where, setup, stages, negative):
     """A case marked `read_only` changes nothing, so the proof runs it in a batch without a reset of its own (docs/cli/proof/run.mmd).
-    It has no setup and no negative run, each CLI call proves that it created no Operation, and every other step is a read."""
+    It has no setup and no negative run, each cli, api or mcp call proves that it created no Operation, and every other step is a read."""
     if setup or negative:
         raise SpecError(f'{where}: a read_only case has no setup and no negative')
     for step in (step for stage in stages for step in stage.act + stage.expect):
-        if step.name == 'cli' and (step.args.get('expect') or {}).get('request') == 'none':
+        if step.name in ('cli', 'api', 'mcp') and (step.args.get('expect') or {}).get('request') == 'none':
             continue
         if step.name not in registry.locked('read'):
             raise SpecError(f'{where}: a read_only case can change the fleet with its {step.name} step; '
-                            'each cli call expects request: none and every other step is a read')
+                            'each cli, api or mcp call expects request: none and every other step is a read')
 
 
 def case_steps(case):
