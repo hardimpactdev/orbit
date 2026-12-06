@@ -320,15 +320,18 @@ async fn admit(
         }
     };
     let local = local_routine || mode == Maintenance::Inspect;
+    let mut deadline_ms = None;
     if local {
         let budget = if mode == Maintenance::Inspect {
             DETECT_BUDGET_SECONDS
         } else {
             routine_budget(&mut tx).await?
         };
+        let deadline = now.as_millisecond() + budget * 1000;
+        deadline_ms = Some(deadline);
         let state = json!({"swamp_run_id": format!("engine-{operation}"),
             "engine": {"owner": "rust", "local_plan": mode.kind(), "start_pending": true,
-                "budget_seconds": budget, "deadline_ms": now.as_millisecond() + budget * 1000}});
+                "budget_seconds": budget, "deadline_ms": deadline}});
         tx.query("update operations set state = ? where id = ?")
             .bind(state.to_string())
             .bind(operation)
@@ -341,6 +344,18 @@ async fn admit(
     }
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
     tx.commit().await?;
+    // An inspection's deadline event settles it as timed out should its run never end.
+    if mode == Maintenance::Inspect
+        && let Some(at) = deadline_ms
+        && crate::engine::schedule_deadline(operation, "detect", 1, at + 1_000)
+            .await
+            .is_err()
+    {
+        tracing::error!(
+            operation,
+            "project.detect deadline schedule failed; the engine sweep settles it"
+        );
+    }
     if local && crate::engine::publish_start(operation).await.is_err() {
         tracing::error!(
             operation,

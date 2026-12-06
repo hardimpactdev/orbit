@@ -262,6 +262,13 @@ The run reads and settles like this:
 - **Kept parts:** a part whose step did not run keeps its stored value.
 - **Run failures:** `project.maintenance_not_configured`, `operation.github_token_unavailable` and `project.scan_failed`. A run past its budget fails with `operation.timed_out`.
 
+A run that a worker loses still ends:
+
+- **Worker restart:** the engine's recovery sweep publishes the start of an open inspection again every 5 seconds. A restarted worker then runs the inspection again.
+- **Run still going:** the worker ignores the repeated start.
+- **Deadline:** admission schedules a deadline event one second after the budget ends. That event, or any later start, settles the inspection as `operation.timed_out`.
+- **Panic:** a run that panics fails the inspection with `project.scan_failed`, and the worker can run it again.
+
 ## Task checks
 
 PHP admits `tasks.check` and binds a receipt plan (`tasks.check.r1`) for a baseline check of a task copy. It does so only when the Node has the [task check actions](/reference/executor#task-check-reads). Any other check shape runs through Swamp. [Baseline check](/reference/tasks#baseline-check)

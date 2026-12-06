@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectMaintenanceIntent;
+use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use App\Models\Operation;
@@ -39,4 +42,21 @@ it('refuses to open groups from an inspection, and a Gateway that cannot run the
     'open' => [false, true, 'project.open_unavailable'],
     'no Rust plan' => [false, false, 'project.executor_unavailable'],
     'a Rust plan whose worker does not answer' => [true, false, 'project.executor_unavailable'],
+]);
+
+it('schedules an inspection deadline with its start, so a run that never ends times out', function (string $kind, bool $deadline): void {
+    $project = detectFixture();
+    $operation = Operation::query()->create(['kind' => $kind, 'target_type' => 'project', 'target_id' => $project->id, 'node_id' => null,
+        'input' => [], 'status' => OperationStatus::Queued, 'sequence' => 1, 'attempts' => 1]);
+    $bus = Mockery::mock(MachineBus::class);
+    $bus->shouldReceive('publishStart')->once()->with($operation->id);
+    $bus->shouldReceive('scheduleDeadline')->times($deadline ? 1 : 0)
+        ->withArgs(fn (int $id, string $step, int $sends, int $at): bool => [$id, $step, $sends] === [$operation->id, 'detect', 1]
+            && $at === $operation->refresh()->state['engine']['deadline_ms'] + 1000);
+    app()->instance(MachineBus::class, $bus);
+
+    app(ProjectRustSettlement::class)->bind($operation);
+})->with([
+    'an inspection' => ['project.detect', true],
+    'a routine' => ['project.routine', false],
 ]);

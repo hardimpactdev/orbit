@@ -185,15 +185,34 @@ async fn project(
 
 pub(super) async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
     // A detect run reads GitHub and the registries for longer than one bus delivery may wait: it runs in the worker, once per
-    // Operation, and settles when it ends. The delivery answers at once; a deadline event still ends a run that never finishes.
-    if !deadline_event && detect_open(id).await? {
+    // Operation, and settles when it ends. The delivery answers at once. The engine sweep starts it again after a worker
+    // restart (engine::reconcile_graph_runs); past its deadline the next start or deadline event settles it as timed out.
+    if !deadline_event && let Some(deadline_ms) = detect_open(id).await? {
+        if crate::engine::now_ms() >= deadline_ms {
+            return settle_now(id, false, None).await;
+        }
         spawn_once(id, async move {
-            let outcome = prepare_detect(id).await?;
+            let outcome = guarded(prepare_detect(id)).await?;
             settle_now(id, false, outcome).await
         });
         return Ok(());
     }
     settle_now(id, deadline_event, None).await
+}
+
+/// A detect run that panics fails its Operation with `project.scan_failed` instead of leaving it open.
+async fn guarded<F>(run: F) -> laravel::Result<Option<Result<Prepared, &'static str>>>
+where
+    F: std::future::Future<Output = laravel::Result<Option<Result<Prepared, &'static str>>>>,
+{
+    use futures_util::FutureExt as _;
+    match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            tracing::error!("project.detect run panicked; the Operation fails");
+            Ok(Some(Err(super::detect::run::SCAN_FAILED)))
+        }
+    }
 }
 
 async fn settle_now(
@@ -241,28 +260,38 @@ where
         return false;
     }
     spawn(Box::pin(async move {
+        // Leaves the set however the run ends, a panic included, so a later start runs it again.
+        let _running = Running(id);
         if let Err(error) = work.await {
-            tracing::error!(operation = id, %error, "project.detect run ended without settling; its deadline settles it");
+            tracing::error!(operation = id, %error, "project.detect run ended without settling; the sweep or its deadline settles it");
         }
-        RUNNING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
     }));
     true
 }
 
-/// Whether `id` is a `project.detect` Operation still to run: queued or running, and not cancelled.
-async fn detect_open(id: i64) -> laravel::Result<bool> {
+/// Holds Operation `id` in `RUNNING` until dropped.
+struct Running(i64);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// The deadline of `id` when it is a `project.detect` Operation still to run: queued or running, and not cancelled.
+async fn detect_open(id: i64) -> laravel::Result<Option<i64>> {
     let open = crate::activity_http::gateway_db()?
         .query(
-            "select 1 from operations where id = ? and kind = 'project.detect' and status in ('queued', 'running')
-             and cancel_requested_at is null",
+            "select coalesce(json_extract(state, '$.engine.deadline_ms'), 0) from operations where id = ?
+             and kind = 'project.detect' and status in ('queued', 'running') and cancel_requested_at is null",
         )
         .bind(id)
         .select_as::<(i64,)>()
         .await?;
-    Ok(!open.is_empty())
+    Ok(open.first().map(|(deadline,)| *deadline))
 }
 
 /// The outcome of a `project.detect` run, read without any lock; None for another kind, an ended or cancelled Operation, or a
@@ -439,16 +468,118 @@ async fn settle(
 mod tests {
     use super::*;
 
+    fn spawn_test<F>(id: i64, work: F) -> bool
+    where
+        F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+    {
+        spawn_once_on(id, work, |task| {
+            tokio::spawn(task);
+        })
+    }
+
+    async fn until_free(id: i64) {
+        for _ in 0..250 {
+            if !RUNNING.lock().unwrap().contains(&id) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("Operation {id} still runs");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_run_frees_its_operation_and_settles_failed() -> laravel::Result<()> {
+        // The panic leaves RUNNING, so the sweep's next start runs the Operation again.
+        assert!(spawn_test(9_201, async { panic!("fixture panic") }));
+        until_free(9_201).await;
+        assert!(spawn_test(9_201, async { Ok(()) }));
+        until_free(9_201).await;
+        // The run's outcome is a failed scan, which settles the Operation failed.
+        let outcome = guarded(async { panic!("fixture panic") }).await?;
+        assert!(matches!(
+            outcome,
+            Some(Err(super::super::detect::run::SCAN_FAILED))
+        ));
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        detect_tables(&mut tx).await?;
+        detect_operation(&mut tx, 9_202, crate::engine::now_ms() + 60_000).await?;
+        settle(&mut tx, 9_202, false, outcome).await?;
+        assert_eq!(
+            status(&mut tx, 9_202).await?,
+            ("failed".into(), Some("project.scan_failed".into()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_lost_with_its_worker_resumes_or_times_out() -> laravel::Result<()> {
+        // A restarted worker holds no run: the sweep's start runs the Operation again.
+        assert!(spawn_test(9_301, async { Ok(()) }));
+        until_free(9_301).await;
+        // Past its deadline the next start or deadline event settles it as timed out instead.
+        let db = DatabaseManager::new(&Database::default(), ".")
+            .connect(ConnectionConfig::new("sqlite::memory:"))?;
+        let mut tx = db.begin().await?;
+        detect_tables(&mut tx).await?;
+        detect_operation(&mut tx, 9_302, crate::engine::now_ms() - 1_000).await?;
+        settle(&mut tx, 9_302, true, None).await?;
+        assert_eq!(
+            status(&mut tx, 9_302).await?,
+            ("failed".into(), Some("operation.timed_out".into()))
+        );
+        Ok(())
+    }
+
+    async fn detect_tables(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+        for statement in [
+            "create table operations (id integer primary key, kind text, operation_version integer,
+             target_type text, target_id integer, input text, state text, status text, sequence integer,
+             cancel_requested_at text, started_at text, finished_at text, error_code text, result text,
+             current_step text, failed_step text, lock_key text, updated_at text)",
+            "create table rust_firewall_notices (type text, fleet integer, notice text)",
+        ] {
+            tx.query(statement).statement().await?;
+        }
+        Ok(())
+    }
+
+    async fn detect_operation(
+        tx: &mut AnyTransaction<'_>,
+        id: i64,
+        deadline_ms: i64,
+    ) -> laravel::Result<()> {
+        let routine: Value = serde_json::from_str(include_str!(
+            "../../../../swamp/project/routine/fulfilled-slot.json"
+        ))
+        .unwrap();
+        let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"owner": "rust",
+            "local_plan": "project.detect", "start_pending": true, "budget_seconds": 900, "deadline_ms": deadline_ms}});
+        tx.query("insert into operations (id, kind, operation_version, target_type, target_id, input, state, status, sequence)
+            values (?, 'project.detect', 1, 'project', 32, ?, ?, 'queued', 0)")
+            .bind(id)
+            .bind(json!({"project": routine["project"], "open": false}).to_string())
+            .bind(state.to_string())
+            .statement()
+            .await?;
+        Ok(())
+    }
+
+    async fn status(
+        tx: &mut AnyTransaction<'_>,
+        id: i64,
+    ) -> laravel::Result<(String, Option<String>)> {
+        Ok(tx
+            .query("select status, error_code from operations where id = ?")
+            .bind(id)
+            .select_one_as::<(String, Option<String>)>()
+            .await?
+            .unwrap())
+    }
+
     #[tokio::test]
     async fn a_slow_detect_run_neither_repeats_nor_blocks_another_operation() {
-        fn spawn_test<F>(id: i64, work: F) -> bool
-        where
-            F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
-        {
-            spawn_once_on(id, work, |task| {
-                tokio::spawn(task);
-            })
-        }
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         // A run that waits until the test releases it, as a long inspection does.
         assert!(spawn_test(9_101, async move {
