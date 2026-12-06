@@ -548,7 +548,8 @@ async fn prepare_receipt_step(
     let bin = server_bin(server)?;
     let agent_version = runtime.agent_version.as_deref().unwrap_or_default();
     let recipe = super::readiness::instance_recipe()?;
-    let Some(binary) = renewal_binary(&recipe, &current_agent_versions(), agent_version, bin) else {
+    let Some(binary) = renewal_binary(&recipe, &current_agent_versions(), agent_version, bin)
+    else {
         return Ok(Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "conn.renewal_unavailable",
@@ -595,21 +596,38 @@ async fn prepare_receipt_step(
 /// The current agent folder versions of the recipe, for shifted and unshifted containers, as the Gateway's start publishes
 /// them (`ORBIT_INSTANCE_AGENT_VERSION_*`); none when the recipe has no Instance folders.
 fn current_agent_versions() -> Vec<String> {
-    ["ORBIT_INSTANCE_AGENT_VERSION_SHIFTED", "ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED"]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok().filter(|version| !version.is_empty()))
-        .collect()
+    [
+        "ORBIT_INSTANCE_AGENT_VERSION_SHIFTED",
+        "ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|version| !version.is_empty())
+    })
+    .collect()
 }
 
 /// The server program of a container whose agent folder is `agent_version`, as `ConnRenewalPlan` and the agent folder plan
 /// place it: `<agent folder>/<version>/agent/<part>/<path>`, for the first agent part that is not node-only and names
 /// `server_bin`. `None` when the recorded version is not a current one: a folder version is a digest that already differs
 /// by the Node's shift, so it matches exactly one of the current versions.
-fn renewal_binary(recipe: &Value, current: &[String], agent_version: &str, server_bin: &str) -> Option<String> {
+fn renewal_binary(
+    recipe: &Value,
+    current: &[String],
+    agent_version: &str,
+    server_bin: &str,
+) -> Option<String> {
     if agent_version.is_empty() || !current.iter().any(|version| version == agent_version) {
         return None;
     }
-    let plain = |text: &str| !text.is_empty() && !text.split('/').any(|part| part.is_empty() || part == "." || part == "..");
+    let plain = |text: &str| {
+        !text.is_empty()
+            && !text
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+    };
     recipe["agent"].as_object()?.iter().find_map(|(part, pin)| {
         let path = pin["bin"][server_bin].as_str()?;
         (pin["node_only"] != true && plain(part) && plain(path))
@@ -728,17 +746,31 @@ mod binary_tests {
         let current = ["aaa111".to_owned(), "bbb222".to_owned()];
         assert_eq!(
             renewal_binary(&recipe(), &current, "bbb222", "conn-server").as_deref(),
-            Some("/opt/orbit-agent/bbb222/agent/conn-server/conn-server-0.7.1-linux-x64/conn-server"),
+            Some(
+                "/opt/orbit-agent/bbb222/agent/conn-server/conn-server-0.7.1-linux-x64/conn-server"
+            ),
             "the node-only part is skipped"
         );
         assert_eq!(
             renewal_binary(&recipe(), &current, "aaa111", "t3").as_deref(),
             Some("/opt/orbit-agent/aaa111/agent/t3/t3-0.1.7-linux-x64/t3")
         );
-        assert_eq!(renewal_binary(&recipe(), &current, "old999", "t3"), None, "a stale folder version");
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "old999", "t3"),
+            None,
+            "a stale folder version"
+        );
         assert_eq!(renewal_binary(&recipe(), &current, "", "t3"), None);
-        assert_eq!(renewal_binary(&recipe(), &[], "aaa111", "t3"), None, "a recipe without Instance folders");
-        assert_eq!(renewal_binary(&recipe(), &current, "aaa111", "evil"), None, "a path that leaves its part");
+        assert_eq!(
+            renewal_binary(&recipe(), &[], "aaa111", "t3"),
+            None,
+            "a recipe without Instance folders"
+        );
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "aaa111", "evil"),
+            None,
+            "a path that leaves its part"
+        );
         assert_eq!(renewal_binary(&json!({}), &current, "aaa111", "t3"), None);
     }
 }
