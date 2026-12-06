@@ -715,11 +715,11 @@ The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative 
 
 The WireGuard link read returns zero for a disabled mark and null for `public_key` on a live interface without an installed key. Unavailable or malformed state fails with `wireguard.command_failed`.
 
-The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
+The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update. The executor locks the parent directory for the update and releases the lock before it returns.
 
 The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with an X25519 private key. The file holds either the 32 raw bytes or those bytes in padded standard base64 (44 characters) with at most one trailing newline, the format converge writes to the [database recipient key](#the-database-recipient-key). The executor refuses any other content with `file.sealed_failed` and never logs or returns the key. An executor that accepts the base64 format advertises `file.sealed.ensure_recipient_base64`; an older one opens only the raw bytes.
 
-The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential. The executor releases its file or directory lock before it returns, even when a process forked at the same time still holds the descriptor. A repeated order then finds the lock free.
 
 Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
@@ -731,7 +731,7 @@ Private DNS queries accept private, loopback and shared-address IPv4 servers and
 
 `directory.publish_if_absent` takes absolute `source` and `path` names and the source directory's numeric `uid` and `gid`. Both parents must exist without symlink components. The caller validates the prepared contents and reserves the two names against other writers.
 
-The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`.
+The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`. The executor locks both parents for the move and releases the locks before it returns.
 
 These actions take object inputs on the Node. Signed reads run outside the journal. Writes are fenced and answer a change count.
 

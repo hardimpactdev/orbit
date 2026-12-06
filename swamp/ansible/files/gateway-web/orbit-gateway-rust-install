@@ -13,11 +13,17 @@ if ! id "$listener" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$listener"
 fi
 [[ $(id -G "$listener") == "$(id -g "$listener")" && $(id -gn "$listener") == "$listener" ]]
-if ! command -v setfacl >/dev/null; then
+missing=()
+command -v setfacl >/dev/null || missing+=(acl)
+command -v curl >/dev/null || missing+=(curl)
+command -v xz >/dev/null || missing+=(xz-utils)
+if ((${#missing[@]})); then
     apt-get -qq update
-    DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends acl
+    DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends "${missing[@]}"
 fi
 install -D -o root -g root -m 0644 "$assets/orbit-gateway-rust-start.php" /usr/local/libexec/orbit-gateway-rust-start.php
+# The engine worker's Vault plans run this CLI (ORBIT_RUST_VAULT_CLI in orbit-gateway-rust-worker.service).
+bash "$assets/orbit-bw-install" "$assets"
 
 # The units run the pinned runtime's PHP, as a release container has it. A host Gateway (a nested fleet's Gateway runs
 # from its checkout) has no pinned runtime, only the distribution's php8.5: the units then run that one.

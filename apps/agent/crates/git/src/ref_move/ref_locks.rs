@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Component, Path, PathBuf};
 
-use libc::{flock, LOCK_EX, LOCK_NB, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+use libc::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 
 #[derive(Clone, Copy)]
 pub(super) enum PublishMode {
@@ -36,7 +36,7 @@ pub(super) struct NativeLocks {
     records_dir: File,
     records: PathBuf,
     /// Keeps retries of one exact operation from running concurrently.
-    _owner: File,
+    _owner: crate::Flock<File>,
 }
 
 impl NativeLocks {
@@ -73,10 +73,7 @@ impl NativeLocks {
         if !owner.metadata()?.is_file() {
             return Err(invalid("transaction owner is not a regular file"));
         }
-        // SAFETY: the live descriptor is held by the returned lock set.
-        if unsafe { flock(owner.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let owner = crate::Flock::try_new(owner)?;
         let identity = gitdir.metadata()?;
         let mut durable_plan = format!("{}:{}\n", identity.dev(), identity.ino()).into_bytes();
         durable_plan.extend_from_slice(plan);

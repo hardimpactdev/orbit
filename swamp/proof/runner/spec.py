@@ -32,11 +32,14 @@ STEPS = {
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
     'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
-    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'expect', 'save'}),
+    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'env', 'within', 'since', 'expect', 'save'}),
     'websocket_hold': (('setup',), {'app', 'as'}, set()),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
+    'vault_fixture': (('setup',), set(), set()),
+    'vault_credentials': (('setup',), set(), set()),
+    'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
     'artisan': (('setup', 'act'), {'run'}, {'expect', 'save'}),
     'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
@@ -337,6 +340,10 @@ def placeholders(value):
     return set()
 
 
+# The names `vault_credentials` binds (steps.py): the Vault fixture account a case sends.
+VAULT_NAMES = tuple(f'vault_{key}' for key in ('url', 'client_id', 'client_secret', 'master_password', 'organization', 'collection'))
+
+
 def bound_names(steps, extra):
     """Names the listener steps bind, plus the names the case brings."""
     names = set(extra)
@@ -351,6 +358,8 @@ def bound_names(steps, extra):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
+        if step.name == 'vault_credentials':
+            names.update(VAULT_NAMES)
         if step.name == 'listener':
             names.update(step.args.get('ports') or [])
             if step.args.get('block'):
