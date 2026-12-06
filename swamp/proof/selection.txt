@@ -43,7 +43,7 @@ apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:w
 apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
 apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
-apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create
+apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
 apps/gateway-rust/src/families/database/create.rs  database:create
@@ -67,6 +67,7 @@ swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 swamp/proof/database/create.cases.yaml                     database:create
 swamp/proof/database/destroy.cases.yaml                    database:destroy
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
+swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 # conn:environment:renew on the signed executor (docs/cli/conn/environment-renew.mmd): its admission, plan, settlement and the guest
 # session primitive with the native Incus calls it uses.
 swamp/proof/conn/environment-renew.cases.yaml              conn:environment:renew
