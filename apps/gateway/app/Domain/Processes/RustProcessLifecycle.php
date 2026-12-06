@@ -209,9 +209,11 @@ final readonly class RustProcessLifecycle
             ...($environment ? ['seal_environment' => true] : [])];
         $read = ['action' => 'docker.container.read', 'input' => ['name' => $name, 'timeout_seconds' => self::DockerSeconds]];
         if ($running) {
-            $plan['first-container-read'] = [...$read, 'expect' => ['status' => 'running']];
+            // Both reads must find the run the create started: the same `started_at` as its answer, so a restart fails them.
+            $plan['first-container-read'] = [...$read, 'expect' => ['status' => 'running'], 'capture' => true,
+                'expect_from' => ['step' => 'create-container', 'field' => 'started_at']];
             $plan['second-container-read'] = [...$read, 'expect' => ['status' => 'running'], 'delay_after' => 'first-container-read',
-                'delay_ms' => UnitStability::DelayMs, 'expect_from' => ['step' => 'first-container-read', 'field' => 'started_at']];
+                'delay_ms' => UnitStability::DelayMs, 'expect_from' => ['step' => 'create-container', 'field' => 'started_at']];
         } else {
             $plan['stop-container'] = ['action' => 'docker.container.ensure', 'input' => [
                 'name' => $name, 'state' => 'stopped', 'timeout_seconds' => self::DockerSeconds,

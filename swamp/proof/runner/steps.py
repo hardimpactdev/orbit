@@ -1593,7 +1593,9 @@ def container_facts(run, args):
         image = raw.get('Image') or ''
         facts.update({'status': raw.get('Status'), 'image': image, 'pinned': re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', image) is not None,
                       'restart_policy': raw.get('RestartPolicy'), 'restarts': int(raw.get('Restarts') or 0),
-                      'labels': {'managed': label('Managed'), 'kind': label('Kind'), 'process_id': label('ProcessId'),
+                      # A Process id label compares as the number a saved `${pid}` is.
+                      'labels': {'managed': label('Managed'), 'kind': label('Kind'),
+                                 'process_id': int(label('ProcessId')) if label('ProcessId').isdigit() else label('ProcessId'),
                                  'spec_set': label('Spec') != ''},
                       'env_has': str(args.get('env_name') or '') in names})
     run.evidence_text(f'container-{name}.json', json.dumps(facts, indent=2))

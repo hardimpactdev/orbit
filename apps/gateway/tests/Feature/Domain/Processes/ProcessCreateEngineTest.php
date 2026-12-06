@@ -207,7 +207,8 @@ it('admits a Node container create: pull by tag, a labelled create from the pull
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('success', 'name')->only(['pull-image', 'create-container'])->all())
         ->toEqual(['pull-image' => 'output', 'create-container' => 'output']);
     if ($start) {
-        expect($spec('second-container-read')['expect_from'])->toBe(['step' => 'first-container-read', 'field' => 'started_at'])
+        expect($spec('second-container-read')['expect_from'])->toBe(['step' => 'create-container', 'field' => 'started_at'])
+            ->and($spec('first-container-read')['expect_from'])->toBe(['step' => 'create-container', 'field' => 'started_at'])
             ->and($spec('second-container-read')['delay_ms'])->toBe(UnitStability::DelayMs);
     } else {
         expect($spec('stop-container')['input_from'])->toBe(['step' => 'create-container', 'field' => 'id', 'target' => 'expected_id'])
