@@ -55,7 +55,9 @@ New container copies of captured `vp-dev` definitions use port `5173` independen
 On a checkout Instance, an explicit start or restart prepares Vite before serving traffic:
 
 1. If the Instance's Vite already answers on the assigned port, start returns without restarting or disrupting traffic.
-2. Otherwise, Orbit rechecks the port (up to three attempts on conflict), writes the Vite environment file, and updates Caddy's `/__orbit/vite` handler.
+2. Otherwise, Orbit rechecks the port (up to three attempts on conflict). It writes the Vite environment file and updates Caddy's `/__orbit/vite` handler.
+   - When another write holds the Node, that Caddy update queues as a [Node Caddy publication](/reference/operations), and the start goes on.
+   - The publication renders the new port when it starts.
 3. Orbit starts Vite, verifies its listener, and marks the Instance awake on explicit `process:start`.
 
 A [hibernation wake](/reference/app-dev-runtime-hibernation#wake) uses only the recorded port without reassigning ports or republishing Caddy; if that port is unavailable, wake fails with `vite.recorded_port_unavailable` and you should run [`process:start`](/cli/process/start) to recheck and republish. Under synchronous Process control, an explicit start that runs out of readiness time fails with `vite.not_ready`. On an ordinary checkout Node, `process:start` admits a Swamp Operation that checks the listener once with `ss` and fails its final assertion when the output is empty.

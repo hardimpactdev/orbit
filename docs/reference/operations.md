@@ -16,14 +16,26 @@ covers:
 
 Long-running work in Orbit (such as deployments, provisioning, Route changes, and task turns) is recorded as an **Operation** in the Gateway database. Admission returns `202 Accepted` immediately with the Operation record, and clients follow it until it reaches a terminal status. Closing a client connection never cancels an Operation; only [`operation:cancel`](#cancel-an-operation) does.
 
-Operations execute on one of four backends depending on kind and configuration:
+Operations execute on one of these backends depending on kind and configuration:
 
 - **Swamp workflows:** The default backend for most fleet, Instance, Route, and task Operations ([Swamp execution](#swamp-execution)).
 - **Gateway engine:** Runs firewall allow, deny and remove over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
+- **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 
 Analytics enable takes an exclusive [Route publication hold](/reference/routes#coordinate-publication) for all Nodes whose Caddyfiles it will render. Admission rolls back if any Node is busy. Terminal settlement releases the hold under the same rules as other Route publishers.
+
+A whole-Node Caddy publication (`route.caddy_converge`) holds its one Node the same way and records it in `write_nodes`. A Node Caddy build admits one and waits for it. App-dev and app-prod Caddy, websocket publication, ai-router setup and `orbit:caddy-build` all build this way. When another write holds the Node, the publication waits as `waiting` and the build returns at once:
+
+- **The publication:** it starts once the Node is free and renders the Caddyfile then, so it includes the write it waited for.
+- **Role converge and removal (app-dev, app-prod, ingress, router):** the role goes on to its next steps. The queued publication renders the stored state.
+- **Websocket role:** the role step fails with `node_role.convergence_failed` and `error.details.error_code` `caddy.publication_pending`. Private DNS names a Node only once its site serves. The new Reverb keeps running for the queued site. Run `node:converge` once the Node is free.
+- **Websocket attach and detach, Vite start:** the command goes on. The queued publication renders the attachment or the port.
+- **Route steps (Route converge and removal, project update):** HTTP 409 `caddy.publication_pending`.
+  - The Operation is in `error.details.operation_id`.
+  - The steps after the build do not run. Retry once the Operation ends.
+- **ai-router setup:** private DNS, the takeover Route removal and the collector run anyway. Setup then answers HTTP 409 `ai_router.caddy_publication_pending`, with the same detail.
 
 When any Operation (including `instance.deploy`, `instance.start`, and Swamp recovery sleep/wake runs) ends `interrupted` with `executor.result_unknown` under a signed-order fence, the reconcile pass re-reads the Node's executor journal (least-recently-read first, up to 50 per pass). A recorded result or late receipt frees the lock once the Swamp run's native terminal is recorded. An absent record frees the lock only when the Gateway recorded signing time and expiry, its clock is 1 minute past expiry, and the journal proves coverage from 1 minute before signing. The Operation keeps `interrupted`, `executor.result_unknown`, and `finished_at`, recording what settled the fence under `executor_fence_settled`.
 

@@ -9,6 +9,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -145,7 +146,8 @@ final readonly class RustInstanceCompleteServices
         if (! $this->receipts->available('instance.complete', $node,
             ['account.read', 'file.ensure', 'file.read', 'file.stat', 'git.config.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.read'],
             ['file.read.guest_entries', 'file.stat.guest_metadata', 'file.ensure.guest_metadata', 'systemd.manager.ensure_force_at',
-                'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at', 'systemd.unit.read_guest_diagnostics'])) {
+                'systemd.unit.strict', 'systemd.unit.ensure_at', 'systemd.unit.read_at', 'systemd.unit.read_guest_diagnostics',
+                UnitStability::GuestFeature])) {
             return $this->refused('capabilities');
         }
         $at = ['instance' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]];
@@ -241,6 +243,11 @@ final readonly class RustInstanceCompleteServices
             'check-git' => ['action' => 'git.config.read', 'input' => $git, 'expect' => ['present' => true]],
             'check-unit' => ['action' => 'systemd.unit.read', 'input' => [...$unitRequest, 'diagnostics' => true],
                 'expect' => ['active_state' => 'active'], 'process_id' => $processId],
+            // A unit that crash-loops reads `active` right after its start. The engine waits UnitStability::DelayMs after
+            // `check-unit` and requires the restart count that read recorded; a change reports the member failure.
+            'check-unit-stable' => ['action' => 'systemd.unit.read', 'input' => [...$unitRequest, 'stability' => true],
+                'expect' => ['active_state' => 'active'], 'process_id' => $processId,
+                'stable_after' => 'check-unit', 'delay_ms' => UnitStability::DelayMs],
         ];
     }
 

@@ -102,6 +102,7 @@ mod line;
 mod lock;
 mod nft;
 mod local_bearer;
+mod grafana;
 mod probe;
 mod program_version;
 mod read;
@@ -109,6 +110,7 @@ mod resolved;
 mod statfs;
 mod trust;
 mod unit;
+mod unit_active;
 mod unit_failed;
 mod unit_once;
 mod unit_executable;
@@ -183,6 +185,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use database_run::sealed_environment;
 pub use nft::{nft_chain_read, nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
@@ -221,6 +224,7 @@ pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use local_bearer::{local_bearer_read, LocalBearerStatus};
+pub use grafana::grafana_admin_password_rotate;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
 pub use read::{file_read, Content, Read};
@@ -228,6 +232,7 @@ pub use program_version::{php_extensions_read, program_version_read};
 pub use resolved::{link_ensure, query_read as resolved_query_read};
 pub use trust::trust_ensure;
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
+pub use unit_active::{unit_active_list, ActiveUnits};
 pub use unit_failed::{unit_failed_list, FailedUnits};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_executable::{unit_exec_start_read, unit_executable_read};
@@ -589,6 +594,14 @@ pub trait System {
         std::fs::File::open(path)?.sync_all()
     }
 
+    /// One plain-HTTP `GET` read natively, with no proxy, no redirect and no shell, for an `http.probe` in main's shape.
+    /// Answers the final status and the body, or `None` when this system has no native read for the URL, so the probe runs
+    /// curl as before. Only [`NodeSystem`] reads natively, and only `http://` URLs.
+    fn http_get(&self, url: &str, limit: Duration) -> Option<Result<(u16, Vec<u8>), String>> {
+        let _ = (url, limit);
+        None
+    }
+
     /// The monotonic time a probe's budget is measured on.
     fn now(&self) -> Instant {
         Instant::now()
@@ -657,6 +670,10 @@ thread_local! {
 impl System for NodeSystem {
     fn root(&self) -> &Path {
         Path::new("/")
+    }
+
+    fn http_get(&self, url: &str, limit: Duration) -> Option<Result<(u16, Vec<u8>), String>> {
+        url.starts_with("http://").then(|| probe::native_get(url, limit))
     }
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
@@ -977,6 +994,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes", "systemd.unit.read_template"]),
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
+        // `stability: true` with `at`: the same observation of one service inside a running guest.
+        (5, "systemd.unit.read", &["systemd.unit.read_stability_at"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
         (5, "systemd.unit.read", &["systemd.unit.read_effective"]),

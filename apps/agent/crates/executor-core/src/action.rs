@@ -250,11 +250,23 @@ actions! {
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
+    /// Run one container from a pinned image to completion and answer only its exit code; a repeat adopts its own run by name
+    /// and labels, and a run past the budget is left running. Its target is the Node.
+    DockerContainerOneshot = "docker.container.oneshot", Docker, Node, fenced;
+    /// List the containers of one name prefix and owner label with their state. Read-only. Its target is the Node.
+    DockerContainerOwnedRead = "docker.container.owned.read", Docker, Node, read_only;
+    /// Create and start one Process container at a vacant name from a pinned image, its environment from the sealed box.
+    /// Its target is the Node.
+    DockerContainerProcessCreate = "docker.container.process.create", Docker, Node, fenced;
     /// Read one Docker container's run, status and image through the Docker Engine API (ADR 0271 N3). Read-only. Its target
     /// is the Node, because the container may not exist.
     DockerContainerRead = "docker.container.read", Docker, Node, read_only;
+    /// Move one container, matched by its full ID, to another name, stopping or starting it. Its target is the Node.
+    DockerContainerRename = "docker.container.rename", Docker, Node, fenced;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
+    /// Remove the stopped one-shot containers of other Operations by ID. Its target is the Node.
+    DockerContainerSweep = "docker.container.sweep", Docker, Node, fenced;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
@@ -322,6 +334,9 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Rotate one Grafana administrator password on this machine over loopback, both generations sealed to its recipient key:
+    /// a change only after a definite refusal of the pending one, then a confirming login. Its target is the Node.
+    GrafanaAdminPasswordRotate = "grafana.admin_password.rotate", Host, Node, fenced, at_most_once;
     /// Read one guest thread and the run attributed to a selected message.
     T3ThreadRead = "guest.thread.read", Incus, Node, read_only;
     /// Interrupt the run attributed to one exact guest thread message.
@@ -540,6 +555,8 @@ actions! {
     SystemdTransientExecStart = "systemd.transient.exec.start", Host, Node, fenced, once_per_order;
     /// Stop one previously identified transient service invocation and verify it stopped.
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
+    /// List the active services that match one to eight service globs, within a time and size budget.
+    SystemdUnitActiveList = "systemd.unit.active_list", Host, Node, read_only;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.

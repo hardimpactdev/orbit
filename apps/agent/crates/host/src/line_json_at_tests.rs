@@ -489,6 +489,26 @@ fn line_and_json_at_keep_a_concurrent_edit_despite_from_sha256() {
     assert_eq!(dots(&rig, "/app"), Vec::<String>::new());
 }
 
+/// A character device node at `path`: `1:5` (`/dev/zero`, which never ends) directly or through `sudo -n mknod`, else a
+/// whiteout (`0:0`), which Linux lets a caller without `CAP_MKNOD` make. Else why none can be made here.
+fn char_device(path: &Path) -> Result<(), String> {
+    use rustix::fs::{makedev, mknodat, FileType, Mode, CWD};
+    let mode = Mode::from_raw_mode(0o600);
+    let Err(direct) = mknodat(CWD, path, FileType::CharacterDevice, mode, makedev(1, 5)) else {
+        return Ok(());
+    };
+    let sudo = std::process::Command::new("sudo")
+        .args(["-n", "mknod", "--", &path.display().to_string(), "c", "1", "5"])
+        .stderr(std::process::Stdio::null())
+        .status();
+    if sudo.as_ref().is_ok_and(std::process::ExitStatus::success) {
+        return Ok(());
+    }
+    mknodat(CWD, path, FileType::CharacterDevice, mode, makedev(0, 0)).map_err(|whiteout| {
+        format!("mknod 1:5 failed ({direct}), sudo -n mknod failed ({sudo:?}), and a whiteout failed ({whiteout})")
+    })
+}
+
 #[test]
 fn line_and_json_at_refuse_a_device_a_fifo_and_an_unbounded_read_before_staging() {
     let rig = Rig::new();
@@ -539,19 +559,11 @@ fn line_and_json_at_refuse_a_device_a_fifo_and_an_unbounded_read_before_staging(
         "a FIFO is not opened for reading"
     );
     std::fs::remove_file(&hosts).expect("rm fifo");
-    let status = std::process::Command::new("sudo")
-        .args([
-            "-n",
-            "mknod",
-            "--",
-            &hosts.display().to_string(),
-            "c",
-            "1",
-            "5",
-        ])
-        .status()
-        .expect("sudo");
-    assert!(status.success(), "mknod");
+    if let Err(why) = char_device(&hosts) {
+        // An unprivileged container, such as a migration clone, refuses every character device node, the whiteout included.
+        eprintln!("skipping the character device case: {why}");
+        return;
+    }
     let started = std::time::Instant::now();
     let failed = line_ensure(&rig, &line_order("/etc/hosts", "added")).expect_err("device");
     assert_eq!(failed.code, "file.line_not_file");

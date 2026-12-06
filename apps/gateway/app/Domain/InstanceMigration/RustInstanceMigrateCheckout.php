@@ -9,6 +9,7 @@ use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\RustInstanceTransferPublication;
 use App\Domain\Routes\RouteExecutionProof;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use RuntimeException;
@@ -106,6 +107,10 @@ final class RustInstanceMigrateCheckout
             'node' => $node, 'action' => 'systemd.unit.read', 'expect' => ['load_state' => 'loaded', 'active_state' => 'active'],
             'input' => ['unit' => $name, 'budget_ms' => 20_000, ...$where],
         ];
+        $stability = static fn (string $name, array $where = []): array => UnitStability::first(
+            ['unit' => $name, 'budget_ms' => 20_000, ...$where], ['node' => $node]);
+        $stable = static fn (string $first, string $name, array $where = []): array => UnitStability::second(
+            $first, ['unit' => $name, 'budget_ms' => 20_000, ...$where], ['node' => $node]);
         $guestInput = ['at' => $at];
         $write = static fn (string $path, string $bytes): array => ['node' => $node, 'action' => 'file.ensure',
             'input' => ['state' => 'file', 'path' => $path, 'at' => $at, 'owner' => ['uid' => 0, 'gid' => 0, 'mode' => '0644'],
@@ -154,12 +159,22 @@ final class RustInstanceMigrateCheckout
                 ...($webName === '' ? [] : ['restart-web-after-first-seed' => $control($webName, true, true, $guestInput)]),
                 'restart-process-after-first-seed' => $control($unit, true, true, $guestInput),
                 'verify-migrated-guest-process' => $read($unit, $guestInput),
+                // A unit that crash-loops reads `active` right after its restart: each restarted unit must keep its restart
+                // count for UnitStability::DelayMs.
+                ...($webName === '' ? [] : ['read-migrated-guest-web-restarts' => $stability($webName, $guestInput)]),
+                'read-migrated-guest-process-restarts' => $stability($unit, $guestInput),
+                ...($webName === '' ? [] : ['verify-migrated-guest-web-stable' => $stable('read-migrated-guest-web-restarts', $webName, $guestInput)]),
+                'verify-migrated-guest-process-stable' => $stable('read-migrated-guest-process-restarts', $unit, $guestInput),
             ],
             'recovery' => [
                 'restart-migration-host-process' => [...$control($unit, true, true), 'cleanup_after' => 'stop-migration-host-process',
                     'before_cutover' => 'retire-host-checkout', 'requires_route_restore' => true],
                 'verify-restored-host-process' => [...$read($unit), 'cleanup_after' => 'restart-migration-host-process',
                     'before_cutover' => 'retire-host-checkout'],
+                'read-restored-host-process-restarts' => [...$stability($unit), 'cleanup_after' => 'restart-migration-host-process',
+                    'before_cutover' => 'retire-host-checkout'],
+                'verify-restored-host-process-stable' => [...$stable('read-restored-host-process-restarts', $unit),
+                    'cleanup_after' => 'read-restored-host-process-restarts', 'before_cutover' => 'retire-host-checkout'],
             ],
             'retire' => [
                 'disable-retired-host-process' => $control($unit, false, false),

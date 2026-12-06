@@ -1,10 +1,9 @@
 use std::{fs, time::Duration};
 
-use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::{
-    add, base_inventory,
+    add,
     control_ssh::{Endpoint, HostKey, ReadError, SshIdentity, scan},
 };
 
@@ -44,51 +43,34 @@ fn scoped_control_ssh() {
             ));
             let wrong_pin = HostKey::approved(&other, &other_fingerprint).unwrap();
             let pin = scan(&endpoint, &fingerprint, deadline).await.unwrap();
-            let admission = base_inventory::Input {
-                operation_id: 1,
-                node_id: 17,
-                profile: "services",
-                expected: &json!({}),
-                websocket_port: 0,
-                backing_containers: &[],
-            };
-            let request: Value =
-                serde_json::from_slice(&fs::read("request.json").unwrap()).unwrap();
-            let verifier = request["verifier"].as_str().unwrap();
-            assert_eq!(
-                base_inventory::collect(
-                    &identity, &endpoint, &wrong_pin, &admission, verifier, deadline
-                )
-                .await,
+            assert!(matches!(
+                identity
+                    .read(
+                        &endpoint,
+                        &wrong_pin,
+                        "/usr/bin/true",
+                        &[],
+                        0,
+                        deadline,
+                        Duration::from_secs(30)
+                    )
+                    .await,
                 Err(ReadError::Transport)
-            );
-            assert_eq!(
-                base_inventory::collect(
-                    &identity,
-                    &endpoint,
-                    &pin,
-                    &admission,
-                    verifier,
-                    Instant::now()
-                )
-                .await,
+            ));
+            assert!(matches!(
+                identity
+                    .read(
+                        &endpoint,
+                        &pin,
+                        "/usr/bin/true",
+                        &[],
+                        0,
+                        Instant::now(),
+                        Duration::from_secs(30)
+                    )
+                    .await,
                 Err(ReadError::Deadline)
-            );
-            let report =
-                base_inventory::collect(&identity, &endpoint, &pin, &admission, verifier, deadline)
-                    .await
-                    .unwrap();
-            assert_eq!(
-                report["agent_secret_match"],
-                json!({"status":"ok","match":true})
-            );
-            assert_eq!(
-                report["files"]["/etc/orbit/agent/secret"],
-                json!({
-                    "status":"ok","owner":"root","group":"root","mode":"0600","type":"regular",
-                })
-            );
-            fs::write("rust-answer.json", serde_json::to_vec(&report).unwrap()).unwrap();
+            ));
 
             let observation = add::observe_existing_mac(
                 &identity,

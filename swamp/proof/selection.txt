@@ -47,6 +47,8 @@ apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:cr
 apps/gateway-rust/src/families/core_ops/websocket_admission/rotation.rs  websocket:app:rotate
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
+apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update
+apps/agent/crates/docker/src/process*.rs                      analytics:update
 apps/gateway-rust/src/families/database/create.rs  database:create
 apps/gateway-rust/src/families/database/create/**  database:create
 apps/gateway-rust/src/families/database/public_destroy.rs  database:destroy
@@ -70,6 +72,7 @@ swamp/proof/firewall/deny.cases.yaml                       firewall:deny
 swamp/proof/firewall/list.cases.yaml                       firewall:list
 swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 swamp/proof/database/create.cases.yaml                     database:create
+swamp/proof/analytics/update.cases.yaml                    analytics:update
 swamp/proof/database/destroy.cases.yaml                    database:destroy
 swamp/proof/vault/setup.cases.yaml                         vault:setup
 tools/swamp-proof-guest/vault-facts.php                    vault:setup
@@ -120,6 +123,9 @@ apps/agent/crates/instance/src/work.rs                              instance:des
 # Swamp code stays uncovered until a proof Node has the Instance pool.
 swamp/proof/instance/migrate.cases.yaml                             instance:migrate
 
+# instance:deploy of a production Instance that the production_release fixture clones, gives its deploy steps and deploys.
+swamp/proof/instance/deploy.cases.yaml                              instance:deploy
+
 # route:destroy on the signed executor, and the Route withdrawal of a clone's destroy. The Swamp withdrawal keeps its own lines below.
 swamp/proof/route/destroy.cases.yaml                                route:destroy
 swamp/proof/route/update.cases.yaml                                 route:update
@@ -141,6 +147,9 @@ swamp/ansible/tasks/node-ufw.yml                          node:converge
 swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
 swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
+swamp/proof/node/base-inventory.cases.yaml                node:base-inventory
+apps/gateway-rust/src/families/node_tool/inventory.rs  node:base-inventory
+apps/gateway/app/Actions/Nodes/AdmitNodeBaseInventoryAction.php  node:base-inventory
 swamp/proof/node/list.cases.yaml                          node:list
 apps/cli/app/Commands/Nodes/**                               node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key
 apps/cli/app/Support/CommandVocabulary/node.php              node:access:add node:access:remove node:add node:converge node:list node:metrics node:remove node:role:add node:role:list node:role:relocate node:role:remove node:show node:update node:wireguard-key

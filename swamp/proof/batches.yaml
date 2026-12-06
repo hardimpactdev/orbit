@@ -42,6 +42,32 @@ batches:
     summary: >-
       As fresh-fleet, with the managed database fixture the base preparation makes: the database family on the Rust Gateway, app-dev's
       executor enrolled as the database recipient, and the servers proof-pgsql and proof-mysql on app-dev.
+  base-inventory:
+    summary: >-
+      As fresh-fleet. The nested Gateway Node holds the websocket role, so its base inventory runs the services profile on its
+      executor; the cases only read.
+  base-inventory-refusal:
+    summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
+  base-inventory-pending:
+    summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
+  metrics:
+    summary: >-
+      As fresh-fleet, with the Metrics fixture made through Orbit's own paths: the metrics family on the nested Rust Gateway, app-prod's
+      executor enrolled as the recipient by a base converge, the Metrics role enabled on app-prod through POST /api/v1/metrics,
+      and a base converge of app-prod after it, which installs the host family the role enables.
+    setup:
+      - metrics_fixture: {on: app-prod}
+  metrics-family:
+    summary: As fresh-fleet, with the metrics family on the nested Rust Gateway and app-prod's recipient enrolled, but no Metrics role.
+    setup:
+      - metrics_fixture: {on: app-prod, enabled: false}
+  analytics:
+    summary: >-
+      As database. The cases' own setup (analytics_fixture) assigns the analytics role on app-dev through the product API: the database
+      role, a plausible-db connection on proof-pgsql, a ClickHouse Process, then the role, which runs Plausible at the default pin. The
+      cases run in file order on that one role.
+    # The role's first convergence pulls Plausible and ClickHouse and took about 4 minutes on Beast; each update pulls one more image.
+    budget_seconds: 6000
   agent-rekey:
     summary: >-
       As database: app-dev's executor is enrolled as the database recipient, the key a rekey seals the new agent key to. The cases of

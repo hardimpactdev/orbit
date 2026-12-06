@@ -48,7 +48,7 @@ final readonly class InstanceCompleteProjection implements DirectOperationProjec
             }
             $failed = ValidatedData::nullableString($outcome['failed_step'] ?? null);
             $phase = $failed !== null && str_starts_with($failed, 'check-') ? 'check' : 'workspace';
-            $processFailure = $status === 'failed' && $failed === 'check-unit'
+            $processFailure = $status === 'failed' && in_array($failed, ['check-unit', 'check-unit-stable'], true)
                 ? $this->receiptProcessFailure($operation, $outcome['process_failure'] ?? null)
                 : null;
             $error = match (true) {

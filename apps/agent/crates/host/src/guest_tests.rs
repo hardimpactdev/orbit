@@ -377,6 +377,30 @@ fn file_read_sealed_at_never_opens_a_fifo_for_reading() {
 }
 
 #[test]
+fn file_read_at_answers_a_socket_and_a_fifo_from_their_path_descriptor_without_opening_them() {
+    let made = Box::new();
+    let _listener = std::os::unix::net::UnixListener::bind(made.guest("/run/x.sock")).expect("a socket");
+    std::fs::set_permissions(made.guest("/run/x.sock"), std::fs::Permissions::from_mode(0o660)).expect("mode");
+    fifo(&made.guest("/run/pipe"));
+    let meta = std::fs::symlink_metadata(made.guest("/run/x.sock")).expect("meta");
+    made.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
+    made.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    let read = |input: Value| file_read(&made, &input).map(|read| serde_json::to_value(read).expect("JSON")).map_err(|failure| failure.code);
+    let started = std::time::Instant::now();
+    assert_eq!(read(json!({"path": "/run/x.sock", "at": at()})), Ok(json!({"state": "present", "type": "socket", "uid": 0, "gid": 0, "mode": "0660"})));
+    // A FIFO with no writer would block an open for reading.
+    assert_eq!(read(json!({"path": "/run/pipe", "at": at()})), Ok(json!({"state": "present", "type": "fifo", "uid": 0, "gid": 0, "mode": "0600"})));
+    for path in ["/run/x.sock", "/run/pipe"] {
+        assert_eq!(read(json!({"path": path, "at": at(), "content": {"offset": 0, "length": 1}})), Err("file.read_failed"), "{path}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "nothing is opened for reading");
+    // A host id with no mapping reads as the overflow id, as `stat` inside the instance shows it.
+    made.write("/proc/4242/uid_map", b"0 1000000 65536\n");
+    made.write("/proc/4242/gid_map", b"0 1000000 65536\n");
+    assert_eq!(read(json!({"path": "/run/x.sock", "at": at()})), Ok(json!({"state": "present", "type": "socket", "uid": 65534, "gid": 65534, "mode": "0660"})));
+}
+
+#[test]
 fn file_read_filesystem_at_crosses_no_link_and_reads_the_entry_itself() {
     let made = Box::new();
     let read = |path: &str| file_read(&made, &json!({"path": path, "filesystem": true, "at": at()})).map(|read| serde_json::to_value(read).expect("JSON")).map_err(|failure| failure.code);

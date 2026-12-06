@@ -543,6 +543,8 @@ Destroying an active default container Instance requires the Project ID to be li
 
 The Rust migration's checkout phases bind the local image fingerprint and source checkout inode before writing. A private archive on the Node supplies the guest's checkout. The executor verifies its digest and installed tree and returns the guest checkout's device and inode. [Archive primitives](/reference/executor#an-archive)
 
+After the first seed, the Rust migration restarts the guest web and Process units and reads each one's systemd restart count twice, 10 s apart, inside the guest (`systemd.unit.read_stability_at`). A unit that crash-loops fails the move before cutover, and the rollback reads the restored host Process the same way.
+
 #### Migration symlinks
 
 Migration validates all symlinks before downtime using the same resolver as the final copied tree, refusing unsafe external links.

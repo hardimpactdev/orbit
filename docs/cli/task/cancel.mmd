@@ -55,6 +55,8 @@ sequenceDiagram
     %%> - the task holds no workspace, such as a `todo` task or one whose task VM was removed; its open Operations are cancelled first
     %%> - a task that still holds a workspace that is no task copy (a task VM workspace) refuses with HTTP 409 `tasks.workspace_ownership_refused`: nothing can release it any more
     %%> Result:
-    %%> - in the admission transaction, the task and its open subtasks are `cancelled` and the Operation is recorded as succeeded; no Swamp run starts (R1)
+    %%> - in the admission transaction, the task and its open subtasks are `cancelled` and the Operation is recorded as succeeded, on the serving Gateway's Node; no Swamp run starts (R1)
+    %%> - the Rust Task cancel writer in the engine worker records it (`state.engine.owner` `rust`) when the group holds nothing else to end: no open Operation, PR, maintenance, open question, or reviewed or approved work; any other group is recorded by PHP the same way
+    %%> - a Gateway with no serving Node refuses with HTTP 409 `tasks.gateway_node_missing`
     %%> - the HTTP 202 already carries the succeeded Operation, so `task:show` reads `cancelled` from then on
   end

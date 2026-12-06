@@ -28,9 +28,18 @@ For observer-only Fleet Rollout, set `ORBIT_RUST_OBSERVER_ROLLOUT_NODES` to the 
 
 Set `ORBIT_RUST_DIRECT_BROADCAST=true` when switching a family to Rust after its Reverb parity rehearsal passes. The switch defaults to false. Refresh the Gateway configuration cache, restart both Rust units, and reload PHP ingress workers to apply the change. The publisher reads serving and retiring Reverb credentials and the Orbit CA from the same Gateway configuration that PHP uses. Keep PHP's relay running to drain the notices already queued there.
 
+### Node Caddy builds
+
+A Node Caddy build publishes through the native `route.caddy_converge` by default. It uses the Rust plan, which runs `config.apply` on the Node's executor, only under both of these settings:
+
+- `ORBIT_RUST_FAMILIES` includes `route`.
+- `SPIKE_ROUTE_CADDY_CAPTURE` names the Rust worker's Caddy capture script. PHP reads the same variable as `orbit.rust_caddy_capture`, and it defaults to empty.
+
 ### Task cancel writer
 
-Set `ORBIT_RUST_TASK_CANCEL_SOCKET` on PHP and the Rust writer to enable the private exchange. Set `ORBIT_RUST_TASK_CANCEL_STORE` on PHP to the writable SQLite file's `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`. Both settings default to empty.
+The Rust engine worker serves the private Task cancel writer. Its start script sets `ORBIT_RUST_TASK_CANCEL_SOCKET` to `task-cancel.sock` in the worker's runtime directory, for the worker only. PHP's `ORBIT_RUST_TASK_CANCEL_SOCKET` defaults to `/run/orbit-gateway-rust-worker/task-cancel.sock` when the worker unit is installed, and to empty otherwise. When nothing accepts that socket (the worker is not serving), PHP records the cancel itself. A writer that took the request and failed answers `tasks.cancel_writer_unavailable` (503); it reopens its database connection for the next request.
+
+`ORBIT_RUST_TASK_CANCEL_STORE` defaults to empty. PHP then pins the writable SQLite file it has open by that file's own `device:inode`, and the writer refuses a pin that is not its own open file. Set it only to require one file, as `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`, as the worker and PHP have.
 
 ### Operation switches
 

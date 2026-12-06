@@ -8,12 +8,14 @@ use App\Domain\AppDev\VitePortRuntime;
 use App\Domain\AppDev\ViteProcessLifecycle;
 use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\VpDevPreset;
 use App\Infrastructure\AgentCommands\AgentCommandRefused;
 use App\Infrastructure\AgentCommands\AgentCommandRunner;
 use App\Infrastructure\AgentCommands\AgentContract;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Process;
 use App\Models\Project;
 use App\Models\Route;
@@ -160,4 +162,23 @@ describe('host-checkout Vite wake', function (): void {
         expect($state->awake)->toBeFalse();
         assertRecordedWakePort($instance);
     })->with(['vite.check-listener', 'vite.select-port', 'vite.set-traffic', 'process.control', 'process.status']);
+});
+
+it('launches Vite when its Route publication is queued behind another write on the Node', function (): void {
+    config(['orbit.rust_families' => '', 'orbit.rust_caddy_capture' => '']);
+    [$instance, $state] = hibernatedViteCheckout();
+    // Another whole-file writer (a Route write) holds the Node, so the Caddy build answers pending at once.
+    $holder = Operation::query()->create(['kind' => 'route.create', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $instance->node_id,
+        'status' => OperationStatus::Running, 'input' => [], 'state' => []]);
+    DB::table('route_publication_holds')->insert(['node_id' => $instance->node_id, 'operation_id' => $holder->id]);
+    $process = Process::query()->where('owner_type', 'instance')->where('owner_id', $instance->id)->sole();
+    $launched = false;
+
+    app(ViteProcessLifecycle::class)->run($process, static function () use (&$launched): void {
+        $launched = true;
+    }, static function (): void {}, start: false);
+
+    // The queued publication renders the stored port when it starts; Vite is never left stopped and suspended.
+    expect($launched)->toBeTrue()
+        ->and(Operation::query()->where('kind', 'route.caddy_converge')->sole()->status)->toBe(OperationStatus::Waiting);
 });
