@@ -2216,6 +2216,121 @@ def agent_plant(run, args):
     return []
 
 
+# What a Laravel candidate needs before its release serves: Orbit copies no dependencies into a clone, and its production deploy
+# runs only the steps the Instance records (docs/reference/instance-cloning#next-steps). Without them the release has no
+# vendor/, the candidate answers HTTP 500 on /up and the deploy fails at `Check the Instance candidate` with deployment.not_ready.
+PRODUCTION_STEPS = ({'name': 'composer', 'command': 'composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader',
+                     'timeout': 600},)
+# The Nodes that resolve an app-prod Route in the nested fleet: their private DNS routes the Node TLDs. The nested Gateway's own
+# resolver routes only the VPN domain (GatewayPrivateDnsResolver), so it never reads an app Route.
+ROUTE_READERS = ('app-prod', 'app-dev')
+ROUTE_SECONDS = 10
+
+
+def cli_document(run, argv, what, operation=False):
+    """One JSON CLI call that must succeed: its document. A refusal fails the step with its code, and so does an Operation
+    (`operation`) that did not succeed. A record's own `status` (an Instance's `active`) is no Operation status."""
+    result = run.cli([str(item) for item in argv])
+    document = result['json'] if isinstance(result['json'], dict) else {}
+    if result['rc'] != 0 or (operation and document.get('status') != 'succeeded'):
+        run.failed_calls.append(failed_call(argv, result))
+        detail = document.get('failed_step') or ' '.join(terminal.plain(result.get('stderr') or '').split())[-STDERR_TAIL:]
+        raise Failed(f"{what}: exit {result['rc']}, status {document.get('status')}, code {error_code(document)} ({detail})")
+    return document
+
+
+def default_candidate(rows, app_dev):
+    """The fleet's one active default Instance on app-dev: the candidate a production clone starts from."""
+    found = [row['id'] for row in rows if row.get('name') == 'default' and row.get('node_id') == app_dev and row.get('status') == 'active']
+    if len(found) != 1:
+        raise Infra(f'production_release: the fleet needs one active default Instance on app-dev, found {found}')
+    return found[0]
+
+
+def serving_release(run, instance):
+    """The release and commit of an Instance's newest succeeded deploy or rollback, from the Gateway's deployment history."""
+    rows = cli_document(run, ['instance:deployment:list', instance], 'instance:deployment:list').get('deployments') or []
+    done = next((row for row in rows if row.get('status') == 'succeeded'), None)   # newest first
+    release = done and (done.get('selected_release') or done.get('release'))
+    if not release:
+        raise Failed(f'production_release: production Instance {instance} on app-prod exists but serves no release; '
+                     'an earlier production_release in this batch did not finish')
+    return release, done.get('commit')
+
+
+def route_pages(run, domain, health):
+    """The HTTP status of `https://<domain><health>` from each Route reader, without a proxy: the Route Caddy serves on app-prod."""
+    url = shlex.quote(f'https://{domain}{health}')
+    pages = {}
+    for node in ROUTE_READERS:
+        done = run.fleet.sh(node, f"curl -sS --noproxy '*' --max-time {ROUTE_SECONDS} -o /dev/null -w '%{{http_code}}' {url}",
+                            timeout=ROUTE_SECONDS + 20)
+        pages[node] = done.stdout.strip() if done.returncode == 0 else f'curl exit {done.returncode}: {done.stderr.strip()[-120:]}'
+    return pages
+
+
+def production_release(run, args):
+    """Setup or act: a production Instance on app-prod that serves a release, made through the public CLI only. It clones the candidate
+    (`candidate`, or the fleet's default Instance) to app-prod as `name` with the preview `preview`, records each deploy step
+    (`steps`, or composer install), deploys, and requires the Instance's Route to answer 200 on `health` from app-prod and app-dev.
+    It binds `<as>.instance`, `<as>.domain`, `<as>.release`, `<as>.commit` and `<as>.home`. Batches restore `base` afterwards."""
+    label = args['as']
+    name, preview, health = args.get('name', 'production'), args.get('preview', 'preview'), args.get('health', '/up')
+    node = run.fleet.nodes['app-prod']['node_id']
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    candidate = args.get('candidate') or default_candidate(rows, run.fleet.nodes['app-dev']['node_id'])
+    project = next((row.get('project_id') for row in rows if row.get('id') == candidate), None)
+    # One production Instance per Project and Node: a second use in the batch binds the first one's release instead of cloning,
+    # recording its steps and deploying again (a deploy never overwrites the serving commit).
+    placed = [row for row in rows if row.get('node_id') == node and row.get('project_id') == project and row.get('name') != 'default']
+    existing = next((row for row in placed if row.get('name') == name), None)
+    if placed and existing is None:
+        raise Failed(f"production_release: app-prod already holds this Project's production Instance {placed[0].get('name')!r}, not {name!r}")
+    facts = {'candidate': candidate, 'bound': existing is not None}
+    if existing:
+        instance = existing['id']
+        if existing.get('status') != 'active':
+            raise Failed(f"production_release: production Instance {instance} is {existing.get('status')}, not active")
+        release, commit = serving_release(run, instance)
+    else:
+        cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone', operation=True)
+        instance = (cloned.get('result') or {}).get('instance_id')
+        if not isinstance(instance, int):
+            raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+        recorded = []
+        for step in args.get('steps') or PRODUCTION_STEPS:
+            argv = ['instance:deploy-step:create', instance, step['name'], f"--command={step['command']}", f"--timeout={step.get('timeout', 300)}"]
+            if step.get('phase'):
+                argv.append(f"--phase={step['phase']}")
+            recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
+        deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy', operation=True)
+        release, commit = (deployed.get('result') or {}).get('release'), (deployed.get('result') or {}).get('commit')
+        if not release:
+            raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')
+        facts.update(steps=recorded, clone_operation=cloned.get('id'), deploy_operation=deployed.get('id'))
+    shown = cli_document(run, ['instance:show', instance], 'instance:show')
+    pages = route_pages(run, shown['domain'], health)
+    run.evidence_text(f'production-release-{label}.json', json.dumps(
+        {**facts, 'instance': instance, 'release': release, 'commit': commit, 'domain': shown['domain'], 'home': shown.get('production_home'),
+         'health': health, 'pages': pages}, indent=2))
+    run.names.update({f'{label}.instance': instance, f'{label}.domain': shown['domain'], f'{label}.release': release,
+                      f'{label}.commit': commit, f'{label}.home': shown.get('production_home')})
+    return [f'production_release {label}: {shown["domain"]}{health} from {reader} answered {code}, not 200'
+            for reader, code in pages.items() if code != '200']
+
+
+def production_route(run, args):
+    """The production Instance `production_release` made as `release` still serves its Route: 200 on `health` from app-prod and
+    app-dev."""
+    label, health = args['release'], args.get('health', '/up')
+    domain = run.names.get(f'{label}.domain')
+    if not domain:
+        raise Infra(f'production_route: no production_release bound {label}')
+    pages = route_pages(run, domain, health)
+    run.evidence_text(f'production-route-{label}-{run.calls}.json', json.dumps({'domain': domain, 'health': health, 'pages': pages}, indent=2))
+    return [f'production_route {label}: {domain}{health} from {reader} answered {code}, not 200' for reader, code in pages.items() if code != '200']
+
+
 def agent_verifier_plant(run, args):
     """Setup only, a case input: the Gateway's record as a rekey leaves it before its key settles. The digest of the key on
     the Node becomes the pending verifier and a planted random verifier the current one (tools/swamp-proof-guest/
@@ -2292,4 +2407,5 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'process_restart': clone_step('restart'), 'restart_replay': clone_step('replay'), 'restart_retry': clone_step('retry'),
                   'restart_lost_read': clone_step('read_replay'), 'restart_refused': clone_step('refused'),
                   'production_fixture': lambda run, args: clone_fixture(run, args, 'ProductionLane', 'process_control'),
-                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused')})
+                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused'),
+                  'production_release': production_release, 'production_route': production_route})
