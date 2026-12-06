@@ -30,7 +30,8 @@ $app = require __DIR__.'/../../apps/gateway/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 
-const HELD = '/var/lib/orbit-proof/detect-app-held.json';
+// The runner's detect_stub makes this directory, owned by the managed user this helper runs as.
+const HELD = '/var/lib/orbit-proof/detect/app-held.json';
 
 /** @return list<array<string, mixed>> */
 function appRows(): array
@@ -43,7 +44,6 @@ function appCredentials(array $request): array
 {
     if (isset($request['plant'])) {
         if (! is_file(HELD)) {
-            @mkdir(dirname(HELD), 0700, true);
             file_put_contents(HELD, json_encode(appRows(), JSON_THROW_ON_ERROR));
             chmod(HELD, 0600);
         }
@@ -137,11 +137,17 @@ function read(array $request): array
     return ['inspection' => $inspection, 'facts' => $facts, 'fact_keys' => array_column($facts, 'key')];
 }
 
-$result = match (true) {
-    isset($input['app']) => appCredentials($input['app']),
-    isset($input['project']) => project($input['project']),
-    isset($input['age']) => age($input['age']),
-    isset($input['read']) => read($input['read']),
-    default => throw new InvalidArgumentException('unknown request'),
-};
+// A failed request exits 1 with its error on stderr, so the runner never reads an error page as the answer.
+try {
+    $result = match (true) {
+        isset($input['app']) => appCredentials($input['app']),
+        isset($input['project']) => project($input['project']),
+        isset($input['age']) => age($input['age']),
+        isset($input['read']) => read($input['read']),
+        default => throw new InvalidArgumentException('unknown request'),
+    };
+} catch (Throwable $error) {
+    fwrite(STDERR, $error::class.': '.$error->getMessage()."\n");
+    exit(1);
+}
 echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";

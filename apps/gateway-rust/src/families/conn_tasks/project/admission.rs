@@ -342,6 +342,8 @@ async fn admit(
         let state = json!({"swamp_start": {"key": format!("operation:{operation}"), "workflow": "project-routine"}});
         crate::public_http::stage_native_start(&mut tx, operation, &state).await?;
     }
+    // The `operation.created` event, as PHP admission broadcasts it.
+    crate::firewall_notices::operation(&mut tx, operation, true, true).await?;
     let answer = accepted_operation(&mut tx, operation, false, request_id).await?;
     tx.commit().await?;
     // An inspection's deadline event settles it as timed out should its run never end.

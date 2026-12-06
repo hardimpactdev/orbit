@@ -1288,7 +1288,10 @@ def detect_helper(run, request, what):
     lines = done.stdout.strip().splitlines()
     if done.returncode or not lines:
         raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
-    return json.loads(lines[-1])
+    try:
+        return json.loads(lines[-1])
+    except json.JSONDecodeError:
+        raise Infra(f'{what}: not a JSON answer: {done.stdout.strip()[-300:]}') from None
 
 
 def detect_artisan(run, words, what):
@@ -1307,7 +1310,9 @@ def detect_stub(run, head, releases, reset_log):
     checkout = fleet_module.NODE_CHECKOUT
     state = json.dumps({'head': head, 'releases': releases})
     command = f"""set -eu
-install -d -m 0755 {DETECT_STATE}
+install -d -o orbit -g orbit -m 0755 {DETECT_STATE}
+install -d -m 0755 /var/lib/orbit-proof
+install -d -o orbit -g orbit -m 0700 /var/lib/orbit-proof/detect
 printf '%s' {shlex.quote(state)} > {DETECT_STATE}/state.json
 {'rm -f ' + DETECT_STATE + '/requests.log' if reset_log else ':'}
 touch {DETECT_STATE}/requests.log
