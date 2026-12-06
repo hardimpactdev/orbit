@@ -79,9 +79,9 @@ cases:
             - {path: done_count, equals: 1}
       - events:
           has:
-            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
-            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
-            - {event: activity.created, where: [{path: data.data.command, equals: "instance:sleep"}]}
+            - &sleep-created {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - &sleep-succeeded {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - &sleep-activity {event: activity.created, where: [{path: data.data.command, equals: "instance:sleep"}]}
 
   - id: routed-with-timer
     batch: sleep-guests
@@ -107,6 +107,10 @@ cases:
                 - {path: power_state, equals: running}
                 - {path: marker, equals: false}
                 - {path: timer_enabled, equals: true}
+          - events:
+              has:
+                - {event: operation.created, where: [{path: data.id, equals: "${refused}"}]}
+                - {event: operation.updated, where: [{path: data.id, equals: "${refused}"}, {path: data.data.status, equals: failed}]}
       - act:
           - api:
               method: POST
@@ -131,10 +135,7 @@ cases:
                 - {path: timer_enabled, equals: false}
                 - {path: power_state, equals: stopped}
           - events:
-              has:
-                - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
-                - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
-                - {event: activity.created, where: [{path: data.data.command, equals: "instance:sleep"}]}
+              has: [*sleep-created, *sleep-succeeded, *sleep-activity]
 
   - id: nested-freeze
     batch: sleep-guests
@@ -144,6 +145,7 @@ cases:
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/serializable-closure.git", branch: 2.x, nested: true, save: {instance: instance}}
       - sleep_facts: {save: {uuid: uuid, pid: pid, fleet_start_pending: fleet_owed}}
+      - events_listen: {}
     act:
       - api:
           method: POST
@@ -164,6 +166,7 @@ cases:
             - {path: marker, equals: true}
             - {path: fleet_start_pending, equals: "${fleet_owed}"}
             - {path: power_state, equals: stopped}
+      - events: {has: [*sleep-created, *sleep-succeeded, *sleep-activity]}
 
   - id: no-executor-power
     batch: sleep-faults
@@ -175,6 +178,7 @@ cases:
       # Case input: temporarily disable power on this proof Node.
       - executor_families: {on: app-dev, without: [power]}
       - sleep_facts: {save: {pid: pid}}
+      - events_listen: {}
     act:
       - sleep_refusal: {code: instance.executor_unavailable, no_activity: true}
     expect:
@@ -183,6 +187,15 @@ cases:
             - {path: pid, equals: "${pid}"}
             - {path: power_state, equals: running}
             - {path: marker, equals: false}
+      - events:
+          has: []
+          none:
+            - &unexpected-sleep
+              event: operation.created
+              where:
+                - {path: data.data.kind, equals: instance.sleep}
+                - {path: data.data.target_id, equals: "${instance}"}
+            - *sleep-activity
 
   - id: lost-receipt
     batch: sleep-faults
@@ -208,10 +221,7 @@ cases:
             - {path: open_count, equals: 1}
             - {path: done_count, equals: 1}
       - events:
-          has:
-            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
-            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
-            - {event: activity.created, where: [{path: data.data.command, equals: "instance:sleep"}]}
+          has: [*sleep-created, *sleep-succeeded, *sleep-activity]
 
   - id: expired-order
     batch: sleep-faults
@@ -221,6 +231,7 @@ cases:
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/folio.git", branch: "1.x", save: {instance: instance}}
       - sleep_facts: {save: {pid: pid}}
+      - events_listen: {}
     act:
       - sleep_receipt_fault: {fault: expire, save: {operation: op}}
     expect:
@@ -235,6 +246,11 @@ cases:
             - {path: power_state, equals: running}
             - {path: open_count, equals: 0}
             - {path: done_count, equals: 0}
+      - events:
+          has:
+            - *sleep-created
+            - &sleep-failed {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: failed}]}
+            - *sleep-activity
 
   - id: swap-pressure
     batch: sleep-faults
@@ -244,6 +260,7 @@ cases:
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/serializable-closure.git", branch: 2.x, save: {instance: instance}}
       - sleep_held_anon: {}
+      - events_listen: {}
     act:
       - api:
           method: POST
@@ -265,6 +282,7 @@ cases:
             - {path: pid, equals: 0}
             - {path: marker, equals: true}
             - {path: power_state, equals: stopped}
+      - events: {has: [*sleep-created, *sleep-succeeded, *sleep-activity]}
 
   - id: incomplete-freeze
     batch: sleep-faults
@@ -275,6 +293,7 @@ cases:
       - sleep_fixture: {repository: "https://github.com/laravel/tinker.git", branch: "2.x", save: {instance: instance}}
       - sleep_timer: {save: {timer: timer}}
       - sleep_facts: {save: {cgroup: cgroup, pid: pid}}
+      - events_listen: {}
     act:
       - sleep_reclaim_fault: {cgroup: "${cgroup}", save: {operation: op}}
     expect:
@@ -290,16 +309,20 @@ cases:
             - {path: marker, equals: true}
             - {path: timer_enabled, equals: false}
             - {path: power_state, equals: stopped}
+      - events: {has: [*sleep-created, *sleep-failed, *sleep-activity]}
 
   - id: active-task
     batch: sleep-sweep
     covers: [refused, lifecycle]
-    summary: A stale active top-level task blocks sleep before recording an Operation.
+    summary: An ungranted caller and a stale active top-level task each block sleep before recording an Operation.
     timeout: 850
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/pint.git", branch: main, save: {instance: instance}}
+      - node_access_remove: {consumer: app-prod, serving: gateway}
       - sleep_facts: {save: {pid: pid}}
+      - events_listen: {}
     act:
+      - sleep_refusal: {code: node_access.required, as: app-prod}
       # Case input: a Task row stayed active after its worker stopped.
       - sleep_caller_input: {state: active-task}
       - sleep_refusal: {code: instance.lifecycle_busy}
@@ -309,6 +332,9 @@ cases:
             - {path: pid, equals: "${pid}"}
             - {path: power_state, equals: running}
             - {path: marker, equals: false}
+      - events:
+          has: []
+          none: [*unexpected-sleep]
 
   - id: conn-restore-wake
     batch: sleep-sweep
@@ -318,6 +344,7 @@ cases:
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/serializable-closure.git", branch: 2.x, save: {instance: instance}}
       - sleep_facts: {save: {pid: pid, uuid: uuid, runtime_id: runtime_id}}
+      - events_listen: {}
     act:
       # Case input: a cancelled launch with its own settled wake before dispatch. Cleanup checks the real guest and evidence.
       - sleep_caller_input: {state: conn-restore, save: {operation: op}}
@@ -332,6 +359,7 @@ cases:
             - {path: pid, equals: "${pid}"}
             - {path: freeze, equals: "1"}
             - {path: power_state, equals: stopped}
+      - events: {has: [*sleep-created, *sleep-succeeded]}
 
   - id: idle-sweep
     batch: sleep-sweep
@@ -341,6 +369,7 @@ cases:
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main, save: {instance: instance}}
       - sleep_facts: {save: {pid: pid}}
+      - events_listen: {}
     act:
       - sleep_idle_sweep: {save: {operation: op}}
     expect:
@@ -353,3 +382,4 @@ cases:
             - {path: pid, equals: "${pid}"}
             - {path: freeze, equals: "1"}
             - {path: power_state, equals: stopped}
+      - events: {has: [*sleep-created, *sleep-succeeded]}

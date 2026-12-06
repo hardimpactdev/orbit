@@ -831,7 +831,10 @@ fn a_stop_keeps_the_thirty_second_clean_stop_allowance() {
     );
     let seen = incus_requests("stop");
     assert!(seen[1].contains(r#""timeout":30"#), "{seen:?}");
-    assert_eq!(seen[2], "GET /1.0/operations/1/wait?timeout=35 HTTP/1.1");
+    assert_eq!(
+        seen[2],
+        "GET /1.0/operations/1/wait?project=orbit-instances&timeout=35 HTTP/1.1"
+    );
 }
 
 #[test]
@@ -847,7 +850,10 @@ fn freeze_and_unfreeze_stay_short() {
         );
         let seen = incus_requests(action);
         assert!(seen[1].contains(r#""timeout":5"#), "{seen:?}");
-        assert_eq!(seen[2], "GET /1.0/operations/1/wait?timeout=5 HTTP/1.1");
+        assert_eq!(
+            seen[2],
+            "GET /1.0/operations/1/wait?project=orbit-instances&timeout=5 HTTP/1.1"
+        );
     }
 }
 
