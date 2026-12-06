@@ -70,13 +70,14 @@ class JobTest(unittest.TestCase):
         real_batch_cases = runner.batch_cases
         argv = ['job', 'firewall:allow', '--file', str(CASES), '--evidence', self.directory.name, *extra]
         out = io.StringIO()
+        self.log = io.StringIO()
         with patch.object(fleet_module, 'candidate_delivery', side_effect=delivery), \
                 patch.object(runner.fleet_reset, 'reset', side_effect=self.reset), \
                 patch.object(fleet_module, 'prepare', side_effect=self.prepare), \
                 patch.object(runner, 'run_case', side_effect=self.run_case), \
                 patch.object(runner, 'batch_cases', side_effect=batch_cases), \
                 patch.dict(runner.os.environ, env or {}, clear=False), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(self.log):
             code = runner.main(argv)
         line = json.loads(out.getvalue().strip().splitlines()[-1]) if code != 3 else None
         verdict = json.loads(Path(line['verdict']).read_text()) if line else None
@@ -151,13 +152,18 @@ class JobTest(unittest.TestCase):
 
     def test_a_failed_setup_leaves_the_batch_unrun(self):
         self.fleet = None
+        recap = '\n'.join(f'{host} : ok=6 changed=4 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0'
+                          for host in ('nested-app-dev', 'nested-app-prod', 'nested-gateway'))
+        message = 'cannot prepare the proof fleet: exit 1, proof-observers.yml: exit 2, FAILED [nested-app-dev]\nPLAY RECAP\n' + recap
         def broken(mode='full'):
             self.events.append(('prepare',))
-            raise fleet_module.FleetError('cannot prepare the proof fleet: exit 1, nested node missing: app-prod')
+            raise fleet_module.FleetError(message)
         with patch.object(self, 'prepare', side_effect=broken):
             code, _, verdict = self.job('--batch', 'fresh-fleet')
         self.assertEqual(code, 1)
         self.assertTrue(all(case['failed'][0].startswith('batch setup: FleetError: cannot prepare') for case in verdict['cases']))
+        self.assertEqual(verdict['batches'][0]['setup']['failed'], ['FleetError: ' + message])
+        self.assertIn(message, self.log.getvalue())
 
     def test_one_batch_only_and_an_unknown_batch_is_refused(self):
         code, line, verdict = self.job('--batch', 'dual-stack')

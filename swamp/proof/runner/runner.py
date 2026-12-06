@@ -446,7 +446,7 @@ def command_setup(args):
     spec = spec_module.load(args.file, args.batches)
     done = setup_batch(spec, args.batch, Path(args.evidence or fleet_module.evidence_root()))
     failures = done['failed']
-    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': done['secs'], 'failed': [message[:200] for message in failures][:3]}))
+    print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': done['secs'], 'failed': failures[:3]}))
     if done['fingerprint'] is not None:
         print(json.dumps({'batch': args.batch, 'fingerprint': done['fingerprint']}))
     if done['agent'] is not None:
@@ -480,8 +480,8 @@ def command_prepare_base(args):
         try:
             fleet_module.prepare('check')
         except fleet_module.FleetError as error:
-            stale = str(error).startswith('cannot prepare the proof fleet: exit 4, stale: ')   # fleet.py exits 4 on a stamp that does not hold
-            print(json.dumps({'prepare_base': 'stale' if stale else 'failed', 'failed': [str(error)[:300]]}))
+            stale = error.returncode == 4  # fleet.py exits 4 on a stamp that does not hold
+            print(json.dumps({'prepare_base': 'stale' if stale else 'failed', 'failed': [str(error)]}))
             return 4 if stale else 1
         print(json.dumps({'prepare_base': 'current', 'secs': {'total': round(time.monotonic() - began, 1)}}))
         return 0
@@ -490,7 +490,7 @@ def command_prepare_base(args):
         build = round(time.monotonic() - began, 1)
         fleet = fleet_module.prepare('stamp')
     except fleet_module.FleetError as error:
-        print(json.dumps({'prepare_base': 'failed', 'failed': [str(error)[:300]]}))
+        print(json.dumps({'prepare_base': 'failed', 'failed': [str(error)]}))
         return 1
     print(json.dumps({'prepare_base': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source},
                       'inputs': fleet.setup.get('inputs'), 'secs': {'build': build, 'total': round(time.monotonic() - began, 1)},
@@ -659,8 +659,12 @@ def command_job(args, env=os.environ):
         entry['fingerprint'] = setup['fingerprint']
         entry['prepare'] = setup['setup']
         if setup['failed'] or setup['fleet'] is None:
-            entry['setup'] = {'failed': [message[:200] for message in setup['failed']][:3]}
-            results += unrun(cases, name, 'batch setup: ' + '; '.join(setup['failed'][:3]))
+            entry['setup'] = {'failed': setup['failed'][:3]}
+            if setup['fleet'] is None:
+                for message in entry['setup']['failed']:
+                    print(f'batch {name}: {message}', file=sys.stderr, flush=True)
+            summaries = [message.partition('\n')[0] for message in entry['setup']['failed']]
+            results += unrun(cases, name, 'batch setup: ' + '; '.join(summaries))
             continue
         fleet = setup['fleet']
         try:

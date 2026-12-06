@@ -144,11 +144,11 @@ class ProofReadyBaseTest(unittest.TestCase):
 
     def test_the_mode_reaches_the_preparation_process(self):
         done = completed(0, json.dumps({'nodes': NODES, 'agent': {}, 'executor': {}, 'setup': {'base': 'used'}}))
-        with patch.object(fleet_module.Fleet, 'must', return_value=done) as must:
+        with patch.object(fleet_module.subprocess, 'run', return_value=done) as must:
             fleet = fleet_module.prepare('base')
         self.assertEqual(must.call_args.args[0][-1], '--base')
         self.assertEqual(fleet.setup, {'base': 'used'})
-        with patch.object(fleet_module.Fleet, 'must', return_value=done) as must:
+        with patch.object(fleet_module.subprocess, 'run', return_value=done) as must:
             fleet_module.prepare()
         self.assertFalse(must.call_args.args[0][-1].startswith('--'))
 
@@ -174,7 +174,7 @@ class CheckTest(unittest.TestCase):
                                   ('cannot prepare the proof fleet: exit 1, nested node missing', 1, 'failed')):
             with self.subTest(word=word):
                 out = io.StringIO()
-                with patch.object(fleet_module, 'prepare', side_effect=fleet_module.FleetError(error) if error else None) as prepared, \
+                with patch.object(fleet_module, 'prepare', side_effect=fleet_module.FleetError(error, returncode=code) if error else None) as prepared, \
                         patch.object(fleet_module, 'candidate_delivery') as delivery, contextlib.redirect_stdout(out):
                     self.assertEqual(runner_module.main(['prepare-base', '--check']), code)
                 self.assertEqual(prepared.call_args.args, ('check',))
