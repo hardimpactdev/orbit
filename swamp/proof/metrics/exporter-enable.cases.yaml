@@ -2,41 +2,59 @@
 # They assert outcomes only: the HTTP, CLI and MCP reply, the Operation result, the member's units and ufw rows, and what Prometheus on
 # the Metrics Node scrapes (metrics_scrape: its container's StartedAt and its active targets' health).
 #
-# The `metrics-exporters` batch sets up through Orbit's own paths only. metrics_fixture enables Metrics on the gateway Node through
-# POST /api/v1/metrics, with a base converge of it, so the gateway's executor runs the host and docker families. production_instance
-# makes a Project, its default Instance on app-dev and an instance:clone of it to app-prod (no deploy), then base-converges app-prod and
-# app-dev, so both run the host family. Metrics enable selects app-dev and app-prod by their roles, so Swamp installed both exporters.
+# The `metrics-exporters` batch sets up through Orbit's own paths only. metrics_fixture enables Metrics on app-prod through
+# POST /api/v1/metrics, with its base converges, so app-prod's executor runs the host and docker families. base_converge then runs
+# node:converge --base on app-dev and the gateway Node, so both members run the host family. Metrics enable selects app-dev and the
+# gateway by their roles, so Swamp installed both exporters before the cases run.
 # Two steps are case inputs, not setup shortcuts: `executor_families` stands for a Node no converge has given the host family, and
 # `prometheus_down` for an outage of Prometheus on the Metrics Node. The case's cleanup puts both back. Exporter changes hold the Metrics
 # fence, so the cases run one at a time, in file order: each starts from the state the one before left.
 command: metrics:exporter:enable
 chart: metrics/exporter-enable
-target: app-prod
+target: app-dev
 sources: [gateway]
 baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy."
+  "case:pool-and-caddy-member": "Needs a member with an Orbit-rendered PHP pool and Caddy. The nested gateway Node cannot run Docker (no apparmor-off device; a separate fix), so Metrics stays on app-prod, the one Node with a production Instance. MetricsExporterReceiptPlanTest covers the pool and Caddy plan and the foreign-pool refusal; the gateway-as-Metrics-Node variant follows once the fleet fix lands."
+  "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy, including a running exporter disable."
   "case:footprint-foreign": "Needs a hand-edited PHP pool on a production Node; MetricsExporterReceiptPlanTest covers metrics.exporter_footprint_foreign."
-  "case:app-serves-after-reload": "The clone leaves the production Instance without a release, and instance:deploy is not proven in the nested fleet yet, so no app serves; the pool reload is proven by php-fpm -t in config.apply and the FPM exporter's target."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
 
 cases:
+
+  - id: reenable-swamp-enabled
+    batch: metrics-exporters
+    covers: [interop, idempotent, cli]
+    summary: Enabling the gateway Node, whose exporters Swamp installed, succeeds through the CLI and adds no second rule.
+    setup:
+      - metrics_scrape: {on: app-prod, save: before}
+    act:
+      - cli: {run: [metrics:exporter:enable, "${gateway.id}"], expect: {exit: 0, status: succeeded}}
+    expect:
+      - service: {on: gateway, name: prometheus-node-exporter, state: active}
+      - ufw:
+          on: gateway
+          family: 4
+          rows:
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+      - metrics_scrape: {on: app-prod, expect: {started: before, up: {gateway: [9100, 9102]}, others_up: true}}
 
   - id: enable-after-swamp-disable
     batch: metrics-exporters
     covers: [main, succeeded, receipt-plan, prometheus-hup]
     summary: >-
-      After a Swamp disable, enable runs on app-prod's and the gateway's executors: the exporters run, the Metrics Node is allowed once
-      on each port, and Prometheus scrapes app-prod without a restart while every other target stays up.
+      After a Swamp disable, enable runs on app-dev's and app-prod's executors: the exporters run, the Metrics Node is allowed once on
+      each port, and Prometheus scrapes app-dev without a restart while every other target stays up.
     setup:
-      - cli: {run: [metrics:exporter:disable, "${app-prod.id}"], expect: {exit: 0, status: succeeded}}
-      - metrics_scrape: {on: gateway, save: before}
+      - cli: {run: [metrics:exporter:disable, "${app-dev.id}"], expect: {exit: 0, status: succeeded}}
+      - metrics_scrape: {on: app-prod, save: before}
     act:
       - api:
           method: PUT
-          path: "metrics/exporters/${app-prod.id}"
+          path: "metrics/exporters/${app-dev.id}"
           body: {}
           expect:
             status: 202
@@ -47,39 +65,33 @@ cases:
               - {path: status, equals: succeeded}
               - {path: error_code, equals: null}
     expect:
-      - service: {on: app-prod, name: prometheus-node-exporter, state: active}
-      - service: {on: app-prod, name: orbit-cadvisor, state: active}
-      - service: {on: app-prod, name: orbit-fpm-exporter, state: active}
+      - service: {on: app-dev, name: prometheus-node-exporter, state: active}
+      - service: {on: app-dev, name: orbit-cadvisor, state: active}
       - ufw:
-          on: app-prod
+          on: app-dev
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9114/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9103/tcp, action: ALLOW, from: "${gateway.src}"}
-      - metrics_scrape: {on: gateway, expect: {started: before, up: {app-prod: [9100, 9102, 9114, 9103]}, others_up: true}}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+      - metrics_scrape: {on: app-prod, expect: {started: before, up: {app-dev: [9100, 9102]}, others_up: true}}
 
   - id: disable-swamp-after-rust-enable
     batch: metrics-exporters
     covers: [interop, swamp-disable]
     summary: The Swamp disable of an exporter Rust enabled leaves no exporter, no rule and no target behind.
     act:
-      - cli: {run: [metrics:exporter:disable, "${app-prod.id}"], expect: {exit: 0, status: succeeded}}
+      - cli: {run: [metrics:exporter:disable, "${app-dev.id}"], expect: {exit: 0, status: succeeded}}
     expect:
-      - service: {on: app-prod, name: prometheus-node-exporter, state: inactive}
-      - service: {on: app-prod, name: orbit-cadvisor, state: inactive}
-      - service: {on: app-prod, name: orbit-fpm-exporter, state: inactive}
+      - service: {on: app-dev, name: prometheus-node-exporter, state: inactive}
+      - service: {on: app-dev, name: orbit-cadvisor, state: inactive}
       - ufw:
-          on: app-prod
+          on: app-dev
           family: 4
           rows: []
           absent:
-            - {to: 9100/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9114/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9103/tcp, action: ALLOW, from: "${gateway.src}"}
-      - metrics_scrape: {on: gateway, expect: {absent: {app-prod: [9100, 9102, 9114, 9103]}}}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+      - metrics_scrape: {on: app-prod, expect: {absent: {app-dev: [9100, 9102]}}}
 
   - id: retry-after-mid-plan-failure
     batch: metrics-exporters
@@ -89,53 +101,63 @@ cases:
       enable succeeds and repeats nothing on the member.
     setup:
       # Case input: an outage of Prometheus on the Metrics Node. Cleanup starts it again.
-      - prometheus_down: {on: gateway}
+      - prometheus_down: {on: app-prod}
     act:
       - api:
           method: PUT
-          path: "metrics/exporters/${app-prod.id}"
+          path: "metrics/exporters/${app-dev.id}"
           body: {}
           expect:
             status: 202
             operation:
               - {path: status, equals: failed}
-      - prometheus_up: {on: gateway}
-      - metrics_scrape: {on: gateway, save: restarted}
+      - prometheus_up: {on: app-prod}
+      - metrics_scrape: {on: app-prod, save: restarted}
       - api:
           method: PUT
-          path: "metrics/exporters/${app-prod.id}"
+          path: "metrics/exporters/${app-dev.id}"
           body: {}
           expect:
             status: 202
             operation:
               - {path: status, equals: succeeded}
     expect:
-      - service: {on: app-prod, name: prometheus-node-exporter, state: active}
-      - ufw:
-          on: app-prod
-          family: 4
-          rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${gateway.src}"}
-      - metrics_scrape: {on: gateway, expect: {started: restarted, up: {app-prod: [9100, 9102]}, others_up: true}}
-
-  - id: reenable-swamp-enabled
-    batch: metrics-exporters
-    covers: [interop, idempotent, cli]
-    summary: Enabling app-dev, whose exporters Swamp installed, succeeds through the CLI and adds no second rule.
-    setup:
-      - metrics_scrape: {on: gateway, save: before}
-    act:
-      - cli: {run: [metrics:exporter:enable, "${app-dev.id}"], expect: {exit: 0, status: succeeded}}
-    expect:
       - service: {on: app-dev, name: prometheus-node-exporter, state: active}
       - ufw:
           on: app-dev
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${gateway.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${gateway.src}"}
-      - metrics_scrape: {on: gateway, expect: {started: before, up: {app-dev: [9100, 9102]}, others_up: true}}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+      - metrics_scrape: {on: app-prod, expect: {started: restarted, up: {app-dev: [9100, 9102]}, others_up: true}}
+
+  - id: enable-gateway-after-swamp-disable
+    batch: metrics-exporters
+    covers: [main, linux-default-host]
+    summary: >-
+      The gateway Node, which has the host family only from the Linux default, takes the same Rust enable after a Swamp disable,
+      without a Prometheus restart.
+    setup:
+      - cli: {run: [metrics:exporter:disable, "${gateway.id}"], expect: {exit: 0, status: succeeded}}
+      - metrics_scrape: {on: app-prod, save: before}
+    act:
+      - api:
+          method: PUT
+          path: "metrics/exporters/${gateway.id}"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - service: {on: gateway, name: prometheus-node-exporter, state: active}
+      - ufw:
+          on: gateway
+          family: 4
+          rows:
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+      - metrics_scrape: {on: app-prod, expect: {started: before, up: {gateway: [9100, 9102]}, others_up: true}}
 
   - id: enable-mcp
     batch: metrics-exporters
@@ -144,7 +166,7 @@ cases:
     act:
       - mcp:
           tool: metrics-exporter-enable
-          arguments: {node: "${app-prod.id}"}
+          arguments: {node: "${app-dev.id}"}
           is_error: false
           expect:
             json:
@@ -152,7 +174,7 @@ cases:
             operation:
               - {path: status, equals: succeeded}
     expect:
-      - service: {on: app-prod, name: prometheus-node-exporter, state: active}
+      - service: {on: app-dev, name: prometheus-node-exporter, state: active}
 
   - id: executor-unavailable
     batch: metrics-exporters
@@ -160,16 +182,16 @@ cases:
     summary: A member whose executor lacks the host family is refused with the Nodes to converge, before anything is recorded.
     setup:
       # Case input: a Node no converge has given the host family. Cleanup puts the families back.
-      - executor_families: {on: app-prod, without: [host]}
+      - executor_families: {on: app-dev, without: [host]}
     act:
       - api:
           method: PUT
-          path: "metrics/exporters/${app-prod.id}"
+          path: "metrics/exporters/${app-dev.id}"
           body: {}
           expect:
             status: 409
             json:
               - {path: error.code, equals: metrics.executor_unavailable}
-              - {path: error.details.converge.0.node_id, equals: "${app-prod.id}"}
+              - {path: error.details.converge.0.node_id, equals: "${app-dev.id}"}
     expect:
       - unchanged: {since: act, what: [operations]}

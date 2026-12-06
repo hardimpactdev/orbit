@@ -794,59 +794,14 @@ def metrics_fixture(fleet, node, enabled):
                          f'{(done["stderr"] or done["stdout"]).strip()[-300:]}')
 
 
-PRODUCTION_PROJECT = 'metrics-prod'
-PRODUCTION_SOURCE = ('https://github.com/laravel/prompts.git', 'main')
-PRODUCTION_SECONDS = 900
-
-
-def production_instance(fleet, node):
-    """A production Instance on `node` through the product API: a Project, its default Instance on app-dev, then instance:clone of
-    that default to `node`. The clone makes the production account and home with no release; no deploy runs. Nothing when the
-    Project already has an active production Instance on the Node."""
-    def call(method, path, body=None, follow=None, seconds=60):
-        answer = fleet.api({'method': method, 'path': '/api/v1/' + path, 'body': body, 'headers': {}, 'follow': follow, 'seconds': seconds},
-                           timeout=seconds + 60)
-        return answer.get('status'), (answer.get('body') or {}).get('data'), answer
-
-    def followed(what, answer):
-        operation = answer.get('operation') or {}
-        if answer.get('status') != 202 or operation.get('status') != 'succeeded':
-            raise FleetError(f"{what}: HTTP {answer.get('status')}, Operation {operation.get('id')} {operation.get('status')} "
-                             f"{operation.get('error_code')} {answer.get('operation_error') or ''}".strip())
-
-    target = int(fleet.nodes[node]['node_id'])
-    status, projects, _ = call('GET', 'projects')
-    if status != 200 or not isinstance(projects, list):
-        raise FleetError(f'cannot list the nested Gateway\'s Projects: HTTP {status}')
-    project = next((row for row in projects if isinstance(row, dict) and row.get('slug') == PRODUCTION_PROJECT), None)
-    if project is None:
-        repository, branch = PRODUCTION_SOURCE
-        status, project, answer = call('POST', 'projects', {'slug': PRODUCTION_PROJECT, 'type': 'laravel-package', 'repository_url': repository,
-                                                            'default_branch': branch, 'root': '.'})
-        if status != 201 or not isinstance(project, dict):
-            raise FleetError(f'cannot create the Project {PRODUCTION_PROJECT}: HTTP {status} {str(answer.get("body"))[:300]}')
-    status, instances, _ = call('GET', 'instances')
-    if status != 200 or not isinstance(instances, list):
-        raise FleetError(f'cannot list the Instances of {PRODUCTION_PROJECT}: HTTP {status}')
-    rows = [row for row in instances if isinstance(row, dict) and int(row.get('project_id') or 0) == int(project['id'])]
-    if any(int(row.get('node_id') or 0) == target and row.get('status') == 'active' for row in rows):
-        return
-    default = next((row for row in rows if row.get('name') == 'default'), None)
-    if default is None:
-        status, _, answer = call('POST', 'instances', {'project_id': int(project['id']), 'node_id': int(fleet.nodes['app-dev']['node_id']), 'name': 'default'},
-                                 follow='data.id', seconds=PRODUCTION_SECONDS)
-        followed(f'the default Instance of {PRODUCTION_PROJECT}', answer)
-        default = {'id': int(answer['body']['data']['target_id'])}
-    _, _, answer = call('POST', f"instances/{int(default['id'])}/clone", {'node_id': target, 'name': 'production', 'preview_name': PRODUCTION_PROJECT},
-                        follow='data.id', seconds=PRODUCTION_SECONDS)
-    followed(f'the production clone of {PRODUCTION_PROJECT} to {node}', answer)
-    # The host family arrives only with a base converge: the members' executors then report the exporter actions.
-    for member in (node, 'app-dev'):
-        done = fleet.cli(['node:converge', str(fleet.nodes[member]['node_id']), '--base'])
-        status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
-        if done['rc'] or status != 'succeeded':
-            raise FleetError(f'{member}: the base converge did not succeed: rc {done["rc"]}, {status}, '
-                             f'{(done["stderr"] or done["stdout"]).strip()[-300:]}')
+def base_converge(fleet, node):
+    """A base converge of the Node through the product path (`node:converge <id> --base`), followed to its end: the executor families
+    a role or the Linux default enables arrive only this way."""
+    done = fleet.cli(['node:converge', str(fleet.nodes[node]['node_id']), '--base'])
+    status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
+    if done['rc'] or status != 'succeeded':
+        raise FleetError(f'{node}: the base converge did not succeed: rc {done["rc"]}, {status}, '
+                         f'{(done["stderr"] or done["stdout"]).strip()[-300:]}')
 
 
 def database_servers(fleet):

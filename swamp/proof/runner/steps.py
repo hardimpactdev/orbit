@@ -1896,14 +1896,13 @@ PROMETHEUS_CONTAINER = 'orbit-metrics-prometheus'
 SCRAPE_SECONDS = 120
 
 
-def production_instance(run, args):
-    """Batch setup only: a production Instance on the Node through the product API (fleet.production_instance): a Project, its
-    default Instance on app-dev and instance:clone of it to the Node. No deploy runs."""
-    node = nodes_of(run, 'production_instance', args['on'])[0]
-    try:
-        fleet_module.production_instance(run.fleet, node)
-    except fleet_module.FleetError as error:
-        raise Infra(f'production_instance {node}: {error}') from None
+def base_converge(run, args):
+    """Batch setup only: a base converge of each Node through the product path (fleet.base_converge)."""
+    for node in nodes_of(run, 'base_converge', args['nodes']):
+        try:
+            fleet_module.base_converge(run.fleet, node)
+        except fleet_module.FleetError as error:
+            raise Infra(f'base_converge {node}: {error}') from None
     return []
 
 
@@ -2306,7 +2305,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'production_instance': production_instance, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'base_converge': base_converge, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
