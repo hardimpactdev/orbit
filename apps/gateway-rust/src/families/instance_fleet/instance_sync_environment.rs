@@ -244,6 +244,22 @@ fn writes(
     writes
 }
 
+/// The read that checked a write's target: `keys-<i>` for `write-<i>`, `testing-file-<i>` for `write-testing-<i>`.
+fn checked_by(write: &str) -> String {
+    write.strip_prefix("write-testing-").map_or_else(
+        || write.replacen("write-", "keys-", 1),
+        |index| format!("testing-file-{index}"),
+    )
+}
+
+/// The revision a guarded write requires: the checked file's digest, owner, group and mode, or `None` for a file that was
+/// absent (`expect_absent`).
+fn guard(checked: &Value) -> Option<Value> {
+    (checked["state"] == "present").then(|| {
+        json!({"sha256": checked["sha256"], "uid": checked["uid"], "gid": checked["gid"], "mode": checked["mode"]})
+    })
+}
+
 /// What a failed run left, as the settlement reports it: nothing is rolled back, so each file the plan would write is
 /// either written (its write is done) or not. Empty lists when the run failed before it knew the application folders.
 pub(in crate::families) fn written(input: &Value, steps: &[StepRow]) -> Value {
@@ -466,11 +482,16 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
     let writes = writes(&admitted, &folders, &tracked);
     for (name, path, digest) in &writes {
         if step(name).is_none() {
-            return emit(
-                name.clone(),
-                json!({"action": "file.ensure", "input": {"state": "file", "path": path, "at": at,
-                "content": {"blob": {"sha256": digest}}, "owner": owner}}),
-            );
+            // The guarded stage-then-rename write: it requires the exact file the checks read (or none), so a write
+            // that dies midway never leaves a truncated file, and a file changed since the check is refused.
+            let checked = output(&checked_by(name)).unwrap_or(Value::Null);
+            let mut input = json!({"state": "file", "path": path, "at": at,
+                "content": {"blob": {"sha256": digest}}, "owner": owner});
+            match guard(&checked) {
+                Some(revision) => input["from_revision"] = revision,
+                None => input["expect_absent"] = json!(true),
+            }
+            return emit(name.clone(), json!({"action": "file.ensure", "input": input}));
         }
     }
     if admitted.laravel {
@@ -707,11 +728,21 @@ mod tests {
         rows.push(row(
             "keys-0",
             "done",
-            Some(json!({"state": "present", "type": "file", "keys": ["APP_KEY"]})),
+            Some(json!({"state": "present", "type": "file", "keys": ["APP_KEY"],
+                "sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"})),
         ));
         rows.push(row("keys-1", "done", Some(json!({"state": "absent"}))));
         let mut forced = input();
         forced["force"] = json!(true);
+        let spec_of = |rows: &[StepRow]| match next(&forced, rows).unwrap() {
+            Next::Step { spec, .. } => spec,
+            other => panic!("{}", named(other)),
+        };
+        assert_eq!(spec_of(&rows)["input"]["from_revision"],
+            json!({"sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"}), "write-0 requires the checked file");
+        let mut absent = rows.clone();
+        absent.push(row("write-0", "done", Some(json!("1"))));
+        assert_eq!(spec_of(&absent)["input"]["expect_absent"], json!(true), "write-1's checked file was absent");
         for (name, output) in [
             ("write-0", "1"),
             ("write-1", "0"),

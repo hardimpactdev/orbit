@@ -48,7 +48,8 @@ final readonly class StartInstanceEnvironmentSyncAction
             if (! $instance->environmentValues()->exists()) {
                 throw new ResourceOperationException('env.configuration_missing', 'Import or store environment configuration before synchronization.', 409);
             }
-            // For a release container the locked guest checks the real file and its tracked status.
+            // A host checkout's file is checked here from the key names the Node agent reports. In a serving release container
+            // the engine's planner reads each live file's key names and Git's tracked status before its first write.
             $testingSkip = $target === null ? $this->observed->admit($instance, $context, $force) : null;
             // The serving release keeps the Valkey routes it was selected with; a changed route needs a deploy.
             $input = ['instance_id' => $instance->id, 'direct_environment' => $this->sync->plan($context, includeRuntime: $target === null, testingSkip: $testingSkip,

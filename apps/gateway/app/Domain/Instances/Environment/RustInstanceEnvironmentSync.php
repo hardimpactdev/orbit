@@ -134,7 +134,8 @@ final readonly class RustInstanceEnvironmentSync
         'laravel.config.cache', 'systemd.unit.read', 'systemd.unit.restart'];
 
     private const array ReleaseFeatures = ['file.read_at', 'file.read_content', 'file.read_link_revision', 'file.read.guest_dotenv_keys',
-        'git.worktree.tracked', 'git.at_safe_directory', 'incus.instance.read_devices', 'systemd.unit.read_at', 'systemd.unit.restart_at'];
+        'git.worktree.tracked', 'git.at_safe_directory', 'incus.instance.read_devices', 'systemd.unit.read_at', 'systemd.unit.restart_at',
+        'file.ensure.guest_path_guard'];
 
     /**
      * Binds a sync of the serving release container to the engine's dynamic planner, which checks the release, every target

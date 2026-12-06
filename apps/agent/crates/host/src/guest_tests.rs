@@ -1073,7 +1073,8 @@ fn file_read_dotenv_keys_at_answers_names_owner_and_mode_but_no_value() {
     let answer = read("/srv/.env").expect("read");
     assert!(!answer.to_string().contains("marker-7f3a"), "{answer}");
     assert_eq!(answer, json!({"state": "present", "type": "file", "uid": 1000, "gid": 1000,
-        "mode": format!("{:04o}", meta.mode() & 0o7777), "keys": ["APP_URL", "SECRET"]}));
+        "mode": format!("{:04o}", meta.mode() & 0o7777), "sha256": crate::sha256(b"SECRET=marker-7f3a\nexport APP_URL=x\n"),
+        "keys": ["APP_URL", "SECRET"]}));
     assert_eq!(read("/srv/missing"), Ok(json!({"state": "absent"})));
     std::fs::create_dir(made.guest("/srv/dir")).expect("a folder");
     std::os::unix::fs::symlink("/srv/.env", made.guest("/srv/linked")).expect("a link");

@@ -136,6 +136,8 @@ pub enum Read {
         gid: u32,
         /// Octal permission bits.
         mode: String,
+        /// The SHA-256 of the file's bytes, so a later write can require this exact file (`from_revision`).
+        sha256: String,
         /// The names the file's dotenv assignments set, sorted, without repeats.
         keys: Vec<String>,
     },
@@ -471,7 +473,14 @@ fn guest_dotenv_keys(system: &impl System, at: &At, shown: &str) -> Result<Read,
         crate::guest::Found::Plain(plain) => plain,
     };
     let (uid, gid) = guest.guest_ids(plain.uid, plain.gid).map_err(failed)?;
-    Ok(Read::DotenvKeys { kind: "file", uid, gid, mode: format!("{:04o}", plain.mode), keys: dotenv_names(&plain.bytes) })
+    Ok(Read::DotenvKeys {
+        kind: "file",
+        uid,
+        gid,
+        mode: format!("{:04o}", plain.mode),
+        sha256: crate::sha256(&plain.bytes),
+        keys: dotenv_names(&plain.bytes),
+    })
 }
 
 fn guest_line_prefix(system: &impl System, at: &At, path: &str, prefix: &str) -> Result<Read, Failure> {
