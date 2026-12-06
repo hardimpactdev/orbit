@@ -1377,19 +1377,25 @@ The entry is read in one call and changed in the next, so an entry swapped in be
 
 ##### file.read inside an instance
 
-`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read). The Node runs `incus file pull`, and nothing runs in the instance.
+`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read). The Node runs `incus file pull`, or for a FIFO, socket or device only `fstat`s the entry, and nothing runs in the instance.
 
 Its content stays as it was, but the Incus daemon opens a plain file in the instance plainly, so that entry's access time advances on the read. A final link's target is never opened, so its access time stays.
 
-It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
+It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`. A final link is never followed.
+
+A FIFO, socket or device in a verified local container (verified as [Row 2 options](#row-2-options) describes) is never opened for reading. Its entry opens `O_PATH | O_NOFOLLOW` from the container's root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and is only `fstat`ed. It answers `uid`, `gid` and `mode`, the numeric owner and permission bits inside the instance, and no `sha256`. A host id that the instance does not map reads as `65534`, as `stat` inside the instance shows it. A nested Node's `/run/orbit-executor.sock` reads `socket` this way. Any other entry, and a container that cannot be verified, is read through `incus file` as follows.
+
+Real check, 2026-12-06, in a migration clone against its nested Node `nested-app-dev` with the production `NodeSystem`: `/run/orbit-executor.sock` read `socket` with `uid` 0 and `mode` `0660`, where `incus file pull` fails `no such device or address`; the bind-mounted `/dev/null` read `char_device` owned by 65534; `/etc/hostname` read as before.
+
+A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
 
 Every pull of the read, the probe of the entry's type included, runs as `prlimit --fsize=1048577:1048577 -- incus …`, so the kernel stops the client's write on the Node at 1 MiB and one byte.
 
 A copy that reaches that bound fails `file.read_failed` as larger than the read bound, with or without `content`, and its partial copy goes with the private folder. So a file read with `at` holds at most 1 MiB, and a device that keeps producing bytes, such as `/dev/zero`, never fills the Node's `/tmp`.
 
-`content` on a folder or a link fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. Only a path that is gone answers `absent`, also when it goes between the probe and the copy. A refused or broken transport at either call, a folder in the file's place at the copy, or a staged copy whose owner or bytes cannot be read fails `file.read_failed`. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
+`content` on anything but a plain file fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. Only a path that is gone answers `absent`, also when it goes between the probe and the copy. A refused or broken transport at either call, a folder in the file's place at the copy, or a staged copy whose owner or bytes cannot be read fails `file.read_failed`. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
 
-Named limits, beside those of `incus file` above: a device within the bound reads as a file, and a folder or a link has no owner or mode in the answer. A FIFO reads as a file at the probe, and its copy fails `file.read_failed`: Incus answers `illegal seek`, or, with no writer, the pull waits until its 300 s limit.
+Named limits, beside those of `incus file` above: a folder or a link has no owner or mode in the answer. Some limits apply only in an instance that cannot be verified as a local container. There, a device within the bound reads as a file, and a socket fails `file.read_failed`. A FIFO reads as a file at the probe, and its copy fails `file.read_failed`: Incus answers `illegal seek`, or, with no writer, the pull waits until its 300 s limit.
 
 A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
 
@@ -1423,7 +1429,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -2049,7 +2055,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
-| `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file`, or a FIFO, socket or device `fstat`ed through its `O_PATH` entry |
 | `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |

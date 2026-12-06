@@ -1781,6 +1781,21 @@ fn file_read_content_of_anything_but_a_plain_file_fails_and_a_missing_file_answe
 }
 
 #[test]
+fn file_read_answers_the_type_owner_and_mode_of_a_socket_without_opening_it() {
+    let fake = Fake::new();
+    fs::create_dir_all(fake.path("/run")).expect("run");
+    let _listener = std::os::unix::net::UnixListener::bind(fake.path("/run/x.sock")).expect("socket");
+    fs::set_permissions(fake.path("/run/x.sock"), fs::Permissions::from_mode(0o660)).expect("mode");
+    let meta = fs::symlink_metadata(fake.path("/run/x.sock")).expect("meta");
+    assert_eq!(
+        file_read(&fake, &json!({"path": "/run/x.sock"})).expect("socket"),
+        Read::Present { kind: "socket", sha256: None, link_sha256: None, uid: meta.uid(), gid: meta.gid(), mode: "0660".to_owned(), content: None, size: None, listing: None },
+    );
+    let range = json!({"offset": 0, "length": 1});
+    assert_eq!(file_read(&fake, &json!({"path": "/run/x.sock", "content": range})).expect_err("content").code, "file.read_failed");
+}
+
+#[test]
 fn file_read_refuses_a_content_length_outside_one_to_32_kib_and_any_other_shape() {
     let fake = Fake::new();
     fake.write("/etc/app.conf", b"listen = 9000\n");
