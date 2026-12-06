@@ -1983,7 +1983,9 @@ def rule_add(run, args):
     source = args.get('from', 'any')
     match = '' if source == 'any' else f"{'ip6' if ':' in source else 'ip'} saddr {source} "
     verdict = 'accept' if action == 'allow' else 'drop'
-    added = run.fleet.sh(node, f'nft add rule inet {NFT_TABLE} input {match}{proto} dport {port} counter {verdict} comment "{comment}"')
+    # One argument, so nft itself sees the quotes around the comment.
+    command = f'add rule inet {NFT_TABLE} input {match}{proto} dport {port} counter {verdict} comment "{comment}"'
+    added = run.fleet.sh(node, f'nft {shlex.quote(command)}')
     if added.returncode:
         raise Infra(f'rule_add: nft failed: {added.stderr.strip()[-200:]}')
     time.sleep(NFT_STATUS_SECONDS)

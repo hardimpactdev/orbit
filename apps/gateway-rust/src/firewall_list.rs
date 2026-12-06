@@ -482,12 +482,10 @@ pub(crate) fn entry(
         .live
         .iter()
         .filter(|row| {
+            // Orbit's own rules show only with --managed; `orbit:rule-<id>` names an operator rule on nftables.
+            let comment = row["comment"].as_str().unwrap_or_default();
             matches!(row["match"].as_str(), Some("unmanaged" | "drift"))
-                && (managed.is_some()
-                    || !row["comment"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .starts_with("orbit:"))
+                && (managed.is_some() || !comment.starts_with("orbit:") || comment.starts_with("orbit:rule-"))
         })
         .cloned()
         .collect();
