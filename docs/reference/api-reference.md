@@ -58,6 +58,8 @@ The generator applies these schema rules:
 
 The settings patch and panel upsert use the same schema for a [Conn panel item](/reference/conn#panels). Its `driver` must be `builtin` or `orbit` and selects the required and forbidden fields while leaving additional item properties open. For an Orbit panel, `anyOf` requires at least one of `url`, `previewUrl`, or `dev`. The `dev` object requires its own loopback URL.
 
+The [analytics credentials PUT](/reference/analytics#credentials) adds schema rules for its partial update. The OpenAPI document and MCP tool require at least one credential and pair each Plugins token with its site domain. Credential values are write-only.
+
 Manual schemas can lag behind runtime validators: for example, `agent:facts` currently hard-codes five `kind` values (`host`, `units`, `checkout`, `checkouts`, `packages`), while `NodeFactKind` also accepts `metrics`, `ufw`, `env_keys`, and `accounts`.
 
 For example, `DELETE /api/v1/conn/environments/{environment}` generates the bodyless destructive `conn-environment-unregister` tool returning 200 `{environment_id, removed}` and documenting `node_access.required` (403), `conn.environment_is_instance` (409), and `operation.target_busy` (409) ([Unregister a host server](/reference/conn#unregister-a-host-server)).

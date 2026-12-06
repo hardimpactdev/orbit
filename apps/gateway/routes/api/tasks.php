@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 use App\Http\Controllers\Api\AgentThreadsController;
 use App\Http\Controllers\Api\DependencyBatchMergeController;
-use App\Http\Controllers\Api\ProofPoolController;
-use App\Http\Controllers\Api\ProofRunsController;
+use App\Http\Controllers\Api\RetiredProofController;
 use App\Http\Controllers\Api\TaskEgressController;
 use App\Http\Controllers\Api\TaskGroupsController;
 use App\Http\Controllers\Api\TaskInsightsController;
@@ -25,6 +24,11 @@ Route::middleware([
     RequireActiveWireGuardPeer::class,
     RequireNodeAccess::class,
 ])->group(function (): void {
+    // ADR 0277: the proof routes are retired. For one release they answer 410 proof.retired, outside the tasks extension, and record no
+    // command Activity; they are left out of the API reference and the MCP tools (bin/docs-openapi RETIRED_ACTIONS).
+    foreach (['proof/run', 'proof/verify', 'proof/pool/drain', 'proof/pool/resume'] as $retired) {
+        Route::post($retired, [RetiredProofController::class, 'refuse'])->withoutMiddleware(RecordCommandActivity::class);
+    }
     Route::get('tasks/status', [TasksController::class, 'status'])->middleware(RouteRustFamily::class.':tasks')->name('task:status');
     Route::middleware(RequireEnabledExtension::class.':tasks')->group(function (): void {
         Route::get('tasks/{task}/swamp-runs', [TaskSwampRunsController::class, 'show'])
@@ -58,11 +62,6 @@ Route::middleware([
             ->whereNumber('task')->name('task:comment:create');
         Route::get('tasks/{task}/comments', [TaskGroupsController::class, 'comments'])
             ->whereNumber('task')->name('task:comment:list');
-        Route::post('proof/run', [ProofRunsController::class, 'store'])->middleware(RouteRustFamily::class.':proof')->name('proof:run');
-        Route::post('proof/verify', [ProofRunsController::class, 'verify'])->middleware(RouteRustFamily::class.':proof')->name('proof');
-        Route::post('proof/pool/drain', [ProofPoolController::class, 'drain'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:drain');
-        Route::post('proof/pool/resume', [ProofPoolController::class, 'resume'])->middleware(RouteRustFamily::class.':proof')->name('proof:pool:resume');
-
         Route::post('tasks/{task}/sync', [TaskGroupsController::class, 'sync'])
             ->whereNumber('task')->middleware(RequireTaskLevel::class.':parent')->name('task:sync');
         Route::post('tasks/{task}/dependency-merge', [DependencyBatchMergeController::class, 'store'])

@@ -17,6 +17,7 @@ use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
 use App\Domain\Settings\SettingValueProtection;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Metrics\NativeMetricsCredentialManager;
 use App\Infrastructure\Swamp\SwampCommandStep;
 use App\Jobs\Operations\ReconcileSwampOperations;
@@ -112,12 +113,24 @@ it('keeps the original full 202 even when a zero-step start settles before the r
     ]);
 })->with(['enable' => true, 'disable' => false]);
 
-it('keeps the stock start when the request or the shared worker is outside the approved slice', function (string $guard): void {
-    $this->preferences->put($this->target->id, ExporterPreference::Disabled);
-    $worker = $this->worker;
+it('runs Enable on the local plan whatever the stored preference', function (string $guard): void {
     match ($guard) {
         'same preference' => $this->preferences->put($this->target->id, ExporterPreference::Enabled),
         'missing preference' => DB::table('settings')->where('key', ExporterPreferenceRepository::KEY)->delete(),
+        default => throw new LogicException('Unknown test guard'),
+    };
+    Http::fake(['*/engine/local-plans' => Http::response($this->worker)]);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
+    $id = $this->putJson($this->url)->assertAccepted()->json('data.id');
+    expect(RustLocalOperation::owns(Operation::query()->findOrFail($id)))->toBeTrue()
+        ->and($this->preferences->get($this->target->id))->toBe(ExporterPreference::Enabled);
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+})->with(['same preference', 'missing preference']);
+
+it('refuses Enable with no Swamp start when the request or the shared worker is outside the approved slice', function (string $guard, int $status, string $code): void {
+    $this->preferences->put($this->target->id, ExporterPreference::Disabled);
+    $worker = $this->worker;
+    match ($guard) {
         'assignment' => $this->gateway->roles()->create(['role' => 'metrics', 'status' => 'provisioning']),
         'transition' => Operation::query()->create(['kind' => 'metrics.disable', 'target_type' => 'metrics', 'target_id' => $this->target->id,
             'node_id' => $this->target->id, 'input' => [], 'status' => 'queued']),
@@ -128,12 +141,18 @@ it('keeps the stock start when the request or the shared worker is outside the a
     };
     Http::fake(['*/engine/local-plans' => $guard === 'worker unavailable' ? Http::failedConnection() : Http::response($worker)]);
     $this->mock(MachineBus::class)->shouldNotReceive('publishStart');
-    $id = $this->putJson($this->url)->assertAccepted()->json('data.id');
-    $operation = Operation::query()->findOrFail($id);
-    expect(RustLocalOperation::owns($operation))->toBeFalse()
-        ->and($operation->state['swamp_start']['workflow'])->toBe('operation-metrics-exporter-enable');
-    Bus::assertDispatched(StartAdmittedSwampRun::class, fn ($job): bool => $job->operationId === $id);
-})->with(['same preference', 'missing preference', 'assignment', 'transition', 'version', 'wrong store', 'worker unavailable']);
+    $before = Operation::query()->count();
+    $this->putJson($this->url)->assertStatus($status)->assertJsonPath('error.code', $code);
+    expect(Operation::query()->count())->toBe($before)
+        ->and($this->preferences->get($this->target->id))->toBe(ExporterPreference::Disabled);
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+})->with([
+    'assignment' => ['assignment', 409, 'operation.target_busy'],
+    'transition' => ['transition', 409, 'operation.target_busy'],
+    'version' => ['version', 503, 'operation.kind_unavailable'],
+    'wrong store' => ['wrong store', 503, 'operation.kind_unavailable'],
+    'worker unavailable' => ['worker unavailable', 503, 'operation.kind_unavailable'],
+]);
 
 it('rechecks assignments after the preflight and keeps the Disable target rejection', function (): void {
     $this->preferences->put($this->target->id, ExporterPreference::Disabled);
@@ -143,11 +162,11 @@ it('rechecks assignments after the preflight and keeps the Disable target reject
         return Http::response($this->worker);
     }]);
     $this->mock(MachineBus::class)->shouldNotReceive('publishStart');
-    $this->putJson($this->url)->assertAccepted();
+    $this->putJson($this->url)->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
     $this->deleteJson($this->url)->assertUnprocessable()->assertJsonPath('error.code', 'node.role_conflict');
     Http::assertSentCount(1);
-    Bus::assertDispatchedTimes(StartAdmittedSwampRun::class, 1);
-    expect($this->preferences->get($this->target->id))->toBe(ExporterPreference::Enabled);
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
+    expect($this->preferences->get($this->target->id))->toBe(ExporterPreference::Disabled);
 });
 
 it('rejects Disable when a target assignment appears between the preflight and writer', function (): void {
@@ -325,7 +344,7 @@ it('hands a credential reset receipt to the Rust worker, while other local plans
 
     Http::fake(['*/engine/receipt' => Http::response(null, 204)]);
     $receipt = ['node' => $this->target->id, 'line' => ['operation' => $reset->id.':rotate', 'status' => 'output', 'stdout' => '{"verified":true}']];
-    expect(app(App\Infrastructure\Engine\RustEngineWorker::class)->deliverIfOwned($reset->id, 'receipt', $receipt))->toBeTrue();
+    expect(app(RustEngineWorker::class)->deliverIfOwned($reset->id, 'receipt', $receipt))->toBeTrue();
     Http::assertSent(fn ($request): bool => str_ends_with($request->url(), '/engine/receipt')
         && $request['line']['operation'] === $reset->id.':rotate');
 

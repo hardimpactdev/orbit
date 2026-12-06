@@ -62,6 +62,7 @@ describe(GatewayStatusCommand::class, function (): void {
             'auto_release' => null,
             'doctor' => null,
             'reconcile' => null,
+            'forge_overrides' => null,
             'request_id' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844',
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
@@ -113,6 +114,7 @@ describe(GatewayStatusCommand::class, function (): void {
             'auto_release' => null,
             'doctor' => null,
             'reconcile' => null,
+            'forge_overrides' => null,
             'request_id' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844',
         ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
@@ -318,4 +320,26 @@ it('renders one reconcile line with the same facts as JSON', function (?array $r
     'not run' => [['finished_at' => null, 'last_pass_ms' => null, 'unsettled_count' => 0], 'Reconcile: not run yet, unsettled 0'],
     'recorded' => [['finished_at' => '2026-11-12T12:00:00Z', 'last_pass_ms' => 6.125, 'unsettled_count' => 2], 'Reconcile: finished 2026-11-12T12:00:00Z, last pass 6.125 ms, unsettled 2'],
     'zero duration' => [['finished_at' => '2026-11-12T12:00:00Z', 'last_pass_ms' => 0, 'unsettled_count' => 0], 'Reconcile: finished 2026-11-12T12:00:00Z, last pass 0 ms, unsettled 0'],
+]);
+
+it('names forge origins only when one differs from its default, and keeps {} in JSON', function (mixed $overrides, ?string $line, string $json): void {
+    app(GatewayConfigRepository::class)->add(new GatewayProfile(name: 'test', url: 'https://10.70.0.1'));
+    MockClient::global([ShowGatewayStatusRequest::class => MockResponse::make([
+        'data' => ['forge_overrides' => $overrides],
+        'meta' => ['request_id' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844'],
+    ])]);
+
+    Artisan::call('gateway:status');
+    $output = Artisan::output();
+    if ($line === null) {
+        expect($output)->not->toContain('Forge origins:');
+    } else {
+        expect($output)->toContain($line);
+    }
+    Artisan::call('gateway:status', ['--json' => true]);
+    expect(Artisan::output())->toContain('"forge_overrides":'.$json.',');
+})->with([
+    'not visible' => [null, null, 'null'],
+    'all defaults' => [new stdClass, null, '{}'],
+    'overridden' => [['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080'], 'Forge origins: ORBIT_GITHUB_API_URL=http://127.0.0.1:18080', '{"ORBIT_GITHUB_API_URL":"http://127.0.0.1:18080"}'],
 ]);

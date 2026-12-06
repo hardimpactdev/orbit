@@ -109,6 +109,13 @@ final class GatewayStatusCommand extends GatewayCommand
             ConsoleWriter::write($this->output, $line.', unsettled '.$reconcile['unsettled_count']."\n");
         }
 
+        // Only a Gateway pointed away from the public forges and registries says so.
+        if ($status->forgeOverrides !== null && $status->forgeOverrides !== []) {
+            $origins = array_map(static fn (string $setting, string $origin): string => "{$setting}={$origin}",
+                array_keys($status->forgeOverrides), $status->forgeOverrides);
+            ConsoleWriter::write($this->output, 'Forge origins: '.implode(', ', $origins)."\n");
+        }
+
         return self::SUCCESS;
     }
 

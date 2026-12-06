@@ -106,7 +106,12 @@ pub(crate) fn register_vault(routing: &mut Routing) {
     });
 }
 
+/// An exporter Operation bound to a receipt plan (members and the Metrics Node) runs the shared receipt engine; one with no
+/// Metrics role is the preference-only local plan, settled here.
 async fn advance_metrics(id: i64, deadline: bool) -> laravel::Result<()> {
+    if metrics_exporter::receipt_bound(id).await? {
+        return super::receipt_plan::advance(id, deadline).await;
+    }
     let _writer = crate::engine::WRITER.lock().await;
     let mut tx = crate::activity_http::gateway_db()?.begin().await?;
     crate::engine::claim(&mut tx, id).await?;
@@ -194,7 +199,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     super::EngineHandler {
         supports: metrics_exporter::for_kind,
         advance: |id, deadline| Box::pin(advance_metrics(id, deadline)),
-        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+        on_receipt: |node, line| Box::pin(metrics_exporter::on_receipt(node, line)),
     },
     super::EngineHandler {
         supports: |kind| {

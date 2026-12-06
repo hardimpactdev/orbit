@@ -35,6 +35,12 @@ uncovered:
   "match:unverifiable": "No case runs before the agent reported its firewall or with a rule Orbit cannot compare. Proposed: a batch that starts the Node agent after the list."
   "state:provisioning": "A rule in the provisioning or removing status exists only while a write runs. The failed status has its own case."
 
+batches:
+  nft-node-down:
+    summary: As nft-fleet. A case stops a Node, its agent and SSH, so no other case may share it.
+    setup:
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+
 cases:
   # Main path: no flags, several Nodes.
   - id: all-nodes

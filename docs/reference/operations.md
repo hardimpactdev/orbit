@@ -22,6 +22,7 @@ Operations execute on one of these backends depending on kind and configuration:
 - **Gateway engine:** Runs firewall allow, deny, remove and migrate over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
 - **Node role removal:** The Rust Gateway runs `node.role_remove` as a receipt plan of typed executor orders on each Node it names ([Gateway engine](/reference/gateway-engine#node-role-removal)).
 - **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
+- **Metrics exporter enable:** The Rust Gateway runs `metrics.exporter_enable` as one receipt plan across the member and the Metrics Node. Without a Metrics Node, it records only the preference.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 
@@ -105,6 +106,8 @@ Unbound admissions with zero attempts have a separate 600-second admission budge
 [Operations that only store an exporter preference](/reference/gateway-engine#preference-only-metrics-exporter-operations-in-the-development-spike) keep their admission deadline through Rust settlement. Their local successes are excluded from native run budget history.
 
 A `tasks.cancel` that waits for its task copy's `instance.destroy` has no deadline: it is recorded `running` without a lock, and it ends when the destroy ends, succeeded or failed with the destroy's error code. The destroy's budget bounds it, except a [signed clone removal](/reference/gateway-engine#instancedestroy), which stays fenced past its budget until its Node returns the result ([`task:cancel`](/cli/task/cancel)).
+
+A handoff `tasks.check` on the executor that waits for its child `tasks.sync` has no deadline of its own either. It is recorded `running` without the copy's lock, and the sync's budget bounds it. When the sync ends, the check takes the copy's lock and binds its plan. A cancel of the waiting check cancels the sync ([The handoff check merges main first](/reference/tasks#the-handoff-check-merges-main-first)).
 
 The private Rust Metrics exporter preference plan records `operation.timed_out` when its deadline expires before settlement. It has no executor step to cancel.
 

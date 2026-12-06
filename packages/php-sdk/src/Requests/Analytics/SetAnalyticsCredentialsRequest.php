@@ -12,7 +12,7 @@ use Saloon\Http\Response;
 use Saloon\Traits\Body\HasJsonBody;
 use SensitiveParameter;
 
-/** Stores a Plausible Stats API key. The key is never returned. */
+/** Adds or replaces the supplied Plausible credentials. */
 final class SetAnalyticsCredentialsRequest extends GatewayRequest implements HasBody
 {
     use HasJsonBody;
@@ -22,7 +22,14 @@ final class SetAnalyticsCredentialsRequest extends GatewayRequest implements Has
 
     public function __construct(
         #[SensitiveParameter]
-        private readonly string $apiKey,
+        private readonly ?string $apiKey = null,
+        #[SensitiveParameter]
+        private readonly ?string $managementEmail = null,
+        #[SensitiveParameter]
+        private readonly ?string $managementPassword = null,
+        private readonly ?string $pluginsDomain = null,
+        #[SensitiveParameter]
+        private readonly ?string $pluginsToken = null,
     ) {}
 
     public function resolveEndpoint(): string
@@ -38,9 +45,15 @@ final class SetAnalyticsCredentialsRequest extends GatewayRequest implements Has
         );
     }
 
-    /** @return array{api_key: string} */
+    /** @return array{api_key?: string, management_email?: string, management_password?: string, plugins_domain?: string, plugins_token?: string} */
     protected function defaultBody(): array
     {
-        return ['api_key' => $this->apiKey];
+        return array_filter([
+            'api_key' => $this->apiKey,
+            'management_email' => $this->managementEmail,
+            'management_password' => $this->managementPassword,
+            'plugins_domain' => $this->pluginsDomain,
+            'plugins_token' => $this->pluginsToken,
+        ], static fn (?string $value): bool => $value !== null);
     }
 }

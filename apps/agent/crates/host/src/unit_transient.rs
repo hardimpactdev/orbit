@@ -67,6 +67,9 @@ fn read(system: &impl System, input: &Read, budget: Duration) -> Result<Value, F
     let properties = format!("--property={PROPERTIES}");
     let command = strings(&[SYSTEMCTL, "show", "--all", &properties, "--", &input.unit]);
     let shown = system.unit_bus().systemctl(&command, budget).map_err(|_| failed())?;
+    if crate::systemd_bus::unreachable(&shown) {
+        return Err(Failure { detail: crate::systemd_bus::UNREACHABLE.to_owned(), ..failed() });
+    }
     if shown.code != Some(0) {
         return Err(failed());
     }
@@ -149,8 +152,8 @@ pub fn transient_exec_stop(system: &impl System, input: &Value) -> Result<Value,
         .checked_duration_since(Instant::now())
         .filter(|left| *left >= Duration::from_millis(1001))
         .ok_or_else(stop_unconfirmed)?;
-    system
-        .run_clean(left, &strings(&[SYSTEMCTL, "stop", "--job-mode=fail", "--", &stop.unit]))
+    // The stop job waits to its end, as `systemctl stop` does, through systemd's D-Bus API.
+    crate::systemd_bus::text(system, &strings(&[SYSTEMCTL, "stop", "--job-mode=fail", "--", &stop.unit]), left)
         .map_err(|_| stop_unconfirmed())?;
     let left = deadline
         .checked_duration_since(Instant::now())

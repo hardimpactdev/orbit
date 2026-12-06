@@ -72,6 +72,9 @@ def load_routes():
     for r in rows:
         if not r['uri'].startswith('api/'):
             continue
+        # A retired route only answers 410 for old clients (ADR 0277): it is no API operation and no MCP tool.
+        if r['action'].split('\\')[-1].split('@')[0] in {'RetiredProofController'}:
+            continue
         methods = r['method'].split('|')
         method = 'POST' if r.get('name') == 'realtime:auth' and 'POST' in methods else methods[0]
         routes.append({
@@ -743,7 +746,6 @@ TAGS = [
     ('process', 'Processes', 'systemd services and Docker containers owned by an Instance, a Node, or a Project definition.'),
     ('schedule', 'Schedules', 'Recurring commands run by native systemd timers.'),
     ('task', 'Tasks', 'Tasks and ordered subtasks.'),
-    ('proof', 'Proofs', 'The proof cases of a commit, run in a disposable test fleet on a VM.'),
     ('ci', 'CI runners', 'What the CI places of each CI Node and their runners are doing, and the self-hosted jobs of the last 48 hours.'),
     ('extension', 'Extensions', 'Gateway-owned extension switches.'),
     ('doctor', 'Doctor', 'Verify-only drift checks across the fleet.'),
@@ -778,9 +780,7 @@ DESTRUCTIVE_POSTS = {'instance:unregister', 'ai-router:task-guard'}
 
 SUMMARIES = {
     'instance:node-service:list': 'List an Instance\'s Node service attachments',
-    'proof:run': 'Prove the cases of a commit',
     'ci:runners': 'Show the CI runner view',
-    'proof': 'Prove a command on the task VM',
     'instance:transfer': 'Transfer an Instance',
     'instance:migrate': 'Move a checkout Instance into a container',
     'instance:unregister': 'Unregister an Instance and keep its folder',
@@ -826,7 +826,7 @@ SUMMARIES = {
     'database:query': 'Query a Database connection', 'database:tables': 'List Database connection tables', 'database:schema': 'Show a Database connection schema', 'database:describe': 'Describe a Database table',
     'process:list': 'List Processes', 'process:create': 'Create a Process', 'process:start': 'Start a Process', 'process:stop': 'Stop a Process', 'process:restart': 'Restart a Process', 'process:upgrade': 'Upgrade a Process', 'process:artifact:set': 'Record a Process release artifact', 'process:artifact:unset': 'Remove a Process release artifact', 'process:logs': 'Read Process logs', 'instance:logs': 'Read Instance logs', 'instance:analytics:show': 'Show Instance analytics', 'instance:analytics:enable': 'Publish Instance tracking hosts', 'instance:analytics:disable': 'Remove Instance tracking hosts', 'instance:analytics:stats': 'Read Instance analytics stats', 'instance:queue': 'Read the Instance queue', 'process:destroy': 'Remove a Process',
     'schedule:list': 'List Schedules', 'schedule:show': 'Show a Schedule', 'schedule:create': 'Create a Schedule', 'schedule:run': 'Run a Schedule', 'schedule:logs': 'Read Schedule logs', 'schedule:enable': 'Enable a Schedule', 'schedule:destroy': 'Remove a Schedule', 'schedule:complete': 'Complete a Schedule run',
-    'doctor': 'Run Doctor', 'activity:list': 'List Activities', 'activity:show': 'Show an Activity', 'analytics:update': 'Pin the Plausible version', 'analytics:credentials': 'Show analytics Stats API credentials', 'analytics:credentials:set': 'Store the analytics Stats API key', 'analytics:credentials:unset': 'Clear the analytics Stats API key',
+    'doctor': 'Run Doctor', 'activity:list': 'List Activities', 'activity:show': 'Show an Activity', 'analytics:update': 'Pin the Plausible version', 'analytics:credentials': 'Show analytics Stats API credentials', 'analytics:credentials:set': 'Store Plausible credentials', 'analytics:credentials:unset': 'Clear the analytics Stats API key',
     'extension:list': 'List extensions', 'extension:enable': 'Enable an extension', 'extension:disable': 'Disable an extension',
     'conn:me': 'Show the calling Node', 'conn:me:profile': 'Bind the calling Node to a profile',
     'conn:me:push-device:upsert': 'Register or update a Conn push device',
@@ -893,7 +893,6 @@ DESCRIPTIONS = {
     'instance:node-service:attach': 'Records an explicit standalone Node Process target for an Instance checkout. Does not provision network access or change environment values or runtime. See /reference/processes-and-schedules#node-service-target-records.',
     'instance:node-service:list': 'Lists the selected Instance\'s recorded Node service attachments in attachment ID order, with identities and environment key names only. Requires authority for the Instance\'s owning Node. Contacts no Node and performs no mutation.',
     'instance:node-service:detach': 'Deletes only the attachment record and returns an immediately succeeded Operation receipt, including after a successful migration. Performs no network, environment or runtime change. Refuses active lifecycle operations and an unfinished failed migration with a retained runtime. See /reference/processes-and-schedules#node-service-target-records.',
-    'proof': 'Starts keyed proof.verify for one command in the task copy of the task group that `group` names, with the nested fleet that copy already has and no new copy. Requires Gateway access, an Idempotency-Key and a body with `command`, for example firewall:allow, and `group`. The workflow reads the cases file of the command, `swamp/proof/<family>/<action>.cases.yaml`, and resets the copy\'s inner fleet to its base snapshot before every batch. A body without `group` gets proof.group_required (422), a named group that does not exist tasks.group_missing (404), a copy of a Project without a nested fleet proof.wrong_project (409) and a group without its task copy tasks.no_workspace (409). The result holds command, file, outcome and one row for each case (program, command, case, verdict, seconds, and cause and failed for a failed case). The operation ends failed with proof.cases_failed when a case failed and proof.run_failed when no case ran. Retry a lost reply with the same key. See /cli/proof/proof.',
     'task:park': 'Starts keyed tasks.park for an idle external group with an open published PR. Requires Gateway access, an empty body, and Idempotency-Key. Refuses preview, assistance, open children or mismatched workspace ownership with tasks.park_refused (409). Moves the group to waiting_for_review and preserves its workspace. Succeeds only after the provider confirms stopped power; missing, transitional or still-running guests fail. Result contains group_id, task_vm_id, instance_id, status and power. Retry a lost reply with the same key. See /reference/tasks#park-an-external-group-for-review.',
     'instance:update': 'Update a production Instance deployment branch or shared paths. shared_paths replaces the list; null restores the Project-type default and an empty list disables sharing. Applies to the next deployment.',
     'gateway:trust': 'Returns the PEM-encoded Orbit root certificate and its SHA-256 fingerprint so a client can pin it before it trusts the Gateway. This endpoint needs no WireGuard identity.',
@@ -961,7 +960,7 @@ DESCRIPTIONS = {
     'instance:deployment-layout:prepare': 'Converts an existing production Instance that serves code from its home into the release layout with `releases/` and `current`.',
     'instance:analytics:stats': 'Returns live visitors, visitors for Plausible\'s day, 7-day, and 30-day periods, and the top ten pages for the Instance\'s tracked site. `available` is false when the analytics role is not active or the Instance has no tracking host. A failed Stats API read is `readable: false` with no visitor numbers.',
     'analytics:credentials': 'Returns whether a Plausible Stats API key is stored. The key itself is never returned.',
-    'analytics:credentials:set': 'Stores a Plausible Stats API key as a protected Gateway setting. The key is never returned.',
+    'analytics:credentials:set': 'Stores a Plausible Stats API key, management login fields, or a Plugins token for one site. Omitted credentials keep their values. The response reports whether a Stats API key is stored.',
     'analytics:credentials:unset': 'Clears the stored Plausible Stats API key.',
     'database:user:create': 'Adds a user to a database on a Database server, or sets the password and privileges of an existing one. `read_only` grants read access; otherwise MySQL grants all database privileges and PostgreSQL grants data-write access. `replication` (default false) grants PostgreSQL LOGIN REPLICATION with read-only access and owner defaults for future public tables. It requires live wal_level=logical (`database.wal_level_not_logical` otherwise); other drivers return `database.driver_unsupported`. Omitting replication on a repeat removes the attribute. App migrations own publications. User inspection returns the recorded replication boolean. A connection without a server returns `database.server_required`. A user belongs to one connection: the server admin login or a system role returns `database.user_reserved`; the owner of a connection on the server, a user another connection recorded, or an unrecorded account on the server returns `database.name_conflict`.',
     'database:create': 'Registers an existing database, or with `server` creates a MySQL/PostgreSQL database and owner or a Valkey ACL user on that Database server. `server` excludes every connection field; `instance_id` makes that Instance the owner, creates the test database (plus a bounded PostgreSQL worker pool, configured by `test_processes`), and attaches the connection under prefix DB. The response never contains a password.',
@@ -1697,7 +1696,11 @@ def route_key(route):
     return (route['method'], '/' + re.sub(r'\{[^}]+\}', '{}', route['uri']))
 
 
-EXAMPLE_BY_ROUTE = {'task:check': {'phase': 'baseline'}, 'process:update': {'ports': ['6380:6379']}}
+EXAMPLE_BY_ROUTE = {
+    'task:check': {'phase': 'baseline'},
+    'process:update': {'ports': ['6380:6379']},
+    'analytics:credentials:set': {'api_key': 'example-stats-key'},
+}
 NAME_BY_TAG = {'Nodes': 'beast', 'Database connections': 'app', 'Processes': 'vite', 'Schedules': 'daily-report', 'Clusters': 'lab', 'Firewall': 'office-postgres', 'Instances': 'default'}
 EXAMPLE_BY_NAME = {
     'code': 'ACM', 'slug': 'acme', 'domain': 'app.example.test', 'repository_url': 'https://github.com/acme/site.git', 'default_branch': 'main', 'root': 'public',
@@ -1747,6 +1750,8 @@ def php_sample(sdkreq, tag, route_name):
             continue
         t, name, has_default = m.group(1), m.group(2), m.group(3)
         if has_default:
+            if route_name == 'analytics:credentials:set' and name == 'apiKey':
+                args.append(f"apiKey: {php_literal(EXAMPLE_BY_ROUTE[route_name]['api_key'])}")
             if route_name == 'process:update' and name == 'ports':
                 args.append("ports: ['6380:6379']")
             if sdkreq['class'] == 'RenameInstanceRequest' and name == 'branch':
@@ -2819,6 +2824,20 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
             ]
         else:
             body_schema['oneOf'] = content_choices
+        body_schema['additionalProperties'] = False
+    if route['name'] == 'analytics:credentials:set' and body_schema:
+        props = body_schema['properties']
+        for field in ('api_key', 'management_email', 'management_password', 'plugins_token'):
+            props[field]['writeOnly'] = True
+        props['plugins_domain']['description'] = 'Plausible site domain paired with the Plugins token.'
+        props['plugins_token']['description'] = 'Plugins token minted for the supplied site domain.'
+        body_schema['anyOf'] = [
+            {'required': ['plugins_domain', 'plugins_token']},
+            {
+                'anyOf': [{'required': [field]} for field in ('api_key', 'management_email', 'management_password')],
+                'not': {'anyOf': [{'required': ['plugins_domain']}, {'required': ['plugins_token']}]},
+            },
+        ]
         body_schema['additionalProperties'] = False
     if route['name'] == 'project:document:update' and body_schema:
         body_schema['anyOf'] = [{'required': ['name']}, {'required': ['parent_id']}]

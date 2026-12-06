@@ -29,7 +29,7 @@ final class NodeConvergeResult
         if (! is_array($value)) {
             self::invalid();
         }
-        $raw = array_intersect_key($value, array_flip(['outcome', 'phases', 'failed_phase', 'changed', 'elapsed_seconds', 'tools', 'repositories', 'browser_trust', 't3_restart_deferred', 'error_code', 'cleanup_complete', 'failure', 'digests', 'executor_database_recipient']));
+        $raw = array_intersect_key($value, array_flip(['outcome', 'phases', 'failed_phase', 'changed', 'elapsed_seconds', 'tools', 'repositories', 'browser_trust', 't3_restart_deferred', 'error_code', 'cleanup_complete', 'failure', 'digests', 'executor_database_recipient', 'executor_transient_recipient']));
         $rules = [
             'failure' => ['sometimes', 'required', 'array:task,host,reason,rc'],
             'failure.task' => ['present_with:failure', 'nullable', 'string', 'min:1', 'max:120', 'regex:/\A[\x20-\x7e]+\z/D'],
@@ -62,6 +62,8 @@ final class NodeConvergeResult
             'digests' => ['present', 'array'],
             // The public half of the executor's database recipient key, from an agent phase that ran and passed (docs/reference/executor.md#the-database-recipient-key).
             'executor_database_recipient' => ['sometimes', 'nullable', 'string', 'size:44', 'regex:/\A[A-Za-z0-9+\/]{43}=\z/D'],
+            // The same for the executor's transient recipient key (docs/reference/executor.md#the-transient-recipient-key).
+            'executor_transient_recipient' => ['sometimes', 'nullable', 'string', 'size:44', 'regex:/\A[A-Za-z0-9+\/]{43}=\z/D'],
         ];
         foreach (self::Skippable as $phase) {
             $rules["digests.{$phase}"] = ['sometimes', 'string', 'regex:/\A[0-9a-f]{64}\z/D'];
@@ -76,7 +78,8 @@ final class NodeConvergeResult
         if (($raw['t3_restart_deferred'] ?? []) !== [] && $rows[3]['status'] !== 'succeeded') {
             self::invalid();
         }
-        if (array_key_exists('executor_database_recipient', $raw) && $rows[1]['status'] !== 'succeeded') {
+        if ((array_key_exists('executor_database_recipient', $raw) || array_key_exists('executor_transient_recipient', $raw))
+            && $rows[1]['status'] !== 'succeeded') {
             self::invalid();
         }
         $elapsed = $raw['elapsed_seconds'];

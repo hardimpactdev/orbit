@@ -1088,6 +1088,11 @@ pub async fn operation_data(
     Ok(data)
 }
 
+// Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
+crate::firewall_notices::activity_command!("firewall:allow");
+crate::firewall_notices::activity_command!("firewall:deny");
+crate::firewall_notices::activity_command!("firewall:remove");
+
 #[cfg(test)]
 mod tests {
     use super::*;

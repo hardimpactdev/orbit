@@ -300,8 +300,8 @@ def sweep(incus, pool, max_age_hours, now=None):
     rows = incus.instances()
     for row in rows:
         name = row.get('name', '')
-        created = (row.get('config') or {}).get('user.ci-proof.created')
-        if name.startswith(PREFIX) and created and now - int(created) > max_age_hours * 3600:
+        created = copy_created(row)
+        if name.startswith(PREFIX) and created is not None and now - created > max_age_hours * 3600:
             destroy_copy(incus, name, pool)
             removed.append(name)
     if pool:
@@ -315,6 +315,18 @@ def sweep(incus, pool, max_age_hours, now=None):
                 incus.run('storage', 'volume', 'delete', pool, name, check=False, timeout=300)
                 removed.append(name)
     return removed
+
+
+def copy_created(row):
+    """When a copy was made: its `user.ci-proof.created` label, or, for a copy whose run was cancelled during `incus copy` before the
+    label was set, Incus's own `created_at`. None when neither is readable: the sweep keeps that copy."""
+    label = (row.get('config') or {}).get('user.ci-proof.created')
+    if label and str(label).isdigit():
+        return int(label)
+    try:
+        return datetime.datetime.fromisoformat(str(row.get('created_at')).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return None
 
 
 def created_epoch(stamp):

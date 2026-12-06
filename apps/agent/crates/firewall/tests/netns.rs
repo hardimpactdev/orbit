@@ -1,8 +1,7 @@
 //! The nftables primitive against a real kernel, with real packets, as root in a private network namespace.
 //!
-//! Run them with `scripts/netns-tests`: it starts the test binary under `unshare --mount --net` with `/run` on a tmpfs,
-//! so the named namespaces and every table live only there and the host's firewall is never touched. Each test is
-//! ignored in a normal `cargo test` and refuses to run in the host's network namespace.
+//! Run them with `scripts/netns-tests`. Each test gets private mount, network and PID namespaces, with `/run` on
+//! a tmpfs for its named namespaces and state. Each test is ignored in a normal `cargo test`.
 //!
 //! The lab: this process is the Node. Three namespaces hang off it by veth pairs:
 //! - `outside` reaches the Node on its interface `orbit` (the `WireGuard` stand-in), 10.45.0.9 to 10.45.0.2;
@@ -31,13 +30,13 @@ use orbit_executor_firewall::Failure;
 use serde_json::json;
 
 fn guard() -> bool {
-    if std::env::var_os("ORBIT_FIREWALL_NETNS").is_none() {
+    let Some(parent) = std::env::var_os("ORBIT_FIREWALL_PARENT_NETNS") else {
         eprintln!("skipped: run through scripts/netns-tests");
         return false;
-    }
+    };
     let own = std::fs::read_link("/proc/self/ns/net").unwrap();
-    let init = std::fs::read_link("/proc/1/ns/net").unwrap();
-    assert_ne!(own, init, "refusing to run in the host's network namespace");
+    assert_ne!(own.as_os_str(), parent, "refusing to run in the launcher's network namespace");
+    assert_eq!(std::process::id(), 1, "the test must be PID 1 in its private PID namespace");
     true
 }
 
@@ -80,12 +79,9 @@ fn regex_lite(text: &str) -> String {
     out
 }
 
-/// Builds the lab from nothing: no tables, no namespaces left by an earlier test.
+/// Builds the lab in the test's fresh network namespace.
 fn lab() {
     sh(r"
-        nft flush ruleset
-        ip -all netns delete 2>/dev/null || true
-        for l in orbit eth9 br-test wgt; do ip link del $l 2>/dev/null || true; done
         ip link set lo up
         sysctl -qw net.ipv4.ip_forward=1
         ip netns add outside; ip netns add public; ip netns add ctr
@@ -116,14 +112,9 @@ fn in_ns<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) 
     .unwrap()
 }
 
-/// Listens on a port here and accepts forever, holding each connection open. The Node's namespace outlives a test,
-/// so a port an earlier test bound is still listening.
+/// Listens on a port and holds each connection open until the test exits.
 fn listen(addr: &str) {
-    let listener = match TcpListener::bind(addr) {
-        Ok(listener) => listener,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return,
-        Err(e) => panic!("bind {addr}: {e}"),
-    };
+    let listener = TcpListener::bind(addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
     std::thread::spawn(move || {
         let mut held = Vec::new();
         for stream in listener.incoming().flatten() {
@@ -395,7 +386,7 @@ fn confirm_expiry_restart_and_boot_restore_the_applied_policy() {
     // A reboot inside the window: the ruleset is gone, then the boot unit loads the applied one.
     pending["generation"] = json!(4);
     lab.store().apply(&pending).unwrap();
-    sh("nft flush ruleset");
+    sh("nft delete table inet orbit_firewall");
     assert_eq!(lab.store().boot(&Floor { table: "orbit_firewall".into(), interface: "orbit".into(), ports: vec![51820] }).unwrap(), "applied");
     assert_eq!(lab.generation(), Some(1));
 }
@@ -454,12 +445,7 @@ fn the_wireguard_listen_port_comes_from_the_kernel() {
     }
     lab();
     assert_eq!(kernel::wireguard_port("missing0").unwrap(), None);
-    let tool = Command::new("wg").arg("--version").output().is_ok_and(|o| o.status.success());
-    let made = Command::new("ip").args(["link", "add", "wgt", "type", "wireguard"]).status().unwrap();
-    if !made.success() || !tool {
-        eprintln!("skipped: no wireguard module or wg tool");
-        return;
-    }
+    sh("ip link add wgt type wireguard");
     sh("wg set wgt listen-port 51999");
     assert_eq!(kernel::wireguard_port("wgt").unwrap(), Some(51999));
 }

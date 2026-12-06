@@ -16,7 +16,7 @@ Each row names a retained path, its replacement, and the evidence required befor
 | Retained path | Replacement | Evidence needed before removal |
 | --- | --- | --- |
 | `instance-create-stage-`, `instance-create-redact-token-`, `instance-create-redact-model-` prefixes in destroy and grants | One-line `instance-create-launch-<operation>` copy | No live Instance still owns those execution copies |
-| [Merge-base proof replay](#the-task-vm-proof-run) and restore children | Replay inside [`proof:run` copies](/cli/proof/run#the-run) | Flagged cases replay on merge base through copies |
+| [Merge-base proof replay](#the-task-vm-proof-run) and restore children | Replay in a second copy of the [standalone proof job](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) | Flagged cases replay on merge base through copies |
 | `ORBIT_TASK_VMS_*`, `ORBIT_PI_PORT`, `ORBIT_SWAMP_PROOF_CLUB_API_KEY`, `ORBIT_SWAMP_DIRECT_WRITERS` scrubbers | Gateway-role convergence strips them from `shared/gateway.env` | Key-name inventory confirms none remain on any Gateway |
 | `swamp/ansible/tasks/node-converge-hub-filter-absent.yml` | Hub convergence removes the task VM filter | No `vpn` Node carries `orbit-task-vms-hub.service`, `/etc/orbit/task-vms/hub.nft`, `inet orbit_task_vms`, or `orbit:task-vm-` UFW comments |
 | Existing dev host checkouts, PHP-FPM pools, [`instance:migrate`](/cli/instance/migrate), `operation-instance-migrate` | [Container-only admission](/reference/development-containers#container-only-admission) | Inventory confirms zero host checkouts remain on any `app-dev` Node |
