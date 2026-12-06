@@ -517,7 +517,7 @@ Rollouts run at any hour right after a verified release with no time window. A b
 
 ### A failed Node
 
-When delivery fails on a Node, native dependencies stop later Nodes, record the Node's error code, and raise `rollout_halted` once per Node, commit, and error code. After repairing the cause, the next pass (at least 5 minutes later, via a new release, the daily pass, or `POST /api/v1/fleet/rollout`) starts again at that Node. Do not use `swamp workflow resume` to retry a failed rollout.
+A Node also fails when its restarted agent does not stay up: the Rust rollout reads the agent's systemd restart count after the restart and again 10 s later, and a changed count fails the Node with `agent.observer_unhealthy`. When delivery fails on a Node, native dependencies stop later Nodes, record the Node's error code, and raise `rollout_halted` once per Node, commit, and error code. After repairing the cause, the next pass (at least 5 minutes later, via a new release, the daily pass, or `POST /api/v1/fleet/rollout`) starts again at that Node. Do not use `swamp workflow resume` to retry a failed rollout.
 
 ### Which Nodes a pass visits
 

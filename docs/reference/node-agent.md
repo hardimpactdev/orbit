@@ -382,7 +382,7 @@ Artifacts are cached in `ORBIT_HOME/agent-artifacts/<sha256>` and SHA-256 verifi
 
 `node:add`, `node:converge`, and [fleet rollout](/reference/gateway-recovery#fleet-rollout) install `/usr/local/bin/orbit-agent` (`0755`), `/etc/orbit/agent/{config.toml,ca.pem,secret}` (`0700` dir), and `/etc/systemd/system/orbit-agent.service`.
 
-The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, read-only binds for `apps_root`, Tool Manager paths, and production homes, `SupplementaryGroups=orbit-env`, `PrivateTmp=yes`, and `MemoryMax=128M`. Binary replacements synchronize on `/run/lock/orbit-self-update.lock`. Each channel auth reports `<cargo-version>+<16-hex-sha256>` so the fleet rollout detects binary drift.
+The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, read-only binds for `apps_root`, Tool Manager paths, and production homes, `SupplementaryGroups=orbit-env`, `PrivateTmp=yes`, and `MemoryMax=128M`. Binary replacements synchronize on `/run/lock/orbit-self-update.lock`. Each channel auth reports `<cargo-version>+<16-hex-sha256>` so the fleet rollout detects binary drift. After it restarts `orbit-agent`, the Rust fleet rollout, like `node.agent_rekey`, reads the unit twice, 10 s apart: both reads must be `active` with the same systemd restart count, so an agent that crash-loops fails the Node.
 
 ## Doctor
 

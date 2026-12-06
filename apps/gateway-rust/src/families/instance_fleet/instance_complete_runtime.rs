@@ -174,7 +174,13 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     }
                     Stability::Settled => {
                         // The first read already reported a member failure: nothing is left to prove.
-                        engine::step_update(&mut tx, step.id, "status='done', done_ms=?, output=''", vec![json!(now)]).await?;
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='done', done_ms=?, output=''",
+                            vec![json!(now)],
+                        )
+                        .await?;
                         tx.commit().await?;
                         continue;
                     }
@@ -206,7 +212,9 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     state["engine"]["finished_ms"] = json!(now);
                     let process_failure = steps
                         .iter()
-                        .filter(|step| step.status == "done" && spec(&plan, step)["process_id"].is_i64())
+                        .filter(|step| {
+                            step.status == "done" && spec(&plan, step)["process_id"].is_i64()
+                        })
                         .find_map(|step| {
                             serde_json::from_str::<Value>(step.output.as_deref()?)
                                 .ok()
@@ -333,7 +341,12 @@ enum Stability {
 
 /// A read with `stable_after` proves that the unit kept running: it waits `delay_ms` after its first read and must see the restart
 /// count that read recorded. A service that exits at once while `Restart=` is set reads `active` right after its start.
-fn stability(spec: &mut Value, step: &StepRow, steps: &[StepRow], now: i64) -> laravel::Result<Stability> {
+fn stability(
+    spec: &mut Value,
+    step: &StepRow,
+    steps: &[StepRow],
+    now: i64,
+) -> laravel::Result<Stability> {
     let Some(first) = spec["stable_after"].as_str() else {
         return Ok(Stability::Ready);
     };
@@ -347,9 +360,16 @@ fn stability(spec: &mut Value, step: &StepRow, steps: &[StepRow], now: i64) -> l
         .ok_or_else(incompatible)?;
     let output = first.output.as_deref().unwrap_or_default();
     let Ok(restarts) = output.parse::<u64>() else {
-        return if output.starts_with('{') { Ok(Stability::Settled) } else { Err(incompatible()) };
+        return if output.starts_with('{') {
+            Ok(Stability::Settled)
+        } else {
+            Err(incompatible())
+        };
     };
-    let due = first.done_ms.ok_or_else(incompatible)?.saturating_add(delay);
+    let due = first
+        .done_ms
+        .ok_or_else(incompatible)?
+        .saturating_add(delay);
     if now < due {
         return Ok(Stability::Due(due));
     }
@@ -440,14 +460,16 @@ mod tests {
         let running = json!({"active_state": "active", "sub_state": "running", "result": "success",
             "exec_main_status": 0, "n_restarts": 2});
         assert_eq!(super::member(&first, &running), "2");
-        let second = json!({"process_id": 45, "input": {"unit": "orbit-process-45.service"}, "restarts": 2});
+        let second =
+            json!({"process_id": 45, "input": {"unit": "orbit-process-45.service"}, "restarts": 2});
         assert_eq!(super::member(&second, &running), "");
         // Restarted between the reads, or waiting to restart: both are member failures.
         for later in [
             json!({"active_state": "active", "sub_state": "running", "result": "success", "exec_main_status": 0, "n_restarts": 4}),
             json!({"active_state": "activating", "sub_state": "auto-restart", "result": "exit-code", "exec_main_status": 1, "n_restarts": 3}),
         ] {
-            let failure: serde_json::Value = serde_json::from_str(&super::member(&second, &later)).unwrap();
+            let failure: serde_json::Value =
+                serde_json::from_str(&super::member(&second, &later)).unwrap();
             assert_eq!(failure["process_id"], 45);
             assert_eq!(failure["NRestarts"], later["n_restarts"]);
         }
