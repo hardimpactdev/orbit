@@ -407,7 +407,7 @@ mod tests {
                 ("NO_PROXY", "localhost,.orbit,10.45.0.0/24".to_owned()),
             ]
         );
-        assert!(proxy_env(|_| None).is_empty());
+        assert_eq!(proxy_env(|_| None), Vec::new());
     }
     use crate::NodeSystem;
 
