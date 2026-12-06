@@ -1,0 +1,36 @@
+---
+# One apt or dpkg command of the software phase, run as a transient systemd service of its own (`apt_unit`) and bounded on the Node.
+#
+# Why a unit and not Ansible's async: the async watchdog kills the job's process group, and apt runs dpkg after setsid() on its own
+# terminal, so a killed apt can leave dpkg alive holding the lock. systemd ends the whole control group of the unit, whatever each
+# process did to its session, when the command passes `RuntimeMaxSec`. It does so on the Node, whether or not the controller is
+# still there, so an Ansible `timeout` that ends the phase cannot leave an apt behind past the phase's own bound.
+#
+# The bound is the time left before the stage's deadline, not a fixed cap: a download or an install that makes progress is never
+# cut for being slow. A fetch that stalls is cut by apt's own idle timeouts (`Acquire::http::Timeout`, `Acquire::https::Timeout` in
+# node-converge-apt-config.yml), so it fails long before the deadline and leaves room for its retries. Each attempt recounts the
+# seconds left, so the attempts together never pass the deadline: the unit may run for at most the seconds left, less the grace
+# systemd gets to stop it, and a retry starts only when its delay and `apt_min_call_seconds` still fit.
+#
+# Inputs: apt_run_name, apt_run_argv (the command), apt_run_deadline (epoch seconds), apt_run_attempts (default 1),
+# apt_run_changed (default false), apt_run_allow_failure (default false: a failed command fails the phase).
+# Results: apt_run_done, apt_run_rc, apt_run_stdout and apt_run_stderr of the last attempt.
+- name: Start the attempts of an apt command
+  ansible.builtin.set_fact:
+    apt_run_done: false
+    apt_run_stopped: false
+    apt_run_rc: null
+    apt_run_stdout: ""
+    apt_run_stderr: ""
+# The loop expands every attempt before any runs, so each attempt reads for itself whether an earlier one finished or stopped the retries.
+- name: Attempt the apt command
+  ansible.builtin.include_tasks: node-converge-apt-attempt.yml
+  loop: "{{ range(1, (apt_run_attempts | default(1) | int) + 1) | list }}"
+  loop_control: { loop_var: apt_attempt, label: "{{ apt_run_name }}, attempt {{ apt_attempt }}" }
+- name: Require the apt command to have succeeded
+  when: not apt_run_done and not (apt_run_allow_failure | default(false))
+  ansible.builtin.fail:
+    msg: >-
+      {{ apt_run_name }} did not finish: exit code {{ apt_run_rc }}, with {{ apt_run_attempts | default(1) }} attempts allowed
+      and {{ apt_min_call_seconds }} s needed for another before the deadline.
+      {{ apt_run_stderr | default('') | trim | truncate(500) }}
