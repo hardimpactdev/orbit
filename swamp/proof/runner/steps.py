@@ -1086,7 +1086,8 @@ def take_baseline(run, steps):
 def ufw_concurrency(run, args):
     root = Path(__file__).resolve().parents[3]
     guest = root / 'tools/swamp-proof-guest/ufw_concurrency.py'
-    manifest = json.loads((root / 'apps/gateway/resources/agent/frozen-manifest.json').read_text())
+    # Converge installs the proof's candidate delivery, which may be a build of the checkout.
+    manifest, _, _ = fleet_module.candidate_delivery()
     digest = manifest['artifacts']['linux-x86_64']['sha256']
     done = run.fleet.sh(args['on'], f'python3 - {shlex.quote(digest)}', timeout=175, stdin_text=guest.read_text())
     run.evidence_text('ufw-concurrency.txt', done.stdout + done.stderr)
