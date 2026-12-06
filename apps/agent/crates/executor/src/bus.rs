@@ -921,6 +921,7 @@ mod tests {
             "systemd.manager.ensure_force_at",
             "systemd.manager.ensure_environment_at",
             "resolved.link.ensure_revert",
+            "ssh.authorized_key.ensure_absent",
         ]),
         ("git", &[
             "git.host_account",
