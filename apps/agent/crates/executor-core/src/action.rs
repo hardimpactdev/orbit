@@ -304,6 +304,16 @@ actions! {
     FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
     /// Read one regular file’s modification time or authoritative absence.
     FileStat = "file.stat", Host, Node, read_only;
+    /// Load a Node's whole firewall policy as Orbit's `inet orbit_firewall` nftables table, in one atomic netlink batch
+    /// (docs/reference/executor.md#the-firewall-family). Its target is the Node, so the Node's firewall changes run one at a
+    /// time. With `confirm_seconds` it stays pending until `firewall.policy.confirm`, else the executor restores the
+    /// previous one.
+    FirewallPolicyApply = "firewall.policy.apply", Firewall, Node, fenced;
+    /// Promote a pending firewall policy generation to applied. Its target is the Node.
+    FirewallPolicyConfirm = "firewall.policy.confirm", Firewall, Node, fenced;
+    /// Read Orbit's nftables table back: its identity, rule comments, would-drop flows and lifecycle state. Read-only.
+    /// Its target is the Node.
+    FirewallPolicyRead = "firewall.policy.read", Firewall, Node, read_only;
     /// Read one regular text blob at a full commit ID in a local repository. Its target is the Node.
     GitBlobRead = "git.blob.read", Git, Node, read_only;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
@@ -850,6 +860,9 @@ mod tests {
         assert_eq!("ufw.rule.list".parse(), Ok(Action::UfwRuleList));
         assert!(Enabled::parse("firewall\n").expect("valid file").allows(Action::UfwRuleList));
         assert!(Action::UfwEnsureRule.receipt_fenced() && Action::UfwRuleList.read_only());
+        assert_eq!("firewall.policy.apply".parse(), Ok(Action::FirewallPolicyApply));
+        assert!(Enabled::parse("firewall\n").expect("valid file").allows(Action::FirewallPolicyConfirm));
+        assert!(Action::FirewallPolicyApply.receipt_fenced() && Action::FirewallPolicyRead.read_only());
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));

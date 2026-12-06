@@ -1,13 +1,24 @@
-//! The firewall family of the executor (ADR 0271): `ufw.ensure_rule`, a desired-state primitive on one ufw rule, and
-//! `ufw.rule.list`, a read of ufw's rules under one comment prefix.
+//! The firewall family of the executor (ADR 0271).
 //!
-//! The Gateway sends one typed rule. The primitive reads the Node's own table, places the rule by Orbit's order
-//! ([`plan`]), applies each change as an argument list it builds itself, reads the table again and checks it. It
-//! answers how many changes it made. A rule that names the tuple fields is addressed by its full tuple and owned by its
-//! exact comment ([`owned`]).
+//! **nftables (phase 1, `firewall.policy.*`).** The Gateway sends a Node's whole policy; the executor renders the one
+//! `inet` table the policy names with a lockout floor ([`policy`]) and replaces it in one atomic netlink batch
+//! ([`nft`], [`nl`], [`kernel`]). [`store`] keeps the generations, the pending/applied files, confirm and rollback, and
+//! the boot restore. No `nft` or `ufw` program runs on this path.
+//!
+//! **ufw (until PR 3 removes it).** `ufw.ensure_rule`, a desired-state primitive on one ufw rule, and `ufw.rule.list`,
+//! a read of ufw's rules under one comment prefix. The Gateway sends one typed rule. The primitive reads the Node's own
+//! table, places the rule by Orbit's order ([`plan`]), applies each change as an argument list it builds itself, reads
+//! the table again and checks it. A rule that names the tuple fields is addressed by its full tuple and owned by its
+//! exact comment ([`owned`]). The executor refuses it on a Node whose backend flag says `nft`.
 
+#[cfg(target_os = "linux")]
+pub mod kernel;
+pub mod nft;
+pub mod nl;
 pub mod owned;
 pub mod plan;
+pub mod policy;
+pub mod store;
 
 #[cfg(test)]
 mod owned_tests;

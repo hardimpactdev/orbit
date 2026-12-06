@@ -51,6 +51,8 @@ Address every blocking finding and repeat affected checks before merging.
 
 Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
 
+The `agent` test job then installs nftables and runs the firewall's kernel tests as root in a private network namespace (`crates/firewall/scripts/netns-tests`).
+
 The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
 
 The agent jobs, the agent release builds and the development containers build with one Rust version, the pin of the shared runtime folder, which the cache action and the release workflow read with `bin/rust-pin rust` ([The Rust toolchain](/reference/development-containers#the-rust-toolchain)). The CI policy tests fail when a CI file selects another, and a change of the recipe, `bin/rust-pin` or its reader selects the agent jobs.
