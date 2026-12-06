@@ -267,18 +267,36 @@ const ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])/g;
 const replaceHex = (text: string): string =>
     text.replace(/(?<![A-Za-z0-9])[a-fA-F0-9]{64}(?![A-Za-z0-9])/g, REDACTED);
 
-/** Bare GitHub tokens and JSON Web Tokens. */
-function replaceTokens(text: string): string {
-    // The installation token has dots and dashes after `ghs_`, and a console error box wraps it over padded lines; a continuation is a piece with the box margin on both sides, so plain output after a token stays.
-    text = text.replace(
-        /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}(?:[ \t]{2,}\r?\n[ \t]{2,}[A-Za-z0-9_.-]+(?=[\"']?[ \t]{2,}(?:\r?\n|$))){0,6}|github_pat_[A-Za-z0-9_]{20,})/g,
-        REDACTED,
-    );
-    return text.replace(
-        /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
-        REDACTED,
-    );
+/**
+ * Bare GitHub tokens and JSON Web Tokens. `m` is what may sit between two characters of a
+ * token: nothing on plain text, or the bare ESC markers that the first pass leaves, so a colour
+ * code inside a token or in a console box margin cannot cut the token short. A marker is never
+ * a token character, so each `(?:${m}…)` unit matches one way only and backtracking stays linear.
+ */
+function tokenRules(m: string): RegExp[] {
+    const c = (chars: string) => `(?:${m}[${chars}])`;
+    const lit = (prefix: string) => [...prefix].join(m);
+    const word = c("A-Za-z0-9_.-");
+    const jwt = c("A-Za-z0-9_-");
+    const margin = `${m}[ \t]{2,}${m}`;
+    return [
+        // The installation token has dots and dashes after `ghs_`, and a console error box wraps it over padded lines; a continuation is a piece with the box margin on both sides, so plain output after a token stays.
+        new RegExp(
+            `(?<![A-Za-z0-9])(?:${lit("gh")}${m}[pousr]${m}_${word}{16,}(?:${margin}\r?\n${margin}${word}+(?=${m}[\"']?${margin}(?:\r?\n|$))){0,6}|${lit("github_pat_")}${c("A-Za-z0-9_")}{20,})`,
+            "g",
+        ),
+        new RegExp(
+            `(?<![A-Za-z0-9_-])${lit("eyJ")}${jwt}{8,}${m}\\.${m}${lit("eyJ")}${jwt}{8,}${m}\\.${jwt}*`,
+            "g",
+        ),
+    ];
 }
+
+const PLAIN_TOKENS = tokenRules("");
+const MARKED_TOKENS = tokenRules("\\x1b*");
+
+const replaceTokens = (text: string, rules = PLAIN_TOKENS): string =>
+    rules.reduce((out, rule) => out.replace(rule, REDACTED), text);
 
 /** Credential shapes first, then the values of secret-named fields. */
 function replacePatterns(raw: string, credentialHex: boolean): string {
@@ -291,7 +309,7 @@ function replacePatterns(raw: string, credentialHex: boolean): string {
     if (text.includes("\x1b")) {
         text = text.replace(ESCAPE, "\x1b");
         if (credentialHex) text = replaceHex(text);
-        text = replaceTokens(text).replaceAll("\x1b", "");
+        text = replaceTokens(text, MARKED_TOKENS).replaceAll("\x1b", "");
     }
     if (credentialHex) text = replaceHex(text);
     text = text.replace(

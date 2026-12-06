@@ -307,3 +307,23 @@ Deno.test("plain output without escapes passes through byte for byte, CRLF inclu
     const plain = "line one\r\nline two: done\r\n\r\nsha 1234\n";
     assertEquals(redactText(plain), plain);
 });
+
+Deno.test("a GitHub token wrapped in a coloured console error box is redacted on every line", () => {
+    const lines = ["", "ghs_AAAAAAAAAAAAAAAAAAAA_eyJhbGciOi.sig-na", "ture_ok", ""];
+    const box = (open: string, close: string) =>
+        lines.map((s) => open + "  " + s.padEnd(40) + "  " + close + "\n").join("");
+    const out = redactText(box("\x1b[37;41m", "\x1b[39;49m"));
+    assertEquals(out.includes("ture_ok"), false, out);
+    assertEquals(out.includes("ghs_"), false, out);
+    // The same box without colour redacts the same way.
+    assertEquals(out, redactText(box("", "")));
+    assertEquals(redactText(box("", "").replaceAll("\n", "\r\n")).includes("ture_ok"), false);
+});
+
+Deno.test("a GitHub token or JWT cut by a colour code inside it is redacted in full", () => {
+    const token = "ghp_" + "A".repeat(16) + "\x1b[1m" + "A".repeat(20) + "\x1b[0m";
+    assertEquals(redactText("got " + token + " end"), "got [REDACTED] end");
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxw\x1b[01;31mRJSMeKKF2QT4fwpM\x1b[m";
+    assertEquals(redactText("token " + jwt + " end"), "token [REDACTED] end");
+    assertEquals(redactText("ey\x1b[1mJabcdefghij.eyJabcdefghij.sig"), "[REDACTED]");
+});
