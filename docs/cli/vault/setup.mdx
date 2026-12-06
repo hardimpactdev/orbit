@@ -27,7 +27,7 @@ orbit vault:setup --url=https://vault.orbit --client-id=user.3f0c… \
   --organization=Orbit --collection=Databases
 ```
 
-The Gateway's own Rust engine worker runs the setup with the pinned Bitwarden CLI ([how setup keeps the secrets](/reference/vaultwarden#how-setup-keeps-the-secrets)). When it cannot, setup is refused with `vault.worker_unavailable` (409), and `error.details.reason` says why: `plan_unavailable` or `cli_unavailable`. Nothing is recorded.
+The Gateway's own Rust engine worker runs the setup with the pinned Bitwarden CLI ([how setup keeps the secrets](/reference/vaultwarden#how-setup-keeps-the-secrets)). When it cannot, setup is refused with `vault.worker_unavailable` (409), and `error.details.reason` says why: `plan_unavailable` or `cli_unavailable`. The PHP handler returns `vault.executor_unavailable` (409) if its local Rust worker cannot run the plan. Both refusals happen before Orbit records anything.
 
 ## How it works
 

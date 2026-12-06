@@ -136,7 +136,8 @@ The API returns these errors synchronously before admitting an Operation:
 | `vault.not_configured` | 409 | Sync or teardown called before setup. |
 | `vault.sync_busy` | 409 | Another setup, sync, or teardown Operation is running. |
 | `vault.gateway_missing` | 409 | The Gateway Node record is missing. |
-| `vault.worker_unavailable` | 409 | Setup only: the Gateway's engine worker cannot run it. `error.details.reason` says why ([the pinned CLI](#the-pinned-cli-on-the-gateway)). |
+| `vault.executor_unavailable` | 409 | Setup reaches the PHP Gateway and its local Rust worker cannot run the plan. Nothing is recorded. |
+| `vault.worker_unavailable` | 409 | The Rust setup handler cannot use the Gateway's engine worker. `error.details.reason` says why ([the pinned CLI](#the-pinned-cli-on-the-gateway)). |
 | `validation.failed` | 422 | Invalid field length, or `url` is not an HTTPS origin on a `.orbit` host. |
 
 ### Operation errors
