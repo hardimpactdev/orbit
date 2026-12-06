@@ -19,6 +19,8 @@ pub(crate) const HANDOFF_PLAN: &str = "tasks.check.r2";
 const UNKNOWN: &str = "tasks.repository_execution_unknown";
 /// How long the engine keeps observing one command beyond its own limit.
 const OBSERVE_SLACK_MS: u64 = 120_000;
+/// How long a `guest.dir.stage` may take: Swamp gave the staging of a base run 600 s.
+const STAGE_BUDGET_MS: u64 = 600_000;
 
 pub(super) const ENGINE_HANDLER: EngineHandler = EngineHandler {
     supports: |kind| kind == KIND,
@@ -147,6 +149,24 @@ fn answer(steps: &[StepRow], name: &str) -> Result<Value, &'static str> {
         .filter(|step| step.status == "done")
         .ok_or(UNKNOWN)?;
     serde_json::from_str(step.output.as_deref().unwrap_or("null")).map_err(|_| UNKNOWN)
+}
+
+/// A deliverable's `directory` as the executor takes it: the API stores it as entered, so `./web` and `web/` become `web`,
+/// and an empty or `.` folder becomes `.`. An absolute path stays as it is, so the head run refuses it.
+fn canonical(directory: Option<&str>) -> String {
+    let directory = directory.unwrap_or(".");
+    if directory.starts_with('/') {
+        return directory.to_owned();
+    }
+    let parts: Vec<&str> = directory
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
 }
 
 fn step(name: &str, spec: Value) -> Next {
@@ -404,8 +424,8 @@ fn planned(plan: &Plan, steps: &[StepRow]) -> Result<Next, &'static str> {
             .filter(|(_, item)| item.kind == "command")
         {
             let unit = format!("d{index}");
-            let directory = match item.directory.as_deref().unwrap_or(".") {
-                "" | "." => plan.root.clone(),
+            let directory = match canonical(item.directory.as_deref()).as_str() {
+                "." => plan.root.clone(),
                 relative
                     if !relative.starts_with('/')
                         && !relative.split('/').any(|part| part == "..") =>
@@ -541,7 +561,7 @@ enum BaseRun {
 /// The `fails_on_base` run of deliverable `index`: the start tree exported once, a folder staged for this deliverable, the
 /// command run there in its own unit, and the folder removed. A missing start, an overlay that fails or a missing folder is
 /// `tasks.deliverable_invalid`; a dependency outside the copy, too many links, or a run without an exit code is
-/// `tasks.workspace_phase_failed`, as in Swamp.
+/// `tasks.workspace_phase_failed`. Swamp failed a timeout the same way, but counted a signal as a reproduced failure.
 fn base_run(
     plan: &Plan,
     steps: &[StepRow],
@@ -565,13 +585,14 @@ fn base_run(
     let unit = format!("b{index}");
     let target = format!("{}/base-{index}", plan.scratch);
     let stage = format!("stage-{unit}");
-    let directory = item.directory.as_deref().unwrap_or(".");
+    let directory = canonical(item.directory.as_deref());
     if !done(steps, &stage) {
+        // A large `node_modules` copies in full across filesystems, so the stage may take as long as Swamp allowed.
         return Ok(BaseRun::Next(step(
             &stage,
-            json!({"action": "guest.dir.stage", "receipt_expect": {}, "input": {
+            json!({"action": "guest.dir.stage", "receipt_expect": {}, "budget_ms": STAGE_BUDGET_MS, "input": {
                 "at": plan.at, "uid": plan.uid, "gid": plan.gid, "root": plan.root, "base": base, "target": target,
-                "directory": if directory.is_empty() { "." } else { directory }, "paths": item.paths,
+                "directory": directory, "paths": item.paths,
             }}),
         )));
     }
@@ -582,7 +603,7 @@ fn base_run(
     if staged["overlay"] != "ok" || staged["directory"] != true {
         return Ok(BaseRun::Finish("tasks.deliverable_invalid"));
     }
-    let folder = if matches!(directory, "" | ".") {
+    let folder = if directory == "." {
         target.clone()
     } else {
         format!("{target}/{directory}")
@@ -1242,6 +1263,57 @@ mod tests {
             decision["deliverables"][0]["failures"][0],
             "bug: the command did not reproduce the failure on the start commit."
         );
+    }
+
+    /// The `directory` input of the step `next` names.
+    fn folder(next: &Next) -> Value {
+        let Next::Step { spec, .. } = next else {
+            panic!("a step")
+        };
+        spec["input"]["directory"].clone()
+    }
+
+    #[test]
+    fn a_folder_as_entered_runs_as_its_canonical_form_on_the_start_and_the_head() {
+        for entered in ["./web", "web/", "./web//."] {
+            let (mut input, mut steps) = base_plan();
+            input["plan"]["deliverables"][0]["directory"] = json!(entered);
+            steps.push(row("export", json!({"target": "/tmp/s/base"})));
+            let stage = next(&input, &steps).unwrap();
+            let Next::Step { spec, .. } = &stage else {
+                panic!("a step")
+            };
+            assert_eq!(
+                (folder(&stage), spec["budget_ms"].clone()),
+                (json!("web"), json!(STAGE_BUDGET_MS)),
+                "{entered}"
+            );
+            steps.push(row(
+                "stage-b0",
+                json!({"overlay": "ok", "directory": true, "links": 0}),
+            ));
+            assert_eq!(
+                folder(&next(&input, &steps).unwrap()),
+                json!("/tmp/s/base-0/web"),
+                "{entered}"
+            );
+            steps.extend(command("b0", Some(1)));
+            steps.push(row("clear-b0", json!({"cleared": true})));
+            assert_eq!(
+                folder(&next(&input, &steps).unwrap()),
+                json!("/srv/workspace/web"),
+                "{entered}"
+            );
+        }
+        for (entered, canonical_form) in [
+            (None, "."),
+            (Some(""), "."),
+            (Some("./"), "."),
+            (Some("a/./b/"), "a/b"),
+            (Some("/abs"), "/abs"),
+        ] {
+            assert_eq!(canonical(entered), canonical_form);
+        }
     }
 
     #[test]

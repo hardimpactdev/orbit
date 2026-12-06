@@ -314,7 +314,7 @@ A command deliverable with `fails_on_base` runs on the start tree first, then on
 2. A folder for the deliverable is staged from it, with the copy's installed dependencies and the deliverable's `paths`.
 3. The command runs there in its own unit (`tc-b<i>`) for at most 600 s. Then the folder goes, and the head run follows.
 
-The deliverable passes only when the start run ended with an exit code other than 0, 126 or 127, as in Swamp. A missing start commit, an overlay that fails or a missing folder ends the check with `tasks.deliverable_invalid`. A start run without an exit code, or a dependency outside the copy, ends it with `tasks.workspace_phase_failed`. `git archive` leaves out paths that `export-ignore` names.
+The deliverable passes only when the start run ended with an exit code other than 0, 126 or 127, as in Swamp. A start run killed by a signal has no exit code, so it ends the check with `tasks.workspace_phase_failed`; Swamp counted it as a reproduced failure. A missing start commit, an overlay that fails or a missing folder ends the check with `tasks.deliverable_invalid`. A start run without an exit code, or a dependency outside the copy, ends it with `tasks.workspace_phase_failed`. `git archive` leaves out paths that `export-ignore` names.
 
 A hosted CI check of a copy is refused before any row, as before. A handoff without a base, because the Project has no GitHub repository or no valid default branch, binds at admission and checks the tree as it is (`base: none`).
 
