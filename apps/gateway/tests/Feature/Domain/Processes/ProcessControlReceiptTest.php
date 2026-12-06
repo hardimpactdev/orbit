@@ -2,13 +2,17 @@
 
 declare(strict_types=1);
 
+use App\Actions\Processes\CreateProcessAction;
 use App\Actions\Processes\RestartProcessAction;
 use App\Actions\Processes\StartProcessAction;
 use App\Actions\Processes\StopProcessAction;
+use App\Data\Processes\AddProcessData;
 use App\Domain\Agents\AgentStateView;
 use App\Domain\Engine\RustHostControl;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessControlEngineFlow;
+use App\Domain\Processes\ProcessRuntime;
+use App\Domain\Processes\ProcessTargetType;
 use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -122,22 +126,17 @@ it('admits a Node unit control as one Rust receipt plan with the engine\'s steps
 })->with(['start' => ['start', ['converge']], 'stop' => ['stop', ['converge']], 'restart' => ['restart', ['read', 'restart']]]);
 
 it('pins the owned container after create settlement without sending an image', function (string $verb): void {
-    $desired = $verb === 'start' ? 'stopped' : 'running';
-    $process = processControlProcess($this->node, 'docker', $desired);
-    $create = Operation::query()->create([
-        'kind' => 'process.create', 'target_type' => 'process', 'target_id' => $process->id, 'node_id' => $this->node->id,
-        'status' => OperationStatus::Queued, 'lock_key' => 'process:'.$process->id,
-        'input' => ['process_id' => $process->id, 'runtime' => 'docker', 'desired' => $desired],
-        'state' => ['engine' => ['owner' => 'rust', 'receipt_plan' => [
-            'kind' => 'process.create', 'fence' => 'process:'.$process->id,
-            'steps' => ['pull-image' => ['input' => ['image' => 'redis:7']]],
-        ]]],
-    ]);
+    $this->executor->plans[] = 'process.create.r1';
+    $this->executor->actions = [...ProcessControlActions, ...RustProcessLifecycle::ContainerActions];
+    $this->executor->features = [...ProcessControlFeatures, ...RustProcessLifecycle::ContainerFeatures];
+    $create = app(CreateProcessAction::class)->admit(new AddProcessData(ProcessTargetType::Node, $this->node->id, 'cache',
+        ProcessRuntime::Docker, ['redis-server'], 'redis:7', null, [], [], [], 'always', $verb !== 'start'));
     $settled = processControlSettle($create, 'succeeded');
     expect($settled->status)->toBe(OperationStatus::Succeeded)
         ->and(data_get($settled->state, 'engine.receipt_plan.steps'))->toBeNull();
 
-    $operation = processControlAdmit($verb, $process->refresh());
+    $process = Process::query()->findOrFail($create->target_id);
+    $operation = processControlAdmit($verb, $process);
     $steps = processControlSteps($operation);
     $name = 'orbit-process-'.$process->id.'-cache';
 
@@ -178,6 +177,7 @@ function processControlSettle(Operation $operation, string $status, ?string $fai
         $step->forceFill($step->name === $failedStep ? ['status' => 'failed', 'error_code' => $code] : ['status' => $failedStep === null ? 'done' : 'pending'])->save();
     }
     $engine = $operation->state['engine'];
+    $engine['receipt_plan']['steps'] = null;
     $operation->forceFill(['status' => OperationStatus::Running, 'state' => [...$operation->state, 'engine' => [...$engine,
         'started_ms' => (int) now()->subSecond()->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
         'receipt_outcome' => ['status' => $status, ...($failedStep === null ? [] : ['failed_step' => $failedStep])]]]])->save();

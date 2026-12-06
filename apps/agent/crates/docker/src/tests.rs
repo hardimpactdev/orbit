@@ -2287,7 +2287,7 @@ fn parity_restart_without_an_image_uses_the_full_expected_id() {
     let id = "a".repeat(64);
     fake.with("web-1", &id, "running");
     fake.change("web-1", |container| {
-        container.image = format!("redis@sha256:{}", "c".repeat(64))
+        container.image = format!("redis@sha256:{}", "c".repeat(64));
     });
     let mut order = fake.restart_parity(&id, RUN);
     order.as_object_mut().expect("an object").remove("image");
