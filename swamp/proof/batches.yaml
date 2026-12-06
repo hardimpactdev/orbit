@@ -50,6 +50,12 @@ batches:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
     summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
+  role-remove:
+    summary: >-
+      As fresh-fleet. A case removes the websocket role from the nested Gateway Node through its executor, so the role is gone for
+      every later case of the batch.
+  role-remove-refusal:
+    summary: As role-remove. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   metrics:
     summary: >-
       As fresh-fleet, with the Metrics fixture made through Orbit's own paths: the metrics family on the nested Rust Gateway, app-prod's

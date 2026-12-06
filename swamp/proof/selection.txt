@@ -145,6 +145,8 @@ swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
 swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
 swamp/proof/node/base-inventory.cases.yaml                node:base-inventory
+swamp/proof/node/role-remove.cases.yaml                   node:role:remove
+apps/gateway-rust/src/families/node_tool/role_remove.rs  node:role:remove
 apps/gateway-rust/src/families/node_tool/inventory.rs  node:base-inventory
 apps/gateway/app/Actions/Nodes/AdmitNodeBaseInventoryAction.php  node:base-inventory
 swamp/proof/node/list.cases.yaml                          node:list
