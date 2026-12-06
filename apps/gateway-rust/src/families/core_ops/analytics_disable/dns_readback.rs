@@ -28,31 +28,38 @@ pub(super) struct DnsRecord {
     pub(super) address: Ipv4Addr,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Answers {
+    count: u16,
+    has_expected_address: bool,
+}
+
 pub(super) async fn withdrawn(
     server: Ipv4Addr,
     control: &DnsRecord,
     records: &[DnsRecord],
 ) -> laravel::Result<()> {
     let (control, answers) = tokio::join!(
-        answers_address(server, control),
-        futures_util::future::join_all(
-            records.iter().map(|record| answers_address(server, record))
-        ),
+        lookup(server, control),
+        futures_util::future::join_all(records.iter().map(|record| lookup(server, record))),
     );
     verify(control, &answers)
 }
 
-fn verify(control: Option<bool>, answers: &[Option<bool>]) -> laravel::Result<()> {
-    if control != Some(true) {
+fn verify(control: Option<Answers>, answers: &[Option<Answers>]) -> laravel::Result<()> {
+    if !control.is_some_and(|answer| answer.has_expected_address) {
         return Err(ResolverUnavailable.into());
     }
-    if answers.iter().any(|answer| *answer != Some(false)) {
+    if answers
+        .iter()
+        .any(|answer| answer.as_ref().is_none_or(|answer| answer.count != 0))
+    {
         return Err(invalid("private_dns.withdrawal_unconfirmed"));
     }
     Ok(())
 }
 
-async fn answers_address(server: Ipv4Addr, record: &DnsRecord) -> Option<bool> {
+async fn lookup(server: Ipv4Addr, record: &DnsRecord) -> Option<Answers> {
     let mut id = [0; 2];
     getrandom::fill(&mut id).ok()?;
     let mut question = Vec::new();
@@ -75,7 +82,7 @@ async fn answers_address(server: Ipv4Addr, record: &DnsRecord) -> Option<bool> {
     .await
     .ok()?
     .ok()?;
-    still_answers(&response, id, &question, record.address)
+    parse_answers(&response, id, &question, record.address)
 }
 
 fn word(bytes: &[u8], index: usize) -> Option<u16> {
@@ -84,8 +91,12 @@ fn word(bytes: &[u8], index: usize) -> Option<u16> {
     ))
 }
 
-/// Verify the response and inspect its A answers. A public answer may still exist after the private record leaves.
-fn still_answers(response: &[u8], id: [u8; 2], query: &[u8], retired: Ipv4Addr) -> Option<bool> {
+fn parse_answers(
+    response: &[u8],
+    id: [u8; 2],
+    query: &[u8],
+    expected: Ipv4Addr,
+) -> Option<Answers> {
     let flags = word(response, 2)?;
     let count = word(response, 6)?;
     let answers_valid = match flags & 15 {
@@ -133,11 +144,14 @@ fn still_answers(response: &[u8], id: [u8; 2], query: &[u8], retired: Ipv4Addr) 
             if length != 4 {
                 return None;
             }
-            found |= data == retired.octets();
+            found |= data == expected.octets();
         }
         offset += length;
     }
-    Some(found)
+    Some(Answers {
+        count,
+        has_expected_address: found,
+    })
 }
 
 #[cfg(test)]
@@ -145,28 +159,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_valid_answer_without_the_retired_address_confirms_withdrawal() {
+    fn distinguishes_no_answers_from_an_unexpected_address() {
         let id = [1, 2];
         let query = b"\x05track\x04test\x00\x00\x01\x00\x01";
         let retired = Ipv4Addr::new(10, 45, 0, 2);
         let mut response = vec![1, 2, 0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0];
         response.extend_from_slice(query);
-        assert_eq!(still_answers(&response, id, query, retired), Some(false));
+        assert_eq!(
+            parse_answers(&response, id, query, retired),
+            answers(0, false)
+        );
 
         response[3] = 0x80;
         response[7] = 1;
         response.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 45, 0, 2]);
-        assert_eq!(still_answers(&response, id, query, retired), Some(true));
         assert_eq!(
-            still_answers(&response, id, query, Ipv4Addr::LOCALHOST),
-            Some(false)
+            parse_answers(&response, id, query, retired),
+            answers(1, true)
         );
         assert_eq!(
-            still_answers(&response[..response.len() - 1], id, query, retired),
+            parse_answers(&response, id, query, Ipv4Addr::LOCALHOST),
+            answers(1, false)
+        );
+        assert_eq!(
+            parse_answers(&response[..response.len() - 1], id, query, retired),
             None
         );
         response[2] |= 0x02;
-        assert_eq!(still_answers(&response, id, query, retired), None);
+        assert_eq!(parse_answers(&response, id, query, retired), None);
     }
 
     #[test]
@@ -176,23 +196,34 @@ mod tests {
         let retired = Ipv4Addr::new(10, 45, 0, 2);
         let mut response = vec![1, 2, 0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0];
         response.extend_from_slice(query);
-        assert_eq!(still_answers(&response, id, query, retired), Some(false));
+        assert_eq!(
+            parse_answers(&response, id, query, retired),
+            answers(0, false)
+        );
 
         response[2] |= 0x04;
-        assert_eq!(still_answers(&response, id, query, retired), None);
+        assert_eq!(parse_answers(&response, id, query, retired), None);
         response[2] &= !0x04;
         response[7] = 1;
-        assert_eq!(still_answers(&response, id, query, retired), None);
+        assert_eq!(parse_answers(&response, id, query, retired), None);
     }
 
     #[test]
     fn requires_a_positive_control_and_absent_withdrawn_answers() {
-        assert!(verify(Some(true), &[Some(false)]).is_ok());
-        for control in [Some(false), None] {
-            let error = verify(control, &[Some(false)]).unwrap_err();
+        assert!(verify(answers(1, true), &[answers(0, false)]).is_ok());
+        for control in [answers(1, false), answers(0, false), None] {
+            let error = verify(control, &[answers(0, false)]).unwrap_err();
             assert!(error.chain().any(|cause| cause.is::<ResolverUnavailable>()));
         }
-        assert!(verify(Some(true), &[Some(true)]).is_err());
-        assert!(verify(Some(true), &[None]).is_err());
+        for present in [answers(1, true), answers(1, false), None] {
+            assert!(verify(answers(1, true), &[present]).is_err());
+        }
+    }
+
+    fn answers(count: u16, has_expected_address: bool) -> Option<Answers> {
+        Some(Answers {
+            count,
+            has_expected_address,
+        })
     }
 }

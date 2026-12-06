@@ -6,6 +6,7 @@ import shlex
 from contextlib import ExitStack
 from pathlib import Path
 
+import api_call
 import registry
 from clone_lifecycle import wait_for
 from route_lifecycle import RouteLane
@@ -188,10 +189,13 @@ def public_cluster(run, helper):
             raise Infra('could not attach a publication participant to the Cluster')
     require_operation(call(run, 'PUT', f'clusters/{cluster}/router/{helper.node_id}', follow='data.id', seconds=330), 'Router assignment')
     require_operation(call(run, 'POST', f'nodes/{ingress}/roles', {'role': 'ingress'}, follow='data.id', seconds=330), 'Ingress assignment')
-    activated = call(run, 'POST', f'clusters/{cluster}/activate')
-    if activated.get('status') != 200:
-        code = (activated.get('body') or {}).get('error', {}).get('code')
-        raise Infra(f'Cluster activation: HTTP {activated.get("status")} {code}')
+    # Activation waits for Route cutover and the private DNS expiry before replying.
+    status, _, reply, _ = api_call.curl(f'https://{fleet_module.NESTED_GATEWAY}', fleet_module.outer_ca(),
+                                        'POST', f'/api/v1/clusters/{cluster}/activate', timeout=240)
+    code = (api_call.parse(reply) or {}).get('error', {}).get('code')
+    run.evidence_text('analytics-cluster-activation.json', json.dumps({'status': status, 'error_code': code}))
+    if status != 200:
+        raise Infra(f'Cluster activation: HTTP {status} {code}')
     return cluster
 
 
