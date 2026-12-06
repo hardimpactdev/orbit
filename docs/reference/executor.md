@@ -216,11 +216,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.bundle.ensure` | One bundle file of one ref, written on the Node from a local or guest repository | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.cleanup_entry` | One untracked worktree entry: remove it or make its directory writable | Built | Host checkout cleanup |
+| `git.commit` | One guest work tree recorded as one commit, with the facts that carry an approval to it | Built ([contract](#handoff-check-writes)) | The candidate commit of a `tasks.check` handoff |
 | `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.config.read` | Whether one guest account has a nonblank global Git identity setting | Built ([the git family](#the-git-family)) | Verify the guest Git identity after Instance completion |
 | `git.export.scan` | Whether one repository's outgoing objects hold a named source value or a private key, read only | Built ([the git family](#the-git-family)) | The outgoing-object check that runs before a publish token is minted |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
+| `git.merge` | A fetched default head merged into one guest work tree when clean, through a private index | Built ([contract](#handoff-check-writes)) | The base merge of a `tasks.check` handoff |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
@@ -1689,6 +1691,28 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 `guest.path.clear` runs `rm -rf` on the path inside the guest as the check account. A link is removed, never followed. With `then: "directory"`, it then makes a new 0700 folder as that account. It answers `{"cleared": true}`.
 
 `git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
+
+#### Handoff check writes
+
+`git.merge` and `git.commit` write one guest work tree, as the instance's non-root user named in `at`, with the crate's fixed settings. Both take the commit `identity` (`name`, `email`) and messages from the order.
+
+`git.merge` takes `worktree`, `at`, `default_ref` (a full ref), `identity`, `message`, `merge_message` and an optional `start`:
+
+- It copies the real index into a private one, adds every change and untracked path, and writes the tree.
+- A work tree that already holds the default head answers `{"state": "held"}`. Nothing changes.
+- Otherwise it records uncommitted work with `commit-tree`, then runs `merge-tree --write-tree`. A conflict answers `{"state": "conflict", "conflicting_paths", "conflicting_more"}`, at most 100 paths in 3,000 bytes. Nothing changes.
+- An added path that lands on an untracked or ignored entry refuses the merge with `git.merge_refused`.
+- Otherwise it updates the work tree with `read-tree -m -u` on the private index and swaps that index in.
+- Last it moves `HEAD` with `update-ref <new> <old>` and answers `{"state": "merged", "commit"}`.
+- `%(default_commit)` in `merge_message` becomes the default head's commit. With `start`, `start_tree` is the start with the default head merged in.
+
+`git.commit` takes `worktree`, `at`, `identity`, `message`, `recorded_prefix` and an optional `default_commit`:
+
+- It adds every change to the index. A clean tree whose `HEAD` a ref under `recorded_prefix` names makes no commit.
+- Otherwise it commits with `--allow-empty --allow-empty-message --cleanup=verbatim` and `commit.gpgSign=false`.
+- It answers `committed`, `commit`, `tree` and `parent`.
+- With `default_commit` it adds `merge_facts`, read with `--no-replace-objects`. A shallow or grafted repository answers none.
+- The facts name the wrapped commit, its parents and those the default head holds. They add `git_merge`, `tree_changed`, `merge_base` and the `patch_id`.
 
 #### The systemd manager
 
