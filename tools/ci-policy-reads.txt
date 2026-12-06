@@ -49,6 +49,7 @@ swamp/proof/instance/clone.cases.yaml
 swamp/proof/instance/create.cases.yaml
 swamp/proof/instance/destroy.cases.yaml
 swamp/proof/instance/migrate.cases.yaml
+swamp/proof/selection.d/*.txt
 swamp/proof/selection.txt
 swamp/tests/_support/host_image_boundary.ts
 swamp/tests/_support/instance_host.ts

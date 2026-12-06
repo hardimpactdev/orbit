@@ -122,33 +122,10 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "analytics.enable.r1",
         "ai_router.task_guard.r1",
         "ai_router.model_forwarder.r1",
-        crate::families::instance_fleet::complete::PLAN,
-        crate::families::instance_fleet::complete::SERVICES_PLAN,
-        crate::families::instance_fleet::instance_destroy::PLAN,
-        crate::families::instance_fleet::instance_fleet_worker::PLAN,
-        crate::families::instance_fleet::instance_php_index::PLAN,
-        crate::families::instance_fleet::instance_sync_environment::PLAN,
-        crate::families::instance_fleet::instance_finalize::PLAN,
-        crate::families::instance_fleet::peer_dns::PLAN,
         crate::families::fleet::rollout::PLAN,
         crate::families::gateway::release::PLAN,
         crate::families::fleet::cli_converge::PLAN,
         crate::families::fleet::conn_server_rollout::PLAN,
-        crate::families::instance_fleet::reboot::PLAN,
-        crate::families::instance::restore::PLAN,
-        crate::families::instance::clone::PLAN,
-        crate::families::instance::create::PLAN,
-        crate::families::instance::migrate::PLAN,
-        crate::families::instance::transfer::PLAN,
-        crate::families::instance::seed_copy::PLAN,
-        crate::families::node_tool::worker_known_hosts::PLAN,
-        crate::families::node_tool::update::PLAN,
-        crate::families::node_tool::agent_rekey::PLAN,
-        crate::families::node_tool::role_remove::PLAN,
-        crate::families::node_tool::inventory::PLAN,
-        crate::families::node_tool::converge::PLAN,
-        crate::families::node_tool::remove::PLAN,
-        crate::families::node_tool::role_relocate::worker::PLAN,
         "tool.apt_repository_add.r1",
         "tool.apt_repository_remove.r1",
         "tool.release.r1",
@@ -157,17 +134,10 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "tool.update.r1",
         "tool.converge.r1",
         "cluster.router_set.r2",
-        "conn.launch_inspect.r1",
-        "conn.launch_dispatch.r1",
-        "conn.environment_renew.r1",
-        "conn.environment_restart.r1",
-        crate::families::conn_tasks::tasks_check::PLAN,
-        crate::families::conn_tasks::tasks_copy_turn::PLAN,
-        crate::families::conn_tasks::tasks_publish::PLAN,
     ]
     .into_iter()
     .chain(crate::families::node_tool::ssh_operations::plans())
-    .chain(crate::families::instance::LOCAL_PLANS.iter().copied())
+    .chain(crate::families::registered_local_plans())
     .chain(
         crate::families::conn_tasks::project::LOCAL_PLANS
             .iter()

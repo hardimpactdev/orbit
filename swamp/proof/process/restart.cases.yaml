@@ -10,9 +10,14 @@ uncovered:
   instance: "Instance-owned Processes, dev servers, production release targets and Horizon drain stay in separate slices."
   lost-receipt: "The signed run fence and receipt replay have focused Gateway and executor tests."
 
+batches:
+  process-restart:
+    summary: Restore the healthy nested fleet for the restart cases.
+    budget_seconds: 4200
+
 cases:
   - id: restart-systemd
-    batch: fresh-fleet
+    batch: process-restart
     covers: [systemd, admitted]
     summary: Restart a Node unit through the public HTTP API and check its systemd state and boot policy.
     setup:
@@ -73,7 +78,7 @@ cases:
                                               {path: data.data.desired_state, equals: running}]}
 
   - id: restart-docker
-    batch: fresh-fleet
+    batch: process-restart
     covers: [docker, admitted, mcp]
     summary: Restart a Node container through MCP and check the same managed container's state and image.
     setup:
@@ -132,7 +137,7 @@ cases:
                                               {path: data.data.desired_state, equals: running}]}
 
   - id: restart-attached-service
-    batch: fresh-fleet
+    batch: process-restart
     covers: [docker, admitted, node-service, custom-proxy]
     summary: A Node service and its private custom proxy still serve after one restart, with the Caddy and DNS files untouched.
     setup:
@@ -243,7 +248,7 @@ cases:
                                               {path: data.data.desired_state, equals: running}]}
 
   - id: restart-executor-unavailable
-    batch: fresh-fleet
+    batch: process-restart
     covers: [refused]
     summary: A Node without the host executor family refuses the unit control before recording an Operation.
     setup:

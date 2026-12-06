@@ -10,9 +10,14 @@ uncovered:
   instance: "Instance-owned Processes, dev servers, production release targets and Horizon drain stay in separate slices."
   lost-receipt: "The signed run fence and receipt replay have focused Gateway and executor tests."
 
+batches:
+  process-start:
+    summary: Restore the healthy nested fleet for the start cases.
+    budget_seconds: 4200
+
 cases:
   - id: start-systemd
-    batch: fresh-fleet
+    batch: process-start
     covers: [systemd, admitted]
     summary: Start a Node unit through the public HTTP API and check its systemd state and boot policy.
     setup:
@@ -72,7 +77,7 @@ cases:
                                               {path: data.data.desired_state, equals: running}]}
 
   - id: start-docker
-    batch: fresh-fleet
+    batch: process-start
     covers: [docker, admitted, mcp]
     summary: Start a Node container through MCP and check the same managed container's state and image.
     setup:
@@ -131,7 +136,7 @@ cases:
                                               {path: data.data.desired_state, equals: running}]}
 
   - id: start-unit-missing
-    batch: fresh-fleet
+    batch: process-start
     covers: [failed]
     summary: A missing host unit fails its signed start and keeps the public Process failure detail.
     setup:
@@ -178,7 +183,7 @@ cases:
             - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: failed}]}
 
   - id: start-executor-unavailable
-    batch: fresh-fleet
+    batch: process-start
     covers: [refused]
     summary: A Node without the host executor family refuses the unit control before recording an Operation.
     setup:
