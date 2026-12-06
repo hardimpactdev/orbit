@@ -1042,6 +1042,15 @@ pub(super) async fn advance_plan(
                         state["engine"]["receipt_outcome"]["targets"] =
                             json!(seed_copy::reports(&row, &steps)?);
                     }
+                    // A failed serving-release env:sync rolls nothing back: the result names the files it wrote and those it did not.
+                    if row.kind == "instance.sync_environment"
+                        && planner.is_some()
+                        && state["engine"]["receipt_outcome"]["status"] == "failed"
+                    {
+                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        state["engine"]["receipt_result"] =
+                            super::instance_fleet::instance_sync_environment::written(&input, &steps);
+                    }
                     let projected = (row.kind == analytics_update::KIND).then(|| state.clone());
                     engine::change(
                         &mut tx,

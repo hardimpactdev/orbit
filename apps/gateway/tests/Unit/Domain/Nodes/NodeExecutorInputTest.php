@@ -99,7 +99,7 @@ it('installs the executor on the Gateway\'s own Node, so it joins the bus and re
 it('enables docker on a Metrics Node, for Prometheus, Grafana and promtool, once the pinned delivery knows it', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.41.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
         ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("docker\nfirewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("docker\nfirewall\nhost\nincus\nproof\n");
+        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("docker\nfirewall\ngit\nhost\nincus\nproof\n");
 });
 
 it('installs the executor on a VPN Node for the private DNS records once the pinned delivery knows the dns family', function () use ($artifacts): void {
@@ -367,5 +367,6 @@ it('keeps the enabled families at agent 0.56.0, which adds git.at_safe_directory
 it('enables the host and Incus reads on app-prod for env:import of a production home or release, each once the pinned delivery knows it', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nhost\nincus\nproof\n");
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nhost\nincus\nproof\n")
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("firewall\ngit\nhost\nincus\nproof\n");
 });

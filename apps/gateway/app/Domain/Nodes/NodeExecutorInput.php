@@ -55,8 +55,9 @@ final readonly class NodeExecutorInput
         ],
         // An app-prod Node holds production homes and, in Incus, the serving release containers: `env:import` reads an
         // Instance's `.env` there through owner-guarded sealed file reads (`host`) and checks the release container's identity
-        // (`incus`, incus.instance.read).
+        // (`incus`, incus.instance.read), and `env:sync` asks Git whether the serving release tracks `.env.testing` (`git`).
         RoleName::AppProd->value => [
+            'git',
             'host',
             'incus',
         ],

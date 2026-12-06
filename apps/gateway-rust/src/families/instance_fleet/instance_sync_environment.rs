@@ -166,6 +166,38 @@ fn sql_devices(read: &Value) -> Option<Value> {
     Some(Value::Object(devices.iter().filter(|(name, _)| name.starts_with("orbit-sql-")).map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
+/// Each write of the sync, in order: its step name, its path and the blob it writes.
+fn writes(admitted: &Admitted, folders: &[String], tracked: &BTreeMap<String, bool>) -> Vec<(String, String, String)> {
+    let mut writes = Vec::new();
+    for (index, folder) in folders.iter().enumerate() {
+        writes.push((format!("write-{index}"), format!("{folder}/.env"), admitted.content.clone()));
+        if let Some(testing) = admitted.testing.as_ref().filter(|_| !tracked.get(folder).copied().unwrap_or(true)) {
+            writes.push((format!("write-testing-{index}"), format!("{folder}/{TESTING}"), testing.clone()));
+        }
+    }
+    writes
+}
+
+/// What a failed run left, as the settlement reports it: nothing is rolled back, so each file the plan would write is
+/// either written (its write is done) or not. Empty lists when the run failed before it knew the application folders.
+pub(in crate::families) fn written(input: &Value, steps: &[StepRow]) -> Value {
+    let output = |name: &str| {
+        steps.iter().find(|step| step.name == name && step.status == "done")
+            .and_then(|step| step.output.as_deref()).and_then(|output| serde_json::from_str::<Value>(output).ok())
+    };
+    let known = admitted(input).and_then(|admitted| {
+        let record = output("record").and_then(|answer| file_json(&answer))?;
+        let folders = folders(&admitted.base, &record)?;
+        let read = output("tracked").unwrap_or(Value::Null);
+        let tracked = folders.iter().map(|folder| (folder.clone(), read["tracked"][relative(folder, TESTING)].as_bool().unwrap_or(true))).collect();
+        Some(writes(&admitted, &folders, &tracked))
+    }).unwrap_or_default();
+    let done = |name: &str| steps.iter().any(|step| step.name == name && step.status == "done");
+    let (written, unwritten): (Vec<_>, Vec<_>) = known.into_iter().partition(|(name, _, _)| done(name));
+    json!({"written": written.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>(),
+        "unwritten": unwritten.into_iter().map(|(_, path, _)| path).collect::<Vec<_>>()})
+}
+
 /// The next step of one serving-release sync, from its input and the steps it ran.
 pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     let step = |name: &str| steps.iter().find(|step| step.name == name);
@@ -294,13 +326,7 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
 
     // The writes, as the account's own 0600 files, from the rendered blobs in the Node's content store.
     let owner = json!({"uid": uid, "gid": gid, "mode": "0600"});
-    let mut writes = Vec::new();
-    for (index, folder) in folders.iter().enumerate() {
-        writes.push((format!("write-{index}"), format!("{folder}/.env"), admitted.content.clone()));
-        if let Some(testing) = admitted.testing.as_ref().filter(|_| !tracked[folder]) {
-            writes.push((format!("write-testing-{index}"), format!("{folder}/{TESTING}"), testing.clone()));
-        }
-    }
+    let writes = writes(&admitted, &folders, &tracked);
     for (name, path, digest) in &writes {
         if step(name).is_none() {
             return emit(name.clone(), json!({"action": "file.ensure", "input": {"state": "file", "path": path, "at": at,
@@ -488,5 +514,15 @@ mod tests {
         assert_eq!(named(next(&with_testing, &rows).unwrap()), "testing-file-1");
         rows.push(row("testing-file-1", "done", Some(json!({"state": "present", "type": "symlink"}))));
         assert_eq!(named(next(&with_testing, &rows).unwrap()), "fail:env.file_unsafe");
+    }
+
+    #[test]
+    fn a_failed_run_names_what_it_wrote_and_what_it_did_not() {
+        let mut rows = checked();
+        rows.push(row("write-0", "done", Some(json!("1"))));
+        rows.push(row("write-1", "failed", None));
+        assert_eq!(written(&input(), &rows), json!({"written": ["/srv/workspace/current/.env"],
+            "unwritten": ["/srv/workspace/current/admin/.env"]}));
+        assert_eq!(written(&input(), &[]), json!({"written": [], "unwritten": []}));
     }
 }
