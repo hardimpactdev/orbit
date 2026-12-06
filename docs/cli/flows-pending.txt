@@ -1,3 +1,4 @@
+firewall.migrate
 node.worker_known_hosts
 process.install_instance_definitions
 tasks.maintenance_finish

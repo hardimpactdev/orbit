@@ -33,7 +33,9 @@ An operator rule renders on the input hook. It renders on the forward hook too, 
 
 The executor's lockout floor comes before all of it. An operator rule is named `orbit:rule-<id>` in the table; its label stays in the record, so a label change never changes the Node. A rule with protocol `any` and a port renders once for TCP and once for UDP.
 
-The policy carries a generation. The Gateway keeps the last generation and the hash of the policy's content on the Node (`firewall_generation`, `firewall_policy_sha`). A change that leaves the content as it was sends the same generation, and the executor answers 0 changes: the Operation succeeds with `skipped: firewall.rule_exists`. A removal always changes the content, so it never skips on `nft`. The policy is computed once per Operation and kept in its state, so a resend of the step signs the same policy. The order carries it as a blob in the Node's content store, because a whole policy outgrows an order's 4096 bytes; the blob's digest is its content's, so a resend names the same blob.
+The policy carries a generation. The Gateway keeps the last generation and the hash of the policy's content on the Node (`firewall_generation`, `firewall_policy_sha`). A change that leaves the content as it was sends the same generation, and the executor answers 0 changes: the Operation succeeds with `skipped: firewall.rule_exists`. A removal always changes the content, so it never skips on `nft`.
+
+The policy is computed once per Operation and kept in its state, so a resend of the step signs the same policy. The order carries it as a blob in the Node's content store, because a whole policy outgrows an order's 4096 bytes; the blob's digest is its content's, so a resend names the same blob.
 
 A catalog rule the policy cannot express refuses the change with `409 firewall.policy_unrenderable`.
 
@@ -50,7 +52,9 @@ Admission runs the **complete-diff gate** over the agent's last `ufw` fact. Each
 | `floor` | The `WireGuard` port from anywhere, or SSH (TCP 22) on the `WireGuard` interface; nothing else on that interface | The executor's floor holds it |
 | `retire` | A catalog allow covers it | Dropped, with its note in the result |
 | `adopt` | Another rule Orbit's firewall rules can express: allow or deny, in, no interface, any destination, TCP, UDP or any, a port, a range or any (as `1:65535`) | Recorded as an `active` firewall rule with `origin` `ufw-adopted` and its comment as label |
-| `unsupported` | Anything else, an unreadable rule, or an Orbit comment the catalog does not render. A deny Orbit can't express (an interface, a destination, a source port or another protocol) is unsupported too: an allow comes before the drop policy and could admit what it dropped | Refuses the migration |
+| `unsupported` | Anything else: an unreadable rule, an Orbit comment the catalog does not render, or a deny Orbit can't express | Refuses the migration |
+
+A deny Orbit can't express has an interface, a destination, a source port or another protocol. It is never retired: a catalog, recorded or adopted allow comes before the drop policy and could admit the traffic it dropped.
 
 Any unsupported rule refuses the migration with `409 firewall.migration_unsupported_rule` and `details.rules`; nothing is recorded and ufw stays the Node's firewall. A Node whose agent never reported ufw is refused with `409 firewall.migration_fact_missing`.
 

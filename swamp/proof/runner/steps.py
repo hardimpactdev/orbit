@@ -2762,7 +2762,7 @@ def rule_delete(run, args):
             raise Infra(f'rule_delete: nft failed: {deleted.stderr.strip()[-200:]}')
     if args.get('as'):
         run.names[f"{args['as']}.comment"] = found[0]['comment']
-    time.sleep(NFT_STATUS_SECONDS)
+    run.sleep(NFT_STATUS_SECONDS)
     return []
 
 
@@ -2783,7 +2783,7 @@ def rule_add(run, args):
     added = run.fleet.sh(node, f'nft {shlex.quote(command)}')
     if added.returncode:
         raise Infra(f'rule_add: nft failed: {added.stderr.strip()[-200:]}')
-    time.sleep(NFT_STATUS_SECONDS)
+    run.sleep(NFT_STATUS_SECONDS)
     return []
 
 
