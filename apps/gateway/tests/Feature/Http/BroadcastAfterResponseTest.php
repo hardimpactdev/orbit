@@ -39,7 +39,7 @@ function reverb_recorder(bool $failing = false): object
         /** @var list<array{type: string, id: int|string, channels: list<string>, sequence: int|null}> */
         public array $sent = [];
 
-        public function __construct(private readonly bool $failing) {}
+        public function __construct(public bool $failing) {}
 
         public function auth($request): never
         {
@@ -267,6 +267,34 @@ it('relays each committed Rust role snapshot once through both Gateway broadcast
         ->and(array_column(array_column($envelopes, 'data'), 'assignments'))->toBe([[$assignment], []])
         ->and(array_column(array_column($envelopes, 'data'), 'primary_agent'))->toBe([true, false])
         ->and(json_decode($client->requests['orbit.events.node.updated']->body, true))->toBe($envelopes[1])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+});
+
+it('keeps a Rust notice whose broadcast failed and sends it, in order, on the next relay', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $notice = [
+        'id' => 18, 'request_id' => '11111111-2222-4333-8444-666666666666', 'command' => 'vault:setup',
+        'status' => 'running', 'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null,
+        'duration_ms' => null, 'occurred_at' => '2026-01-01T00:00:00+00:00',
+    ];
+    $updated = [...$notice, 'status' => 'succeeded', 'duration_ms' => 10];
+    foreach (['activity.created' => $notice, 'activity.updated' => $updated] as $type => $data) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => $type, 'fleet' => true, 'notice' => json_encode($data, JSON_THROW_ON_ERROR),
+        ]);
+    }
+    DB::table('rust_firewall_notices')->insert(['type' => 'activity.created', 'fleet' => true, 'notice' => '{"id":']);
+
+    $reverb = reverb_recorder(failing: true);
+    app(RustFirewallNotices::class)->relay();
+
+    expect($reverb->sent)->toBe([])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(3);
+
+    $reverb->failing = false;
+    app(RustFirewallNotices::class)->relay();
+
+    expect(array_column($reverb->sent, 'type'))->toBe(['activity.created', 'activity.updated'])
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });
 
