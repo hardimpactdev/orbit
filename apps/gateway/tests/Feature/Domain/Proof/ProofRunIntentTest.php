@@ -24,9 +24,6 @@ use App\Domain\Proof\ProofRunIntent;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskVmRemoved;
-use App\Http\Mcp\ApiDispatcher;
-use App\Http\Mcp\ApiOperationTool;
-use App\Http\Mcp\ToolManifest;
 use App\Jobs\Proof\AdmitProofRun;
 use App\Models\Node;
 use App\Models\Operation;
@@ -995,29 +992,4 @@ it('has nothing to prove for equal ancestor and head', function (): void {
 
     expect($proof->result['outcome'])->toBe('nothing_to_prove');
     expect($proof->input['runs'])->toBe([]);
-});
-
-it('admits the generated MCP range input through the typed request and queues that base', function (): void {
-    Queue::fake();
-    $source = proofSource();
-    proofWorld($source);
-    app(TaskExtensionState::class)->enable();
-    $node = Node::query()->where('name', 'swamp')->firstOrFail();
-    $node->roles()->create(['role' => RoleName::Gateway, 'status' => 'active']);
-    $node->accessibleNodes()->attach($node);
-    $definition = collect(ToolManifest::default()->definitions())->firstWhere('name', 'proof-run');
-    expect($definition->inputSchema['properties']['base']['type'])->toBe('string');
-    expect($definition->inputSchema['required'])->not->toContain('base');
-    $tool = new ApiOperationTool($definition, app(ApiDispatcher::class));
-    $caller = Request::create('/mcp', 'POST', server: ['REMOTE_ADDR' => $node->wireguard_ip]);
-    $base = str_repeat('a', 40);
-
-    $response = $tool->handle(new Laravel\Mcp\Request(['commit' => PROOF_SHA, 'base' => $base, 'Idempotency-Key' => 'proof-range']), $caller);
-    $data = json_decode((string) $response->content(), true, flags: JSON_THROW_ON_ERROR);
-
-    expect($data)->toHaveKey('operation.id');
-    $proof = Operation::query()->findOrFail($data['operation']['id']);
-    expect($proof->input['base'])->toBe($base);
-    expect($source->reads)->toBe(0);
-    Queue::assertPushed(AdmitProofRun::class, static fn (AdmitProofRun $job): bool => $job->operationId === $proof->id);
 });

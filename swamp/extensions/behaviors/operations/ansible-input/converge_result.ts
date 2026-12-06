@@ -31,6 +31,8 @@ export const Result = z.object({
     t3_restart_deferred: DeferredRestarts,
     // Only from an agent phase that ran and passed; the Gateway records it on the Node.
     executor_database_recipient: Recipient.optional(),
+    // The same for the executor's transient recipient key (docs/reference/executor.md#the-transient-recipient-key).
+    executor_transient_recipient: Recipient.optional(),
     failure: Failure.optional(),
     failed_phase: z.enum(phases).optional(), error_code: z.literal("operation.native_failed").optional(),
     // Each skippable phase's digest; the Gateway records them on the Node after a succeeded converge.
@@ -139,6 +141,7 @@ export async function convergeResult(folder: string) {
     let browserTrust: z.infer<typeof BrowserTrust> = [];
     let deferredRestarts: z.infer<typeof DeferredRestarts> = [];
     let recipient: z.infer<typeof Recipient> | undefined;
+    let transientRecipient: z.infer<typeof Recipient> | undefined;
     let failed: typeof phases[number] | undefined;
     let failure: z.infer<typeof Failure> | undefined;
     // Written by the input preparation; without it no phase is unchanged and no digest is recorded.
@@ -171,8 +174,10 @@ export async function convergeResult(folder: string) {
                     ? "succeeded" : "failed";
                 if (status === "failed") failure = fatalFailure(report);
                 if (name === "agent" && status === "succeeded") {
-                    recipient = z.object({ executor_database_recipient: Recipient }).strict()
-                        .parse(JSON.parse(await Deno.readTextFile(`${folder}/agent-result.json`))).executor_database_recipient;
+                    const keys = z.object({ executor_database_recipient: Recipient, executor_transient_recipient: Recipient }).strict()
+                        .parse(JSON.parse(await Deno.readTextFile(`${folder}/agent-result.json`)));
+                    recipient = keys.executor_database_recipient;
+                    transientRecipient = keys.executor_transient_recipient;
                 }
                 if (name === "roles") {
                     const receipt = z.object({ browser_trust: BrowserTrust, t3_restart_deferred: DeferredRestarts }).strict()
@@ -193,6 +198,7 @@ export async function convergeResult(folder: string) {
         digests: plan?.digests ?? {},
         ...(plan?.moving ? { digests_moving: plan.moving } : {}),
         ...(recipient !== undefined ? { executor_database_recipient: recipient } : {}),
+        ...(transientRecipient !== undefined ? { executor_transient_recipient: transientRecipient } : {}),
         ...(failure ? { failure } : {}),
         ...(failed ? { failed_phase: failed, error_code: "operation.native_failed" } : {}) });
 }

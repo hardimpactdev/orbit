@@ -6,10 +6,13 @@ namespace App\Actions\Metrics;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Metrics\ExporterPackageOwnership;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Metrics\MetricsExporterProjection;
 use App\Domain\Metrics\MetricsFleetCapture;
+use App\Domain\Metrics\MetricsMutationFence;
+use App\Domain\Metrics\RustMetricsExporterAdmission;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
@@ -17,6 +20,7 @@ use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustEngineWorker;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
 use App\Infrastructure\Metrics\ServiceMetricsProjection;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -68,8 +72,21 @@ final readonly class AdmitMetricsExporterAction
                 return $existing;
             }
             $this->rejectDisableOnMetricsNode($node, $enabled);
+            // With a Metrics Node, an exporter enable rewrites its Prometheus configuration: it holds the Metrics fence.
+            $receiptBound = $enabled && $metrics instanceof Node;
+            if ($receiptBound) {
+                MetricsMutationFence::assertAvailable();
+            }
             $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
             $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
+            if ($enabled && $metrics === null && ! $local) {
+                // Enable has no Swamp path: without a Metrics Node it only records the preference, on the Rust worker's local plan.
+                if (NodeRole::query()->where('role', RoleName::Metrics)->exists()
+                    || ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists()) {
+                    throw new ResourceOperationException('operation.target_busy', 'A Metrics role change is running; retry after it ends.', 409);
+                }
+                throw new ResourceOperationException('operation.kind_unavailable', 'The Gateway engine does not run exporter enable here.', 503);
+            }
             $this->preferences->put($node->id, $preference);
             $runtime = null;
             if ($metrics instanceof Node) {
@@ -85,6 +102,7 @@ final readonly class AdmitMetricsExporterAction
 
             $node = $local ? $locked : $node;
             $input = ['exporter_node_id' => $node->id, 'enabled' => $enabled,
+                'package_owned' => app(ExporterPackageOwnership::class)->owns($node->id),
                 'ssh_execution' => $this->ssh->forNode($node), 'exporter_address' => $node->wireguard_ip, 'metrics_address' => $metrics?->wireguard_ip, 'runtime' => $runtime,
                 'scrape_wait' => $this->scrapeWait((string) $node->wireguard_ip, $enabled),
                 'service' => $metrics instanceof Node ? app(MetricsFleetCapture::class)->forExporter($metrics, $node, $enabled) : null];
@@ -99,6 +117,19 @@ final readonly class AdmitMetricsExporterAction
                     RustLocalOperation::MetricsExporter, ['observed_preference' => $observed->value]);
             }
 
+            if ($receiptBound) {
+                // The Rust receipt plan runs the member and Metrics Node steps; there is no Swamp start. A Node whose executor
+                // cannot run them refuses inside this transaction, so nothing is recorded.
+                $operation = $this->operations->execute($kind, 'metrics', $metrics->id, $node->id, $input, 'operator', $requestId,
+                    lockKey: MetricsMutationFence::LockKey, start: false);
+                if ($operation->wasRecentlyCreated) {
+                    $plan = app(RustMetricsExporterAdmission::class)->plan($node, $metrics, $operation->id, $input);
+                    app(RustReceiptPlan::class)->bindAcrossNodes($operation, $plan['steps'], $plan['participants']);
+                }
+
+                return $operation;
+            }
+
             return $this->operations->execute($kind, 'metrics', $metrics instanceof Node ? $metrics->id : $node->id, $node->id, $input, 'operator', $requestId);
         });
     }
@@ -110,14 +141,15 @@ final readonly class AdmitMetricsExporterAction
         }
     }
 
+    /** Enable always takes the local plan without a Metrics Node; disable keeps its flag and its preference-change rule. */
     private function qualifiesForLocalPlan(Node $node, string $kind, bool $enabled, OperationIdempotency $idempotency): bool
     {
-        return config()->boolean('orbit.rust_metrics_exporter_preference')
+        return ($enabled || config()->boolean('orbit.rust_metrics_exporter_preference'))
             && request()->routeIs($enabled ? 'metrics:exporter:enable' : 'metrics:exporter:disable')
             && $idempotency->parent($kind) === null
             && OperationVersions::admit($kind) === 1
             && $this->eligibility->allows($node)
-            && $this->preferences->get($node->id) === ($enabled ? ExporterPreference::Disabled : ExporterPreference::Enabled)
+            && ($enabled || $this->preferences->get($node->id) === ExporterPreference::Enabled)
             && ! NodeRole::query()->where('role', RoleName::Metrics)->exists()
             && ! ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists();
     }

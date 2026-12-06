@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\GitHub;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubAppCredentials;
 use App\Support\ValidatedData;
 use Illuminate\Http\Client\PendingRequest;
@@ -80,7 +81,7 @@ final readonly class HttpGitHubAppManagement
 
     private function request(): PendingRequest
     {
-        return Http::baseUrl('https://api.github.com')->acceptJson()->withoutRedirecting()->timeout(15)->connectTimeout(5)
+        return Http::baseUrl(ForgeUrls::github())->acceptJson()->withoutRedirecting()->timeout(15)->connectTimeout(5)
             ->withHeaders(['Accept' => 'application/vnd.github+json', 'X-GitHub-Api-Version' => '2022-11-28', 'User-Agent' => 'orbit-gateway']);
     }
 }

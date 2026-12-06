@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\GitHub;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubBranchPullRequest;
 use App\Domain\GitHub\GitHubPullRequestState;
@@ -23,7 +24,7 @@ final readonly class HttpGitHubBranchPullRequests
         $pulls = [];
         for ($page = 1; $page <= self::PageLimit; $page++) {
             $remaining = $deadline->remaining();
-            $response = Http::baseUrl('https://api.github.com')->withToken($token)
+            $response = Http::baseUrl(ForgeUrls::github())->withToken($token)
                 ->withHeaders(['Accept' => 'application/vnd.github+json', 'X-GitHub-Api-Version' => '2022-11-28', 'User-Agent' => 'orbit-gateway'])
                 ->timeout(min(5.0, $remaining))->connectTimeout(min(2.0, $remaining))->withoutRedirecting()
                 ->get('/repos/'.$repository->owner.'/'.$repository->name.'/pulls', [

@@ -1128,6 +1128,13 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
+// Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
+crate::firewall_notices::activity_command!("database:import");
+crate::firewall_notices::activity_command!("database:query");
+crate::firewall_notices::activity_command!("database:tables");
+crate::firewall_notices::activity_command!("database:schema");
+crate::firewall_notices::activity_command!("database:describe");
+
 #[cfg(test)]
 mod tests {
     use super::{Sql, parse, request_fingerprint, valid_path};

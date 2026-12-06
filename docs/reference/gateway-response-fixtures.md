@@ -11,7 +11,7 @@ covers:
 
 # Gateway response fixtures
 
-The `gateway/gateway-status` fixtures carry `reconcile` beside `doctor`. The Doctor fixture includes recorded pass facts for a peer with Gateway Node access; the peer fixture keeps `reconcile` null without that access. SDK mapping and CLI expectations use the same three fields. The human output adds one line with the pass time, duration, and unsettled count. [Gateway status](/cli/gateway/status) owns their meaning and access rule.
+The `gateway/gateway-status` fixtures carry `reconcile` beside `doctor`. The Doctor fixture includes recorded pass facts for a peer with Gateway Node access; the peer fixture keeps `reconcile` null without that access. They also carry `forge_overrides`: `{}` in the Doctor fixture, where every origin is the default, and null in the peer fixture. SDK mapping and CLI expectations use the same fields. The human output adds one line with the pass time, duration, and unsettled count. [Gateway status](/cli/gateway/status) owns their meaning and access rule.
 
 The `database-server-update` fixtures replay [`database:server:update --require-password`](/cli/database/server-update). The request uses PATCH and an explicit true field; its Operation fixture retains `database_server.close`, the persisted execution kind.
 
@@ -33,12 +33,9 @@ The `node-show` and `project-show` fixtures hold the record, and for a Node its 
 
 The `nodes/node-metrics` fixture carries a retained agent snapshot with its original `observed_at`, shared `agent` state, and `possibly_outdated` flag. Each disk retains its own observation time and stale flag, with null values before its first reading. SDK and CLI tests replay the whole snapshot. The selector PTY fixture waits for each key to be consumed, rather than for a repaint: an arrow can move the selection without changing the rendered bytes when color is off. Gateway tests cover offline retention, missing snapshots, access refusals, and replacement by later agent reports.
 
-The `proof-run` fixtures record a result as rows of `command`, `file` (the cases file), `case`, `verdict` and `seconds`. A refusal for a disabled execution lists the selected cases files.
-
 The web fleet includes task 14, a task with no subtask in review, with its deliverables, a passed handoff check, its two agent threads and a comment. The web fleet includes a Swamp run for task group 12, with succeeded, running, and pending steps. It proves task-panel rendering and output expansion without an agent transcript. It does not prove live Swamp connectivity or credential grants. [Swamp run output](/reference/tasks#swamp-run-output) defines the live read.
 
 The `websocket-apps` fixtures cover Reverb app create, list, show, and destroy, plus Instance add and remove. The CLI replays them in human and JSON modes. App fixtures carry the app ID and public key. Attachment fixtures carry key names only. Neither carries the secret. See [Reverb apps](/reference/websocket-apps) for the response contract.
-
 
 
 The Tasks fixtures also cover [group assistance](/reference/tasks#group-assistance-after-all-children-end). `tasks/task-comment-create` records requests, resolutions, and open-child and closed-group refusals. `tasks/task-comment-list` records group-only history and an empty history. Successful comments carry the group ID in both ownership fields. The SDK checks typed responses, and the separate group CLI commands replay every case in human and JSON modes; these fixtures do not replace the child comment contracts.
@@ -76,7 +73,6 @@ Project Document fixtures record a complete file lifecycle, reads of earlier ver
 Gateway rollback fixtures record a queued code switch with `force: false` and no force member in the rollback phase. The request is bodyless. The crossing-refusal fixture is removed because Laravel owns migration discovery; [Gateway recovery](/reference/gateway-recovery#laravel-owns-migrations) explains the decision.
 
 Database list and show fixtures contain resource records. Managed database creation, user creation, server creation and server closing replay terminal native Operations recorded through `DatabaseNativeResponseFixturesTest`. The CLI tests use those terminal responses for the accepted start and final Operation read, in human and JSON modes. MySQL, PostgreSQL and Valkey request tests retain their driver options, worker counts, replication flags and password exclusion. Valkey closing also retains the refusal while a client still uses `default`.
-
 
 ## Record a fixture
 
