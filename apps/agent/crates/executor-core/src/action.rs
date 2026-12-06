@@ -540,14 +540,14 @@ actions! {
     SystemdTransientExecStart = "systemd.transient.exec.start", Host, Node, fenced, once_per_order;
     /// Stop one previously identified transient service invocation and verify it stopped.
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
+    /// List the active services that match one to eight service globs, within a time and size budget.
+    SystemdUnitActiveList = "systemd.unit.active_list", Host, Node, read_only;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.
     SystemdUnitExecStartRead = "systemd.unit.exec_start.read", Host, Node, read_only;
     /// Read the digest of one active service's `MainPID` executable, bound to its invocation.
     SystemdUnitExecutableRead = "systemd.unit.executable.read", Host, Node, read_only;
-    /// List the active services that match one to eight service globs, within a time and size budget.
-    SystemdUnitActiveList = "systemd.unit.active_list", Host, Node, read_only;
     /// List failed units from the local system manager within a time and size budget.
     SystemdUnitFailedList = "systemd.unit.failed_list", Host, Node, read_only;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target
