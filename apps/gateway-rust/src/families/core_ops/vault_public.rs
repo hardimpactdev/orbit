@@ -732,6 +732,9 @@ async fn drain_one(transport: &VaultTransport) -> laravel::Result<()> {
     tx.commit().await
 }
 
+// Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
+crate::firewall_notices::activity_command!("vault:setup");
+
 #[cfg(test)]
 mod tests {
     use super::*;

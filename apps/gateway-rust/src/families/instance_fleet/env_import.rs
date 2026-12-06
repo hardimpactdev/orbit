@@ -549,6 +549,8 @@ async fn advance(id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
+crate::families::engine_handler!(HANDLER);
+
 #[cfg(test)]
 mod tests {
     use super::*;

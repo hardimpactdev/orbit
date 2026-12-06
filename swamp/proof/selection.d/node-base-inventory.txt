@@ -1,0 +1,2 @@
+swamp/proof/node/base-inventory.cases.yaml               node:base-inventory
+apps/gateway-rust/src/families/node_tool/inventory.rs    node:base-inventory

@@ -18,6 +18,17 @@ uncovered:
   "path:offline": "The offline removal of a role is part of node:remove, which composes this plan; the planner tests cover skipping the departing Node."
   "path:purge-data": "Needs a role with purgeable data on a Node the proof can restore; the planner and executor tests cover the unlabelled volume and Incus purges."
 
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  role-remove:
+    summary: >-
+      As fresh-fleet. A case removes the websocket role from the nested Gateway Node through its executor, so the role is gone for
+      every later case of the batch.
+  role-remove-retry:
+    summary: As role-remove. A case makes `caddy validate` fail on the Gateway Node until it clears the fault, so no other case may share it.
+  role-remove-refusal:
+    summary: As role-remove. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
+
 cases:
 
   - id: websocket-remove
