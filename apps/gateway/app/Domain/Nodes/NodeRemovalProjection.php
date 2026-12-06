@@ -84,7 +84,7 @@ final readonly class NodeRemovalProjection implements DirectOperationProjection,
             'status' => $status,
             'error_code' => $code,
             'result' => $code === null ? [] : ['error_code' => $code],
-        ], confirmed: $status === 'succeeded', offline: ($operation->input['intent']['offline'] ?? $operation->input['offline'] ?? false) === true);
+        ], confirmed: $status === 'succeeded', offline: (data_get($operation->input, 'intent.offline') ?? data_get($operation->input, 'offline')) === true);
     }
 
     public function timedOut(Operation $operation): void
