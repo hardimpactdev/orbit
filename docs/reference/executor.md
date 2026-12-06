@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds the [host family](#the-host-family): any eligible Linux Node can be a Metrics exporter member, and the Metrics Node runs the [Grafana credential reset](#grafana-administrator-password). Roles add their own families. `app-dev` adds `docker`, `git`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns`. `metrics` adds `docker` for Prometheus, Grafana and `promtool`. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds the [host family](#the-host-family): any eligible Linux Node can be a Metrics exporter member, and the Metrics Node runs the [Grafana credential reset](#grafana-administrator-password). Roles add their own families. `app-dev` adds `docker`, `git`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns`. `metrics` adds `docker` for Prometheus, Grafana and `promtool`. `database`, `websocket` and `analytics` add `docker`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -306,6 +306,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
 | `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
+| `systemd.unit.active_list` | The local system manager’s active services that match one to eight service globs | Built; [its contract](#bounded-host-reads) | Active database and analytics services of `node.base_inventory` |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
@@ -906,6 +907,7 @@ The sealed message binds the signed action, step, Node and complete input with `
 | Action | Input | Answer |
 | --- | --- | --- |
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
+| `systemd.unit.active_list` | `patterns`, one to eight service globs of letters, digits, `:_.@-` and `*` ending in `.service`, and `timeout_seconds` from 1 to 10 | `{"units":[]}` with the matching active service names, sorted. It runs `systemctl list-units --state=active --type=service` with the patterns after `--`. The read fails with `systemd.unit_active_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
@@ -1590,7 +1592,7 @@ For `file.ensure` with `state: link`, the optional `expected` guard accepts `{"s
 
 `file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits.
 
-The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. The client runs with a cleared environment except for the service's proxy settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lower-case forms), so a Node whose executor unit sets a proxy downloads through it. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
 `file.executable.version` takes absolute `path` and `working_directory`, a SHA-256 digest, positive numeric `uid` and `gid`, a typed `probe`, a `version` string and `seconds` from 1 to 10. The probe is one of `long_version` (`--version`), `short_version` (`-V`), `version_subcommand` (`version`) or `help` (`--help`). Nodes advertise `file.executable.version_typed_probe` for this input contract.
 
@@ -1726,7 +1728,11 @@ The server's CLI takes no `--`, so every value is checked first and none may sta
 
 `conn.guest_session.issue` takes `at: {instance: {project, name}}`, `binary`, `home`, `uid`, `gid`, `environment_id` and `session: {label, subject, scopes, ttl, seal_to}`. The guest must be a running local container. The binary path names a regular file called `conn-server` or `t3` through real directories owned by guest root. An unshifted, read-only mount can carry files and directories owned by host root. The file and directories reject group and other write permission.
 
-The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. Incus runs each call as the non-root numeric account from the order with an empty environment. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
+The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. It finds and rechecks the guest through the Node's own Incus REST API over its unix socket, and runs each call through the Incus exec API with websockets (`record-output: false`), so no `incus` CLI process starts on the Node.
+
+Each call's standard output, which holds the token, travels over its websocket into the executor's memory and is never written to a file on the Node, as `record-output` would write it under the instance's log folder. Incus runs each call as the non-root numeric account from the order, as `/usr/bin/env -i <binary> …` in the guest: Incus always adds its default and the instance's `environment.*` variables, and `env -i` is the only way to give the server an empty environment. A call still running at its 15-second limit is killed with signal 9 through the exec's control websocket.
+
+`conn.guest_project.inspect`, `conn.guest_thread.read` and `conn.guest_thread.send` reach the guest the same way. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
 
 A `ttl` is a count with no leading zero and a unit `s`, `m`, `h`, `d` or `w`, from 1 s to 3660 days, such as `3660d`. The server stores a longer lifetime, and `until-revoked`, as 3660 days, so both are refused rather than shortened. `auth pairing create` takes no lifetime for the session a device redeems: Conn Server 0.5.6 grants 30 days. So `session_ttl` must be `30d`. `conn.pairing.issue` makes no session itself.
 
@@ -3369,6 +3375,8 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 With `"replay": "first"` (feature `docker.container.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
+With `presence`, `runtime: true` (feature `docker.container.read_runtime`) adds `runtime` `{"running", "pid", "restart_count"}` from the same inspect: `State.Running`, `State.Pid` (0 without a process) and `RestartCount`. A running container without a process fails. The base inventory reads it for each services container.
+
 `labels` (feature `docker.container.read_membership`) is the list of label names to return. An order without it answers only `id`, `started_at`, `status` and `image`. An executor reports the feature. An older executor refuses the field, so a flow sends it only to a Node that reports it.
 
 The list holds 0 to 32 names. Each name is 1 to 256 bytes, with no whitespace or control character, and no name is repeated. Any other shape fails `docker.input_invalid` before any request. An explicit `null` fails the same way. A positional order has no slot for `labels`, and an added element is still refused.
@@ -3500,6 +3508,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
+| `docker.container.read_runtime` | `docker.container.read` | `runtime: true` with `presence`: whether the run runs, its main process ID and its restart count |
 
 ### The instance family
 

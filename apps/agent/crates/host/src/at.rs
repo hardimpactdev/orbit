@@ -233,6 +233,11 @@ impl At {
         &self.instance.name
     }
 
+    /// The instance's project.
+    pub(crate) fn project(&self) -> &str {
+        &self.instance.project
+    }
+
     /// The cgroup Incus runs the container's payload in: `lxc.payload.<name>`, or `lxc.payload.<project>_<name>` outside the
     /// `default` project.
     pub(crate) fn payload(&self) -> String {

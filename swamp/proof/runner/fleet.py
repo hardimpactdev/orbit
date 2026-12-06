@@ -48,6 +48,21 @@ def node_operation(args):
     return bool(args) and args[0] in NODE_OPERATIONS
 
 
+# The commands whose CLI follows an Operation that builds and probes a production release: a clone installs the Vite+ runtime and
+# publishes a Route, a deploy runs its deploy steps (a composer install) and Route checks. Their runs pass 240 s in a copy, so they
+# always get COPY_OPERATION_SECONDS, and a timeout stops the batch as a Node Operation's does: the Operation may still hold the Instance.
+RELEASE_OPERATIONS = ('instance:clone', 'instance:deploy')
+
+
+def release_operation(args):
+    return bool(args) and args[0] in RELEASE_OPERATIONS
+
+
+def long_operation(args):
+    """A CLI call whose timeout leaves an Operation running that the next case must not meet: the batch stops."""
+    return node_operation(args) or release_operation(args)
+
+
 class FleetError(Exception):
     pass
 
@@ -306,6 +321,8 @@ class Fleet:
         return self._checkout_shift
 
     def cli_timeout(self, args):
+        if release_operation(args):
+            return COPY_OPERATION_SECONDS
         return COPY_OPERATION_SECONDS if node_operation(args) and self.checkout_shift() == 'false' else CLI_SECONDS
 
     def cli(self, args, timeout=None, form='json', node=None):

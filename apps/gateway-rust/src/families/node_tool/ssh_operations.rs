@@ -7,7 +7,6 @@ use tokio::{sync::Mutex, time::Instant};
 
 use super::super::EngineHandler;
 use super::{
-    base_inventory,
     control_ssh::{Endpoint, HostKey, ReadError, SshIdentity},
     matches_step,
 };
@@ -20,22 +19,20 @@ use crate::{
     route_engine::Step,
 };
 
-const INVENTORY: &str = "node.base_inventory";
 const ACCESS: &str = "node.ssh_access_converge";
-pub(crate) const INVENTORY_PLAN: &str = "node.base_inventory.services.v1";
 pub(crate) const ACCESS_PLAN: &str = "node.ssh_access_converge.linux.v1";
 const APPEND: &str = "append-authorized-key";
 pub(super) const IDENTITY: &str = "/etc/orbit/swamp-role-worker/ssh-identity";
 static LOCAL_SSH: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub(super) const HANDLER: EngineHandler = EngineHandler {
-    supports: |kind| matches!(kind, INVENTORY | ACCESS),
+    supports: |kind| kind == ACCESS,
     advance: |id, deadline| Box::pin(advance(id, deadline)),
     on_receipt: |node, line| Box::pin(on_receipt(node, line)),
 };
 
 pub(crate) fn plans() -> impl Iterator<Item = &'static str> {
-    [INVENTORY_PLAN, ACCESS_PLAN, super::add::PLAN]
+    [ACCESS_PLAN, super::add::PLAN]
         .into_iter()
         .filter(|_| control_node().is_some() && Path::new(IDENTITY).is_file())
 }
@@ -55,8 +52,6 @@ struct Input {
     public_key: String,
     control_node_id: i64,
     signer_sha256: Option<String>,
-    inventory: Option<Inventory>,
-    verifier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,16 +61,6 @@ struct Target {
     user: String,
     port: u16,
     host_keys: [String; 1],
-}
-
-#[derive(Deserialize)]
-struct Inventory {
-    node_id: i64,
-    profile: String,
-    source_sha256: String,
-    expected: Value,
-    websocket_port: u16,
-    backing_containers: Vec<String>,
 }
 
 impl Input {
@@ -116,19 +101,15 @@ async fn checked(
         .select_one_as()
         .await?;
     if state["engine"]["owner"] != "rust"
-        || state["engine"]["plan"] != if access { ACCESS_PLAN } else { INVENTORY_PLAN }
+        || !access
+        || state["engine"]["plan"] != ACCESS_PLAN
         || state["swamp_run_id"] != format!("engine-{}", row.id)
         || !target.is_some_and(|(node, id, kind)| {
             kind == "node" && node == Some(id) && id == input.target.node_id
         })
-        || (access
-            && (row.lock_key.as_deref() != Some(&input.hold())
-                || saved["intent"]["keys"] != json!([input.public_key])
-                || saved["intent"]["target"] != saved["rust_ssh"]["target"]))
-        || (!access
-            && (row.lock_key.is_some()
-                || input.target.node_id != 17
-                || saved["profile"] != "services"))
+        || row.lock_key.as_deref() != Some(&input.hold())
+        || saved["intent"]["keys"] != json!([input.public_key])
+        || saved["intent"]["target"] != saved["rust_ssh"]["target"]
     {
         return Err(fail("engine.owner_mismatch"));
     }
@@ -271,8 +252,7 @@ async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
         } else {
             let active = match work {
                 Work::Append(_) => Some(APPEND),
-                Work::Read if row.kind == ACCESS => Some("probe-ssh-login"),
-                Work::Read => Some("collect-inventory"),
+                Work::Read => Some("probe-ssh-login"),
                 Work::Idle => row.current_step.as_deref(),
             };
             change(
@@ -313,7 +293,7 @@ async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
             Ok(())
         }
         Work::Read => {
-            let result = read(id, &input, end).await;
+            let result = read(&input, end).await;
             let _writer = WRITER.lock().await;
             let mut tx = gateway_db()?.begin().await?;
             claim(&mut tx, id).await?;
@@ -328,10 +308,6 @@ async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
             let (saved, _, _, _) = checked(&mut tx, &row, &state).await?;
             let outcome = stopped(&row, now_ms(), deadline).unwrap_or_else(|| match result {
                 Ok(result) => json!({"status":"succeeded","result":result}),
-                Err(ReadError::Output) if row.kind == INVENTORY => {
-                    failed("node.base_inventory_invalid_receipt")
-                }
-                Err(_) if row.kind == INVENTORY => failed("node.base_inventory_read_error"),
                 Err(_) => failed("node.ssh_access_login_failed"),
             });
             finish(&mut tx, id, state, saved, outcome).await?;
@@ -388,7 +364,7 @@ async fn identity_matches(input: &Input, deadline: Instant) -> bool {
     }
 }
 
-async fn read(id: i64, input: &Input, deadline: Instant) -> Result<Value, ReadError> {
+async fn read(input: &Input, deadline: Instant) -> Result<Value, ReadError> {
     let (identity, endpoint, pin) = input.transport()?;
     if !identity
         .matches_public_key(&input.public_key, deadline)
@@ -396,39 +372,16 @@ async fn read(id: i64, input: &Input, deadline: Instant) -> Result<Value, ReadEr
     {
         return Err(ReadError::Invalid);
     }
-    let Some(inventory) = &input.inventory else {
-        identity
-            .read(
-                &endpoint,
-                &pin,
-                "/usr/bin/true",
-                &[],
-                0,
-                deadline,
-                Duration::from_secs(30),
-            )
-            .await?;
-        return Ok(json!({"ssh_access_ready":true}));
-    };
-    if inventory.node_id != input.target.node_id
-        || inventory.source_sha256 != base_inventory::SOURCE_SHA256
-    {
-        return Err(ReadError::Invalid);
-    }
-    let encrypted = input.verifier.as_deref().ok_or(ReadError::Invalid)?;
-    let private = laravel::crypt::decrypt_string(encrypted).map_err(|_| ReadError::Invalid)?;
-    let (operation, node, verifier): (i64, i64, &str) =
-        serde_json::from_str(&private).map_err(|_| ReadError::Invalid)?;
-    if operation != id || node != input.target.node_id {
-        return Err(ReadError::Invalid);
-    }
-    let admission = base_inventory::Input {
-        operation_id: id,
-        node_id: node,
-        profile: &inventory.profile,
-        expected: &inventory.expected,
-        websocket_port: inventory.websocket_port,
-        backing_containers: &inventory.backing_containers,
-    };
-    base_inventory::collect(&identity, &endpoint, &pin, &admission, verifier, deadline).await
+    identity
+        .read(
+            &endpoint,
+            &pin,
+            "/usr/bin/true",
+            &[],
+            0,
+            deadline,
+            Duration::from_secs(30),
+        )
+        .await?;
+    Ok(json!({"ssh_access_ready":true}))
 }

@@ -53,7 +53,22 @@ final readonly class NodeExecutorInput
             'dns',
             'host',
         ],
-        // The Metrics Node runs Prometheus and Grafana in Docker and validates their configuration with promtool.
+        // A services Node (a database, websocket or analytics role) answers the base inventory's typed reads: files, units and
+        // probes (`host`) and its Docker containers (`docker`).
+        RoleName::Database->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::WebSocket->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::Analytics->value => [
+            'docker',
+            'host',
+        ],
+        // The Metrics Node runs Prometheus and Grafana in Docker and validates their configuration with promtool. Its host actions
+        // (the Grafana credential reset, the in-place prometheus.yml write) come from the Linux baseline.
         RoleName::Metrics->value => [
             'docker',
         ],

@@ -122,6 +122,12 @@ struct RunState {
     status: Option<String>,
     #[serde(rename = "StartedAt", default)]
     started_at: Option<String>,
+    /// `State.Running`, kept only for a `runtime` read.
+    #[serde(rename = "Running", default)]
+    running: Option<bool>,
+    /// `State.Pid`, kept only for a `runtime` read.
+    #[serde(rename = "Pid", default)]
+    pid: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +150,9 @@ struct MembershipRun {
     config: Option<MembershipConfig>,
     #[serde(rename = "NetworkSettings", default)]
     network_settings: Option<NetworkSettings>,
+    /// `RestartCount`, kept only for a `runtime` read.
+    #[serde(rename = "RestartCount", default)]
+    restart_count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,6 +293,21 @@ pub struct Container {
     /// The networks the container is attached to, sorted by name. Absent when the order names no `labels`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub networks: Option<Vec<String>>,
+    /// `State.Running`, `State.Pid` and `RestartCount`. Present only for a `runtime` read (feature
+    /// `docker.container.read_runtime`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Runtime>,
+}
+
+/// The run fields a `runtime` read adds: whether it runs, its main process ID (0 when none) and Docker's restart count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Runtime {
+    /// `State.Running`.
+    pub running: bool,
+    /// `State.Pid`, 0 for a run that has no process.
+    pub pid: u32,
+    /// `RestartCount`.
+    pub restart_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -815,6 +839,7 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
             input.timeout_seconds,
             &labels,
             MembershipRead::Required,
+            RuntimeRead::Without,
         )
         .and_then(|found| found.ok_or_else(|| Failure::new("docker.container_missing", "absent"))),
     }
@@ -838,6 +863,7 @@ pub fn container_read_presence(input: &Value) -> Result<Option<Container>, Failu
         return Err(invalid("presence"));
     }
     let labels = take_labels(&mut input)?.unwrap_or_default();
+    let runtime = take_runtime(&mut input)?;
     let input: ReadInput =
         serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
@@ -847,6 +873,7 @@ pub fn container_read_presence(input: &Value) -> Result<Option<Container>, Failu
         input.timeout_seconds,
         &labels,
         MembershipRead::Presence,
+        runtime,
     )
 }
 
@@ -896,6 +923,13 @@ enum MembershipRead {
     Presence,
 }
 
+/// Whether a read also answers the run's [`Runtime`] (feature `docker.container.read_runtime`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeRead {
+    Without,
+    With,
+}
+
 /// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
 /// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
 fn read_membership(
@@ -904,6 +938,7 @@ fn read_membership(
     timeout: u64,
     wanted: &[String],
     mode: MembershipRead,
+    runtime: RuntimeRead,
 ) -> Result<Option<Container>, Failure> {
     let presence = matches!(mode, MembershipRead::Presence);
     let url = format!("/containers/{name}/json");
@@ -930,6 +965,9 @@ fn read_membership(
     let networks = found
         .network_settings
         .and_then(|settings| settings.networks);
+    let run = (runtime == RuntimeRead::With)
+        .then(|| run_runtime(found.state.as_ref(), found.restart_count, &url, code))
+        .transpose()?;
     let (config, image) = match found.config {
         Some(config) => (true, config.image),
         None => (false, None),
@@ -951,10 +989,37 @@ fn read_membership(
     }
     container.labels = Some(named_labels(labels, wanted, &url)?);
     container.networks = Some(network_names(networks, &url)?);
+    container.runtime = run;
     // A label value or a network name has no input limit. The relay copies at most one reply, and a cut reply is not
     // JSON, so an answer that does not fit fails and nothing of it is returned.
     within_reply(&container, &url)?;
     Ok(Some(container))
+}
+
+/// Removes `runtime` from an object order: `true` asks for [`Runtime`], an absent field for none. Any other value refuses.
+fn take_runtime(input: &mut Value) -> Result<RuntimeRead, Failure> {
+    match input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("runtime"))
+    {
+        None => Ok(RuntimeRead::Without),
+        Some(Value::Bool(true)) => Ok(RuntimeRead::With),
+        Some(_) => Err(invalid("runtime")),
+    }
+}
+
+/// The [`Runtime`] of one inspect: `State.Running`, a `State.Pid` from 0 to `u32::MAX` and a `RestartCount` from 0 to
+/// `u32::MAX`, each required. A running container must name a process.
+fn run_runtime(state: Option<&RunState>, restarts: Option<i64>, url: &str, code: &'static str) -> Result<Runtime, Failure> {
+    let fail = |detail: &str| Failure::new(code, format!("{url}: {detail}"));
+    let state = state.ok_or_else(|| fail("no State"))?;
+    let running = state.running.ok_or_else(|| fail("no State.Running"))?;
+    let pid = state.pid.and_then(|pid| u32::try_from(pid).ok()).ok_or_else(|| fail("no State.Pid"))?;
+    let restart_count = restarts.and_then(|count| u32::try_from(count).ok()).ok_or_else(|| fail("no RestartCount"))?;
+    if running && pid == 0 {
+        return Err(fail("a running container without a process"));
+    }
+    Ok(Runtime { running, pid, restart_count })
 }
 
 /// Refuses an answer whose JSON, encoded again as the reply's string, does not fit one relay reply
@@ -1017,6 +1082,7 @@ fn assemble(
         image: field(image, "Config.Image")?,
         labels: None,
         networks: None,
+        runtime: None,
     })
 }
 

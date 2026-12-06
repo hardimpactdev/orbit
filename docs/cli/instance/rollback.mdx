@@ -70,6 +70,7 @@ Pass the previous release shown by `instance:release:list`. The shared `producti
 | `deployment.selection_invalid` | Swapping `current` or reading it back failed. |
 | `deployment.php_runtime_unconfirmed` | The PHP runtime did not confirm the release. |
 | `process.restart_failed` | Reloading or restarting a Process failed. |
+| `deployment.restore_unstable` | A production container rollback failed after its switch, restored the live release, and a restored unit restarted within 10 s. Traffic stays on the live release; the Operation's `result.restored` is `false` and the deployment row shows "Restore the serving release". |
 | `deployment.cancelled`, `operation.timed_out` | The rollback was cancelled, or outlasted its 900-second deadline. |
 | `http.404` | The Instance is unknown. |
 | `node_access.required` | The caller has no access grant to the Instance's Node. |

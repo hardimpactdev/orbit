@@ -7,12 +7,9 @@ namespace Orbit\Extensions\Conn\Domain;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\DirectOperation;
-use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
-use App\Infrastructure\Swamp\SwampScheduleWorkflows;
-use App\Infrastructure\Swamp\SwampVaultExecutionCopy;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -28,53 +25,16 @@ use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use RuntimeException;
 use SensitiveParameter;
-use Throwable;
 
 /**
- * Records a renewal of a container server's Gateway session from the run's one public report. A success stores the new session,
- * which the run proved with one authenticated read, and only then admits the cleanup that revokes the older `Orbit Gateway`
- * sessions. A refusal keeps the old session and records its `conn.*` code on the server, where the next sweep reads it.
+ * Records a renewal of a container server's Gateway session from the executor's sealed receipt. A success stores the new
+ * session, which this Gateway proves with one authenticated read, and only then admits the cleanup that revokes the older
+ * `Orbit Gateway` sessions. A refusal keeps the old session and records its `conn.*` code on the server, where the next sweep
+ * reads it. A renewal has no Swamp run; ConnReceiptProjections registers this projection for its receipt.
  */
-final readonly class ConnRenewalProjection implements DirectOperationProjection, DirectOperationReceiptProjection
+final readonly class ConnRenewalProjection implements DirectOperationReceiptProjection
 {
-    /** The vault key the `renew` step of `@nckrtl/instance-t3` writes for one Instance. */
-    public const string SessionKey = '^nckrtl-instance-t3-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}-renew-session-gateway-[1-9][0-9]*-token$';
-
-    public function __construct(private DirectOperation $direct, private SwampVaultExecutionCopy $vault, private SwampScheduleWorkflows $mutations) {}
-
-    public function input(Operation $operation): array
-    {
-        // No secret goes in; the dispatcher sends an empty map as `{}`.
-        return ['intent' => ValidatedData::object($operation->input['intent']), 'execution_secrets' => []];
-    }
-
-    public function apply(Operation $operation, array $data): Operation
-    {
-        if (RustReceiptPlan::owns($operation)) {
-            throw new ResourceOperationException('operation.executor_forbidden', 'This renewal uses its signed guest receipt.', 403);
-        }
-        $status = ValidatedData::string($data['status']);
-        $raw = ValidatedData::object($data['result'] ?? []);
-        $session = null;
-        $reference = null;
-        $result = [];
-        if ($status === 'succeeded') {
-            $reference = $this->reference($operation, $raw);
-            // The vault read is network I/O, so it stays outside the result transaction.
-            $session = $this->vault->readSecret('orbit-control-inputs', $reference);
-            if ($session === '') {
-                throw new ResourceOperationException('operation.result_invalid', 'The renewed session is missing from the vault.', 422);
-            }
-            $result = ['environment_id' => ValidatedData::string($raw['environment_id']), 'admin_session_expires_at' => Carbon::parse(ValidatedData::string($raw['expires_at']))->toIso8601String()];
-        } elseif (in_array($status, ['failed', 'interrupted'], true)) {
-            $code = $raw['error_code'] ?? null;
-            $code = is_string($code) && preg_match('/\Aconn\.[a-z_]{1,80}\z/D', $code) === 1 ? $code : 'conn.renewal_failed';
-            $data['error_code'] = $code;
-            $result = ['error_code' => $code];
-        }
-
-        return $this->record($operation, $data, $result, $raw, $session, $reference);
-    }
+    public function __construct(private DirectOperation $direct) {}
 
     public function applyReceipt(Operation $operation): void
     {
@@ -116,7 +76,7 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
             $data['status'] = 'failed';
             $result = ['error_code' => $data['error_code']];
         }
-        $this->record($operation, $data, $result, $raw, $session, null, $step);
+        $this->record($operation, $data, $result, $raw, $session, $step);
     }
 
     /** @return array{string, array{environment_id:string, expires_at:string, server_version:string}} */
@@ -160,7 +120,7 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
      * @param  array<string,mixed>  $result
      * @param  array<string,mixed>  $raw
      */
-    private function record(Operation $operation, array $data, array $result, array $raw, #[SensitiveParameter] ?string $session, ?string $reference, ?OperationEngineStep $step = null): Operation
+    private function record(Operation $operation, array $data, array $result, array $raw, #[SensitiveParameter] ?string $session, OperationEngineStep $step): Operation
     {
         $recorded = null;
         $projected = DB::transaction(function () use ($operation, $data, $result, $raw, $session, $step, &$recorded): Operation {
@@ -169,28 +129,26 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
             $wasTerminal = $operation->status->terminal();
             $environment = ConnEnvironment::query()->lockForUpdate()->find($operation->target_id);
             $matches = $environment !== null && $environment->instance_id === $operation->input['instance_id'];
-            if ($step !== null) {
-                if ($wasTerminal) {
-                    return $operation;
-                }
-                $intent = ValidatedData::object($operation->input['intent']);
-                $matches = $matches && $environment->environment_id === $intent['environment_id']
-                    && $environment->url === $intent['url'] && $environment->cleanup_version === $operation->input['cleanup_version'];
-                if (! $matches && $data['status'] === 'succeeded') {
-                    $data['status'] = 'failed';
-                    $data['error_code'] = 'conn.environment_changed';
-                    $result = ['error_code' => 'conn.environment_changed'];
-                }
-                if ($session !== null && $data['status'] !== 'succeeded') {
-                    ConnOwedGatewayRevoke::query()->create([
-                        'environment_id' => $raw['environment_id'], 'url' => ValidatedData::string($intent['url']),
-                        'admin_session' => $session, 'admin_session_expires_at' => Carbon::parse(ValidatedData::string($raw['expires_at'])),
-                    ]);
-                }
-                $step->forceFill(['output' => null])->save();
+            if ($wasTerminal) {
+                return $operation;
             }
+            $intent = ValidatedData::object($operation->input['intent']);
+            $matches = $matches && $environment->environment_id === $intent['environment_id']
+                && $environment->url === $intent['url'] && $environment->cleanup_version === $operation->input['cleanup_version'];
+            if (! $matches && $data['status'] === 'succeeded') {
+                $data['status'] = 'failed';
+                $data['error_code'] = 'conn.environment_changed';
+                $result = ['error_code' => 'conn.environment_changed'];
+            }
+            if ($session !== null && $data['status'] !== 'succeeded') {
+                ConnOwedGatewayRevoke::query()->create([
+                    'environment_id' => $raw['environment_id'], 'url' => ValidatedData::string($intent['url']),
+                    'admin_session' => $session, 'admin_session_expires_at' => Carbon::parse(ValidatedData::string($raw['expires_at'])),
+                ]);
+            }
+            $step->forceFill(['output' => null])->save();
             $projected = $this->direct->project($operation, [...$data, 'result' => $result], $result);
-            if ($wasTerminal || $environment === null || ! $matches) {
+            if ($environment === null || ! $matches) {
                 return $projected;
             }
             if ($session !== null && $data['status'] === 'succeeded') {
@@ -205,13 +163,6 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
             return $projected;
         });
 
-        if ($reference !== null) {
-            try {
-                $this->mutations->deleteSecret('orbit-control-inputs', $reference);
-            } catch (Throwable $error) {
-                Log::warning('conn.renewal_vault_cleanup_failed', ['operation_id' => $operation->id, 'exception' => $error::class]);
-            }
-        }
         if ($recorded instanceof ConnEnvironment) {
             try {
                 app(AdmitConnCleanupAction::class)->execute($recorded, Node::query()->findOrFail($recorded->node_id));
@@ -224,22 +175,5 @@ final readonly class ConnRenewalProjection implements DirectOperationProjection,
         }
 
         return $projected;
-    }
-
-    /** @param array<string,mixed> $raw */
-    private function reference(Operation $operation, array $raw): string
-    {
-        $intent = ValidatedData::object($operation->input['intent']);
-        $session = $raw['gateway_session'] ?? null;
-        $key = is_array($session) ? ($session['key'] ?? null) : null;
-        $expires = $raw['expires_at'] ?? null;
-        if (($raw['outcome'] ?? null) !== 'succeeded' || ! is_array($session) || ($session['vault'] ?? null) !== 'orbit-control-inputs' || ! is_string($key)
-            || preg_match('/'.self::SessionKey.'/D', $key) !== 1 || ! str_ends_with($key, '-gateway-'.ValidatedData::integer($intent['instance_id']).'-token')
-            || ($raw['environment_id'] ?? null) !== $intent['environment_id'] || ! is_string($raw['server_version'] ?? null)
-            || ! is_string($expires) || preg_match('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\z/D', $expires) !== 1) {
-            throw new ResourceOperationException('operation.result_invalid', 'The renewal report does not match its intent.', 422);
-        }
-
-        return $key;
     }
 }

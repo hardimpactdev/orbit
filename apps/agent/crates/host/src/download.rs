@@ -303,6 +303,25 @@ fn url_host(url: &str) -> Option<&str> {
     hostname(host).then_some(host)
 }
 
+/// The proxy settings curl keeps from the executor's environment; everything else stays cleared. A Node whose service unit sets
+/// a proxy (the nested fleet's `50-inner-fleet-proxy.conf`) reaches artifacts only through it.
+const PROXY_VARIABLES: [&str; 6] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
+
+/// The longest proxy setting passed on; a longer one is dropped rather than truncated.
+const MAX_PROXY_SETTING: usize = 4096;
+
+/// The proxy variables `lookup` holds, non-empty and within [`MAX_PROXY_SETTING`], in [`PROXY_VARIABLES`] order.
+fn proxy_env(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    PROXY_VARIABLES
+        .iter()
+        .filter_map(|name| {
+            lookup(name)
+                .filter(|value| !value.is_empty() && value.len() <= MAX_PROXY_SETTING)
+                .map(|value| (*name, value))
+        })
+        .collect()
+}
+
 /// No redirect is followed by curl. The next URL, if any, is checked by the caller before a new invocation.
 fn fetch(url: &str, left: Duration, max: u64, dest: &mut File) -> Result<Option<String>, Failure> {
     let millis = left.as_millis();
@@ -312,6 +331,7 @@ fn fetch(url: &str, left: Duration, max: u64, dest: &mut File) -> Result<Option<
     let seconds = format!("{}.{:03}", millis / 1000, millis % 1000);
     let mut child = Command::new("/usr/bin/timeout")
         .env_clear()
+        .envs(proxy_env(|name| std::env::var(name).ok()))
         .args([
             "--signal=KILL",
             &seconds,
@@ -368,6 +388,27 @@ fn fetch(url: &str, left: Duration, max: u64, dest: &mut File) -> Result<Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curl_keeps_only_the_proxy_settings_of_the_service() {
+        let service = |name: &str| match name {
+            "HTTPS_PROXY" | "https_proxy" => Some("http://10.232.2.1:3128".to_owned()),
+            "NO_PROXY" => Some("localhost,.orbit,10.45.0.0/24".to_owned()),
+            "http_proxy" => Some(String::new()),
+            "HTTP_PROXY" => Some("x".repeat(MAX_PROXY_SETTING + 1)),
+            "PATH" | "HOME" | "ORBIT_SECRET" => Some("kept out".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            proxy_env(service),
+            vec![
+                ("HTTPS_PROXY", "http://10.232.2.1:3128".to_owned()),
+                ("https_proxy", "http://10.232.2.1:3128".to_owned()),
+                ("NO_PROXY", "localhost,.orbit,10.45.0.0/24".to_owned()),
+            ]
+        );
+        assert!(proxy_env(|_| None).is_empty());
+    }
     use crate::NodeSystem;
 
     #[test]

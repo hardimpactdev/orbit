@@ -12,7 +12,6 @@ use App\Domain\Nodes\NodeAccessAuthorizer;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
-use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
@@ -22,8 +21,9 @@ use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
 /**
  * Admits the renewal of the Gateway's admin session on a container Instance's T3 server
- * ([Instance servers](/reference/conn#instance-servers)). The run issues the session in that Instance's own container, so a clone
- * never gets another Instance's session. No credential enters the intent: the run needs no old session, so an ended one renews too.
+ * ([Instance servers](/reference/conn#instance-servers)). The executor of the Instance's Node issues the session in that
+ * Instance's own container, so a clone never gets another Instance's session. No credential enters the intent: the run needs
+ * no old session, so an ended one renews too. A Node whose executor cannot run it refuses with 409 `conn.executor_unavailable`.
  */
 final readonly class AdmitConnRenewalAction
 {
@@ -38,9 +38,10 @@ final readonly class AdmitConnRenewalAction
         if (($existing = app(OperationIdempotency::class)->replay(self::Kind)) !== null) {
             return $existing;
         }
-        $gateway = $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'Renewal needs one active Gateway Node.', 409);
+        // The Gateway settles the run's receipt, so a renewal still needs one.
+        $this->nodes->activeGatewayId() ?? throw new ResourceOperationException('conn.gateway_missing', 'Renewal needs one active Gateway Node.', 409);
 
-        return DB::transaction(function () use ($environment, $gateway, $caller): Operation {
+        return DB::transaction(function () use ($environment, $caller): Operation {
             $environment = ConnEnvironment::query()->lockForUpdate()->findOrFail($environment->id);
             $instance = $environment->instance;
             $runtime = $instance === null ? null : InstanceRuntime::query()->where('instance_id', $instance->id)->first();
@@ -54,18 +55,15 @@ final readonly class AdmitConnRenewalAction
 
             $renewal = app(ConnRenewalPlan::class);
             $step = $renewal->step($runtime, $node, $environment);
-            $operation = $this->operations->execute(self::Kind, 'conn_environment', $environment->id, $step === null ? $gateway : $node->id, [
+            $operation = $this->operations->execute(self::Kind, 'conn_environment', $environment->id, $node->id, [
                 'conn_environment_id' => $environment->id, 'instance_id' => $instance->id, 'caller_node_id' => $caller?->id,
-                ...($step === null ? [] : ['cleanup_version' => $environment->cleanup_version]),
+                'cleanup_version' => $environment->cleanup_version,
                 'intent' => ['instance_id' => $instance->id, 'environment_id' => $environment->environment_id, 'url' => $environment->url,
                     // The program of the container's recorded server, whose store holds its sessions (docs/reference/development-containers.md#container-server).
-                    't3' => $step['input']['binary'] ?? $runtime->server()->program(),
-                    'container' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name],
-                    ...($step === null ? ['ssh_execution' => app(SwampSshExecutionInput::class)->forNode($node)] : [])],
-            ], $caller === null ? 'schedule' : 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id), start: $step === null);
-            if ($step !== null) {
-                $renewal->bind($operation, $step);
-            }
+                    't3' => $step['input']['binary'],
+                    'container' => ['project' => $runtime->incus_project, 'name' => $runtime->container_name]],
+            ], $caller === null ? 'schedule' : 'operator', null, lockKey: OperationStore::lockKey('conn_environment', $environment->id), start: false);
+            $renewal->bind($operation, $step);
 
             return $operation;
         });

@@ -41,6 +41,7 @@ mod exec_tests;
 mod fake;
 mod instance;
 mod launch;
+mod local;
 mod listener;
 mod list;
 mod network;
@@ -55,6 +56,8 @@ mod volume;
 mod volume_read;
 mod volume_snapshot;
 
+#[cfg(test)]
+mod local_tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
@@ -80,6 +83,7 @@ pub use exec::{plain_path, Executed, Inner};
 pub use image::{image_read, Image};
 pub use instance::instance_ensure;
 pub use launch::instance_launch;
+pub use local::{Local, LocalCommand};
 pub use listener::{listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;

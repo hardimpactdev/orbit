@@ -639,9 +639,12 @@ describe('Conn OpenAPI contract', function (): void {
             'admin_session' => 'admin-secret-token',
         ]), 'POST', '/api/v1/conn/environments', 200, $covered);
 
-        assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/environments/{$containerEnv->environment_id}/renew"), 'POST', '/api/v1/conn/environments/{environment}/renew', 202, $covered);
-        // Clear open renew operation so cleanup can be admitted cleanly
-        Operation::query()->where('kind', 'conn.environment_renew')->update(['status' => OperationStatus::Succeeded->value, 'lock_key' => null]);
+        // A renewal runs only on the executor; this fleet has none, so the documented refusal answers and nothing is recorded
+        // (the accepted path is covered by ConnEnvironmentRenewTest).
+        $renew = openapi_http($caller, 'POST', "/api/v1/conn/environments/{$containerEnv->environment_id}/renew");
+        assert_response_matches_openapi($renew, 'POST', '/api/v1/conn/environments/{environment}/renew', 409, $covered);
+        expect($renew->json('error.code'))->toBe('conn.executor_unavailable')
+            ->and(Operation::query()->where('kind', 'conn.environment_renew')->exists())->toBeFalse();
         assert_response_matches_openapi(openapi_http($caller, 'POST', "/api/v1/conn/environments/{$containerEnv->environment_id}/sessions/cleanup"), 'POST', '/api/v1/conn/environments/{environment}/sessions/cleanup', 202, $covered);
         Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->update(['status' => OperationStatus::Succeeded->value, 'lock_key' => null]);
 

@@ -11,6 +11,8 @@ rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+# The exec websockets of the Node's own Incus (local.rs): output stays in memory, never in a log file.
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true

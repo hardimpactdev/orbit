@@ -943,6 +943,7 @@ mod tests {
             "docker.container.expected_id",
             "docker.container.read_presence",
             "docker.container.read_membership",
+            "docker.container.read_runtime",
         ]),
         ("git", &[
             "git.history.ref",

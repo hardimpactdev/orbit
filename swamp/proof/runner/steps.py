@@ -375,10 +375,25 @@ def operation_failures(failures, document):
     return [f'{message} ({fields})' for message in failures] if fields else failures
 
 
+def path_parts(path):
+    """The segments of a dotted path. A segment in double quotes is one literal key, dots and slashes included:
+    result.files."/etc/orbit/agent/config.toml".digest."""
+    parts = re.findall(r'"([^"]*)"|([^.]+)', path)
+    if '.'.join(f'"{quoted}"' if quoted or (not plain) else plain for quoted, plain in parts) != path:
+        raise Infra(f'JSON path {path}: malformed')
+    return [(quoted, True) if quoted or not plain else (plain, False) for quoted, plain in parts]
+
+
 def json_value(document, path):
-    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles. Missing is not null."""
+    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles; a quoted segment is one literal
+    key. Missing is not null."""
     value = document
-    for part in path.split('.'):
+    for part, literal in path_parts(path):
+        if literal:
+            if not isinstance(value, dict) or part not in value:
+                raise Infra(f'JSON path {path}: missing {part}')
+            value = value[part]
+            continue
         match = re.fullmatch(r'([^\[\]]+)(?:\[(?:([a-z_][a-z0-9_]*)=)?([a-zA-Z0-9_-]+)\])?', part)
         if not match or not isinstance(value, dict) or match[1] not in value:
             raise Infra(f'JSON path {path}: missing {part}')
@@ -1213,6 +1228,34 @@ def route_fixture(run, args):
     return []
 
 
+def renew_fixture(run, args):
+    """conn:environment:renew's fixture (tools/swamp-proof-guest/conn_renew.py): a clone whose create registered its container server
+    with the Gateway, and the names `env` (its environment id) and `instance`."""
+    import conn_renew
+
+    return conn_renew.setup(run, fleet_module, args)
+
+
+def renew_facts(run, args):
+    """What a renewal changes, with no session in it: the Gateway's row of the fixture's server, whether its stored session works at
+    the server, the sessions the server lists, and the exec output files the Node's Incus keeps for the container. `after` adds
+    `ends_later`; `cleanup_seconds` first waits for the cleanup a renewal admits; `save` keeps fact paths as names."""
+    from clone_lifecycle import ProofFailure, ProofInfrastructure
+
+    lane = getattr(run, 'clone_lane', None)
+    if not hasattr(lane, 'facts'):
+        raise Infra('renew_facts needs renew_fixture first')
+    try:
+        facts = lane.facts(after=args.get('after'), cleanup_seconds=args.get('cleanup_seconds', 0))
+    except ProofInfrastructure as error:
+        raise Infra(str(error)) from None
+    except ProofFailure as error:
+        raise Failed(str(error)) from None
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return [f'renew_facts: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
 def clone_step(method):
     def step(run, args):
         from clone_lifecycle import ProofFailure, ProofInfrastructure
@@ -1234,6 +1277,7 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restore_agent_verifiers(run)
     restart_grafana(run)
     restart_prometheus(run)
     for node in sorted(run.shimmed):
@@ -2291,6 +2335,153 @@ def agent_plant(run, args):
     return []
 
 
+# What a Laravel candidate needs before its release serves: Orbit copies no dependencies into a clone, and its production deploy
+# runs only the steps the Instance records (docs/reference/instance-cloning#next-steps). Without them the release has no
+# vendor/, the candidate answers HTTP 500 on /up and the deploy fails at `Check the Instance candidate` with deployment.not_ready.
+PRODUCTION_STEPS = ({'name': 'composer', 'command': 'composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader',
+                     'timeout': 600},)
+# The Nodes that resolve an app-prod Route in the nested fleet: their private DNS routes the Node TLDs. The nested Gateway's own
+# resolver routes only the VPN domain (GatewayPrivateDnsResolver), so it never reads an app Route.
+ROUTE_READERS = ('app-prod', 'app-dev')
+ROUTE_SECONDS = 10
+
+
+def cli_document(run, argv, what, operation=False):
+    """One JSON CLI call that must succeed: its document. A refusal fails the step with its code, and so does an Operation
+    (`operation`) that did not succeed. A record's own `status` (an Instance's `active`) is no Operation status."""
+    result = run.cli([str(item) for item in argv])
+    document = result['json'] if isinstance(result['json'], dict) else {}
+    if result['rc'] != 0 or (operation and document.get('status') != 'succeeded'):
+        run.failed_calls.append(failed_call(argv, result))
+        detail = document.get('failed_step') or ' '.join(terminal.plain(result.get('stderr') or '').split())[-STDERR_TAIL:]
+        raise Failed(f"{what}: exit {result['rc']}, status {document.get('status')}, code {error_code(document)} ({detail})")
+    return document
+
+
+def default_candidate(rows, app_dev):
+    """The fleet's one active default Instance on app-dev: the candidate a production clone starts from."""
+    found = [row['id'] for row in rows if row.get('name') == 'default' and row.get('node_id') == app_dev and row.get('status') == 'active']
+    if len(found) != 1:
+        raise Infra(f'production_release: the fleet needs one active default Instance on app-dev, found {found}')
+    return found[0]
+
+
+def serving_release(run, instance):
+    """The release and commit of an Instance's newest succeeded deploy or rollback, from the Gateway's deployment history."""
+    rows = cli_document(run, ['instance:deployment:list', instance], 'instance:deployment:list').get('deployments') or []
+    done = next((row for row in rows if row.get('status') == 'succeeded'), None)   # newest first
+    release = done and (done.get('selected_release') or done.get('release'))
+    if not release:
+        raise Failed(f'production_release: production Instance {instance} on app-prod exists but serves no release; '
+                     'an earlier production_release in this batch did not finish')
+    return release, done.get('commit')
+
+
+def route_pages(run, domain, health):
+    """The HTTP status of `https://<domain><health>` from each Route reader, without a proxy: the Route Caddy serves on app-prod."""
+    url = shlex.quote(f'https://{domain}{health}')
+    pages = {}
+    for node in ROUTE_READERS:
+        done = run.fleet.sh(node, f"curl -sS --noproxy '*' --max-time {ROUTE_SECONDS} -o /dev/null -w '%{{http_code}}' {url}",
+                            timeout=ROUTE_SECONDS + 20)
+        pages[node] = done.stdout.strip() if done.returncode == 0 else f'curl exit {done.returncode}: {done.stderr.strip()[-120:]}'
+    return pages
+
+
+def production_release(run, args):
+    """Setup or act: a production Instance on app-prod that serves a release, made through the public CLI only. It clones the candidate
+    (`candidate`, or the fleet's default Instance) to app-prod as `name` with the preview `preview`, records each deploy step
+    (`steps`, or composer install), deploys, and requires the Instance's Route to answer 200 on `health` from app-prod and app-dev.
+    It binds `<as>.instance`, `<as>.domain`, `<as>.release`, `<as>.commit` and `<as>.home`. Batches restore `base` afterwards."""
+    label = args['as']
+    name, preview, health = args.get('name', 'production'), args.get('preview', 'preview'), args.get('health', '/up')
+    node = run.fleet.nodes['app-prod']['node_id']
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    candidate = args.get('candidate') or default_candidate(rows, run.fleet.nodes['app-dev']['node_id'])
+    project = next((row.get('project_id') for row in rows if row.get('id') == candidate), None)
+    # One production Instance per Project and Node: a second use in the batch binds the first one's release instead of cloning,
+    # recording its steps and deploying again (a deploy never overwrites the serving commit).
+    placed = [row for row in rows if row.get('node_id') == node and row.get('project_id') == project and row.get('name') != 'default']
+    existing = next((row for row in placed if row.get('name') == name), None)
+    if placed and existing is None:
+        raise Failed(f"production_release: app-prod already holds this Project's production Instance {placed[0].get('name')!r}, not {name!r}")
+    facts = {'candidate': candidate, 'bound': existing is not None}
+    if existing:
+        instance = existing['id']
+        if existing.get('status') != 'active':
+            raise Failed(f"production_release: production Instance {instance} is {existing.get('status')}, not active")
+        release, commit = serving_release(run, instance)
+    else:
+        cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone', operation=True)
+        instance = (cloned.get('result') or {}).get('instance_id')
+        if not isinstance(instance, int):
+            raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+        recorded = []
+        for step in args.get('steps') or PRODUCTION_STEPS:
+            argv = ['instance:deploy-step:create', instance, step['name'], f"--command={step['command']}", f"--timeout={step.get('timeout', 300)}"]
+            if step.get('phase'):
+                argv.append(f"--phase={step['phase']}")
+            recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
+        deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy', operation=True)
+        release, commit = (deployed.get('result') or {}).get('release'), (deployed.get('result') or {}).get('commit')
+        if not release:
+            raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')
+        facts.update(steps=recorded, clone_operation=cloned.get('id'), deploy_operation=deployed.get('id'))
+    shown = cli_document(run, ['instance:show', instance], 'instance:show')
+    pages = route_pages(run, shown['domain'], health)
+    run.evidence_text(f'production-release-{label}.json', json.dumps(
+        {**facts, 'instance': instance, 'release': release, 'commit': commit, 'domain': shown['domain'], 'home': shown.get('production_home'),
+         'health': health, 'pages': pages}, indent=2))
+    run.names.update({f'{label}.instance': instance, f'{label}.domain': shown['domain'], f'{label}.release': release,
+                      f'{label}.commit': commit, f'{label}.home': shown.get('production_home')})
+    return [f'production_release {label}: {shown["domain"]}{health} from {reader} answered {code}, not 200'
+            for reader, code in pages.items() if code != '200']
+
+
+def production_route(run, args):
+    """The production Instance `production_release` made as `release` still serves its Route: 200 on `health` from app-prod and
+    app-dev."""
+    label, health = args['release'], args.get('health', '/up')
+    domain = run.names.get(f'{label}.domain')
+    if not domain:
+        raise Infra(f'production_route: no production_release bound {label}')
+    pages = route_pages(run, domain, health)
+    run.evidence_text(f'production-route-{label}-{run.calls}.json', json.dumps({'domain': domain, 'health': health, 'pages': pages}, indent=2))
+    return [f'production_route {label}: {domain}{health} from {reader} answered {code}, not 200' for reader, code in pages.items() if code != '200']
+
+
+def agent_verifier_plant(run, args):
+    """Setup only, a case input: the Gateway's record as a rekey leaves it before its key settles. The digest of the key on
+    the Node becomes the pending verifier and a planted random verifier the current one (tools/swamp-proof-guest/
+    agent-key-facts.php). Stop the agent first, or its next login promotes the pending key. The case's cleanup puts the
+    record back. The digest passes on stdin only."""
+    node = nodes_of(run, 'agent_verifier_plant', args['on'])[0]
+    read = run.fleet.sh(node, 'sha256sum < /etc/orbit/agent/secret | cut -d" " -f1')
+    digest = read.stdout.strip()
+    if read.returncode or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise Infra(f'agent_verifier_plant {node}: cannot read the agent key digest')
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    node_id = run.fleet.nodes[node]['node_id']
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'plant_pending': digest}))
+    lines = done.stdout.strip().splitlines()
+    answer = json_line(lines[-1]) if lines else {}
+    if done.returncode or not answer.get('planted'):
+        raise Infra(f'agent_verifier_plant {node}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.setdefault(node_id, answer['held'])
+    return []
+
+
+def restore_agent_verifiers(run):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    for node_id, held in sorted(run.agent_verifiers.items()):
+        done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'restore': held}))
+        if done.returncode:
+            raise Infra(f'agent_verifier_plant cleanup {node_id}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -2300,7 +2491,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
@@ -2310,6 +2501,7 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'clone_fixture': lambda run, args: clone_fixture(run, args, anonymous=True), 'clone_create': clone_step('create'), 'clone_create_failed': clone_step('create_failed'), 'clone_destroy': clone_step('destroy'), 'clone_work': clone_step('work'), 'clone_work_compose': clone_step('work_compose'),
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
+                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),
@@ -2334,4 +2526,5 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'process_restart': clone_step('restart'), 'restart_replay': clone_step('replay'), 'restart_retry': clone_step('retry'),
                   'restart_lost_read': clone_step('read_replay'), 'restart_refused': clone_step('refused'),
                   'production_fixture': lambda run, args: clone_fixture(run, args, 'ProductionLane', 'process_control'),
-                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused')})
+                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused'),
+                  'production_release': production_release, 'production_route': production_route})
