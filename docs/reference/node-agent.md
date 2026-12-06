@@ -121,6 +121,8 @@ An executor that supports the dedicated Ingress relocation inputs reports `http.
 
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
 
+A Docker-enabled executor reports `docker.container.parity_expected_id` for start and stop by full container ID. It reports `docker.container.restart_by_id` for a restart fenced by the full ID and the observed start time. See [the Docker family](/reference/executor#the-docker-family).
+
 A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
@@ -352,7 +354,7 @@ From admission until it settles, the new secret is pending. The Gateway accepts 
 
 A failed rekey keeps the secret pending, because the write may have landed. The next attempt sends the same pending secret again instead of a new one. A file that holds it already is left as it is. A file that holds the current secret is replaced. Any other file fails the write and stays unchanged.
 
-While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. The converge's Rust fast path stands aside while a secret is pending.
+While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`: an agent that systemd kept restarting may have used up its start limit (5 starts in 10 s), and without the reset the converge's own start or restart would fail with `start-limit-hit`. The converge's Rust fast path stands aside while a secret is pending.
 
 The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 

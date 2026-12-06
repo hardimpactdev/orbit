@@ -10,7 +10,6 @@ mod environment_renew;
 pub(crate) mod environment_restart;
 pub(crate) mod executor;
 pub(crate) mod project;
-pub(crate) mod proof;
 mod task_copy_completion;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;
@@ -32,15 +31,3 @@ pub(super) fn register_conn_provider(routing: &mut Routing) {
 pub(crate) fn register_conn_worker(routing: &mut Routing) {
     conn::register_worker(routing);
 }
-
-pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
-    project::ENGINE_HANDLER,
-    tasks_sync::ENGINE_HANDLER,
-    conn_launch_receipts::ENGINE_HANDLER,
-    tasks_pull_request::ENGINE_HANDLER,
-    tasks_check::ENGINE_HANDLER,
-    tasks_copy_turn::ENGINE_HANDLER,
-    tasks_publish::ENGINE_HANDLER,
-    environment_renew::ENGINE_HANDLER,
-    environment_restart::ENGINE_HANDLER,
-];

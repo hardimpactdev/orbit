@@ -589,6 +589,9 @@ pub(in crate::families) fn report(input: &Value, outputs: &Outputs) -> laravel::
     }))
 }
 
+crate::families::engine_handler!(HANDLER);
+crate::families::local_plan!(PLAN);
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,10 @@ pub(super) const HANDLER: EngineHandler = EngineHandler {
     on_receipt: |node, line| Box::pin(on_receipt(node, line)),
 };
 
+crate::families::engine_handler!(HANDLER);
+
+crate::families::local_plan!(PLAN);
+
 /// The planner of an Operation whose plan PHP bound as dynamic (the serving release), or none for a bound graph.
 async fn planner_of(id: i64) -> laravel::Result<Option<Planner>> {
     let mut tx = gateway_db()?.begin().await?;
