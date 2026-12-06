@@ -36,7 +36,6 @@ return [
         ? '/run/orbit-gateway-rust-worker/engine.sock' : ''),
     'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),
     'node_converge_bundle' => env('ORBIT_NODE_CONVERGE_BUNDLE'),
-    'node_agent_rekey_recipients' => json_decode((string) env('ORBIT_NODE_AGENT_REKEY_RECIPIENTS', '{}'), true) ?: [],
     'rust_conn_server_rollout_nodes' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_CONN_SERVER_ROLLOUT_NODES', '')))),
     'rust_observer_rollout_nodes' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_OBSERVER_ROLLOUT_NODES', '')))),
     'rust_retained_release_sha' => (string) env('ORBIT_RUST_RETAINED_RELEASE_SHA', ''),

@@ -2566,3 +2566,36 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.worktree.read", &["git.at_overridden_keys"]),
     ]
 }
+
+/// An exclusive `flock` on a descriptor, released when the guard drops.
+///
+/// Closing our descriptor alone does not release the lock while a process forked by another thread
+/// still shares it before exec, so the guard unlocks explicitly.
+#[derive(Debug)]
+pub(crate) struct Flock<T: AsRawFd>(T);
+
+impl<T: AsRawFd> Flock<T> {
+    /// Takes the lock without waiting.
+    pub(crate) fn try_new(held: T) -> std::io::Result<Self> {
+        // SAFETY: the live descriptor is owned by `held`, which the guard keeps.
+        if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(held))
+    }
+}
+
+impl<T: AsRawFd> std::ops::Deref for Flock<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: AsRawFd> Drop for Flock<T> {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor stays open until the field drops after this call.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}

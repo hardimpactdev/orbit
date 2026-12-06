@@ -9,7 +9,9 @@ declare(strict_types=1);
 //
 // It joins the nested fleet's Reverb as the Node at <peer address>, subscribes to private-orbit, touches <capture file>.ready once the
 // subscription holds, and appends one JSON line to <capture file> for every application event: {received_ms, channel, event, data}.
-// It runs until it is killed. The runner reads the file; this program asserts nothing.
+// It runs until it is killed. When it ends on its own (Reverb disconnected or refused, the Gateway did not answer), it writes the reason
+// to <capture file>.closed first, so the runner can tell a dead listener from an event that never came. The runner reads the files;
+// this program asserts nothing.
 
 use App\Infrastructure\AgentView\StreamWebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
@@ -42,29 +44,40 @@ function gatewayRequest(string $base, string $peer, string $path, string $ca, ?a
     return json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
 }
 
-$realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
-$host = (string) parse_url($realtime['url'], PHP_URL_HOST);
-$ws = new StreamWebSocketClient;
-$ws->connect(new WebSocketEndpoint($reverbAddress, 443, $host, '/app/'.rawurlencode($realtime['key']).'?protocol=7&client=orbit-proof&version=1', $ca), 10);
-while ($ws->isConnected()) {
-    foreach ($ws->receive(0.2) as $frame) {
-        $event = $frame['event'];
-        if ($event === 'pusher:connection_established') {
-            $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
-            $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket]);
-            $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
-        } elseif ($event === 'pusher_internal:subscription_succeeded') {
-            touch($capture.'.ready');
-        } elseif ($event === 'pusher:ping') {
-            $ws->send(['event' => 'pusher:pong', 'data' => (object) []]);
-        } elseif ($event === 'pusher:error') {
-            throw new RuntimeException('Reverb refused the subscription');
-        } elseif (isset($frame['channel']) && ! str_starts_with($event, 'pusher')) {
-            $data = is_string($frame['data']) ? json_decode($frame['data'], true) : $frame['data'];
-            file_put_contents($capture, json_encode([
-                'received_ms' => (int) (microtime(true) * 1000), 'channel' => $frame['channel'], 'event' => $event, 'data' => $data,
-            ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n", FILE_APPEND | LOCK_EX);
+try {
+    capture($capture, $gateway, $peer, $reverbAddress, $ca);
+} catch (Throwable $exception) {
+    file_put_contents($capture.'.closed', $exception::class.': '.$exception->getMessage()."\n");
+
+    throw $exception;
+}
+
+function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca): never
+{
+    $realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
+    $host = (string) parse_url($realtime['url'], PHP_URL_HOST);
+    $ws = new StreamWebSocketClient;
+    $ws->connect(new WebSocketEndpoint($reverbAddress, 443, $host, '/app/'.rawurlencode($realtime['key']).'?protocol=7&client=orbit-proof&version=1', $ca), 10);
+    while ($ws->isConnected()) {
+        foreach ($ws->receive(0.2) as $frame) {
+            $event = $frame['event'];
+            if ($event === 'pusher:connection_established') {
+                $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
+                $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket]);
+                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
+            } elseif ($event === 'pusher_internal:subscription_succeeded') {
+                touch($capture.'.ready');
+            } elseif ($event === 'pusher:ping') {
+                $ws->send(['event' => 'pusher:pong', 'data' => (object) []]);
+            } elseif ($event === 'pusher:error') {
+                throw new RuntimeException('Reverb refused the subscription');
+            } elseif (isset($frame['channel']) && ! str_starts_with($event, 'pusher')) {
+                $data = is_string($frame['data']) ? json_decode($frame['data'], true) : $frame['data'];
+                file_put_contents($capture, json_encode([
+                    'received_ms' => (int) (microtime(true) * 1000), 'channel' => $frame['channel'], 'event' => $event, 'data' => $data,
+                ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n", FILE_APPEND | LOCK_EX);
+            }
         }
     }
+    throw new RuntimeException('Reverb disconnected');
 }
-throw new RuntimeException('Reverb disconnected');

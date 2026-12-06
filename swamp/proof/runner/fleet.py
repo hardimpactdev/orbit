@@ -515,6 +515,13 @@ class NodeBackground(Background):
         self.stop()
         super().finish(min(seconds, 5))
 
+    def ended(self):
+        """What the program printed once it has ended on its own, or None while it runs. Its output goes to an unread pipe, so it is
+        read only here, after the end."""
+        if self.process.poll() is None:
+            return None
+        return (self.process.stdout.read() or '').strip()[-400:] if self.process.stdout and not self.process.stdout.closed else ''
+
 
 def incus_guests():
     listed = subprocess.run(['incus', 'list', '--format', 'json'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -674,6 +681,9 @@ DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
 # The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
 DATABASE_FAMILIES = ('database', 'database_import')
+# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families and websocket
+# (websocket:app:create, whose Operations Reverb's registry reports close).
+RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket')
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'
@@ -713,8 +723,8 @@ def database_enroll(fleet):
         raise FleetError(f'{DATABASE_NODE}: the converge succeeded but the Gateway records no database recipient')
 
 
-def database_environment():
-    """The nested Gateway's `.env` with the database families on the Rust Gateway. True when it changed."""
+def database_environment(families=RUST_FAMILIES):
+    """The nested Gateway's `.env` with `families` (by default `RUST_FAMILIES`) on the Rust Gateway. True when it changed."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     script = r"""set -eu
 env=$1; shift
@@ -729,12 +739,12 @@ printf 'ORBIT_RUST_FAMILIES=%s\n' "$families" >> "$env.next"
 chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
 cat "$env.next" > "$env"; rm -f "$env.next"
 """
-    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *DATABASE_FAMILIES],
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *families],
                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     if done.returncode == 3:
         return False
     if done.returncode:
-        raise FleetError(f'cannot select the database family on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
+        raise FleetError(f'cannot select the {families[0]} family on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
     return True
 
 
@@ -758,6 +768,17 @@ def database_servers(fleet):
         if made.get('status') != 202 or operation.get('status') != 'succeeded':
             raise FleetError(f"cannot make the database fixture server {slug}: HTTP {made.get('status')}, Operation "
                              f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
+
+
+def rust_families_ready():
+    """Whether the nested Gateway's `.env` selects every family of `RUST_FAMILIES`. A base prepared before a family joined the list
+    lacks it, and its stamps still hold, so this is read on its own."""
+    env = NODE_CHECKOUT + '/apps/gateway/.env'
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sed', '-n', 's/^ORBIT_RUST_FAMILIES=//p', env],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    lines = done.stdout.strip().splitlines()
+    selected = set(lines[-1].split(',')) if done.returncode == 0 and lines else set()
+    return set(RUST_FAMILIES) <= selected
 
 
 def database_fixture_ready(fleet):
@@ -784,15 +805,103 @@ def database_fixture(fleet, phases=None):
         phases.lap('database_recipient')
     if database_environment():
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
-                   'cannot restart the nested Gateway after selecting the database family')
+                   'cannot restart the nested Gateway after selecting the Rust families')
         # systemctl restart returns once the units report started; one read confirms both run.
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
-                   'the nested Rust Gateway did not come back after selecting the database family')
+                   'the nested Rust Gateway did not come back after selecting the Rust families')
     if phases:
         phases.lap('database_family')
     database_servers(fleet)
     if phases:
         phases.lap('database_servers')
+
+
+# The Vault fixture (docs/reference/verification-cases.mdx#the-vault-fixture), the `vault` batch's setup. Orbit does not make a
+# Vaultwarden server: the server and its account are a case input, someone else's service that an operator points vault:setup at.
+# The Gateway's own state comes from product paths: the Rust Gateway's install puts the pinned CLI in place
+# (swamp/ansible/files/gateway-web/orbit-bw-install), the extension and the Route are made through the API.
+VAULT_NODE = 'app-dev'
+VAULT_DOMAIN = 'vault-proof.orbit'
+VAULT_PORT = 18222
+# vaultwarden/server:1.37.5, linux/amd64 (apps/gateway-rust/swamp/vault/fixture/README.md).
+VAULT_IMAGE = 'vaultwarden/server@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f'
+VAULT_CONTAINER = 'orbit-proof-vaultwarden'
+VAULT_DATA = '/var/lib/orbit-proof/vaultwarden'
+# The disposable account's credentials, private to the nested Gateway's orbit user. Only the facts helper reads them there; the
+# `vault_credentials` step binds them for the requests the cases send.
+VAULT_CREDENTIALS = '/var/lib/orbit-proof/vault/fixture.json'
+VAULT_CLI = '/usr/local/libexec/orbit-bw'
+VAULT_NODE_BIN = '/opt/orbit-bw/node/bin/node'
+VAULT_SEED = NODE_CHECKOUT + '/tools/swamp-proof-guest/vault-seed.mjs'
+VAULT_SECONDS = 300
+
+
+def vault_fixture(fleet):
+    """The `vault` batch's setup: the vault family on the Rust Gateway, the extension enabled, the planted Vaultwarden on app-dev behind a
+    private Route, and its seeded account. Each step changes nothing when the fleet already holds it."""
+    if fleet.sh('gateway', f'test -x {VAULT_CLI} && test -x {VAULT_NODE_BIN}').returncode:
+        raise FleetError(f'the nested Gateway has no Vault CLI at {VAULT_CLI}: its Rust Gateway install (orbit-gateway-rust-install) did not run')
+    if database_environment(('vault',)):
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
+                   'cannot restart the nested Gateway after selecting the vault family')
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
+                   'the nested Rust Gateway did not come back after selecting the vault family')
+    enabled = fleet.api({'method': 'POST', 'path': '/api/v1/extensions/vault/enable', 'body': {}, 'headers': {}, 'follow': None, 'seconds': 30})
+    if enabled.get('status') not in (200, 201, 204):
+        raise FleetError(f"cannot enable the vault extension: HTTP {enabled.get('status')}")
+    vault_server(fleet)
+    vault_route(fleet)
+    vault_account(fleet)
+
+
+def vault_server(fleet):
+    """Case input, someone else's service: Vaultwarden on app-dev's loopback, pinned by digest, with its data where the facts read it."""
+    script = f"""set -eu
+if [ "$(docker inspect -f '{{{{.State.Running}}}}' {VAULT_CONTAINER} 2>/dev/null)" != true ]; then
+  docker rm -f {VAULT_CONTAINER} >/dev/null 2>&1 || :
+  install -d -m 0700 {VAULT_DATA}
+  docker pull -q {VAULT_IMAGE} >/dev/null
+  docker run -d --name {VAULT_CONTAINER} --restart unless-stopped -p 127.0.0.1:{VAULT_PORT}:80 -v {VAULT_DATA}:/data \
+    -e DOMAIN=https://{VAULT_DOMAIN} -e SIGNUPS_ALLOWED=true -e SIGNUPS_VERIFY=false -e WEB_VAULT_ENABLED=false \
+    -e LOGIN_RATELIMIT_SECONDS=1 -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOG_LEVEL=warn {VAULT_IMAGE} >/dev/null
+fi
+curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors --max-time 5 http://127.0.0.1:{VAULT_PORT}/alive
+"""
+    done = fleet.sh(VAULT_NODE, script, timeout=VAULT_SECONDS)
+    if done.returncode:
+        raise FleetError(f'cannot start the Vaultwarden fixture on {VAULT_NODE}: {(done.stderr or done.stdout).strip()[-300:]}')
+
+
+def vault_route(fleet):
+    """The private custom proxy Route to it, made through POST /api/v1/routes: the Gateway's CA signs its certificate."""
+    listed = fleet.api({'method': 'GET', 'path': '/api/v1/routes', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    rows = (listed.get('body') or {}).get('data') if listed.get('status') == 200 else None
+    if not isinstance(rows, list):
+        raise FleetError(f"cannot list the nested Gateway's Routes: HTTP {listed.get('status')}")
+    if any(isinstance(row, dict) and row.get('domain') == VAULT_DOMAIN and row.get('status') == 'active' for row in rows):
+        return
+    made = fleet.api({'method': 'POST', 'path': '/api/v1/routes',
+                      'body': {'domain': VAULT_DOMAIN, 'node_id': fleet.nodes[VAULT_NODE]['node_id'], 'upstream': f'http://127.0.0.1:{VAULT_PORT}'},
+                      'headers': {}, 'follow': 'data.id', 'seconds': VAULT_SECONDS}, timeout=VAULT_SECONDS + 30)
+    operation = made.get('operation') or {}
+    if made.get('status') not in (200, 202) or operation.get('status') != 'succeeded':
+        raise FleetError(f"cannot make the Route {VAULT_DOMAIN}: HTTP {made.get('status')}, Operation "
+                         f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
+
+
+def vault_account(fleet):
+    """Case input: the disposable account, its API key, organization and collection, registered through the Route from the nested
+    Gateway (tools/swamp-proof-guest/vault-seed.mjs). The credentials stay in a 0600 file of the nested Gateway's orbit user."""
+    script = f"""set -eu
+[ -s {VAULT_CREDENTIALS} ] && exit 0
+install -d -o orbit -g orbit -m 0700 "$(dirname {VAULT_CREDENTIALS})"
+umask 077
+runuser -u orbit -- env -i PATH=/usr/bin:/bin HOME={NODE_HOME} NODE_EXTRA_CA_CERTS={NODE_HOME}/.orbit/ca/root.pem \
+  {VAULT_NODE_BIN} {VAULT_SEED} https://{VAULT_DOMAIN} {VAULT_CREDENTIALS}
+"""
+    done = fleet.sh('gateway', script, timeout=120)
+    if done.returncode:
+        raise FleetError(f'cannot seed the Vaultwarden account: {(done.stderr or done.stdout).strip()[-300:]}')
 
 
 # The proof-ready base (docs/reference/verification-cases.mdx#the-proof-ready-base). `runner.py prepare-base` runs the whole batch setup
@@ -941,6 +1050,8 @@ def verify_base(phases, batch=True):
         raise BaseMiss('the nested Gateway has no report of the pinned observers')
     if not database_fixture_ready(fleet):
         raise BaseMiss('the nested Gateway has no active database fixture servers on app-dev')
+    if not rust_families_ready():
+        raise BaseMiss(f'the nested Gateway does not select every Rust family of {", ".join(RUST_FAMILIES)}')
     if batch and sync_revision():
         phases.lap('revision')
     executor = built['artifacts'][EXECUTOR_KEY]

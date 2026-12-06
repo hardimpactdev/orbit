@@ -11,7 +11,8 @@ declare(strict_types=1);
 //                                                                   the owner's own login with its stored credential
 //   {"server": "<server slug>", "names": ["<name>", ...]}          whether a database or owner of each name exists
 //   {"operation": <id>}                                             who ran one Operation: its kind, status, engine owner, the
-//                                                                   actions of its engine steps and its lock key, read from the
+//                                                                   actions and count of its engine steps, the engine step that
+//                                                                   failed (its plan name) and its lock key, read from the
 //                                                                   Gateway's own record (the API reply has no state)
 //   {"tables": "<connection slug>"}                                 the tables and views in the connection's database (PostgreSQL:
 //                                                                   outside the system schemas, schema-qualified unless public) and the row
@@ -454,10 +455,12 @@ function operation(int $id): array
     }
     $state = json_decode((string) $row->state, true) ?: [];
     $steps = DB::table('operation_engine_steps')->where('operation_id', $id)->orderBy('id')->pluck('action')->all();
+    $failed = $state['engine']['receipt_outcome']['failed_step'] ?? null;
 
     return ['recorded' => true, 'kind' => $row->kind, 'status' => $row->status,
         'engine_owner' => $state['engine']['owner'] ?? null, 'swamp_run' => isset($state['swamp_run_id']) && ! str_starts_with((string) $state['swamp_run_id'], 'engine-'),
-        'actions' => array_values(array_unique($steps)), 'lock_key' => $row->lock_key];
+        'actions' => array_values(array_unique($steps)), 'steps' => count($steps), 'failed_step' => is_string($failed) ? $failed : null,
+        'lock_key' => $row->lock_key];
 }
 
 function tables(string $slug): array

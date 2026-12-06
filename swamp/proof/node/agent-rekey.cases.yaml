@@ -1,0 +1,236 @@
+# The cases of node:agent-rekey, the Gateway's operator-only `php artisan orbit:node-agent-rekey`. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the command's exit and output, the Operation and who ran it, the key on the Node against the
+# Gateway's record (current, pending, other), the agent unit, the Node's other identities (WireGuard key, the executor's pinned
+# Gateway keys) and the Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# app-dev's executor is enrolled as the database recipient by the base preparation's converge, the product path that makes the key
+# a rekey seals to. `agent_plant` steps are case inputs, not setup shortcuts: `broken_unit` stands for an outside change to the agent
+# unit, `crash_loop` for an outside change that makes systemd restart the agent every few seconds, and `foreign_key` for someone
+# else's key on the Node. `database_recipient_clear` stands for a Node no converge enrolled. Each
+# case that leaves the agent broken or its key foreign has its own batch.
+command: node:agent-rekey
+chart: node/agent-rekey
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:re-enrollment-clears-pending": "Re-enrolling a Node that exists (node:add over an enrolled Node) is not a product path of the nested fleet. Every writer of agent_secret_hash saves it with NodeAgentPendingKey::recorded and forgets the transfer; GatewayControlPlanTest and NodeAgentPendingKeyTest cover the control plan and the agent converge writers."
+  "case:old-key-refused-after-promotion": "Needs a second client that still holds the old key. NodeAgentPendingKeyTest proves the login promotion and the refusal of the old key against the real middleware."
+  "case:node-access-required": "Artisan runs as the Gateway's operator on the Gateway host; there is no API or MCP caller to refuse."
+
+cases:
+
+  - id: no-recipient
+    batch: agent-rekey
+    covers: []
+    summary: A Node with no enrolled executor recipient is refused with node.executor_unavailable, and nothing is recorded.
+    setup:
+      - database_recipient_clear: {on: app-dev}
+    act:
+      - artisan:
+          run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=91]
+          expect: {exit: 1, output: node.executor_unavailable, request: none}
+    expect:
+      - agent_key: {on: app-dev, expect: [{path: disk, equals: current}, {path: pending, equals: false}, {path: transfer, equals: false}]}
+      - unchanged: {since: act, what: [operations]}
+
+  - id: fresh-rekey
+    batch: agent-rekey
+    covers: [main, succeeded]
+    summary: >-
+      The executor writes the new key, restarts the agent and proves the key; the Gateway records only its verifier. The agent stays
+      online with the new key, the old key is retired, and the Node's WireGuard key and the executor's Gateway keys do not change. The
+      same attempt replays the same Operation.
+    setup:
+      - agent_key:
+          on: app-dev
+          save: {wireguard_public_key: wg, gateway_pub_sha256: gateway_pub}
+          expect: [{path: disk, equals: current}, {path: pending, equals: false}, {path: agent, equals: active}]
+      - events_listen: {}
+    stages:
+      - act:
+          - artisan:
+              run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+              save: {operation: op}
+              expect:
+                exit: 0
+                output: Agent rekey Operation #
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: kind, equals: node.agent_rekey}
+                  - {path: error_code, equals: null}
+                  - {path: result.rekeyed, equals: true}
+                  - {path: result.restarted, equals: true}
+        expect:
+          - database_facts:
+              operation: "${op}"
+              expect:
+                - {path: engine_owner, equals: rust}
+                - {path: swamp_run, equals: false}
+                - {path: actions, equals: [file.sealed.ensure, systemd.unit.restart, systemd.unit.read, file.private.match]}
+                - {path: steps, equals: 5}
+                - {path: lock_key, equals: null}
+          - agent_key:
+              on: app-dev
+              expect:
+                - {path: disk, equals: current}
+                - {path: pending, equals: false}
+                - {path: transfer, equals: false}
+                - {path: mode, equals: "root:root 600"}
+                - {path: agent, equals: active}
+                - {path: wireguard_public_key, equals: "${wg}"}
+                - {path: gateway_pub_sha256, equals: "${gateway_pub}"}
+                - {path: leaked, equals: false}
+          - events:
+              has:
+                - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+                - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+      # The same attempt answers the same Operation and makes no new key.
+      - act:
+          - artisan:
+              run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+              expect: {exit: 0, output: "Agent rekey Operation #${op}.", request: none}
+        expect:
+          - agent_key: {on: app-dev, expect: [{path: disk, equals: current}, {path: pending, equals: false}]}
+
+  - id: second-rotation
+    batch: agent-rekey
+    covers: [main, succeeded]
+    summary: A higher attempt after a settled rekey makes another new key and rotates again.
+    act:
+      - artisan:
+          run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=2]
+          save: {operation: op}
+          expect: {exit: 0, operation: [{path: status, equals: succeeded}, {path: result.rekeyed, equals: true}]}
+    expect:
+      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
+      - agent_key:
+          on: app-dev
+          expect: [{path: disk, equals: current}, {path: pending, equals: false}, {path: agent, equals: active}, {path: leaked, equals: false}]
+
+  - id: broken-agent-then-converge
+    batch: agent-rekey-broken
+    covers: [failed]
+    summary: >-
+      An agent unit that fails at its next start fails the rekey after the key was written. The key stays pending and accepted, with
+      its sealed transfer. A base converge accepts the pending key on the Node, writes the unit again and restarts the agent, whose
+      first login makes the pending key the only key.
+    timeout: 1500
+    setup:
+      - agent_plant: {on: app-dev, kind: broken_unit}
+    stages:
+      - act:
+          - artisan:
+              run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+              save: {operation: op}
+              expect:
+                exit: 0
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: operation.native_failed}
+                  - {path: result.rekeyed, equals: false}
+        expect:
+          - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: lock_key, equals: null}]}
+          - agent_key:
+              on: app-dev
+              expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: transfer, equals: true}, {path: leaked, equals: false}]
+      - act:
+          - cli: {run: [node:converge, "${app-dev.id}", --base, --full], expect: {exit: 0, status: succeeded}}
+        expect:
+          - agent_key:
+              on: app-dev
+              seconds: 90
+              expect:
+                - {path: agent, equals: active}
+                - {path: disk, equals: current}
+                - {path: pending, equals: false}
+                - {path: transfer, equals: false}
+                - {path: leaked, equals: false}
+
+  - id: crash-looping-agent
+    batch: agent-rekey-crashloop
+    covers: [failed]
+    summary: >-
+      An agent unit that systemd keeps restarting reads `active` right after the rekey's restart. The second agent check, 10 s later,
+      sees a higher restart count and fails the rekey after the key was written. The key stays pending with its sealed transfer, and a
+      base converge writes the unit again and settles the key.
+    timeout: 1500
+    setup:
+      - agent_plant: {on: app-dev, kind: crash_loop}
+    stages:
+      - act:
+          - artisan:
+              run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+              save: {operation: op}
+              expect:
+                exit: 0
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: operation.native_failed}
+                  - {path: failed_step, equals: Check the Node agent}
+                  - {path: result.rekeyed, equals: false}
+        expect:
+          - database_facts:
+              operation: "${op}"
+              expect:
+                - {path: engine_owner, equals: rust}
+                - {path: failed_step, equals: verify-agent-stable}
+                - {path: steps, equals: 5}
+                - {path: lock_key, equals: null}
+          - agent_key:
+              on: app-dev
+              expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: transfer, equals: true}, {path: leaked, equals: false}]
+      - act:
+          - cli: {run: [node:converge, "${app-dev.id}", --base, --full], expect: {exit: 0, status: succeeded}}
+        expect:
+          - agent_key:
+              on: app-dev
+              seconds: 90
+              expect:
+                - {path: agent, equals: active}
+                - {path: disk, equals: current}
+                - {path: pending, equals: false}
+                - {path: transfer, equals: false}
+                - {path: leaked, equals: false}
+
+  - id: foreign-key-conflict
+    batch: agent-rekey-foreign
+    covers: [failed]
+    summary: >-
+      Someone else's key on the Node is never replaced: the write conflicts and the rekey fails. The Gateway keeps its current verifier,
+      and the unsettled key stays pending with its transfer.
+    setup:
+      - agent_plant: {on: app-dev, kind: foreign_key}
+    act:
+      - artisan:
+          run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+          save: {operation: op}
+          expect:
+            exit: 0
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: operation.native_failed}
+              - {path: failed_step, equals: Write the new agent key}
+    expect:
+      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
+      - agent_key:
+          on: app-dev
+          expect: [{path: disk, equals: other}, {path: pending, equals: true}, {path: transfer, equals: true}, {path: mode, equals: "root:root 600"}]
+
+  - id: retry-reuses-pending-key
+    batch: agent-rekey-foreign
+    covers: [failed]
+    summary: A later attempt while a key is pending sends the same pending key again, so the Node never holds two unrecorded keys.
+    setup:
+      - agent_key: {on: app-dev, save: {pending_tag: pending}, expect: [{path: pending, equals: true}]}
+    act:
+      - artisan:
+          run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=2]
+          save: {operation: op}
+          expect: {exit: 0, operation: [{path: status, equals: failed}, {path: failed_step, equals: Write the new agent key}]}
+    expect:
+      - agent_key:
+          on: app-dev
+          expect: [{path: disk, equals: other}, {path: pending, equals: true}, {path: pending_tag, equals: "${pending}"}, {path: transfer, equals: true}]

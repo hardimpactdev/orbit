@@ -7,6 +7,7 @@ namespace App\Infrastructure\Nodes;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Instances\Environment\InstanceEnvironmentFiles;
 use App\Domain\Nodes\ManagedUserAccountResolver;
+use App\Domain\Nodes\NodeAgentPendingKey;
 use App\Domain\Nodes\NodeAgentRuntime;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
@@ -258,11 +259,12 @@ final readonly class NodeAgentSshExecutor implements NodeAgentRuntime
 
     private function recordSecret(Node $node, string $hash): void
     {
-        $attributes = ['agent_secret_hash' => $hash];
+        $attributes = NodeAgentPendingKey::recorded($hash);
         $node->forceFill($attributes)->syncOriginalAttributes(array_keys($attributes));
 
         if ($node->exists) {
             Node::query()->whereKey($node->getKey())->firstOrFail()->forceFill($attributes)->save();
+            NodeAgentPendingKey::forget($node->id);
         }
     }
 
