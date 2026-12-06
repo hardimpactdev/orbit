@@ -1,0 +1,248 @@
+# The cases of websocket:app:create. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the registry really holds (the app, its
+# sealed secret, the registry revision and the Operations, read from the Gateway's record by tools/swamp-proof-guest/websocket-facts.php),
+# that the nested fleet's Reverb serves the new app with the credentials the Gateway stored (a private subscription signed with the
+# stored secret), the Activity row and the Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# There is no Node order: the Reverb process on the nested gateway Node pulls the registry revision and reports it, and that report
+# closes the Operation. The websocket family is on the Rust Gateway through the proof-ready base (swamp/proof/runner/fleet.py
+# `RUST_FAMILIES`). A case that stops Reverb changes state every case shares, so the cases run one at a time and that case is exclusive.
+command: websocket:app:create
+chart: websocket/app-create
+target: gateway
+sources: [gateway]
+parallel: 1
+
+uncovered:
+  "case:app-limit": "Need 10000 apps in the registry to reach websocket.app_limit; the Rust admission tests cover the limit inside the writer transaction."
+  "case:registry-pending": "Need a required runtime that keeps reporting without applying the revision for 300 s; the PHP closer (CloseWebSocketOperationsAction) owns that failure and its tests cover it."
+  "case:gateway-unavailable": "Need the credential worker down while the public Rust route serves; it answers 503 websocket.gateway_unavailable and stores nothing."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: create-succeeds
+    batch: fresh-fleet
+    covers: [main, succeeded, reverb-serves, events, activity]
+    summary: A keyless create answers 202 in today's shape, the Reverb report closes its Operation as applied, the Rust Gateway owns it, and Reverb serves the new app with the stored key and secret.
+    setup:
+      - websocket_facts: {serving: true, seconds: 30, expect: [{path: serving, equals: true}]}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: ws-created}
+          save: {data.id: op, data.target_id: revision}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: websocket.app_create}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: websocket_revision}
+              - {path: data.input.app.name, equals: ws-created}
+              - {path: data.input.app.instance_ids, equals: []}
+              - {path: data.input.app.secret, absent: true}
+              - {path: meta.request_id, present: true}
+            operation:
+              - {path: kind, equals: websocket.app_create}
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: websocket.app_create}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - websocket_facts:
+          app: ws-created
+          expect:
+            - {path: recorded, equals: true}
+            - {path: secret_sealed, equals: true}
+            - {path: secret_length, equals: 40}
+            - {path: instance_ids, equals: []}
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+      - websocket_facts:
+          reverb: ws-created
+          expect:
+            - {path: connected, equals: true}
+            - {path: subscribed, equals: true}
+            - {path: error_code, equals: null}
+      - api:
+          method: GET
+          path: websocket-apps/ws-created
+          expect:
+            status: 200
+            json:
+              - {path: data.name, equals: ws-created}
+              - {path: data.secret, absent: true}
+      - api:
+          method: GET
+          path: "activities?command=websocket:app:create&limit=5"
+          expect:
+            status: 200
+            json:
+              - {path: "data[0].command", equals: "websocket:app:create"}
+              - {path: "data[0].status", equals: succeeded}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "websocket:app:create"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "websocket:app:create"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: create-over-mcp
+    batch: fresh-fleet
+    covers: [main, mcp, succeeded]
+    summary: The MCP tool websocket-app-create starts the same Operation, which the Reverb report closes as applied under the Rust Gateway.
+    act:
+      - mcp:
+          tool: websocket-app-create
+          arguments: {name: ws-mcp}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: websocket.app_create}
+              - {path: operation.status, equals: queued}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: status, equals: succeeded}]}
+      - websocket_facts: {reverb: ws-mcp, expect: [{path: subscribed, equals: true}]}
+
+  - id: idempotent-replay
+    batch: fresh-fleet
+    covers: [idempotency]
+    summary: The same Idempotency-Key and body answer the first Operation and store nothing more; the key with another body answers 409 operation.idempotency_conflict.
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          key: ws-replay-key
+          body: {name: ws-replay}
+          save: {data.id: op, data.target_id: revision}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: websocket-apps
+          key: ws-replay-key
+          body: {name: ws-replay}
+          expect: {status: 202, json: [{path: data.id, equals: "${op}"}]}
+      - api:
+          method: POST
+          path: websocket-apps
+          key: ws-replay-key
+          body: {name: ws-replay-other}
+          expect: {status: 409, code: operation.idempotency_conflict}
+    expect:
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+      - websocket_facts: {app: ws-replay-other, expect: [{path: recorded, equals: false}]}
+
+  - id: taken-name
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: A create of a name the registry already holds answers 422 naming name and stores nothing.
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: ws-taken}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - websocket_facts: {registry: true, save: {revision: before, create_operations: operations}}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: ws-taken}
+          expect:
+            status: 422
+            code: validation.failed
+            json: [{path: "error.details.name[0]", equals: "The app name is reserved or taken."}]
+    expect:
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: create_operations, equals: "${operations}"}
+
+  - id: invalid-names
+    batch: fresh-fleet
+    covers: [refused, validation]
+    summary: A missing, malformed or reserved name answers 422 with PHP's message for that rule and stores nothing.
+    setup:
+      - websocket_facts: {registry: true, save: {revision: before, create_operations: operations}}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {}
+          expect: {status: 422, code: validation.failed, json: [{path: "error.details.name[0]", equals: "The name field is required."}]}
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: Bad_Name}
+          expect: {status: 422, code: validation.failed, json: [{path: "error.details.name[0]", equals: "The name field format is invalid."}]}
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: gateway}
+          expect: {status: 422, code: validation.failed, json: [{path: "error.details.name[0]", equals: "The selected name is invalid."}]}
+    expect:
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: create_operations, equals: "${operations}"}
+
+  - id: no-runtime-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers: [refused, no-runtime]
+    summary: >-
+      With Reverb stopped on the nested gateway Node (a fault, the case's input) and no required runtime report in the last 15 s, a
+      create answers 409 websocket.runtime_unavailable with reason no_runtime and stores nothing; a malformed name still answers its 422,
+      and a replay of an earlier key still answers its first Operation. Reverb starts again at the end (and in the case's cleanup).
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          key: ws-before-stop-key
+          body: {name: ws-before-stop}
+          save: {data.id: earlier}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - service: {on: gateway, name: orbit-websocket.service, state: stop}
+      - websocket_facts: {serving: false, seconds: 40, expect: [{path: serving, equals: false}]}
+      - websocket_facts: {registry: true, save: {revision: before, create_operations: operations}}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: ws-no-runtime}
+          expect:
+            status: 409
+            code: websocket.runtime_unavailable
+            json: [{path: error.details.reason, equals: no_runtime}]
+      - api:
+          method: POST
+          path: websocket-apps
+          body: {name: Bad_Name}
+          expect: {status: 422, code: validation.failed}
+      - api:
+          method: POST
+          path: websocket-apps
+          key: ws-before-stop-key
+          body: {name: ws-before-stop}
+          expect: {status: 202, json: [{path: data.id, equals: "${earlier}"}]}
+    expect:
+      - websocket_facts: {app: ws-no-runtime, expect: [{path: recorded, equals: false}]}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: create_operations, equals: "${operations}"}
+      - service: {on: gateway, name: orbit-websocket.service, state: start}
+      - websocket_facts: {serving: true, seconds: 60, expect: [{path: serving, equals: true}]}
