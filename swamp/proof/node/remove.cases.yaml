@@ -109,7 +109,13 @@ cases:
                 status: 200
                 json:
                   - {path: data.result.offline, equals: true}
-                  - {path: 'data.result.retained_on_node[3]', absent: true}
+                  # The first run removed the role's state, the agent, the footprint and the keys before the cut: only what
+                  # stays on purpose, and the Swamp worker the plan never touches, is listed.
+                  - path: data.result.retained_on_node
+                    equals:
+                      - User account, installed packages, application data, role release data and volumes, and host-side WireGuard configuration
+                      - The Orbit executor (orbit-executor.service and its binary); the bus refuses it once the Node record is deleted
+                      - Swamp worker unit, credentials and cache
         expect:
           - api: {method: GET, path: "nodes/${app-prod.id}", expect: {status: 404}}
 

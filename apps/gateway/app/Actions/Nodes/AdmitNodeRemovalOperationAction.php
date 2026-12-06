@@ -9,7 +9,9 @@ use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Nodes\NodeRemovalInput;
 use App\Domain\Nodes\NodeRemovalPlan;
 use App\Domain\Nodes\NodeRemovalPolicy;
+use App\Domain\Nodes\NodeSideResidue;
 use App\Domain\Nodes\PeerConfigurationFence;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\RustNodeRemovalPlan;
 use App\Domain\Nodes\RustNodeSettingsAdmission;
 use App\Domain\Nodes\RustNodeSshPlan;
@@ -133,12 +135,25 @@ final readonly class AdmitNodeRemovalOperationAction
         }
         $intent['preserved_on_node'] = $preserved;
         if ($offline) {
-            $finished = RustNodeRemovalPlan::finishedEarlier($node);
-            $retained = ValidatedData::stringList($intent['retained_on_node']);
-            if (in_array('revoke-key-', $finished, true)) {
-                $retained = array_values(array_filter($retained, static fn (string $item): bool => $item !== 'Orbit management SSH keys'));
+            $residue = app(NodeSideResidue::class);
+            $roles = [];
+            foreach (RouteExecutionProof::objects($intent['roles']) as $role) {
+                $roles['role-'.ValidatedData::integer($role['assignment_id']).'-'] = RoleName::from(ValidatedData::string($role['role']));
             }
-            $intent['retained_on_node'] = $retained;
+            $finished = RustNodeRemovalPlan::finishedEarlier($node, [...array_keys($roles), 'footprint', 'revoke-key-']);
+            $removed = [];
+            if (in_array('revoke-key-', $finished, true)) {
+                $removed[] = 'Orbit management SSH keys';
+            }
+            if (in_array('footprint', $finished, true)) {
+                array_push($removed, NodeSideResidue::AGENT, NodeSideResidue::EXPORTER);
+            }
+            foreach ($roles as $prefix => $role) {
+                if (in_array($prefix, $finished, true)) {
+                    array_push($removed, ...$residue->forRole($role));
+                }
+            }
+            $intent['retained_on_node'] = array_values(array_diff(ValidatedData::stringList($intent['retained_on_node']), $removed));
         }
 
         return $intent;

@@ -472,25 +472,35 @@ final readonly class RustNodeRemovalPlan
     }
 
     /**
-     * The departing-Node artifacts that earlier failed runs of this Node's removal already removed: their categories leave
-     * an offline result's retained list.
+     * The step-name prefixes of the departing-Node categories an earlier run of this Node's removal finished whole: every
+     * one of its steps on the departing Node done in that run. An offline result drops their artifacts from its retained
+     * list; a category an earlier run left partly done stays listed.
      *
-     * @return list<string> the step name prefixes that finished: `remove-footprint-`, `stop-footprint-unit-`, `withdraw-task-rule-`, `revoke-key-`
+     * @param  list<string>  $categories  prefixes such as `role-12-`, `footprint`, `revoke-key-`
+     * @return list<string>
      */
-    public static function finishedEarlier(Node $node): array
+    public static function finishedEarlier(Node $node, array $categories): array
     {
-        $done = OperationEngineStep::query()
-            ->whereIn('operation_id', Operation::query()->where('kind', self::Kind)->where('target_type', 'node')->where('target_id', $node->id)->select('id'))
-            ->where('node_id', $node->id)->where('status', 'done')->pluck('name')
-            ->filter(static fn (mixed $name): bool => is_string($name))->values()->all();
-        $prefixes = [];
-        foreach (['remove-footprint-', 'stop-footprint-unit-', 'withdraw-task-rule-', 'revoke-key-'] as $prefix) {
-            if (array_any($done, static fn (string $name): bool => str_starts_with($name, $prefix))) {
-                $prefixes[] = $prefix;
+        $finished = [];
+        $operations = Operation::query()->where('kind', self::Kind)->where('target_type', 'node')->where('target_id', $node->id)->pluck('id');
+        foreach ($operations as $operation) {
+            $steps = OperationEngineStep::query()->where('operation_id', $operation)->where('node_id', $node->id)->get(['name', 'status']);
+            foreach ($categories as $category) {
+                $members = $steps->filter(static fn (OperationEngineStep $step): bool => self::inCategory((string) $step->name, $category));
+                if ($members->isNotEmpty() && $members->every(static fn (OperationEngineStep $step): bool => $step->status === 'done')) {
+                    $finished[] = $category;
+                }
             }
         }
 
-        return $prefixes;
+        return array_values(array_unique($finished));
+    }
+
+    private static function inCategory(string $name, string $category): bool
+    {
+        return $category === 'footprint'
+            ? str_starts_with($name, 'stop-footprint-unit-') || str_starts_with($name, 'remove-footprint-') || $name === 'reload-departing-units'
+            : str_starts_with($name, $category);
     }
 
     /** @param array<string,mixed> $row */

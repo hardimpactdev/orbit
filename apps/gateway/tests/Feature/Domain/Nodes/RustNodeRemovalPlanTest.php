@@ -188,7 +188,12 @@ it('lists only the departing artifacts no earlier run removed', function (): voi
         'action' => 'ssh.authorized_key.ensure', 'target' => (string) $this->departing->id, 'after' => [], 'status' => 'done', 'sends' => 1,
         'budget_ms' => 60_000, 'resend_ms' => 10_000]);
 
-    expect(RustNodeRemovalPlan::finishedEarlier($this->departing))->toBe(['revoke-key-']);
+    expect(RustNodeRemovalPlan::finishedEarlier($this->departing, ['footprint', 'revoke-key-']))->toBe(['revoke-key-']);
+    OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => 'revoke-key-2', 'node_id' => $this->departing->id,
+        'action' => 'ssh.authorized_key.ensure', 'target' => (string) $this->departing->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
+        'budget_ms' => 60_000, 'resend_ms' => 10_000]);
+    // A category the run left partly done stays listed.
+    expect(RustNodeRemovalPlan::finishedEarlier($this->departing, ['footprint', 'revoke-key-']))->toBe([]);
 });
 
 it('takes the departing name from the catalog suffixes the Hub serves now, not from the recorded state', function (): void {
