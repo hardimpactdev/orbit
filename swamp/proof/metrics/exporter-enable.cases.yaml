@@ -17,7 +17,7 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:pool-and-caddy-member": "Needs a member with an Orbit-rendered PHP pool and Caddy. The nested gateway Node cannot run Docker (no apparmor-off device; a separate fix), so Metrics stays on app-prod, the one Node with a production Instance. MetricsExporterReceiptPlanTest covers the pool and Caddy plan, the identity-marker check and the foreign-pool refusal; the gateway-as-Metrics-Node variant follows once the fleet fix lands."
+  "case:pool-and-caddy-member": "A member with an Orbit-rendered host PHP pool. In the nested fleet a production Instance serves from a release container, so app-prod has no host PHP-FPM runtime and the exporter plans no pool step (gateway-metrics-production-member covers the Caddy branch). MetricsExporterReceiptPlanTest covers the pool plan, the identity-marker check and the foreign-pool refusal."
   "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy, including a running exporter disable."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
 
@@ -29,6 +29,12 @@ batches:
       gateway Node through node:converge --base, so both members' executors run the host family.
     setup:
       - metrics_fixture: {on: app-prod, converge: [app-dev, gateway]}
+  metrics-exporters-gateway:
+    summary: >-
+      As fresh-fleet, with Metrics on the gateway Node through POST /api/v1/metrics and its base converges (Docker runs there since
+      #4680), then base converges of app-prod and app-dev, so both members' executors run the host family.
+    setup:
+      - metrics_fixture: {on: gateway, converge: [app-prod, app-dev]}
 
 cases:
 
@@ -222,3 +228,39 @@ cases:
               - {path: error.details.path, equals: /etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: gateway-metrics-production-member
+    batch: metrics-exporters-gateway
+    timeout: 2400
+    covers: [main, production-member, metrics-on-gateway]
+    summary: >-
+      With Metrics on the gateway Node, enable on app-prod, which serves a production release (production_release), runs on both
+      executors: the exporters run, Prometheus on the gateway scrapes app-prod without a restart while every other target stays up,
+      and the production Route still answers 200 after the exporter change.
+    setup:
+      - production_release: {as: prod}
+      - metrics_scrape: {on: gateway, save: before}
+    act:
+      - api:
+          method: PUT
+          path: "metrics/exporters/${app-prod.id}"
+          body: {}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: metrics.exporter_enable}
+              - {path: data.target_id, equals: "${gateway.id}"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - service: {on: app-prod, name: prometheus-node-exporter, state: active}
+      - service: {on: app-prod, name: orbit-cadvisor, state: active}
+      - ufw:
+          on: app-prod
+          family: 4
+          rows:
+            - {to: 9100/tcp, action: ALLOW, from: "${gateway.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${gateway.wg}"}
+      - metrics_scrape: {on: gateway, expect: {started: before, up: {app-prod: [9100, 9102]}, others_up: true}}
+      - production_route: {release: prod}

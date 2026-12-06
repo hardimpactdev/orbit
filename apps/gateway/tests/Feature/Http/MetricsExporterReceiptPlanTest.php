@@ -236,14 +236,14 @@ it('replaces an Orbit-marked drop-in only while it still holds what admission re
     expect($write['action'])->toBe('file.ensure')->and($write['input']['from_sha256'])->toBe(hash('sha256', $old));
 });
 
-it('records that Orbit installed the package only from a changing install receipt, and a disable carries it', function (): void {
+it('records that Orbit installed the package from a completed install receipt, and a disable carries it', function (): void {
     exporterNodes(ExporterRemovalActions, ExporterRemovalFeatures);
     $this->mock(MachineBus::class)->shouldReceive('publishStart')->twice();
     $id = $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])->assertAccepted()->json('data.id');
     $ownership = app(ExporterPackageOwnership::class);
     expect($ownership->owns($this->member->id))->toBeFalse();
 
-    OperationEngineStep::query()->where('operation_id', $id)->where('name', 'install-exporter-package')->update(['status' => 'done', 'output' => '1']);
+    OperationEngineStep::query()->where('operation_id', $id)->where('name', 'install-exporter-package')->update(['status' => 'done']);
     $operation = Operation::query()->findOrFail($id);
     $state = $operation->state;
     $state['engine'] = [...$state['engine'], 'started_ms' => 1, 'finished_ms' => 2, 'receipt_outcome' => ['status' => 'succeeded', 'published' => true]];
