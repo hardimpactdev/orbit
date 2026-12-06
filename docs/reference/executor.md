@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -215,6 +215,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `grafana.admin_password.rotate` | The administrator password of one Grafana on the Node, rotated over loopback with both generations sealed to the Node | Built ([contract](#grafana-administrator-password)) | The Swamp curl steps and the Gateway-side HTTP of `metrics.credentials_reset` |
 | `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
@@ -620,6 +621,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
+| `grafana.admin_password.rotate` | `address` (one of the Node's own), `port`, `user`, `pending_sha256` and `sealed` | Rotates that Grafana administrator's password over loopback and answers `{"verified"}`. See [Grafana administrator password](#grafana-administrator-password). |
 | `http.local_bearer.read` | Local IPv4 destination, path, credential path and budget | Sends one credential-backed loopback POST and returns its status. See [Network observation](#network-observation). |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
@@ -2032,6 +2034,22 @@ The `http.probe.status_mode` capability extends `status` with `"any"` for final 
 | `http.probe_unmet` | No answer within the budget met the expectation |
 | `http.probe_too_large` | A request's body passes `--max-filesize` (curl's exit 63), on that read and without another; or with `answer: "body"`, the encoded body does not fit 61,440 bytes |
 | `http.probe_body_invalid` | With `answer: "body"`, the body is not UTF-8; it is never converted |
+
+#### Grafana administrator password
+
+`grafana.admin_password.rotate` changes one Grafana administrator password on the Node, from the active generation to the pending one. The resource is that administrator's password in the Grafana that serves on `address` and `port`.
+
+The input names `address`, `port`, `user` and `pending_sha256`. The `address` must be one of the Node's own interface addresses. The field `sealed` holds the active and pending passwords, sealed to the Node's recipient key (`/etc/orbit/executor/database.key`). The seal binds them to the order's action, operation, Node, nonce and input, as the database actions bind theirs.
+
+The action refuses a pair that does not open for this order with `grafana.credential_invalid`. It also refuses a pending password that does not match `pending_sha256` with that code. A missing or unsafe key file fails with `grafana.recipient_unavailable`.
+
+First the action logs in with the active password (`GET /api/user`). Only when that login shows the administrator does it change the password (`PUT /api/user/password`). The change uses the active password as the credential and as Grafana's old-password guard. Then the action logs in with the pending password. Every request leaves from the loopback address on the loopback interface, takes no proxy and follows no redirect.
+
+The normal path makes no failed login. Grafana locks a user after a few failed logins in a short time, so a failed login on every reset could lock the administrator out. When the active password is refused, an earlier reset may have changed it without confirming. The action then only tries the pending password and changes nothing. An answer the action cannot read never leads to a change. The action never sends the change twice.
+
+The answer is `{"verified": true}` only when the pending password logs in as `user` with Grafana administrator rights. Otherwise it is `{"verified": false}`. No password appears in the answer or the log.
+
+The action runs at most once per order. Its open journal record leaves out `sealed`, so the journal never holds the ciphertext beside the key that opens it. A recovery answers `executor.run_interrupted`, and the Gateway's next reset settles the outcome from the pending login.
 
 #### Features of the host family
 

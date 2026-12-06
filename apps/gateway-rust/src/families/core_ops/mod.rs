@@ -185,7 +185,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     super::EngineHandler {
         supports: metrics_credentials_worker::for_kind,
         advance: |id, deadline| Box::pin(metrics_credentials_worker::advance(id, deadline)),
-        on_receipt: |_, _| Box::pin(async { Ok(()) }),
+        on_receipt: |node, line| Box::pin(metrics_credentials_worker::on_receipt(node, line)),
     },
     super::EngineHandler {
         supports: metrics_exporter::for_kind,

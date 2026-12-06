@@ -57,6 +57,7 @@ Recent agent versions changed the executor as follows.
 - **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev and vpn Nodes.
 - **Account read:** Agent `0.37.0` adds `account.read`, which reads one account's uid, primary group and home through the host's NSS ([the host family](/reference/executor#the-host-family)).
 - **ACL tree scope:** Agent `0.38.0` adds `scope: tree` to `posix.acl.ensure`, one entry over one folder tree, and reports the `posix.acl.tree` feature ([the host family](/reference/executor#the-host-family)).
+- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset. The `metrics` role turns on the host family, so a converge of a Metrics Node lets it run the reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)).
 - **ACL read-back:** Agent `0.38.0` makes `posix.acl.ensure` read and write each list through the path's own descriptor and take a `user` or a `group`. It answers its changes and skipped paths as output.
 
 The Incus and Git families follow, each on app-dev Nodes only.

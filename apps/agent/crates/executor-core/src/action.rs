@@ -334,6 +334,9 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Rotate one Grafana administrator password on this machine over loopback, both generations sealed to its recipient key:
+    /// a change only after a definite refusal of the pending one, then a confirming login. Its target is the Node.
+    GrafanaAdminPasswordRotate = "grafana.admin_password.rotate", Host, Node, fenced, at_most_once;
     /// Read one guest thread and the run attributed to a selected message.
     T3ThreadRead = "guest.thread.read", Incus, Node, read_only;
     /// Interrupt the run attributed to one exact guest thread message.
