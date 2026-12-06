@@ -13,7 +13,14 @@ covers:
 
 # Caddy configuration
 
-Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it as one `route.caddy_converge` Operation, with validation before replacement. Every whole-Node build (Route projection, app-dev and app-prod Caddy, websocket and ai-router publication, `orbit:caddy-build`) admits that Operation and waits for it, up to 240 seconds. It runs the native publication over pinned SSH, or, when the Route family routes to Rust and the Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`), the Gateway engine's plan on the Node's executor (`config.apply` with its staged Caddy publication; `route.executor_unavailable` when the Node does not report `config.caddy_staged_publication`). A refused or failed build changed nothing on the Node; one still running when the wait ends is pending, and its Operation runs on. The frozen agent has no publish command. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state. It publishes the file as one `route.caddy_converge` Operation and validates it before replacement. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+
+Every whole-Node build admits that Operation and waits up to 240 seconds. Route projection, app-dev and app-prod Caddy, websocket and ai-router publication, and `orbit:caddy-build` all build this way.
+
+- **Native publication:** the default. It runs over pinned SSH.
+- **Rust plan:** used when the Route family routes to Rust and the Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`). It runs `config.apply` with its staged Caddy publication on the Node's executor. A Node that does not report `config.caddy_staged_publication` refuses it with `route.executor_unavailable`.
+- **Outcome:** a refused or failed build changed nothing on the Node. A build still running when the wait ends is pending, and its Operation runs on.
+- **Agent:** the frozen agent has no publish command.
 
 ## Native publication
 
