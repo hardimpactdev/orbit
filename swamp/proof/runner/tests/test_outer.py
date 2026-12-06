@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet as fleet_module
+import fleet_diagnostics
 from fakes import completed, outer_machine
 
 NODES = {'gateway': {'instance': 'nested-gateway'}, 'app-prod': {'instance': 'nested-app-prod', 'node_id': 212, 'bridge': '10.0.0.3'}}
@@ -150,15 +151,17 @@ class PrepareTest(unittest.TestCase):
 
     def test_an_inner_play_failure_reports_its_first_error_and_entire_recap(self):
         recap = [
-            'nested-app-dev : ok=6 changed=4 unreachable=1 failed=0 skipped=1 rescued=0 ignored=0',
-            'nested-app-prod : ok=6 changed=4 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0',
+            'nested-app-dev : ok=6 changed=4 unreachable=0 failed=1 skipped=1 rescued=0 ignored=0',
+            'nested-app-prod : ok=6 changed=4 unreachable=1 failed=0 skipped=1 rescued=0 ignored=0',
             'nested-gateway : ok=6 changed=4 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0',
         ]
         output = '\n'.join([
             'TASK [Commit the replacement under the update lock] ****************',
-            'fatal: [nested-app-dev]: UNREACHABLE! => changed=false',
-            '  msg: connection reset by peer password=secret-test-value',
+            'failed: [nested-app-dev] (item=credential-with-secret-test-value) => changed=false',
+            '  msg: could not acquire lock',
             '  rc: 127',
+            'fatal: [nested-app-prod]: UNREACHABLE! => changed=false',
+            '  msg: connection reset by peer password=secret-test-value',
             'TASK [Remove this replacement\'s private candidate] ****************',
             'ok: [nested-gateway]',
             'PLAY RECAP *****************************',
@@ -169,18 +172,59 @@ class PrepareTest(unittest.TestCase):
             with self.assertRaises(fleet_module.FleetError) as inner:
                 fleet_module.Fleet.must(['ansible-playbook'], 'proof-observers.yml', hosts='nested-app-dev, nested-app-prod, nested-gateway', play=True)
         event = 'orbit-proof: ' + json.dumps({'failure': str(inner.exception)})
-        with patch.object(fleet_module.subprocess, 'run', return_value=completed(1, 'private stdout', event)):
-            with self.assertRaises(fleet_module.FleetError) as outer:
-                fleet_module.prepare('base')
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'batch-prod-clone-branch' / 'fleet-setup.log'
+            with patch.object(fleet_module.subprocess, 'run', return_value=completed(1, 'private stdout', event)):
+                with self.assertRaises(fleet_module.FleetError) as outer:
+                    fleet_module.prepare('base', evidence=evidence)
+            self.assertIn('PLAY RECAP\n' + '\n'.join(recap), evidence.read_text())
+            self.assertNotIn('secret-test-value', evidence.read_text())
 
         message = str(outer.exception)
         self.assertIn('exit 1, proof-observers.yml', message)
         self.assertIn('exit 4', message)
-        self.assertIn('TASK [Commit the replacement under the update lock]: UNREACHABLE [nested-app-dev], connection reset by peer, task exit 127', message)
+        self.assertIn('TASK [Commit the replacement under the update lock]: FAILED [nested-app-dev], could not acquire lock, task exit 127', message)
+        self.assertIn('UNREACHABLE [nested-app-prod], connection reset by peer', message)
         self.assertIn('Last task: TASK [Remove this replacement\'s private candidate]', message)
         self.assertIn('PLAY RECAP\n' + '\n'.join(recap), message)
         self.assertNotIn('secret-test-value', message)
         self.assertNotIn('private stdout', message)
+
+    def test_successful_play_records_its_tasks_and_recap_in_the_setup_log(self):
+        played = """TASK [Require the candidate observer digest] *****
+ok: [nested-gateway] => data=synthetic-secret
+TASK [Start the candidate observer] *****
+changed: [nested-gateway]
+PLAY RECAP *********
+nested-gateway : ok=2 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0
+"""
+        with patch.object(fleet_module.subprocess, 'run', return_value=completed(0, played, 'password=synthetic-secret')), \
+                patch.object(fleet_module, 'RECORD_PREPARATION', True), patch.object(fleet_module, 'preparation_event') as event:
+            fleet_module.Fleet.must(['ansible-playbook'], 'proof-observers.yml', hosts='nested-gateway', play=True)
+        records = '\n'.join('orbit-proof: ' + json.dumps(call.kwargs) for call in event.call_args_list)
+        fleet_json = json.dumps({'nodes': NODES, 'agent': {}, 'executor': {}})
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'batch-prod-clone-branch' / 'fleet-setup.log'
+            with patch.object(fleet_module.subprocess, 'run', return_value=completed(0, fleet_json, 'password=synthetic-secret\n' + records)) as run:
+                fleet_module.prepare('base', evidence=evidence)
+            self.assertIn('--record-output', run.call_args.args[0])
+            log = evidence.read_text()
+        self.assertIn('Start: proof-observers.yml [nested-gateway]', log)
+        self.assertIn('TASK [Require the candidate observer digest]\nok: [nested-gateway]', log)
+        self.assertIn('TASK [Start the candidate observer]\nchanged: [nested-gateway]', log)
+        self.assertIn('PLAY RECAP\nnested-gateway : ok=2 changed=1', log)
+        self.assertIn('Preparation completed (base), exit 0', log)
+        self.assertNotIn('synthetic-secret', log)
+
+    def test_a_large_setup_log_keeps_the_final_status_and_stays_bounded(self):
+        record = 'orbit-proof: ' + json.dumps({'output': 'ok: [nested-gateway]'}) + '\n'
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'fleet-setup.log'
+            fleet_diagnostics.write_log(evidence, record * 3000, 'Preparation failed, exit 1')
+            body = evidence.read_bytes()
+        self.assertLessEqual(len(body), fleet_diagnostics.LOG_LIMIT)
+        self.assertTrue(body.startswith(b'[earlier setup output omitted]\n'))
+        self.assertTrue(body.endswith(b'Preparation failed, exit 1\n'))
 
     def test_an_error_after_a_clean_recap_still_fails_with_both_streams(self):
         recap = 'nested-gateway : ok=6 changed=4 unreachable=0 failed=0 skipped=1 rescued=1 ignored=1'

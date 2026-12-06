@@ -31,6 +31,7 @@ class JobTest(unittest.TestCase):
         self.fleet = FakeFleet()
         self.verdicts = {}   # case id -> the verdict `run_case` gives; passed when absent
         self.reset_error = {}   # batch -> the ResetError message of its reset
+        self.prepare_logs = []
         self.prepare_modes = []   # the mode of each fleet preparation
         self.batch = None
 
@@ -42,9 +43,10 @@ class JobTest(unittest.TestCase):
             raise runner.fleet_reset.ResetError(self.reset_error[self.batch])
         return {**RESET, 'snapshot': snapshot}
 
-    def prepare(self, mode='full'):
+    def prepare(self, mode='full', *, evidence=None):
         self.events.append(('prepare',))
         self.prepare_modes.append(mode)
+        self.prepare_logs.append(evidence)
         return self.fleet
 
     def run_case(self, case, fleet, loaded, root, negative=False, discovery=0):
@@ -100,6 +102,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(line['ok'], True)
         # Each preparation follows its batch's reset, so it may verify a proof-ready base; the verdict keeps how it ran.
         self.assertEqual(self.prepare_modes, ['base'] * len(plan))
+        self.assertEqual(self.prepare_logs, [Path(verdict['evidence']) / ('batch-' + batch['batch']) / 'fleet-setup.log' for batch in plan])
         self.assertEqual({str(batch['prepare']) for batch in verdict['batches']}, {str(self.fleet.setup)})
 
     def test_the_verdict_names_the_orbit_commit_the_agent_timings_and_each_case_with_its_batch_and_evidence(self):
@@ -155,7 +158,7 @@ class JobTest(unittest.TestCase):
         recap = '\n'.join(f'{host} : ok=6 changed=4 unreachable=0 failed=0 skipped=1 rescued=0 ignored=0'
                           for host in ('nested-app-dev', 'nested-app-prod', 'nested-gateway'))
         message = 'cannot prepare the proof fleet: exit 1, proof-observers.yml: exit 2, FAILED [nested-app-dev]\nPLAY RECAP\n' + recap
-        def broken(mode='full'):
+        def broken(mode='full', *, evidence=None):
             self.events.append(('prepare',))
             raise fleet_module.FleetError(message)
         with patch.object(self, 'prepare', side_effect=broken):
@@ -164,6 +167,24 @@ class JobTest(unittest.TestCase):
         self.assertTrue(all(case['failed'][0].startswith('batch setup: FleetError: cannot prepare') for case in verdict['cases']))
         self.assertEqual(verdict['batches'][0]['setup']['failed'], ['FleetError: ' + message])
         self.assertIn(message, self.log.getvalue())
+
+    def test_batch_setup_keeps_the_original_limit_for_other_failures(self):
+        message = 'assertion failed: ' + ('x' * 200) + 'private-tail'
+        def fail_setup(run, items, phase, failures, deadline):
+            failures.append(message)
+        with patch.object(runner, 'run_steps', side_effect=fail_setup):
+            code, _, verdict = self.job('--batch', 'fresh-fleet')
+        self.assertEqual(code, 1)
+        self.assertEqual(verdict['batches'][0]['setup']['failed'], [message[:200]])
+        self.assertNotIn('private-tail', json.dumps(verdict))
+
+        out = io.StringIO()
+        with patch.object(runner, 'setup_batch', return_value={
+            'failed': [message], 'secs': 0, 'fleet': self.fleet, 'fingerprint': None, 'agent': None, 'setup': None,
+        }), contextlib.redirect_stdout(out):
+            code = runner.main(['setup', 'fresh-fleet', '--file', str(CASES)])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())['failed'], [message[:200]])
 
     def test_one_batch_only_and_an_unknown_batch_is_refused(self):
         code, line, verdict = self.job('--batch', 'dual-stack')

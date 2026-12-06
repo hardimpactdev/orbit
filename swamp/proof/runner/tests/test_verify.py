@@ -196,7 +196,7 @@ class SetupTest(unittest.TestCase):
 
     def test_preparation_does_not_consume_the_batch_setup_budget(self):
         clock = [1000]
-        def prepare():
+        def prepare(*args, **kwargs):
             clock[0] += 121
             return FakeFleet()
         with patch.object(fleet_module, 'prepare', side_effect=prepare), \
@@ -220,7 +220,7 @@ class MandatoryPreparationTest(unittest.TestCase):
         # These are the released workflow's existing argv: no setup call and no new input are required.
         for batch in ('fresh-fleet', 'dual-stack'):
             events = []
-            def prepare():
+            def prepare(*args, **kwargs):
                 events.append('prepare')
                 return FakeFleet()
             def run_case(case, *args):

@@ -5,10 +5,11 @@ import re
 GUESTS = r'localhost|nested-(?:gateway|app-dev|app-prod)'
 RECAP = re.compile(rf'^({GUESTS})\s*:\s*((?:[a-z]+=\d+\s*)+)$')
 TASK = re.compile(r'^(TASK|RUNNING HANDLER) \[(.+)\] \*+$')
-HOST_ERROR = re.compile(rf'^(?:fatal|failed): \[({GUESTS})\].*? (FAILED|UNREACHABLE)!')
+HOST_ERROR = re.compile(rf'^(?:fatal|failed): \[({GUESTS})\](?:: (FAILED|UNREACHABLE)!| \(item=.*\) =>)')
 HOST_RESULT = re.compile(rf'^(ok|changed|skipping): \[({GUESTS})\]')
 ERROR_START = re.compile(r'^(?:\[ERROR\]:|ERROR!|Error:|fatal:|error:)', re.IGNORECASE)
 TASK_NAME = re.compile(r'^\s*-\s+name:\s+([^{}\r\n]+)$', re.MULTILINE)
+LOG_LIMIT = 64 * 1024
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 # Copy only these fixed phrases, never the surrounding text, arguments, or module result.
 CAUSES = (
@@ -43,25 +44,29 @@ def command_tail(stdout, stderr):
     return ', '.join(causes(tail))
 
 
-def ansible_output(stdout, stderr, ansible_dir):
+def ansible_output(stdout, stderr, ansible_dir, *, full=False):
     """Keep the first failures, last task/hosts, and every recap row. Drop arbitrary result text."""
     # Task labels are safe only if they are static labels from the checked-out plays, rather than rendered variables.
     task_names = {name.strip().strip("'\"") for path in (*ansible_dir.glob('proof-*.yml'), *(ansible_dir / 'tasks').glob('*.yml'))
                   for name in TASK_NAME.findall(path.read_text(encoding='utf-8'))}
     task = None
-    results, errors, recap = [], [], []
+    results, errors, recap, trace = [], [], [], []
     failure = None
     for line in [*lines(stdout), *lines(stderr)]:
         if match := RECAP.fullmatch(line):
             recap.append(f'{match[1]} : {match[2].strip()}')
         if match := TASK.fullmatch(line):
-            task = f'{match[1]} [{match[2]}]' if match[2] in task_names else 'Ansible task'
+            task = f'{match[1]} [{match[2][:180]}]' if match[2] in task_names else 'Ansible task'
+            trace.append(task)
             results = []
             failure = None
         if match := HOST_RESULT.match(line):
-            results.append(f'{match[1]}: [{match[2]}]')
+            result = f'{match[1]}: [{match[2]}]'
+            results.append(result)
+            trace.append(result)
         if match := HOST_ERROR.match(line):
-            failure = [f'{task}: {match[2]} [{match[1]}]' if task else f'{match[2]} [{match[1]}]']
+            host_error = f'{match[2] or "FAILED"} [{match[1]}]'
+            failure = [f'{task}: {host_error}' if task else host_error]
             errors.append(failure)
         elif ERROR_START.match(line):
             failure = ['Ansible error']
@@ -70,17 +75,17 @@ def ansible_output(stdout, stderr, ansible_dir):
             failure.extend(cause for cause in causes(line) if cause not in failure)
             if match := re.match(r'^\s+rc:\s*(-?\d+)\s*$', line):
                 failure.append(f'task exit {match[1]}')
-    details = [', '.join(error) for error in errors[:5]]
-    if task:
-        details.append('Last task: ' + ', '.join([task, *results]))
+    details = trace if full else []
+    details.extend(', '.join(error[:5]) for error in errors[:5])
+    if task and not full:
+        details.append('Last task: ' + ', '.join([task, *list(dict.fromkeys(results))[:5]]))
     if recap:
         details.extend(['PLAY RECAP', *dict.fromkeys(recap)])
     return '\n'.join(details)
 
 
-def events(stderr):
+def records(stderr):
     """Read only the child runner's diagnostic records, leaving ordinary stderr private."""
-    found = {}
     for line in lines(stderr):
         if line.startswith('orbit-proof: '):
             try:
@@ -88,6 +93,24 @@ def events(stderr):
             except ValueError:
                 continue
             if isinstance(event, dict):
-                found.update({key: value for key, value in event.items()
-                              if key in ('step', 'failure', 'unexpected', 'base_miss') and isinstance(value, str)})
+                yield {key: value for key, value in event.items()
+                       if key in ('step', 'output', 'failure', 'unexpected', 'base_miss') and isinstance(value, str)}
+
+
+def events(stderr):
+    found = {}
+    for record in records(stderr):
+        found.update(record)
     return found
+
+
+def write_log(path, stderr, outcome):
+    labels = {'step': 'Start', 'output': 'Output', 'failure': 'Failure', 'unexpected': 'Exception', 'base_miss': 'Proof-ready base missed'}
+    messages = [f'{labels[key]}: {value}' for record in records(stderr) for key, value in record.items()]
+    body = ('\n'.join([*messages, outcome]) + '\n').encode()
+    if len(body) > LOG_LIMIT:
+        marker = b'[earlier setup output omitted]\n'
+        tail = body[-(LOG_LIMIT - len(marker)):]
+        body = marker + tail.partition(b'\n')[2]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)

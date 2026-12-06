@@ -39,6 +39,7 @@ ROLES = ('gateway', 'app-dev', 'app-prod')
 SKIPPED_INTERFACES = ('lo', 'orbit', 'docker0')
 GUEST_PREFIX = 'nested-'
 GATEWAY_GUEST = GUEST_PREFIX + 'gateway'
+RECORD_PREPARATION = __name__ == '__main__' and '--record-output' in sys.argv[1:]
 CLI_SECONDS = 240
 COPY_OPERATION_SECONDS = 600
 # The commands whose CLI waits for an Operation that installs software on a Node. In a copy the fleet's host shares its disk and its package
@@ -451,20 +452,25 @@ class Fleet:
             done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=stdin_text,
                                   stdin=None if stdin_text is not None else subprocess.DEVNULL)
         except subprocess.TimeoutExpired as error:
-            detail = Fleet.command_output(error.stdout, error.stderr, play)
-            raise FleetError(f'{step}: timed out after {timeout} seconds, exit unavailable{detail}') from None
+            summary = f'{step}: timed out after {timeout} seconds, exit unavailable'
+            if RECORD_PREPARATION:
+                preparation_event(output=summary + Fleet.command_output(error.stdout, error.stderr, play, full=True))
+            raise FleetError(summary + Fleet.command_output(error.stdout, error.stderr, play)) from None
         except OSError as error:
             raise FleetError(f'{step}: could not start ({error.strerror or type(error).__name__}), exit unavailable') from None
-        if done.returncode not in accepted:
-            cause = f'timed out, exit {done.returncode}' if done.returncode == 124 else f'exit {done.returncode}'
+        cause = f'timed out, exit {done.returncode}' if done.returncode == 124 else f'exit {done.returncode}'
+        if RECORD_PREPARATION:
+            detail = Fleet.command_output(done.stdout, done.stderr, play, full=True)
+            preparation_event(output=f'{step}: {cause}{detail}')
+        if accepted is not None and done.returncode not in accepted:
             detail = Fleet.command_output(done.stdout, done.stderr, play)
             raise FleetError(f'{step}: {cause}{detail}', returncode=done.returncode)
         return done
 
     @staticmethod
-    def command_output(stdout, stderr, play):
+    def command_output(stdout, stderr, play, *, full=False):
         if play:
-            detail = fleet_diagnostics.ansible_output(stdout, stderr, CHECKOUT / 'swamp/ansible')
+            detail = fleet_diagnostics.ansible_output(stdout, stderr, CHECKOUT / 'swamp/ansible', full=full)
         else:
             detail = fleet_diagnostics.command_tail(stdout, stderr)
         return f'\n{detail}' if detail else ''
@@ -886,9 +892,9 @@ def rust_families_ready():
     lacks it, and its stamps still hold, so this is read on its own."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     done = Fleet.must(['incus', 'exec', GATEWAY_GUEST, '--', 'sed', '-n', 's/^ORBIT_RUST_FAMILIES=//p', env],
-                      'read the selected Rust families', timeout=60)
+                      'read the selected Rust families', timeout=60, accepted=None)
     lines = done.stdout.strip().splitlines()
-    selected = set(lines[-1].split(',')) if lines else set()
+    selected = set(lines[-1].split(',')) if done.returncode == 0 and lines else set()
     return set(RUST_FAMILIES) <= selected
 
 
@@ -1104,7 +1110,7 @@ def observers_ready(candidate):
     """The nested Gateway has the reports of the pinned observers (proof-observer-facts.php `ready`, one read)."""
     tag = f"{candidate['version']}+{candidate['artifacts']['linux-x86_64']['sha256'][:16]}"
     done = Fleet.must(['incus', 'exec', GATEWAY_GUEST, '--', 'timeout', '10', 'php', NODE_CHECKOUT + '/swamp/ansible/proof-observer-facts.php',
-                       'ready', tag], 'check reports from the pinned observers', timeout=30, accepted=(0, 1))
+                       'ready', tag], 'check reports from the pinned observers', timeout=30, accepted=None)
     return done.returncode == 0
 
 
@@ -1202,17 +1208,38 @@ def prepare_fleet(mode='full'):
     return fleet
 
 
-def prepare(mode='full'):
+def prepare(mode='full', *, evidence=None):
     # One subprocess gives controller bootstrap, downloads and report readiness a single hard deadline.
-    command = ['timeout', '330', sys.executable, str(Path(__file__).resolve()), *(['--' + mode] if mode != 'full' else [])]
+    command = ['timeout', '330', sys.executable, str(Path(__file__).resolve())]
+    if mode != 'full':
+        command.append('--' + mode)
+    if evidence is not None:
+        command.append('--record-output')
     step = f'cannot prepare the proof fleet ({mode})'
+    stderr, outcome = None, f'Preparation completed ({mode}), exit 0'
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=340, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired as error:
-        last = fleet_diagnostics.events(error.stderr).get('step', 'starting the proof controller')
-        raise FleetError(f'{step}: timed out after 340 seconds, exit unavailable; last step: {last}') from None
-    except OSError as error:
-        raise FleetError(f'{step} [proof controller]: could not start ({error.strerror or type(error).__name__}), exit unavailable') from None
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, timeout=340, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as error:
+            stderr = error.stderr
+            last = fleet_diagnostics.events(stderr).get('step', 'starting the proof controller')
+            raise FleetError(f'{step}: timed out after 340 seconds, exit unavailable; last step: {last}') from None
+        except OSError as error:
+            raise FleetError(f'{step} [proof controller]: could not start ({error.strerror or type(error).__name__}), exit unavailable') from None
+        stderr = done.stderr
+        return prepared_fleet(done, step)
+    except FleetError as error:
+        outcome = str(error)
+        raise
+    finally:
+        if evidence is not None:
+            try:
+                fleet_diagnostics.write_log(evidence, stderr, outcome)
+            except OSError as error:
+                print(f'proof fleet setup log could not be written ({type(error).__name__})', file=sys.stderr)
+
+
+def prepared_fleet(done, step):
     if done.returncode:
         events = fleet_diagnostics.events(done.stderr)
         if done.returncode == 124:

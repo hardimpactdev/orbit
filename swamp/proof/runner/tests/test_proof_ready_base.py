@@ -153,6 +153,14 @@ class ProofReadyBaseTest(unittest.TestCase):
         self.assertFalse(must.call_args.args[0][-1].startswith('--'))
 
 
+class ReadinessProbeTest(unittest.TestCase):
+    def test_observer_and_rust_probe_errors_are_base_misses(self):
+        failed = completed(124, 'database,websocket', 'execution did not complete')
+        with patch.object(fleet_module.subprocess, 'run', return_value=failed):
+            self.assertFalse(fleet_module.observers_ready(fleet_module.guest_manifest(BUILT)))
+            self.assertFalse(fleet_module.rust_families_ready())
+
+
 class CheckTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
