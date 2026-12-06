@@ -1013,7 +1013,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_stability_at"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
-        (5, "systemd.unit.read", &["systemd.unit.read_effective"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_effective", "systemd.unit.read_unit_drop_ins"]),
         (5, "systemd.unit.read", &["systemd.unit.read_effective_timer", "systemd.unit.wait_idle"]),
         (5, "tcp.listen.read", &["tcp.listen.read_at"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_runtime"]),

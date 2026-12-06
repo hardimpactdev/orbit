@@ -6,6 +6,8 @@
 //! With `at`, the read runs the same calls inside one Incus instance on the Node, as root through `incus exec`, each with the
 //! same limit there too, once `incus query` has read the instance as running ([`crate::at::At::exec`]).
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -488,9 +490,27 @@ fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) 
             (None, None) if matches!(property, "Listen" | "Result") => "",
             _ => return Err(failed()),
         };
+        if property == "DropInPaths" {
+            answer.insert("unit_drop_in_paths".to_owned(), unit_drop_in_paths(&input.unit, value).into());
+        }
         answer.insert(key.to_owned(), value.into());
     }
     Ok(Value::Object(answer).to_string())
+}
+
+/// Keep unit, template and prefix drop-ins. Only the type-wide directory applies to every unit of this type.
+fn unit_drop_in_paths(unit: &str, paths: &str) -> String {
+    let Some((_, unit_type)) = unit.rsplit_once('.') else {
+        return paths.to_owned();
+    };
+    let type_dir = format!("{unit_type}.d");
+    paths.split_ascii_whitespace()
+        .filter(|path| {
+            let path = Path::new(path);
+            !path.is_absolute() || path.parent().and_then(Path::file_name) != Some(OsStr::new(&type_dir))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// One fresh read of a unit's runtime properties, including those of a unit systemd no longer loads.

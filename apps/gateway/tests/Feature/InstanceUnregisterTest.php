@@ -47,6 +47,7 @@ use Illuminate\Http\Request as HttpRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Testing\TestResponse;
 use Laravel\Mcp\Request as McpRequest;
 use Symfony\Component\Yaml\Yaml;
 
@@ -199,6 +200,52 @@ function expectUnregisterRefusal(Closure $call, string $code): void
             ->and($this->scheduleCalls->count())->toBe(0);
     });
 
+/**
+ * @param  list<string>  $actions
+ * @param  list<string>  $features
+ * @param  Closure(): TestResponse  $request
+ */
+function withUnregisterExecutor(string $storePath, array $actions, array $features, Closure $request): TestResponse
+{
+    // A private worker reports the identity of the same store. Keep the fixture PDO and its test transaction.
+    $db = DB::connection();
+    $original = $db->getDatabaseName();
+    touch($storePath);
+    $store = stat($storePath);
+    config()->set([
+        'orbit.rust_families' => 'instance',
+        'orbit.rust_socket' => '/test/instance.sock',
+        'orbit.rust_engine_socket' => '/test/engine.sock',
+        'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair())),
+    ]);
+    Http::fake(['*/engine/local-plans' => Http::response([
+        'plans' => ['instance.unregister.r1'],
+        'store' => ['device' => $store['dev'], 'inode' => $store['ino']],
+    ])]);
+    $client = new class($actions, $features) extends Client
+    {
+        public function __construct(private array $actions, private array $features) {}
+
+        public function ping(): bool
+        {
+            return true;
+        }
+
+        public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
+        {
+            return new Payload(json_encode(['actions' => $this->actions, 'node_targets' => $this->actions,
+                'features' => $this->features], JSON_THROW_ON_ERROR));
+        }
+    };
+    app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
+    $db->setDatabaseName($storePath);
+    try {
+        return $request();
+    } finally {
+        $db->setDatabaseName($original);
+    }
+}
+
 describe('a successful unregister', function (): void {
     it('requires signed checkout evidence when a legacy Instance has no starting commit', function (bool $hasGit): void {
         $this->route->targets()->delete();
@@ -212,39 +259,6 @@ describe('a successful unregister', function (): void {
         }
         $this->node->accessibleNodes()->attach($this->node);
 
-        // A private worker reports the identity of the same store. Keep the fixture PDO and its test transaction.
-        $db = DB::connection();
-        $original = $db->getDatabaseName();
-        $storePath = $this->root.'/worker.sqlite';
-        touch($storePath);
-        $db->setDatabaseName($storePath);
-        $store = stat($storePath);
-        config()->set([
-            'orbit.rust_families' => 'instance',
-            'orbit.rust_socket' => '/test/instance.sock',
-            'orbit.rust_engine_socket' => '/test/engine.sock',
-            'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair())),
-        ]);
-        Http::fake(['*/engine/local-plans' => Http::response([
-            'plans' => ['instance.unregister.r1'],
-            'store' => ['device' => $store['dev'], 'inode' => $store['ino']],
-        ])]);
-        $client = new class extends Client
-        {
-            public function ping(): bool
-            {
-                return true;
-            }
-
-            public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
-            {
-                $actions = ['file.read', 'file.ensure'];
-
-                return new Payload(json_encode(['actions' => $actions, 'node_targets' => $actions,
-                    'features' => ['file.read_root', 'file.read_resolve', 'file.ensure.path_guard']], JSON_THROW_ON_ERROR));
-            }
-        };
-        app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
         $reads = $this->mock(NodeReadBus::class);
         $checkout = $this->checkout;
         $reads->shouldReceive('readAll')->andReturnUsing(static fn (int $node, array $orders): array => array_map(
@@ -262,12 +276,10 @@ describe('a successful unregister', function (): void {
             }, $orders,
         ));
 
-        try {
-            $response = $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
-                ->postJson("/api/v1/instances/{$this->instance->id}/unregister");
-        } finally {
-            $db->setDatabaseName($original);
-        }
+        $response = withUnregisterExecutor($this->root.'/worker.sqlite', ['file.read', 'file.ensure'],
+            ['file.read_root', 'file.read_resolve', 'file.ensure.path_guard'],
+            fn () => $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+                ->postJson("/api/v1/instances/{$this->instance->id}/unregister"));
 
         if (! $hasGit) {
             $response->assertConflict()->assertJsonPath('error.code', 'instance.removal_conflict')
@@ -303,6 +315,58 @@ describe('a successful unregister', function (): void {
             ->and($this->instance->fresh())->toBeNull()
             ->and(is_dir($checkout))->toBeTrue();
     })->with(['verified legacy checkout' => [true], 'empty directory with no checkout evidence' => [false]]);
+
+    it('checks Process unit-specific drop-ins before recording an unregister', function (bool $foreign): void {
+        $this->route->targets()->delete();
+        $this->route->delete();
+        $this->schedule->delete();
+        $this->node->accessibleNodes()->attach($this->node);
+        $unit = "orbit-process-{$this->process->id}-worker.service";
+        $path = '/etc/systemd/system/'.$unit;
+        $typeWide = '/run/systemd/system/service.d/zzz-lxc-service.conf';
+        $unitSpecific = $foreign ? $path.'.d/override.conf' : '';
+
+        $this->mock(NodeReadBus::class)->shouldReceive('readAll')->andReturnUsing(
+            static fn (int $node, array $orders): array => array_map(
+                static function (SignedExecutorOrder $order) use ($node, $path, $typeWide, $unitSpecific): array {
+                    $body = json_decode(base64_decode(explode('.', $order->wire)[0]), true, flags: JSON_THROW_ON_ERROR);
+                    $facts = match (true) {
+                        $body['action'] === 'systemd.unit.read' => ['fragment_path' => $path, 'load_state' => 'loaded',
+                            'unit_file_state' => 'disabled', 'active_state' => 'active', 'drop_in_paths' => trim("$typeWide $unitSpecific"),
+                            'unit_drop_in_paths' => $unitSpecific],
+                        $body['input']['path'] === $path => ['state' => 'present', 'owner_matches' => true,
+                            'sha256' => str_repeat('a', 64), 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+                        $body['input']['path'] === '/' => ['state' => 'present', 'type' => 'directory'],
+                        default => ['state' => 'absent'],
+                    };
+
+                    return ['status' => 'output', 'action' => $body['action'], 'operation' => $order->operation,
+                        'target' => (string) $node, 'stdout' => json_encode($facts, JSON_THROW_ON_ERROR)];
+                }, $orders,
+            ),
+        );
+        $response = withUnregisterExecutor($this->root.'/worker.sqlite',
+            ['file.read', 'file.ensure', 'systemd.unit.read', 'systemd.unit.ensure', 'systemd.manager.ensure'],
+            ['file.read_root', 'file.ensure.path_guard', 'file.ensure.absent_link_revision', 'file.read.owner_line', 'file.read_entries',
+                'systemd.unit.read_effective', 'systemd.unit.read_unit_drop_ins', 'systemd.unit.strict_parity', 'systemd.unit.ensure_reset_failed',
+                'systemd.unit.ensure_preserve_enabled', 'systemd.manager.ensure_force'],
+            fn () => $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+                ->postJson("/api/v1/instances/{$this->instance->id}/unregister"));
+
+        if ($foreign) {
+            $response->assertConflict()->assertJsonPath('error.code', 'instance.removal_conflict');
+            expect($this->instance->fresh()->status)->toBe(InstanceState::Active)
+                ->and(InstanceRemoval::query()->count())->toBe(0)
+                ->and(Operation::query()->count())->toBe(0);
+        } else {
+            $response->assertStatus(202);
+            $operation = Operation::query()->findOrFail($response->json('data.id'));
+            $steps = data_get($operation->state, 'engine.receipt_plan.steps');
+            expect(data_get($operation->state, 'engine.owner'))->toBe('rust')
+                ->and($steps["process-{$this->process->id}-check-unit-0"]['expect'])->toMatchArray(['unit_drop_in_paths' => ''])
+                ->and($steps["process-{$this->process->id}-verify-unit-0"]['expect'])->toMatchArray(['unit_drop_in_paths' => '']);
+        }
+    })->with(['type-wide drop-in' => [false], 'foreign unit-specific drop-in' => [true]]);
 
     it('refuses a routed checkout without a starting commit before removing its Schedule trigger', function (): void {
         $this->instance->forceFill(['starting_commit' => null])->save();

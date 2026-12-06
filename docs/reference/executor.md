@@ -2291,6 +2291,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service or socket's loaded paths, listener, running state and invocation |
+| `systemd.unit.read_unit_drop_ins` | `systemd.unit.read` | Effective reads include `unit_drop_in_paths`, which excludes type-wide drop-ins such as `service.d/` and keeps unit, template and prefix drop-ins. `drop_in_paths` reports every effective drop-in. |
 | `tcp.listen.read_at` | `tcp.listen.read` | `at` reads matching TCP listeners inside one running local guest |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |

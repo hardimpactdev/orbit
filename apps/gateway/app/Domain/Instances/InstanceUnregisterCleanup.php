@@ -28,7 +28,7 @@ final readonly class InstanceUnregisterCleanup
     private const array UnitActions = ['systemd.unit.ensure', 'systemd.unit.read', 'systemd.manager.ensure'];
 
     private const array UnitFeatures = ['file.ensure.absent_link_revision', 'file.read.owner_line', 'file.read_entries',
-        'systemd.unit.read_effective', 'systemd.unit.strict_parity', 'systemd.unit.ensure_reset_failed',
+        'systemd.unit.read_effective', 'systemd.unit.read_unit_drop_ins', 'systemd.unit.strict_parity', 'systemd.unit.ensure_reset_failed',
         'systemd.unit.ensure_preserve_enabled', 'systemd.manager.ensure_force'];
 
     private const array DockerLabels = ['orbit.managed', 'orbit.container.kind', 'orbit.process.id'];
@@ -248,7 +248,7 @@ final readonly class InstanceUnregisterCleanup
             $facts = $live[$unit];
             $present = $observed['files'][$path] !== null;
             $this->checkUnit($facts, $path, $present, $observed['link'] !== null && $unit === $units[0], $original !== null);
-            $check = Arr::only($facts, ['fragment_path', 'drop_in_paths', 'load_state', 'unit_file_state']);
+            $check = Arr::only($facts, ['fragment_path', 'unit_drop_in_paths', 'load_state', 'unit_file_state']);
             $checks[$key] = self::step($node, 'systemd.unit.read', self::unitRead($unit), $check);
             if ($present) {
                 $isTimerService = isset($item['timer']) && str_ends_with($unit, '.service');
@@ -267,7 +267,7 @@ final readonly class InstanceUnregisterCleanup
                 ]);
             }
             $verify[$key] = self::step($node, 'systemd.unit.read', self::unitRead($unit),
-                ['load_state' => 'not-found', 'fragment_path' => '', 'unit_file_state' => '', 'job' => '', 'drop_in_paths' => '']);
+                ['load_state' => 'not-found', 'fragment_path' => '', 'unit_file_state' => '', 'job' => '', 'unit_drop_in_paths' => '']);
         }
         if ($docker !== null) {
             $facts = $live['docker'];
@@ -323,7 +323,7 @@ final readonly class InstanceUnregisterCleanup
         $load = $facts['load_state'] ?? null;
         $from = $facts['fragment_path'] ?? null;
         $state = $facts['unit_file_state'] ?? null;
-        if (($facts['drop_in_paths'] ?? null) !== ''
+        if (($facts['unit_drop_in_paths'] ?? null) !== ''
             || $load === 'loaded' && ($from !== $path || ! $present && (! $retry || ($facts['active_state'] ?? null) !== 'inactive'))
             || $load === 'not-found' && ($from !== '' || $present)
             || ! in_array($load, ['loaded', 'not-found'], true)

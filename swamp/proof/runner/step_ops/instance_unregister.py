@@ -74,6 +74,25 @@ def unregister_checkout_kept(run, args):
     return [] if before == after else [f"unregister changed the kept checkout {args['path']}"]
 
 
+def timer_callback_reply(run, node, schedule):
+    # Replay the service's key on its own Node and pin the request to this proof fleet.
+    url = f'https://gateway.orbit/api/v1/schedules/{schedule}/run'
+    service = f'orbit-schedule-{schedule}.service'
+    wire = host(run, node, r'''
+        key=$(systemctl show -p InvocationID --value "$1")
+        test -n "$key"
+        exec runuser -u orbit -- /usr/bin/curl --disable --silent --show-error --max-time 10 --proto '=https' \
+            --noproxy '*' --cacert /etc/orbit/agent/ca.pem --resolve "gateway.orbit:443:$3" --request POST \
+            --header "Idempotency-Key: $key" --header 'Accept: application/json' --write-out '\n%{http_code}' "$2"
+    ''', service, url, fleet.NESTED_GATEWAY)
+    body, _, status = wire.rpartition('\n')
+    try:
+        code = steps.json_value(json.loads(body), 'error.code')
+    except (ValueError, steps.Infra):
+        code = None
+    return f'callback {url}: HTTP {status}' + (f' {code}' if code else '')
+
+
 @registry.step('unregister_timer', ('setup',), {'instance', 'on', 'save'}, {'foreign'}, lock='global', names_node=True,
                binds=lambda args: (args['save'], args['save'] + '_digest') if args.get('foreign') else (args['save'],))
 def unregister_timer(run, args):
@@ -85,6 +104,18 @@ def unregister_timer(run, args):
     fire_file = '/home/orbit/' + name + '.fires'
     command = 'echo fired >>' + fire_file
     schedule = guest(run, 'legacy-timer', node=node_id, name=name, calendar=calendar, command=command)['id']
+    # The Node's timer is a peer caller. A proof fleet may lack the grant for its own Schedules.
+    label = 'timer caller access'
+    access, _ = steps.reply_call(run, label, {'as': node},
+                                 {'method': 'GET', 'path': f'/api/v1/schedules/{schedule}', 'body': None})
+    body = access.get('body')
+    error = body.get('error') if isinstance(body, dict) else None
+    if access['status'] == 403 and isinstance(error, dict) and error.get('code') == 'node_access.required':
+        failures = steps.api(run, {'method': 'PUT', 'path': f'nodes/{node_id}/access/{node_id}', 'expect': {'status': 200}})
+    else:
+        failures = steps.check_reply(run, label, {'expect': {'status': 200}}, access, body)
+    if failures:
+        return failures
     failures = steps.api(run, {
         'method': 'POST', 'path': 'schedules', 'key': name,
         'body': {'target_type': 'node', 'target_id': node_id, 'name': name, 'calendar': calendar,
@@ -96,7 +127,14 @@ def unregister_timer(run, args):
     timer = f'orbit-schedule-{schedule}.timer'
     host(run, node, 'systemctl is-active --quiet "$1"; systemctl is-enabled --quiet "$1"', timer)
     if not args.get('foreign'):
-        host(run, node, 'sh "$1" initial-fire 110 "$2"', HOST_PROBE, fire_file, timeout=120)
+        try:
+            host(run, node, 'sh "$1" initial-fire 110 "$2"', HOST_PROBE, fire_file, timeout=120)
+        except steps.Failed as failure:
+            try:
+                reply = timer_callback_reply(run, node, schedule)
+            except (fleet.FleetError, steps.Failed) as error:
+                reply = f'callback response could not be read: {error}'
+            raise steps.Failed(f'{failure}; {reply}') from failure
     guest(run, 'move-timer-target', instance=args['instance'], schedule=schedule)
     run.names[args['save']] = schedule
     run.unregister_timers = getattr(run, 'unregister_timers', {})
@@ -123,7 +161,7 @@ def unregister_timer_check(run, args):
         service=$2
         for path in "/etc/systemd/system/$timer" "/etc/systemd/system/$service" \
                     "/etc/systemd/system/timers.target.wants/$timer" "/etc/orbit/schedules/$3.sh" "/etc/orbit/schedules/$3.complete"; do
-            test ! -e "$path" && test ! -L "$path"
+            if [ -e "$path" ] || [ -L "$path" ]; then exit 1; fi
         done
         test "$(systemctl show -p LoadState --value "$timer")" = not-found
         test "$(systemctl show -p LoadState --value "$service")" = not-found
