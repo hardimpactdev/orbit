@@ -20,6 +20,11 @@ final class SyncVaultRequest extends FormRequest
         ];
     }
 
+    public function confirmDeletes(): bool
+    {
+        return ($this->validated()['confirm_deletes'] ?? false) === true;
+    }
+
     /** @return array<string, mixed> */
     public function validationData(): array
     {

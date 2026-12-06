@@ -310,16 +310,7 @@ impl Run {
                     tx.query("delete from settings where scope_type='gateway' and scope_id=0 and key='vault.last_error'")
                         .statement().await?;
                 } else {
-                    let sources = skipped
-                        .iter()
-                        .filter_map(|row| row["source"].as_str())
-                        .collect::<Vec<_>>();
-                    let message = format!(
-                        "Operation {} skipped {} item(s) Orbit does not own alone: {}.",
-                        self.id,
-                        sources.len(),
-                        sources.join(", ")
-                    );
+                    let message = skipped_message(self.id, skipped);
                     let error = crate::php_json::encode(
                         &json!({"code": "vault.items_skipped", "message": message, "items": skipped}),
                     );
@@ -1175,11 +1166,48 @@ fn merged_ledger(run: &Run, observed: &BTreeMap<String, (String, String)>) -> Ve
 }
 
 /// More than 5 removals that are also more than half the ledger look like a lost catalogue, not deleted databases.
-/// Turns every removal into a `vault.mass_delete_held` skip when `hold` is set; creates, edits and adoptions still run.
-fn hold_removals(plan: Vec<(String, Step)>, hold: bool) -> Vec<(String, Step)> {
+/// The last error's message for skipped sources: held removals say how to apply them; other skips name the items Orbit does not
+/// own alone.
+fn skipped_message(operation: i64, skipped: &[Value]) -> String {
+    let (held, other): (Vec<&Value>, Vec<&Value>) = skipped
+        .iter()
+        .partition(|row| row["error_code"] == "vault.mass_delete_held");
+    let names = |rows: &[&Value]| {
+        rows.iter()
+            .filter_map(|row| row["source"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !held.is_empty() {
+        parts.push(format!(
+            "Operation {operation} held {} removal(s) as a mass delete: {}. Run vault:sync --confirm-deletes, or send confirm_deletes: true, to apply them.",
+            held.len(),
+            names(&held)
+        ));
+    }
+    if !other.is_empty() {
+        parts.push(format!(
+            "Operation {operation} skipped {} item(s) Orbit does not own alone: {}.",
+            other.len(),
+            names(&other)
+        ));
+    }
+    parts.join(" ")
+}
+
+/// Turns every removal an operator has not confirmed into a `vault.mass_delete_held` skip when `hold` is set; creates, edits and
+/// adoptions still run.
+fn hold_removals(
+    plan: Vec<(String, Step)>,
+    hold: bool,
+    confirmed: &BTreeSet<String>,
+) -> Vec<(String, Step)> {
     plan.into_iter()
         .map(|(source, step)| match step {
-            Step::Trash(..) | Step::Drop if hold => (source, Step::Skip("vault.mass_delete_held")),
+            Step::Trash(..) | Step::Drop if hold && !confirmed.contains(&source) => {
+                (source, Step::Skip("vault.mass_delete_held"))
+            }
             step => (source, step),
         })
         .collect()
@@ -1255,9 +1283,18 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
             .count();
     let ledger_size = run.configuration["ledger"].as_array().map_or(0, Vec::len);
     // Too many removals at once look like a lost catalogue: hold only the removals, list them, and sync everything else. An
-    // operator confirms them with `confirm_deletes`.
-    let hold = mass_delete(removals, ledger_size) && run.configuration["confirm_deletes"] != true;
-    let plan = hold_removals(plan, hold);
+    // operator confirms them with `confirm_deletes`, which applies only the removals the last sync held and listed.
+    let confirmed: BTreeSet<String> = if run.configuration["confirm_deletes"] == true {
+        run.configuration["confirmed_removals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|source| source.as_str().map(str::to_owned))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let plan = hold_removals(plan, mass_delete(removals, ledger_size), &confirmed);
     let mut skipped = Vec::new();
     for (source, step) in plan {
         if let Some(stop) = run.stop().await? {
@@ -2034,6 +2071,23 @@ mod tests {
     }
 
     #[test]
+    fn the_last_error_says_how_to_apply_held_removals() {
+        let skipped = [
+            json!({"source": "database-connection:1", "error_code": "vault.mass_delete_held"}),
+            json!({"source": "database-connection:2", "error_code": "vault.item_shared"}),
+        ];
+        assert_eq!(
+            skipped_message(7, &skipped),
+            "Operation 7 held 1 removal(s) as a mass delete: database-connection:1. Run vault:sync --confirm-deletes, or send \
+             confirm_deletes: true, to apply them. Operation 7 skipped 1 item(s) Orbit does not own alone: database-connection:2."
+        );
+        assert_eq!(
+            skipped_message(7, &skipped[1..]),
+            "Operation 7 skipped 1 item(s) Orbit does not own alone: database-connection:2."
+        );
+    }
+
+    #[test]
     fn a_held_mass_delete_skips_only_the_removals_and_keeps_syncing_the_rest() {
         let plan = || {
             vec![
@@ -2046,14 +2100,22 @@ mod tests {
                 ("d".to_owned(), Step::Edit("id-d".to_owned())),
             ]
         };
-        let held = hold_removals(plan(), true);
+        let held = hold_removals(plan(), true, &BTreeSet::new());
         assert!(matches!(held[0].1, Step::Skip("vault.mass_delete_held")));
         assert!(matches!(held[1].1, Step::Skip("vault.mass_delete_held")));
         assert!(matches!(held[2].1, Step::Create));
         assert!(matches!(held[3].1, Step::Edit(_)));
-        let confirmed = hold_removals(plan(), false);
+        let small = hold_removals(plan(), false, &BTreeSet::new());
+        assert!(matches!(small[0].1, Step::Trash(..)));
+        assert!(matches!(small[1].1, Step::Drop));
+        // A confirmation of the listed set applies only those; a removal added since is held again.
+        let seen = BTreeSet::from(["a".to_owned()]);
+        let confirmed = hold_removals(plan(), true, &seen);
         assert!(matches!(confirmed[0].1, Step::Trash(..)));
-        assert!(matches!(confirmed[1].1, Step::Drop));
+        assert!(matches!(
+            confirmed[1].1,
+            Step::Skip("vault.mass_delete_held")
+        ));
     }
 
     #[tokio::test]

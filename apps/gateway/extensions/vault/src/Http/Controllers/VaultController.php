@@ -38,7 +38,7 @@ final class VaultController extends Controller
     #[StartsOperation('vault.sync')]
     public function sync(SyncVaultRequest $request, SyncVaultAction $action): JsonResponse
     {
-        return $this->operationResponse($request, $action->execute());
+        return $this->operationResponse($request, $action->execute(confirmDeletes: $request->confirmDeletes()));
     }
 
     #[StartsOperation('vault.teardown')]
