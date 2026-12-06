@@ -23,11 +23,13 @@ use crate::{
     swamp_start,
 };
 
-use super::vault_catalog;
+use super::{vault_catalog, vault_session};
 
 const VAULT: &str = "orbit-control-inputs";
 // The queued admission budget in OperationRunBudgets::AdmissionSeconds.
 const ADMISSION_SECONDS: i64 = 600;
+/// The engine worker's plan for vault.setup (`/engine/local-plans`, vault_worker.rs).
+const SETUP_PLAN: &str = "vault.setup.r1";
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -176,6 +178,17 @@ async fn prepare(
         Ok(input) => input,
         Err(answer) => return Ok(answer),
     };
+    if matches!(input, Admission::Setup { .. }) {
+        // The serving process holds no key, so it checks the Gateway and asks the worker for the plan before admission.
+        let mut tx = gateway_db()?.begin().await?;
+        if active_gateway(&mut tx).await?.is_none() {
+            return Ok(gateway_missing());
+        }
+        drop(tx);
+        if !crate::engine_worker::supports_local_plan(SETUP_PLAN).await {
+            return Ok(worker_unavailable("plan_unavailable"));
+        }
+    }
     Ok(credential_admission::send(&Request {
         request_id: id.to_owned(),
         caller: actor.id,
@@ -298,6 +311,34 @@ fn unavailable() -> Answer {
         "The Gateway could not reach the handler for this family.",
         json!({}),
     )
+}
+
+fn gateway_missing() -> Answer {
+    reject(
+        StatusCode::CONFLICT,
+        "vault.gateway_missing",
+        "Vault needs one active Gateway Node.",
+        json!({}),
+    )
+}
+
+/// No Swamp fallback: a setup the Rust worker cannot run is refused and records nothing.
+fn worker_unavailable(reason: &str) -> Answer {
+    reject(
+        StatusCode::CONFLICT,
+        "vault.worker_unavailable",
+        "The Gateway's Vault worker cannot run this operation.",
+        json!({"reason": reason}),
+    )
+}
+
+async fn active_gateway(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<i64>> {
+    tx.query(
+        "select n.id from nodes n join node_roles r on r.node_id=n.id
+        where n.status='active' and r.role='gateway' and r.status='active' order by n.id limit 1",
+    )
+    .scalar::<i64>()
+    .await
 }
 
 fn disabled() -> Answer {
@@ -442,21 +483,13 @@ pub(crate) async fn commit(
     {
         return Ok(answer);
     }
-    let Some(gateway) = tx
-        .query(
-            "select n.id from nodes n join node_roles r on r.node_id=n.id
-        where n.status='active' and r.role='gateway' and r.status='active' order by n.id limit 1",
-        )
-        .scalar::<i64>()
-        .await?
-    else {
-        return Ok(reject(
-            StatusCode::CONFLICT,
-            "vault.gateway_missing",
-            "Vault needs one active Gateway Node.",
-            json!({}),
-        ));
+    let Some(gateway) = active_gateway(&mut tx).await? else {
+        return Ok(gateway_missing());
     };
+    let local = matches!(input, Admission::Setup { .. });
+    if local && vault_session::cli().await.is_err() {
+        return Ok(worker_unavailable("cli_unavailable"));
+    }
     let lock = format!("vault:{gateway}");
     if tx
         .query("select id from operations where lock_key=?")
@@ -488,7 +521,7 @@ pub(crate) async fn commit(
     }
     let workflow = input.workflow();
     let keep = matches!(input, Admission::Teardown { keep_items: true });
-    if !keep && laravel::resolve::<VaultTransport>().await.is_err() {
+    if !keep && !local && laravel::resolve::<VaultTransport>().await.is_err() {
         return Ok(unavailable());
     }
     let now = engine::now();
@@ -521,6 +554,7 @@ pub(crate) async fn commit(
             secret["client_secret"] = json!(setup.client_secret);
             secret["master_password"] = json!(setup.master_password);
             secret["device_identifier"] = json!(device);
+            secret["ca_file"] = json!(ca_file()?);
             (intent, Some(secret))
         }
         Admission::Teardown { keep_items: true } => (json!({"keep_items":true}), None),
@@ -545,7 +579,9 @@ pub(crate) async fn commit(
         }
     };
     let mut public = json!({"intent":intent});
-    let state = if secret.is_some() {
+    let state = if local {
+        json!([])
+    } else if secret.is_some() {
         let key = format!("{kind}-{}", uuid::Uuid::new_v4()).replace('.', "-");
         public["intent"]["ca_file"] = json!("/usr/local/share/ca-certificates/orbit-root.crt");
         public["execution_secrets"] = json!({"configuration":{"vault":VAULT,"key":key}});
@@ -561,9 +597,27 @@ pub(crate) async fn commit(
         .bind(id).bind(replay.as_ref().map(|v| v.key.as_str())).bind(replay.as_ref().map(|v| v.fingerprint.as_str()))
         .bind(&now).bind(&now).insert_returning_id().await?
         .ok_or_else(|| std::io::Error::other("Vault admission did not create an Operation"))?;
+    let sealed = secret
+        .map(|secret| laravel::crypt::encrypt_string(&secret.to_string()))
+        .transpose()?;
+    if local && let Some(sealed) = &sealed {
+        // RustLocalOperation::admit: the worker binds this run by its plan, its fence and the digest of the sealed snapshot.
+        let state = json!({
+            "swamp_run_id": format!("engine-{operation}"),
+            "engine": {
+                "owner": "rust", "local_plan": SETUP_PLAN, "receipt_plan": {"kind": kind, "fence": lock},
+                "deadline_ms": engine::now_ms() + ADMISSION_SECONDS * 1000, "budget_seconds": ADMISSION_SECONDS,
+                "start_pending": true, "vault_snapshot": snapshot_digest(sealed),
+            },
+        });
+        tx.query("update operations set state=? where id=?")
+            .bind(state.to_string())
+            .bind(operation)
+            .statement()
+            .await?;
+    }
     firewall_notices::committed_operation(&mut tx, operation, true, true).await?;
-    if let Some(secret) = secret {
-        let sealed = laravel::crypt::encrypt_string(&secret.to_string())?;
+    if let Some(sealed) = sealed {
         tx.query(
             "insert into settings (scope_type,scope_id,key,is_secret,value,created_at,updated_at)
             values ('gateway',0,?,1,?,?,?)",
@@ -586,7 +640,26 @@ pub(crate) async fn commit(
     }
     let data = firewall::operation_data(&mut tx, operation, false).await?;
     tx.commit().await?;
+    if local && let Err(error) = engine::publish_start(operation).await {
+        // The reconciler republishes the start of a queued run whose event was lost.
+        tracing::warn!(operation, %error, "Vault setup start remains pending");
+    }
     Ok(accepted(data, id))
+}
+
+/// VaultOperationSecrets::store: the digest the worker checks before it decrypts the snapshot.
+fn snapshot_digest(sealed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(sealed.as_bytes()))
+}
+
+/// The Orbit root CA the worker pins for the Vaultwarden origin: `$ORBIT_HOME/ca/root.pem`, as PHP's admission records it.
+fn ca_file() -> laravel::Result<String> {
+    let home = std::env::var("ORBIT_HOME")
+        .ok()
+        .filter(|home| home.starts_with('/'))
+        .ok_or_else(|| engine::fail("vault.custody_failed"))?;
+    Ok(format!("{}/ca/root.pem", home.trim_end_matches('/')))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -662,6 +735,78 @@ async fn drain_one(transport: &VaultTransport) -> laravel::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No Swamp fallback: without the pinned CLI (ORBIT_RUST_VAULT_CLI is unset in tests) a valid setup is refused with
+    /// 409 vault.worker_unavailable, and nothing is recorded: no Operation and no sealed snapshot.
+    #[tokio::test]
+    async fn setup_without_the_cli_is_refused_and_records_nothing() {
+        use laravel::axum::{Json, body::to_bytes};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let uri = format!("sqlite://{}", file.path().display());
+        let app = laravel::Application::configure()
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(uri),
+                );
+            })
+            .try_create()
+            .unwrap();
+        app.scope(async || {
+            let db = gateway_db().unwrap();
+            for sql in [
+                "create table nodes (id integer primary key, name text, status text)",
+                "create table node_roles (node_id integer, role text, status text)",
+                "create table settings (id integer primary key, scope_type text, scope_id integer, key text, value text, is_secret integer,
+                    created_at text, updated_at text, unique(scope_type, scope_id, key))",
+                "create table operations (id integer primary key, kind text, lock_key text, status text)",
+                "insert into nodes values (1,'gateway','active')",
+                "insert into node_roles values (1,'gateway','active')",
+                "insert into settings (scope_type,scope_id,key,value,is_secret) values ('gateway',0,'extension.vault.enabled','1',0)",
+            ] {
+                db.query(sql).statement().await.unwrap();
+            }
+            let request = serde_json::from_value(json!({
+                "request_id": uuid::Uuid::new_v4().to_string(), "caller": 1, "operation": {"kind": "vault", "input": {"action": "setup",
+                "setup": {"url": "https://vault.orbit", "client_id": "user.fixture", "client_secret": "fixture-secret",
+                    "master_password": "fixture-password", "organization": "Orbit", "collection": "Databases"}}}
+            }))
+            .unwrap();
+            let response = credential_admission::admit(Ok(Json(request))).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = to_bytes(response.into_body(), 8192).await.unwrap();
+            assert_eq!(
+                std::str::from_utf8(&body).unwrap(),
+                json!({"error": {"code": "vault.worker_unavailable",
+                    "message": "The Gateway's Vault worker cannot run this operation.",
+                    "details": {"reason": "cli_unavailable"}}})
+                .to_string()
+            );
+            let operations = db.query("select count(*) from operations").scalar::<i64>().await.unwrap();
+            let settings = db.query("select count(*) from settings").scalar::<i64>().await.unwrap();
+            assert_eq!((operations, settings), (Some(0), Some(1)));
+        })
+        .await;
+    }
+
+    #[test]
+    fn worker_refusals_name_their_reason() {
+        for reason in ["cli_unavailable", "plan_unavailable"] {
+            let (status, body, _) = worker_unavailable(reason);
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"]["code"], "vault.worker_unavailable");
+            assert_eq!(body["error"]["details"], json!({"reason": reason}));
+        }
+    }
+
+    #[test]
+    fn the_snapshot_digest_is_the_sha256_of_the_ciphertext() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            snapshot_digest("sealed"),
+            hex::encode(Sha256::digest(b"sealed"))
+        );
+    }
 
     #[test]
     fn only_a_bare_https_orbit_origin_is_valid() {

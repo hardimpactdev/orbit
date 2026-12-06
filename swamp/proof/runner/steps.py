@@ -571,11 +571,22 @@ def record(run, args):
 
 
 def service(run, args):
-    """`active` or `inactive` checks a unit; `stop` and `start` change it. A unit the case stopped is started again in the case's
-    cleanup, so a failed case does not leave it down."""
+    """`active` or `inactive` checks a unit; `stop` and `start` change it; `pause` and `resume` freeze and thaw every process of
+    the unit (SIGSTOP, SIGCONT) without restarting it. The case's cleanup starts a unit it stopped and resumes a unit it paused,
+    so a failed case leaves neither down. Cleanup resumes every unit the case ever paused, resumed or not (SIGCONT is harmless)."""
     node = nodes_of(run, 'service', args['on'])[0]
-    if args['state'] not in ('active', 'inactive', 'stop', 'start'):
-        raise Infra('service state is active, inactive, stop or start')
+    if args['state'] not in ('active', 'inactive', 'stop', 'start', 'pause', 'resume'):
+        raise Infra('service state is active, inactive, stop, start, pause or resume')
+    if args['state'] in ('pause', 'resume'):
+        signal = 'SIGSTOP' if args['state'] == 'pause' else 'SIGCONT'
+        done = run.fleet.sh(node, shlex.join(['systemctl', 'kill', '--signal=' + signal, args['name']]))
+        run.evidence_text('service-' + args['name'] + '.txt', done.stdout + done.stderr)
+        paused = run.__dict__.setdefault('paused_services', [])
+        if done.returncode:
+            return [f'service {node}: {args["state"]} failed: {done.stderr}']
+        if args['state'] == 'pause' and (node, args['name']) not in paused:
+            paused.append((node, args['name']))
+        return []
     verb = args['state'] if args['state'] in ('stop', 'start') else 'is-active'
     done = run.fleet.sh(node, shlex.join(['systemctl', verb, args['name']]))
     run.evidence_text('service-' + args['name'] + '.txt', done.stdout + done.stderr)
@@ -1244,6 +1255,9 @@ def cleanup(run):
     for process in run.background:
         process.finish(CLEANUP_SECONDS)
     run.background.clear()
+    for node, name in getattr(run, 'paused_services', ()):
+        run.fleet.sh(node, shlex.join(['systemctl', 'kill', '--signal=SIGCONT', name]))
+    run.__dict__.pop('paused_services', None)
     for node, name in getattr(run, 'stopped_services', ()):
         run.fleet.sh(node, shlex.join(['systemctl', 'start', name]))
     run.__dict__.pop('stopped_services', None)
@@ -1310,8 +1324,28 @@ def reply_call(run, label, args, request, node_id=None, follow='data.id'):
     except fleet_module.FleetError as error:
         raise Infra(str(error)) from error
     run.calls += 1
-    run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
+    run.evidence_text(f'api-{run.calls}.json', json.dumps({'request': redacted(request), 'answer': answer}, indent=2))
     return answer, before
+
+
+# Request fields the evidence never keeps: the Vault fixture account's credentials a case sends in a body.
+SECRET_FIELDS = frozenset({'client_secret', 'master_password'})
+
+
+# Names the receipt never keeps: the secrets `vault_credentials` binds.
+SECRET_NAMES = frozenset({'vault_client_secret', 'vault_master_password'})
+
+
+def redacted_names(names):
+    return {name: '[REDACTED]' if name in SECRET_NAMES else value for name, value in names.items()}
+
+
+def redacted(value):
+    if isinstance(value, dict):
+        return {key: '[REDACTED]' if key in SECRET_FIELDS else redacted(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redacted(item) for item in value]
+    return value
 
 
 def api_from(run, node, request):
@@ -1520,21 +1554,104 @@ def database_facts(run, args):
     return check_json(facts, args.get('expect') or [])
 
 
+def vault_fixture(run, args):
+    """Batch setup of the `vault` batch (fleet.py `vault_fixture`): the vault family on the Rust Gateway, the extension, the planted
+    Vaultwarden and its private Route, and the seeded account."""
+    try:
+        fleet_module.vault_fixture(run.fleet)
+    except fleet_module.FleetError as error:
+        raise Infra(f'vault_fixture: {error}') from error
+    return []
+
+
+def vault_credentials(run, args):
+    """Binds the fixture account for the case's requests: ${vault_url}, ${vault_client_id}, ${vault_client_secret},
+    ${vault_master_password}, ${vault_organization} and ${vault_collection}. The api evidence redacts the two secrets."""
+    done = run.fleet.sh('gateway', f'cat {fleet_module.VAULT_CREDENTIALS}')
+    try:
+        found = json.loads(done.stdout)
+    except ValueError:
+        found = None
+    keys = ('url', 'client_id', 'client_secret', 'master_password', 'organization', 'collection')
+    if done.returncode or not isinstance(found, dict) or not all(isinstance(found.get(key), str) and found[key] for key in keys):
+        raise Infra('vault_credentials: the Vault fixture has no account; the batch needs vault_fixture')
+    run.names.update({f'vault_{key}': found[key] for key in keys})
+    return []
+
+
+# The guest-side scan of `vault_facts`, as root on the nested Gateway: whether a fixture secret or a `wrong` text appears in the
+# journal, the kept Reverb events or the Gateway's application logs. It reads the secrets there and prints only booleans.
+VAULT_LEAKS = r"""
+import json, pathlib, subprocess, sys
+fixture = json.load(open(sys.argv[1]))
+secrets = [value for value in [fixture.get('client_secret'), fixture.get('master_password'), *json.loads(sys.argv[2])]
+           if isinstance(value, str) and len(value) >= 8]
+def holds(text):
+    return any(secret in text for secret in secrets)
+journal = subprocess.run(['journalctl', '--no-pager', '-o', 'cat'], capture_output=True, text=True, errors='replace').stdout
+def scan(folder, pattern):
+    return any(holds(path.read_text(errors='replace')) for path in pathlib.Path(folder).glob(pattern) if path.is_file())
+print(json.dumps({'journal': holds(journal), 'events': scan(sys.argv[3], '*.jsonl'), 'logs': scan(sys.argv[4], '*.log')}))
+"""
+
+
+def vault_facts(run, args):
+    """What vault:setup left (tools/swamp-proof-guest/vault-facts.php on the nested Gateway): the stored configuration, the verification
+    time, the last error, the sealed snapshots, with `operation` an Operation's owner and status, with `activity: latest` the newest
+    vault:setup Activity row, and `leaks`: where a fixture secret or a `wrong` text appears in the Gateway's tables, journal, kept
+    Reverb events or logs. `vault_items` counts the ciphers the fixture account's organization holds in Vaultwarden, live or trashed,
+    and `vault_devices` the devices it logged in from, read from its own store on app-dev. `expect` checks paths of those facts. No secret leaves the guests."""
+    wrong = [str(text) for text in args.get('wrong') or []]
+    request = {'wrong': wrong, **{key: args[key] for key in ('operation', 'activity') if key in args}}
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/vault-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    if done.returncode or not facts:
+        raise Infra(f'vault_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    scan = run.fleet.sh('gateway', shlex.join(['python3', '-I', '-c', VAULT_LEAKS, fleet_module.VAULT_CREDENTIALS, json.dumps(wrong), CAPTURE,
+                                                fleet_module.NODE_CHECKOUT + '/apps/gateway/storage/logs']), timeout=90)
+    found = json_line(scan.stdout.strip().splitlines()[-1]) if scan.stdout.strip() else {}
+    if scan.returncode or not found:
+        raise Infra(f'vault_facts: the leak scan failed: exit {scan.returncode}, {(scan.stderr or scan.stdout).strip()[-300:]}')
+    facts['leaks'] = {'tables': facts.get('leaks'), **found}
+    store = run.fleet.sh(fleet_module.VAULT_NODE, shlex.join(['python3', '-I', '-c', VAULT_ITEMS, fleet_module.VAULT_DATA + '/db.sqlite3']), timeout=60)
+    counts = json_line(store.stdout.strip()) if store.returncode == 0 and store.stdout.strip() else {}
+    facts['vault_items'], facts['vault_devices'] = counts.get('items'), counts.get('devices')
+    run.calls += 1
+    run.evidence_text(f'vault-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
+# From the planted Vaultwarden's own SQLite store: the ciphers of every organization, live and trashed (the fixture account has one
+# organization and Orbit's setup probe is its only writer, so a setup that cleans up leaves none), and the devices the account
+# logged in from (the seed's, and Orbit's one stored device however often it logs in).
+VAULT_ITEMS = r"""
+import json, sqlite3, sys
+database = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)
+print(json.dumps({'items': database.execute('SELECT count(*) FROM ciphers WHERE organization_uuid IS NOT NULL').fetchone()[0],
+                  'devices': database.execute('SELECT count(*) FROM devices').fetchone()[0]}))
+"""
+
+
 def websocket_facts(run, args):
     """What the WebSocket registry holds and whether the nested Reverb serves an app (tools/swamp-proof-guest/websocket-facts.php on
     the nested Gateway): `registry` (the revision, the app names, the create and destroy Operations), `app` (one app's stored shape,
     its public app ID and key), `operation` (kind, status, error code and engine owner), `serving` with `seconds` (waits for the
     no-runtime rule to answer that value), `reverb` (joins Reverb with the app's key and subscribes to a private channel signed with
     its stored secret), `reverb_key` (joins with a bare key: accepted, or the pusher:error code) or `held` with `seconds` (what
-    became of a `websocket_hold` socket: open, or closed with its close code). `expect` checks paths of the facts; `save` binds
-    values of them. No secret leaves the guest."""
-    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb', 'reverb_key', 'held') if key in args]
+    became of a `websocket_hold` socket: open, or closed with its close code, and after a 4201 close whether Reverb refused a
+    subscription signed with the secret from before the rotation) or `env` with `instance` and `app` (whether the Instance's
+    stored REVERB_* values match the app; booleans only). `expect` checks paths of the facts; `save` binds values of them. No
+    secret leaves the guest."""
+    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb', 'reverb_key', 'held', 'env') if key in args]
     if len(modes) != 1:
-        raise Infra('websocket_facts needs one of registry, app, operation, serving, reverb, reverb_key or held')
+        raise Infra('websocket_facts needs one of registry, app, operation, serving, reverb, reverb_key, held or env')
     if modes[0] == 'held':
         facts = held_socket(run, args['held'], int(args.get('seconds', 0)))
     else:
-        request = {modes[0]: args[modes[0]], **({'seconds': args['seconds']} if 'seconds' in args else {})}
+        request = {modes[0]: args[modes[0]], **{key: args[key] for key in ('seconds', 'within', 'since') if key in args}}
         if modes[0] in ('reverb', 'reverb_key'):
             request.update(reverb_endpoint())
         done = run.fleet.sh('gateway', websocket_facts_command(), timeout=int(args.get('seconds', 0)) + 60, stdin_text=json.dumps(request))
@@ -1591,8 +1708,10 @@ def held_socket(run, name, seconds):
     run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)} sh {shlex.quote(file)}', timeout=seconds + 10)
     lines = [json_line(line) for line in run.fleet.sh('gateway', f'cat {shlex.quote(file)}').stdout.splitlines() if line.strip()]
     end = next((line for line in lines if line.get('event') in ('closed', 'ended')), None)
+    old = next((line for line in lines if line.get('event') == 'old_secret'), None)
     return {'subscribed': any(line.get('event') == 'subscribed' for line in lines), 'open': end is None,
-            'closed': bool(end and end['event'] == 'closed'), 'code': (end or {}).get('code')}
+            'closed': bool(end and end['event'] == 'closed'), 'code': (end or {}).get('code'),
+            'old_secret_refused': old.get('refused') if old else None}
 
 
 def dump_file(run, args):
@@ -1845,6 +1964,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
+FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'api': api, 'agent_verifier_plant': agent_verifier_plant, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
