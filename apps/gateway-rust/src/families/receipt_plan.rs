@@ -2144,9 +2144,18 @@ mod tests {
     #[test]
     fn a_poll_while_rule_matches_only_a_running_service() {
         let rule = json!({"expect": {}, "expect_one_of": {"state": ["running"]}});
-        assert!(evidence(&rule, r#"{"invocation":"a","state":"running","result":"success","exit_code":null}"#));
-        assert!(!evidence(&rule, r#"{"invocation":"a","state":"finished","result":"success","exit_code":0}"#));
-        assert!(!evidence(&rule, r#"{"invocation":"a","state":"failed","result":"timeout","exit_code":null}"#));
+        assert!(evidence(
+            &rule,
+            r#"{"invocation":"a","state":"running","result":"success","exit_code":null}"#
+        ));
+        assert!(!evidence(
+            &rule,
+            r#"{"invocation":"a","state":"finished","result":"success","exit_code":0}"#
+        ));
+        assert!(!evidence(
+            &rule,
+            r#"{"invocation":"a","state":"failed","result":"timeout","exit_code":null}"#
+        ));
     }
 
     #[test]
