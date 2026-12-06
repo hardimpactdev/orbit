@@ -6,11 +6,11 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane Rust icon=workflow pill=executes tone=green
   %% lane N icon=server pill=target tone=amber
-  participant Caller as HTTP / MCP / CLI
-  participant GW as Gateway<br/>admission and projection
+  participant Caller as API caller
+  participant GW as Gateway<br/>admission, records
   participant Rust as Rust worker
-  participant N as Recorded Nodes<br/>signed executor orders
-  participant SW as Swamp<br/>cron and routed removal
+  participant N as Recorded Nodes<br/>signed orders
+  participant SW as Swamp<br/>cron and Routes
   Caller->>GW: Unregister Instance 42
   Note over GW: Check access, placement,<br/>locks and owned artifacts
   %%> The checkout may be an older development Instance with a verified inventory.
@@ -21,12 +21,12 @@ sequenceDiagram
     %%> An unverified artifact returns instance.removal_conflict.
   else Route-free checkout
     %% path: main
-    GW->>SW: Remove Instance cron triggers,<br/>workflows and command references
+    GW->>SW: Remove cron triggers<br/>workflows and command references
     GW-->>Caller: 202 Accepted<br/>Operation
     GW->>Rust: Bind signed receipt plan
     Rust->>N: Withdraw each Node timer<br/>on its recorded host
     %%> Check the Schedule marker and boot link. Stop the timer, let an in-flight service finish, remove the verified files and reload.
-    Rust->>N: Stop and remove owned Processes<br/>and hibernation files
+    Rust->>N: Remove owned Processes<br/>and hibernation files
     %%> Check the observed Process container ID before using the Docker API.
     N-->>Rust: Signed cleanup readbacks
     alt Cleanup succeeds
@@ -39,11 +39,18 @@ sequenceDiagram
       Note over GW: Keep the removal open<br/>retry with a new key
       %%> Keep the same removal ID. Skip confirmed groups and read uncertain artifacts again.
     end
-  else Checkout has a Route
+  else Swamp removal
     %% path: route
-    GW->>SW: Run operation-instance-unregister
+    GW->>SW: Start unregister workflow
+    %%> Routed checkouts and retries of legacy removals use this workflow.
     GW-->>Caller: 202 Accepted<br/>Operation
-    SW->>N: Withdraw Route and clean up
+    opt Checkout has a Route
+      SW->>N: Withdraw the Route
+      SW->>GW: Release the Route Nodes
+    end
+    SW->>N: Stop, remove Processes
+    SW->>N: Remove hibernation files
+    SW->>N: Check units gone
     SW-->>GW: Terminal result
   end
   Caller->>GW: Read the Operation
