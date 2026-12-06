@@ -495,7 +495,10 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
                 Some(revision) => input["from_revision"] = revision,
                 None => input["expect_absent"] = json!(true),
             }
-            return emit(name.clone(), json!({"action": "file.ensure", "input": input}));
+            return emit(
+                name.clone(),
+                json!({"action": "file.ensure", "input": input}),
+            );
         }
     }
     if admitted.laravel {
@@ -732,8 +735,10 @@ mod tests {
         rows.push(row(
             "keys-0",
             "done",
-            Some(json!({"state": "present", "type": "file", "keys": ["APP_KEY"],
-                "sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"})),
+            Some(
+                json!({"state": "present", "type": "file", "keys": ["APP_KEY"],
+                "sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"}),
+            ),
         ));
         rows.push(row("keys-1", "done", Some(json!({"state": "absent"}))));
         let mut forced = input();
@@ -742,11 +747,18 @@ mod tests {
             Next::Step { spec, .. } => spec,
             other => panic!("{}", named(other)),
         };
-        assert_eq!(spec_of(&rows)["input"]["from_revision"],
-            json!({"sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"}), "write-0 requires the checked file");
+        assert_eq!(
+            spec_of(&rows)["input"]["from_revision"],
+            json!({"sha256": "c".repeat(64), "uid": 1000, "gid": 1001, "mode": "0600"}),
+            "write-0 requires the checked file"
+        );
         let mut absent = rows.clone();
         absent.push(row("write-0", "done", Some(json!("1"))));
-        assert_eq!(spec_of(&absent)["input"]["expect_absent"], json!(true), "write-1's checked file was absent");
+        assert_eq!(
+            spec_of(&absent)["input"]["expect_absent"],
+            json!(true),
+            "write-1's checked file was absent"
+        );
         for (name, output) in [
             ("write-0", "1"),
             ("write-1", "0"),
