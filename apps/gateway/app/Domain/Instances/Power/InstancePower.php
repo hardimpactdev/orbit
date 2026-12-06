@@ -14,13 +14,17 @@ use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationIdempotency;
+use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Schedules\ContainerSchedulePower;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\AgentThreadState;
 use App\Domain\Tasks\TaskGroupStatus;
+use App\Domain\Tasks\TaskTurn;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
+use App\Models\AgentThread;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -28,6 +32,7 @@ use App\Models\OperationEngineStep;
 use App\Models\Task;
 use App\Support\ValidatedData;
 use Closure;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 
@@ -192,11 +197,43 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
         return null;
     }
 
+    /**
+     * A top-level task of the Instance whose agent is live. The task status stays as recorded. A session counts while it is
+     * idle, working or asking for input and its last report is inside one turn, or while an unfinished turn that started inside
+     * that bound holds the thread. A failed or done session does not count, and neither does a report older than one turn
+     * (docs/cli/instance/sleep.mdx).
+     */
     public static function hasActiveTask(Instance $instance): bool
     {
-        return Task::topLevel()->whereMorphedTo('taskable', $instance)->whereIn('status', TaskGroupStatus::active())->exists()
-            || ($instance->task_workspace_owner_id !== null
-                && Task::topLevel()->whereKey($instance->task_workspace_owner_id)->whereIn('status', TaskGroupStatus::active())->exists());
+        $tasks = self::activeTaskIds($instance);
+        if ($tasks === []) {
+            return false;
+        }
+        $since = now()->subSeconds(TaskTurn::TurnSeconds);
+
+        return AgentThread::query()->whereIn('task_group_id', $tasks)->whereIn('state', AgentThreadState::live())
+            ->where('observed_at', '>=', $since)->exists()
+            || Operation::query()->where('target_type', OperationKinds::TaskGroupTarget)->whereIn('target_id', $tasks)
+                ->whereNotIn('status', OperationStatus::terminalValues())
+                ->where(static fn (Builder $query) => $query->where('started_at', '>=', $since)
+                    ->orWhere(static fn (Builder $query) => $query->whereNull('started_at')->where('created_at', '>=', $since)))
+                ->get(['input'])
+                ->contains(static fn (Operation $operation): bool => AgentThread::heldThreadIds($operation->input) !== []);
+    }
+
+    /** @return list<int> */
+    private static function activeTaskIds(Instance $instance): array
+    {
+        $ids = [];
+        foreach (Task::topLevel()->whereMorphedTo('taskable', $instance)->whereIn('status', TaskGroupStatus::active())->pluck('id') as $id) {
+            $ids[] = ValidatedData::integer($id);
+        }
+        if ($instance->task_workspace_owner_id !== null
+            && Task::topLevel()->whereKey($instance->task_workspace_owner_id)->whereIn('status', TaskGroupStatus::active())->exists()) {
+            $ids[] = $instance->task_workspace_owner_id;
+        }
+
+        return array_values(array_unique($ids));
     }
 
     public function input(Operation $operation): array
