@@ -47,7 +47,8 @@ final readonly class GatewayStatusResponse
             'auto_release' => $this->autoRelease,
             'doctor' => $this->doctor,
             'reconcile' => $this->reconcile,
-            'forge_overrides' => $this->forgeOverrides,
+            // A JSON object, `{}` when every origin is the default, as the Gateway sends it.
+            'forge_overrides' => $this->forgeOverrides === [] ? new \stdClass : $this->forgeOverrides,
             'request_id' => $this->requestId,
         ];
     }

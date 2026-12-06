@@ -173,7 +173,9 @@ it('maps the forge overrides and drops a malformed object', function (mixed $ove
     ])]));
 
     $response = $connector->send(new ShowGatewayStatusRequest)->dto();
-    expect($response->forgeOverrides)->toBe($expected)->and($response->toArray()['forge_overrides'])->toBe($expected);
+    expect($response->forgeOverrides)->toBe($expected)
+        ->and(json_encode($response->toArray()['forge_overrides'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES))
+        ->toBe($expected === [] ? '{}' : json_encode($expected, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
 })->with([
     'overrides' => [['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080'], ['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080']],
     'all defaults' => [[], []],
