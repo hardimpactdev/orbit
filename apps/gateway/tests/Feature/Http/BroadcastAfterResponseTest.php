@@ -9,14 +9,21 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Tasks\TaskBroadcasts;
+use App\Domain\Tasks\TaskExecutionLock;
+use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketCredentials;
 use App\Infrastructure\Activity\ActivityShutdownFinalizer;
 use App\Infrastructure\Engine\RustFirewallNotices;
+use App\Infrastructure\Engine\RustRouterUnsetNotices;
+use App\Infrastructure\Tasks\RustTaskCancelEffects;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Project;
+use App\Models\Task;
 use Illuminate\Contracts\Broadcasting\Broadcaster;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -353,6 +360,57 @@ it('rests the relay for a while after the serving Reverb refused a broadcast', f
         ->and(DB::table('rust_firewall_notices')->count())->toBe(1);
 });
 
+it('keeps a released Task-cancel or router-unset pair whose broadcast failed, and sends it in order on the next relay', function (string $batch): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder(failing: true);
+    $operation = Operation::query()->create([
+        'kind' => 'cluster.router_unset', 'target_type' => 'cluster', 'target_id' => 3, 'status' => OperationStatus::Succeeded, 'input' => [],
+    ]);
+    $ids = [];
+    foreach (['operation.created', 'operation.updated'] as $type) {
+        $ids[] = DB::table('rust_firewall_notices')->insertGetId([
+            'type' => $type, 'fleet' => true, 'notice' => json_encode(['id' => $operation->id], JSON_THROW_ON_ERROR),
+        ]);
+    }
+    if ($batch === 'task-cancel') {
+        $project = Project::query()->create([
+            'name' => 'Relay', 'slug' => 'relay', 'repository_url' => 'https://github.com/orbit/relay.git', 'default_branch' => 'main',
+        ]);
+        $group = Task::query()->create([
+            'project_id' => $project->id, 'title' => 'Cancelled group', 'brief' => 'Fixture', 'status' => TaskGroupStatus::Cancelled,
+        ]);
+        app(TaskBroadcasts::class)->flush();
+        DB::table('rust_task_cancel_effects')->insert([
+            'operation_id' => $operation->id, 'group_id' => $group->id, 'created_notice_id' => $ids[0], 'updated_notice_id' => $ids[1],
+        ]);
+        app()->instance(TaskExecutionLock::class, new class implements TaskExecutionLock
+        {
+            public function synchronized(int $groupId, Closure $operation, bool $wait = true): mixed
+            {
+                return $operation();
+            }
+        });
+        app(RustTaskCancelEffects::class)->relay();
+        expect(DB::table('rust_task_cancel_effects')->count())->toBe(0);
+    } else {
+        DB::table('rust_cluster_router_unset_notices')->insert([
+            'operation_id' => $operation->id, 'cluster_id' => 3, 'created_notice_id' => $ids[0], 'updated_notice_id' => $ids[1],
+        ]);
+        app(RustRouterUnsetNotices::class)->relay();
+        expect(DB::table('rust_cluster_router_unset_notices')->count())->toBe(0);
+    }
+
+    // The broadcast failed: both Operation notices stay for the relay instead of being lost.
+    expect(array_filter($reverb->sent, static fn (array $sent): bool => str_starts_with($sent['type'], 'operation.')))->toBe([])
+        ->and(DB::table('rust_firewall_notices')->whereIn('id', $ids)->count())->toBe(2);
+
+    $reverb->failing = false;
+    app(RustFirewallNotices::class)->relay();
+
+    $sent = array_values(array_filter($reverb->sent, static fn (array $sent): bool => str_starts_with($sent['type'], 'operation.')));
+    expect(array_column($sent, 'type'))->toBe(['operation.created', 'operation.updated', 'operation.updated'])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+})->with(['task-cancel', 'router-unset']);
 it('keeps publishing later notices to the machine bus once each while Reverb refuses the head notice', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
     $reverb = reverb_recorder(failing: true);
@@ -385,6 +443,57 @@ it('keeps publishing later notices to the machine bus once each while Reverb ref
     expect(array_column($reverb->sent, 'id'))->toBe([21, 22, 23])
         ->and($bus->published)->toHaveCount(3)
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
+});
+
+it('moves the machine bus past the first page during a long Reverb outage, once per notice and in order', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder(failing: true);
+    $bus = NatsTestClient::install();
+    foreach (range(1, 40) as $id) {
+        DB::table('rust_firewall_notices')->insert(['type' => 'activity.created', 'fleet' => true, 'notice' => json_encode([
+            'id' => 100 + $id, 'request_id' => sprintf('11111111-2222-4333-8444-%012d', $id), 'command' => 'firewall:allow',
+            'status' => 'running', 'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null, 'duration_ms' => null,
+            'occurred_at' => '2026-01-01T00:00:00+00:00',
+        ], JSON_THROW_ON_ERROR)]);
+    }
+    $relay = app(RustFirewallNotices::class);
+    foreach (range(1, 5) as $tick) {
+        $relay->relay();
+    }
+
+    expect($reverb->sent)->toBe([])
+        ->and($bus->published)->toHaveCount(40)
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(40);
+});
+
+it('keeps the bus cursor below a notice a batch still hides, so it reaches the bus once released during a Reverb outage', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    reverb_recorder(failing: true);
+    $bus = NatsTestClient::install();
+    $operation = Operation::query()->create([
+        'kind' => 'cluster.router_unset', 'target_type' => 'cluster', 'target_id' => 3, 'status' => OperationStatus::Succeeded, 'input' => [],
+    ]);
+    $notice = static fn (int $id): array => ['type' => 'activity.created', 'fleet' => true, 'notice' => json_encode([
+        'id' => $id, 'request_id' => sprintf('11111111-2222-4333-8444-%012d', $id), 'command' => 'firewall:allow', 'status' => 'running',
+        'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null, 'duration_ms' => null, 'occurred_at' => '2026-01-01T00:00:00+00:00',
+    ], JSON_THROW_ON_ERROR)];
+    $hidden = DB::table('rust_firewall_notices')->insertGetId($notice(301));
+    DB::table('rust_cluster_router_unset_notices')->insert([
+        'operation_id' => $operation->id, 'cluster_id' => 3, 'created_notice_id' => $hidden, 'updated_notice_id' => $hidden,
+    ]);
+    foreach ([302, 303, 304] as $id) {
+        DB::table('rust_firewall_notices')->insert($notice($id));
+    }
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+    expect($bus->published)->toHaveCount(3);
+
+    app(RustRouterUnsetNotices::class)->relay();
+    $relay->relay();
+
+    expect($bus->published)->toHaveCount(4)
+        ->and(json_decode($bus->requests['orbit.events.activity.created']->body, true)['id'])->toBe(301);
 });
 
 it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {

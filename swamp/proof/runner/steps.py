@@ -556,11 +556,22 @@ def record(run, args):
 
 
 def service(run, args):
-    """`active` or `inactive` checks a unit; `stop` and `start` change it. A unit the case stopped is started again in the case's
-    cleanup, so a failed case does not leave it down."""
+    """`active` or `inactive` checks a unit; `stop` and `start` change it; `pause` and `resume` freeze and thaw every process of
+    the unit (SIGSTOP, SIGCONT) without restarting it. The case's cleanup starts a unit it stopped and resumes a unit it paused,
+    so a failed case leaves neither down. Cleanup resumes every unit the case ever paused, resumed or not (SIGCONT is harmless)."""
     node = nodes_of(run, 'service', args['on'])[0]
-    if args['state'] not in ('active', 'inactive', 'stop', 'start'):
-        raise Infra('service state is active, inactive, stop or start')
+    if args['state'] not in ('active', 'inactive', 'stop', 'start', 'pause', 'resume'):
+        raise Infra('service state is active, inactive, stop, start, pause or resume')
+    if args['state'] in ('pause', 'resume'):
+        signal = 'SIGSTOP' if args['state'] == 'pause' else 'SIGCONT'
+        done = run.fleet.sh(node, shlex.join(['systemctl', 'kill', '--signal=' + signal, args['name']]))
+        run.evidence_text('service-' + args['name'] + '.txt', done.stdout + done.stderr)
+        paused = run.__dict__.setdefault('paused_services', [])
+        if done.returncode:
+            return [f'service {node}: {args["state"]} failed: {done.stderr}']
+        if args['state'] == 'pause' and (node, args['name']) not in paused:
+            paused.append((node, args['name']))
+        return []
     verb = args['state'] if args['state'] in ('stop', 'start') else 'is-active'
     done = run.fleet.sh(node, shlex.join(['systemctl', verb, args['name']]))
     run.evidence_text('service-' + args['name'] + '.txt', done.stdout + done.stderr)
@@ -1228,6 +1239,9 @@ def cleanup(run):
     for process in run.background:
         process.finish(CLEANUP_SECONDS)
     run.background.clear()
+    for node, name in getattr(run, 'paused_services', ()):
+        run.fleet.sh(node, shlex.join(['systemctl', 'kill', '--signal=SIGCONT', name]))
+    run.__dict__.pop('paused_services', None)
     for node, name in getattr(run, 'stopped_services', ()):
         run.fleet.sh(node, shlex.join(['systemctl', 'start', name]))
     run.__dict__.pop('stopped_services', None)
@@ -1611,15 +1625,17 @@ def websocket_facts(run, args):
     its public app ID and key), `operation` (kind, status, error code and engine owner), `serving` with `seconds` (waits for the
     no-runtime rule to answer that value), `reverb` (joins Reverb with the app's key and subscribes to a private channel signed with
     its stored secret), `reverb_key` (joins with a bare key: accepted, or the pusher:error code) or `held` with `seconds` (what
-    became of a `websocket_hold` socket: open, or closed with its close code). `expect` checks paths of the facts; `save` binds
-    values of them. No secret leaves the guest."""
-    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb', 'reverb_key', 'held') if key in args]
+    became of a `websocket_hold` socket: open, or closed with its close code, and after a 4201 close whether Reverb refused a
+    subscription signed with the secret from before the rotation) or `env` with `instance` and `app` (whether the Instance's
+    stored REVERB_* values match the app; booleans only). `expect` checks paths of the facts; `save` binds values of them. No
+    secret leaves the guest."""
+    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb', 'reverb_key', 'held', 'env') if key in args]
     if len(modes) != 1:
-        raise Infra('websocket_facts needs one of registry, app, operation, serving, reverb, reverb_key or held')
+        raise Infra('websocket_facts needs one of registry, app, operation, serving, reverb, reverb_key, held or env')
     if modes[0] == 'held':
         facts = held_socket(run, args['held'], int(args.get('seconds', 0)))
     else:
-        request = {modes[0]: args[modes[0]], **({'seconds': args['seconds']} if 'seconds' in args else {})}
+        request = {modes[0]: args[modes[0]], **{key: args[key] for key in ('seconds', 'within', 'since') if key in args}}
         if modes[0] in ('reverb', 'reverb_key'):
             request.update(reverb_endpoint())
         done = run.fleet.sh('gateway', websocket_facts_command(), timeout=int(args.get('seconds', 0)) + 60, stdin_text=json.dumps(request))
@@ -1676,8 +1692,10 @@ def held_socket(run, name, seconds):
     run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)} sh {shlex.quote(file)}', timeout=seconds + 10)
     lines = [json_line(line) for line in run.fleet.sh('gateway', f'cat {shlex.quote(file)}').stdout.splitlines() if line.strip()]
     end = next((line for line in lines if line.get('event') in ('closed', 'ended')), None)
+    old = next((line for line in lines if line.get('event') == 'old_secret'), None)
     return {'subscribed': any(line.get('event') == 'subscribed' for line in lines), 'open': end is None,
-            'closed': bool(end and end['event'] == 'closed'), 'code': (end or {}).get('code')}
+            'closed': bool(end and end['event'] == 'closed'), 'code': (end or {}).get('code'),
+            'old_secret_refused': old.get('refused') if old else None}
 
 
 def vault_account(run):

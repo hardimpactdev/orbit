@@ -43,7 +43,8 @@ apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:w
 apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
 apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
-apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy
+apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy websocket:app:rotate
+apps/gateway-rust/src/families/core_ops/websocket_admission/rotation.rs  websocket:app:rotate
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
 apps/gateway-rust/src/families/database/create.rs  database:create
@@ -80,6 +81,7 @@ swamp/ansible/files/gateway-web/orbit-bw-install           vault:setup vault:syn
 swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
 swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
+swamp/proof/websocket/app-rotate.cases.yaml                websocket:app:rotate
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove
 apps/cli/app/Support/CommandVocabulary/firewall.php        firewall:allow firewall:deny firewall:list firewall:remove
