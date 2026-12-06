@@ -145,7 +145,7 @@ jobs:
       - name: Refresh pinned APT indexes
         labels: {role: swamp}
         writes: true
-        guard: '${{ !((steps["Read manager version"].outputs.exitCode == 127 || (has(inputs.converge) && inputs.converge)) && "setup" in inputs.intent && inputs.intent.setup != null && inputs.intent.platform == "linux") || inputs.intent.setup.apt == null || !(steps.filter(k,k.startsWith("Read pinned APT state-")).exists(k,steps[k].outputs.status != "compliant")) }}'
+        guard: '${{ !((steps["Read manager version"].outputs.exitCode == 127 || (has(inputs.converge) && inputs.converge)) && "setup" in inputs.intent && inputs.intent.setup != null && inputs.intent.platform == "linux") || inputs.intent.setup.apt == null || !(steps.filter(k,k.startsWith("Read pinned APT state-")).exists(k,steps[k].outputs.stdout.trim() != "installed " + steps["Plan pinned manager"].outputs.apt_packages[int(k.split("-")[1])].version)) }}'
         task: {type: behavior, behaviorType: '@swamp/ssh', behaviorName: '${{ "tm-refresh-pinned-apt-indexes-"+string(inputs.node_id) }}', methodName: exec, globalArgs: *ref_0, inputs: {hosts: 'name:target', sudo: true, argv: '${{ steps["Plan pinned manager"].outputs.apt_update }}', timeoutSec: 905}}
   - name: phase_11
     dependsOn:
@@ -155,8 +155,8 @@ jobs:
       - name: Install pinned APT set
         labels: {role: swamp}
         writes: true
-        guard: '${{ !((steps["Read manager version"].outputs.exitCode == 127 || (has(inputs.converge) && inputs.converge)) && "setup" in inputs.intent && inputs.intent.setup != null && inputs.intent.platform == "linux") || inputs.intent.setup.apt == null || !(steps.filter(k,k.startsWith("Read pinned APT state-")).exists(k,steps[k].outputs.status != "compliant")) }}'
-        task: {type: behavior, behaviorType: '@swamp/ssh', behaviorName: '${{ "tm-install-pinned-apt-set-"+string(inputs.node_id) }}', methodName: exec, globalArgs: *ref_0, inputs: {hosts: 'name:target', sudo: true, argv: '${{ steps["Plan pinned manager"].outputs.apt_install_prefix + steps["Plan pinned manager"].outputs.apt_arguments.filter(a,steps["Read pinned APT state-"+string(a.index)].outputs.status != "compliant").map(a,a.argv) }}', timeoutSec: 905}}
+        guard: '${{ !((steps["Read manager version"].outputs.exitCode == 127 || (has(inputs.converge) && inputs.converge)) && "setup" in inputs.intent && inputs.intent.setup != null && inputs.intent.platform == "linux") || inputs.intent.setup.apt == null || !(steps.filter(k,k.startsWith("Read pinned APT state-")).exists(k,steps[k].outputs.stdout.trim() != "installed " + steps["Plan pinned manager"].outputs.apt_packages[int(k.split("-")[1])].version)) }}'
+        task: {type: behavior, behaviorType: '@swamp/ssh', behaviorName: '${{ "tm-install-pinned-apt-set-"+string(inputs.node_id) }}', methodName: exec, globalArgs: *ref_0, inputs: {hosts: 'name:target', sudo: true, argv: '${{ steps["Plan pinned manager"].outputs.apt_install_prefix + steps["Plan pinned manager"].outputs.apt_arguments.filter(a,steps["Read pinned APT state-"+string(a.index)].outputs.stdout.trim() != "installed " + steps["Plan pinned manager"].outputs.apt_packages[a.index].version).map(a,a.argv) }}', timeoutSec: 905}}
   - name: phase_12
     dependsOn:
       - job: phase_11

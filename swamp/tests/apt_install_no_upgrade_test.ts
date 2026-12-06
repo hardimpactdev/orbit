@@ -136,3 +136,14 @@ Deno.test("the Tool workflows read apt state with dpkg's own status, held or not
         assert(!names.some((name) => /^Check apt /.test(name)), `${file} keeps an apt-only check`);
     }
 });
+
+Deno.test("no expression reads the apt model's status from the dpkg reads that replaced it", async () => {
+    // An @swamp/ssh step has no `status` output: CEL fails with "No such key: status" and the whole run fails.
+    const text = await Deno.readTextFile(new URL("workflow-operation-tool-manager-setup.yaml", folder));
+    const reads = ["Read pinned APT state", "Check pinned APT packages"];
+    const offenders = text.split("\n").filter((line) =>
+        reads.some((name) => line.includes(name)) && /outputs\.status\b/.test(line)
+    );
+    assertEquals(offenders.map((line) => line.trim().slice(0, 120)), []);
+    assert(/Read pinned APT state-"\+string\(a\.index\)\]\.outputs\.stdout\.trim\(\) != "installed "/.test(text));
+});
