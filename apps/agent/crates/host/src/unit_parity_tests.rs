@@ -74,6 +74,10 @@ impl Script {
 }
 
 impl System for Script {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
+    }
+
     fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
         crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
     }
@@ -741,12 +745,12 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
         "--property=InvocationID",
         "--property=MainPID",
     ][..];
-    // A small main process: the test binary itself can outgrow the 256 MiB `max_bytes` cap in a debug build.
-    let mut main = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    let pid = main.id();
+    // A small running process to hash: the test binary itself can outgrow the 256 MiB an order may read.
+    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().expect("a child to read");
+    let pid = child.id();
     // spawn returns after the fork, before the exec: until then /proc/<pid>/exe is still this binary, and the read would
     // rightly see the executable change under it. Wait for the exec.
-    let sleep = std::fs::canonicalize("/bin/sleep").unwrap();
+    let sleep = std::fs::canonicalize("/usr/bin/sleep").unwrap();
     let started = std::time::Instant::now();
     while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() != Some(&sleep) {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "sleep never ran");
@@ -768,6 +772,6 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
 
     let stale = Script::new(vec![(properties, observation(B))]);
     assert_eq!(crate::unit_executable_read(&stale, &input).unwrap_err().code, "unit.executable_unreadable");
-    main.kill().unwrap();
-    main.wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
 }
