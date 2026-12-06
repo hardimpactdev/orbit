@@ -228,7 +228,7 @@ it('replaces an Orbit-marked drop-in only while it still holds what admission re
     expect($write['action'])->toBe('file.ensure')->and($write['input']['from_sha256'])->toBe(hash('sha256', $old));
 });
 
-it('records that Orbit installed the package only from a changing install receipt, and a disable carries it', function (): void {
+it('records that Orbit installed the package from its install receipt, and a disable carries it', function (): void {
     exporterNodes(ExporterMemberActions, ExporterFeatures);
     $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
     $id = $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])->assertAccepted()->json('data.id');
