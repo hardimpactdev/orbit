@@ -106,9 +106,9 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
-A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)). Those tasks make each Node's database and transient recipient keys and install the transient exec catalogue, but only a converge reports the keys, so only a converge enrolls them with the Gateway.
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/reference/verification-cases#the-agent-under-test)). Those tasks make each Node's database and transient recipient keys and install the transient exec catalogue, but only a converge reports the keys, so only a converge enrolls them with the Gateway.
 
-`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
+`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for proof copies (each copy consumes one CI place; [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires these copies):
 
 | Classification | Requirements | Behavior |
 | --- | --- | --- |
