@@ -63,9 +63,11 @@ The database also stores agent-reported Node facts, including the latest [`node:
 
 The Gateway seals each native Schedule's command with `ORBIT_HOME/gateway.schedule-material-key`, or with the file `ORBIT_SCHEDULE_MATERIAL_KEY_FILE` names when it is set. Back it up with the database: the stored commands open only with it.
 
-- **First start:** the engine consumer makes the key when it is absent and nothing was ever sealed. It writes the key beside the target and links it into place, so Gateways that share `ORBIT_HOME` never make two.
+- **First start:** the engine consumer makes the key only when it is absent and nothing was ever sealed.
+- **One key per `ORBIT_HOME`:** the key is written beside the target and linked into place. Gateways that share `ORBIT_HOME` never make two.
 - **Fingerprint:** the Gateway records the key's fingerprint and refuses a key that does not match. Each sealed row records the fingerprint of the key that sealed it.
-- **A lost key:** the Gateway never makes a new key while sealed commands or a recorded fingerprint exist. Restore the key from the backup. Until then, native Schedule runs fail as unavailable, and the engine consumer logs that the key is missing.
+- **A lost key:** the Gateway never makes a new key while sealed commands or a recorded fingerprint exist. Restore the key from the backup.
+- **Until it is back:** native Schedule runs fail as unavailable. The engine consumer logs that the key is missing.
 - **No rotation in phase 1:** the key stays the same for the life of the stored commands.
 
 ## Back up before an update
