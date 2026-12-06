@@ -293,7 +293,7 @@ async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
             Ok(())
         }
         Work::Read => {
-            let result = read(id, &input, end).await;
+            let result = read(&input, end).await;
             let _writer = WRITER.lock().await;
             let mut tx = gateway_db()?.begin().await?;
             claim(&mut tx, id).await?;
@@ -364,7 +364,7 @@ async fn identity_matches(input: &Input, deadline: Instant) -> bool {
     }
 }
 
-async fn read(id: i64, input: &Input, deadline: Instant) -> Result<Value, ReadError> {
+async fn read(input: &Input, deadline: Instant) -> Result<Value, ReadError> {
     let (identity, endpoint, pin) = input.transport()?;
     if !identity
         .matches_public_key(&input.public_key, deadline)
