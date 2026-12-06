@@ -1132,5 +1132,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
         // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
         (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
+        // `ssh.authorized_key.ensure` takes `state: "absent"`: every line holding the key goes, every other byte stays.
+        (5, "ssh.authorized_key.ensure", &["ssh.authorized_key.ensure_absent"]),
     ]
 }

@@ -323,7 +323,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `resolved.query.read` | The link used by one uncached DNS lookup | Built ([contract](#host-identity-and-network-checks)) | Verify split resolution of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
-| `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
+| `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge`; with `state: "absent"`, the key revocation of `node.remove` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
 | `systemd.guest_service.observe` | The same observation as `systemd.guest_service.read`, read only, so a plan observes it again while it runs | Built ([contract](#transient-services-in-incus-guests)) | Waiting on a `tasks.check` command |
@@ -832,7 +832,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 
 | Action | Signed input | Result and checks |
 | --- | --- | --- |
-| `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
+| `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. With `state: "absent"`, see [Remove an authorized key](#remove-an-authorized-key). |
 | `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
 | `file.overwrite_in_place` | `path`, `from_sha256`, `content` (a blob) | Rewrites the regular file through its own inode, so a single-file bind mount sees the new bytes. Answers 0 when it already holds them. Refuses links, missing files and changed files. |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
@@ -2352,6 +2352,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
 | `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
 | `resolved.link.ensure_revert` | `resolved.link.ensure` | `state: "reverted"` with `unless_path`: `resolvectl revert` behind its two guards |
+| `ssh.authorized_key.ensure_absent` | `ssh.authorized_key.ensure` | `state: "absent"`: every line holding the key goes; every other byte, the owner and the mode stay |
 | `file.read_entries_at` | `file.read` | Set `entries.allow_stopped: true` to read bounded directory names or a symlink target through Incus file access, including on stopped instances |
 | `file.ensure.link_at` | `file.ensure` | One symlink created through Incus file access, with its exact target read back |
 | `file.ensure.private_at` | `file.ensure` | A `0600` guest file with `private: true`, supplied to the Node without writing the content to the executor cache |
@@ -3839,6 +3840,10 @@ A read that saw run A answers A after B replaced the run, and a failed read neve
 The record stays small. An answer whose encoded outcome is over 4 KiB (`MAX_FIRST_ANSWER_BYTES`) is journaled and answered as `executor.answer_too_large`; the read of a run is a few short fields, and a failure keeps only its code. The signed-read path refuses a journaled read (`executor.not_a_read`): its `operation` `read:<target>` is the same for every read of the target, so the order takes the durable order stream as an Operation's step. Without `replay`, a read is unchanged: outside the journal and the target lock, and a resend is a fresh read.
 
 The option keeps the reads within the [five conditions](#what-a-primitive-may-be). Each still reads one unit or one container and holds no Orbit name. It takes one more typed value from the order and changes nothing. The answer is kept in the executor's own journal, which every order already uses.
+
+## Remove an authorized key
+
+With `state: "absent"` (feature `ssh.authorized_key.ensure_absent`), `ssh.authorized_key.ensure` removes Orbit's key from the file. It removes every line that holds the key, also a line behind an options prefix such as `from="…",no-pty`. It keeps every other byte, the owner and the mode. It answers how many lines it removed, so a repeat answers 0. A missing file holds no key and answers 0. `node.remove` revokes the Gateway's and the Swamp Node's keys this way.
 
 ## Network observation
 
