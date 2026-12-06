@@ -525,12 +525,6 @@ fn main() -> ExitCode {
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     let command = std::env::args().nth(1);
-    if let Some(exit) = command
-        .as_deref()
-        .and_then(families::conn_tasks::proof::dispatch)
-    {
-        return exit;
-    }
     let executor_proof_socket =
         std::env::var_os("SPIKE_EXECUTOR_PROOF_SOCKET").filter(|p| !p.is_empty());
     let private_executor_proof =

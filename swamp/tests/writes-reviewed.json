@@ -1,5 +1,5 @@
 {
- "maxUnreviewed": 143,
+ "maxUnreviewed": 142,
  "nativeDataMethods": {
   "@nckrtl/ansible-input#baseInventorySource": "Validates admitted public metadata and reads the fixed bundled collector.",
   "@nckrtl/analytics-runtime#observe": "Compares supplied container observations and writes only Swamp metadata.",
@@ -512,12 +512,6 @@
    "environment": "idempotent",
    "suspend": "unreviewed"
   },
-  "operation-proof-run-copy": {
-   "Read the steps to skip": "read-only",
-   "Read the workspace commit": "read-only",
-   "Remove the run folder": "idempotent",
-   "Report": "read-only"
-  },
   "operation-route-caddy": {
    "Check the Caddyfile": "idempotent",
    "Check the connection": "read-only"
@@ -606,30 +600,6 @@
   },
   "project-dependency-evidence": {
    "pr-${{ self._index }}": "read-only"
-  },
-  "proof-copy-fleet-reset": {
-   "result": "read-only",
-   "cleanup": "idempotent"
-  },
-  "proof-fleet-restore": {
-   "Read the container state": "read-only",
-   "Wait for cloud-init": "read-only",
-   "Wait for systemd boot": "read-only"
-  },
-  "proof-fleet-verify": {
-   "Check the main verdicts": "read-only",
-   "budgets": "read-only",
-   "Name replay cases": "read-only",
-   "Read runner capabilities": "read-only",
-   "Read the nested checkout": "read-only",
-   "Read the runner plan": "read-only",
-   "Select replay cases": "read-only",
-   "plan": "unreviewed",
-   "runner seconds": "read-only",
-   "report": "read-only"
-  },
-  "proof-fleet-verify-batch": {
-   "report": "read-only"
   },
   "route-certificate-publish": {
    "Read the account": "read-only",

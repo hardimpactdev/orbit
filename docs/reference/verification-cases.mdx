@@ -215,8 +215,9 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 
 | Step | Phase | Purpose |
 | --- | --- | --- |
-| `env_host_fixture` | `setup` | Plant a labelled case input: a host checkout that `instance:migrate` has not moved yet, which no current product path makes. It plants one Instance row on app-dev through `tools/swamp-proof-guest/env-import-facts.php`, under a Project from the public API. It makes the folder `/home/orbit/proof-env-<hex>-<name>` as the Node user, and with `env` a `.env` that `owner` holds (default the Node user, `root` for a foreign file). `laravel` marks the Instance as Laravel. `save` binds the Instance ID. |
-| `env_prod_fixture` | `setup` | Make a production Instance on app-prod with no release, through the public CLI only: `instance:clone` of the fleet's one active `default` Instance on app-dev. The clone makes the production account, its home and that home's `.env`. `save` binds the new Instance ID. |
+| `env_host_fixture` | `setup` | Plant a labelled case input: a host checkout that `instance:migrate` has not moved yet, which no current product path makes. It plants one Instance row on app-dev through `tools/swamp-proof-guest/env-import-facts.php`, under a Project from the public API. It makes the folder `/home/orbit/proof-env-<hex>-<name>` as the Node user and binds it as `<save>.path`, and with `env` a `.env` that `owner` holds (default the Node user, `root` for a foreign file). `laravel` marks the Instance as Laravel. `save` binds the Instance ID. |
+| `env_prod_fixture` | `setup` | Make a production Instance on app-prod with no release, through the public CLI only: `instance:clone` of the fleet's one active `default` Instance on app-dev. The clone makes the production account, its home and that home's `.env`. `save` binds the new Instance ID, and `<save>.home` its production home. |
+| `env_file` | `expect` | Read what a Node holds at `path` (`on`, default app-dev), never a value: its type, owner, group and mode, the SHA-256 of its bytes, and its dotenv key names, sorted and as `has.<KEY>`. A missing file answers `state: absent`. |
 | `env_values` | `expect` | Read what the Gateway stores for `instance` after an import (`env-import-facts.php` `values`): its key names, and the SHA-256 of each value. No value leaves the nested Gateway. `expect` checks the answer. |
 
 ### Firewall
@@ -265,10 +266,19 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | --- | --- | --- |
 | `container_facts` | `setup`, `expect` | One Docker container on the Node `on`, by its exact `name`: present or absent, its status, image, whether the image is pinned by digest, restart policy and count, Orbit's labels, and whether its environment names `env_name` (names only, never a value). `expect` checks paths of those facts. |
 | `container_plant` | `setup`, `act` | Labelled case input on the Node `on`: `kind: foreign` replaces the Process container `name` with one of the same name and image that carries none of Orbit's labels, so the Process stops owning it. |
-| `path_facts` | `setup`, `expect` | One path on the Node `on`: its type (file, directory or absent), and when present its octal mode and owner. `expect` checks paths of those facts. |
+| `http_probe` | `setup`, `expect` | Require text in a successful HTTP response from a fleet Node. |
+| `path_facts` | `setup`, `expect` | Read type, mode and owner. Save a fingerprint to compare file contents, inode and modification time after the Operation. |
 | `process_compare` | `expect` | Record the timings of the process lane's steps in the evidence. |
 | `unit_facts` | `setup`, `expect` | One systemd unit on the Node `on` as process:create leaves it: its load, active, sub and file state and `User=`, and its file under `/etc/systemd/system` (presence, mode, owner, and the `marker` line X-Orbit-Process-ID). `expect` checks paths of those facts. |
-| `unit_plant` | `setup`, `act` | Labelled case input on the Node `on`: `kind: strip_marker` removes Orbit's X-Orbit-Process-ID line from the unit's file, so the Process stops owning the file. |
+| `unit_plant` | `setup`, `act` | Labelled case input. `strip_marker` removes the Process ownership marker. `remove` deletes the unit file and reloads systemd. |
+
+### Project
+
+| Step | Phase | Purpose |
+| --- | --- | --- |
+| `detect_fixture` | `setup` | The [Project inspection fixture](#the-project-inspection-fixture). `head` and `releases` set what the stub forge and registry serve. `reset_log: false` keeps the stub's request log. `credentials: false` plants no App key. Runs alone. |
+| `detect_plant` | `setup` | Labelled case input. `age` makes the registry check and some cached facts older. `app: clear` removes the App credentials. `project` plants a Project row that the checked-in policy does not name and turns its maintenance on through the API. Runs alone. |
+| `detect_facts` | `setup`, `expect` | Read what an inspection left: the Project's inspection row, the registry facts cache and the stub's requests since its log was reset. `save` binds paths; `expect` checks them. No key or token is read. |
 
 ### Vault
 
