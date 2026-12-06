@@ -965,8 +965,9 @@ mod tests {
                 "content":{"offset":k * range,"base64":base64::engine::general_purpose::STANDARD.encode(&body[start..end])}}),
             )
         };
-        let direct = json!({"application":"/app"});
-        let input = json!({"direct_provisioning": direct});
+        let input = json!({"branch":"main", "rust_clone":{"repository":"https://git.test/example.git"},
+            "direct_provisioning":{"user":"app","checkout":"/app","application":"/app",
+                "home":{"path":"/home/app","state":"/var/lib/example/41"}}});
         let mut outputs = Outputs::from([(format!("{TARGET_COMPOSER}0"), chunk(0, "s"))]);
         let step = |k: u64| {
             Step::host(
