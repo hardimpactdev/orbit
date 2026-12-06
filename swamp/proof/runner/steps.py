@@ -1701,7 +1701,8 @@ main = f'orbit-process-{process}-plausible'
 oneshots = subprocess.run(['docker', 'ps', '-a', '--filter', 'label=orbit.analytics.operation', '--format', '{{.Names}}'],
                           capture_output=True, text=True).stdout.split()
 try:
-    code = urllib.request.urlopen(health, timeout=10).status
+    # Direct, as Orbit's own health checks read it: never through the Node's egress proxy.
+    code = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(health, timeout=10).status
 except Exception as error:
     code = getattr(error, 'code', 0)
 print(json.dumps({'main': inspect(main), 'previous': inspect(main + '-previous'), 'oneshots': sorted(oneshots), 'health': code}))

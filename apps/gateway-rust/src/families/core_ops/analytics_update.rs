@@ -697,7 +697,8 @@ pub(crate) async fn admit(
         .bind(id)
         .statement()
         .await?;
-    crate::firewall_notices::operation(&mut tx, id, true, false).await?;
+    // The Operation's status also goes out on private-orbit, as PHP's broadcaster sends analytics.update.
+    crate::firewall_notices::operation(&mut tx, id, true, true).await?;
     let response = public_http::operation_receipt(&mut tx, id, request_id).await?;
     tx.commit().await?;
     drop(writer);
@@ -733,10 +734,11 @@ fn seen(observed: Option<&Value>, input: &Value) -> Seen {
     {
         return Seen::Foreign;
     }
-    if labels["orbit.process.spec"] == input["before"]["spec"] {
-        Seen::Before
-    } else if labels["orbit.process.spec"] == input["after"]["spec"] {
+    // After first: an update to the version that already runs has the same spec before and after, and is applied.
+    if labels["orbit.process.spec"] == input["after"]["spec"] {
         Seen::After
+    } else if labels["orbit.process.spec"] == input["before"]["spec"] {
+        Seen::Before
     } else {
         Seen::Foreign
     }
@@ -1143,7 +1145,7 @@ pub(crate) async fn project(
             return engine::change(
                 tx,
                 row.id,
-                false,
+                true,
                 "status='succeeded', finished_at=?, lock_key=null, current_step=null, failed_step=null,
                  error_code=null, result=?",
                 vec![json!(engine::now()), result],
@@ -1194,7 +1196,7 @@ pub(crate) async fn project(
     engine::change(
         tx,
         row.id,
-        false,
+        true,
         "status=?, finished_at=?, lock_key=null, current_step=null, failed_step=?, error_code=?, result=?",
         vec![
             json!(status),
@@ -1447,6 +1449,23 @@ mod tests {
     #[test]
     fn an_already_applied_version_only_checks_health_and_stages_no_removal() {
         let input = input();
+        let planned = walk(
+            &input,
+            &[
+                ("read-main", "done", Some(observed(&input, "after", 'a'))),
+                ("read-previous", "done", Some("null".into())),
+            ],
+        );
+        assert_eq!(
+            planned,
+            ["read-main", "read-previous", "check-health-wait", "finish"]
+        );
+    }
+
+    #[test]
+    fn the_pinned_version_again_is_already_applied_even_when_before_and_after_share_a_spec() {
+        let mut input = input();
+        input["before"]["spec"] = input["after"]["spec"].clone();
         let planned = walk(
             &input,
             &[

@@ -153,12 +153,12 @@ cases:
             - {path: health, equals: 200}
       - api:
           method: GET
-          path: "processes/${plausible}"
+          path: "processes?node=app-dev"
           expect:
             status: 200
             json:
-              - {path: data.runtime_config.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
-              - {path: data.status, equals: active}
+              - {path: "data[name=plausible].runtime_config.image", equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+              - {path: "data[name=plausible].status", equals: active}
       - database_facts:
           operation: "${op}"
           expect:
@@ -240,12 +240,12 @@ cases:
             - {path: oneshots, equals: []}
       - api:
           method: GET
-          path: "processes/${plausible}"
+          path: "processes?node=app-dev"
           expect:
             status: 200
             json:
-              - {path: data.status, equals: active}
-              - {path: data.runtime_config.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+              - {path: "data[name=plausible].status", equals: active}
+              - {path: "data[name=plausible].runtime_config.image", equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
       - plausible_fault: {on: app-dev, do: start_clickhouse}
 
   - id: mcp-already-applied
