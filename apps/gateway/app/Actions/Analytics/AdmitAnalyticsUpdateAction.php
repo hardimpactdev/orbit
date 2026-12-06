@@ -92,7 +92,7 @@ final readonly class AdmitAnalyticsUpdateAction
             $copies = app(SwampCommandStep::class);
             $operation->update(['input' => [...$operation->input, 'execution_secrets' => [
                 'environment' => $copies->executionCopy('orbit-control-inputs', 'process-create-operation-'.$operation->id, $environmentContent),
-                'legacy_spec' => $copies->executionCopy('orbit-control-inputs', 'analytics-legacy-spec-operation-'.$operation->id, $this->docker->legacySpecHash($process, $target)),
+                'legacy_spec' => $copies->executionCopy('orbit-control-inputs', 'analytics-legacy-spec-operation-'.$operation->id, $this->docker->legacySpecHash($process, $target)."\n"),
             ]]]);
         }
 
