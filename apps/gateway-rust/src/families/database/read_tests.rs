@@ -187,3 +187,21 @@ fn the_read_step_row_keeps_only_counts() {
     let inspect = json!({"id":"c","started_at":"t"});
     assert_eq!(step_record("inspect-container", &inspect), inspect);
 }
+
+#[test]
+fn an_external_answer_must_say_so() {
+    let intent = json!({"external":true,"mode":"tables","table":null,"database":"shop"});
+    let outcome = |value: Value| Outcome::Output {
+        stdout: value.to_string(),
+    };
+    let answer = json!({"external":true,"database":"shop","columns":["name"],"rows":[["a"]],"truncated":false});
+    assert!(matches!(
+        verdict(READ_STEP, &intent, None, outcome(answer)),
+        Verdict::Proof(_)
+    ));
+    let managed = json!({"id":"c","started_at":"t","database":"shop","columns":["name"],"rows":[["a"]],"truncated":false});
+    assert!(matches!(
+        verdict(READ_STEP, &intent, None, outcome(managed)),
+        Verdict::Failed { .. }
+    ));
+}

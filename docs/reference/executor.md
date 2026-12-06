@@ -169,7 +169,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `database.removal.drop` | The databases and users a removal read found Orbit's, dropped by OID behind a journaled connection fence (PostgreSQL) or after a fresh check in the same session (MySQL) | Built ([contract](#managed-database-removal)) | The fence, drop, check and restore batches of the `operation-database-destroy` workflow |
 | `database.removal.read` | The classification of one connection's owner, extra users and databases, and what still uses them, on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-removal)) | The blocker query of the `operation-database-destroy` drop batch |
 | `database.schema.create` | The planned databases of one owner and their grants on one exact PostgreSQL or MySQL run | Built ([contract](#managed-database-creation)) | The database and grant part of the `operation-database-create` batch |
-| `database.sql.read` | One bounded read as the connection's user in a `READ ONLY` transaction on one exact PostgreSQL or MySQL run, answered as text | Built ([contract](#database-reads)) | `database.read` (query, tables, schema, describe) |
+| `database.sql.read` | One bounded read as the connection's user, answered as text: a managed or external server's `READ ONLY` transaction, or a SQLite file opened read only | Built ([contract](#database-reads)) | `database.read` (query, tables, schema, describe) |
 | `directory.create.private` | One vacant directory created with mode `0700` | Built; [its contract](#a-directory) | Stage a private archive |
 | `directory.discard` | One directory removed by device and inode | Built; [its contract](#a-directory) | Discard an introduced checkout after a failed transfer |
 | `directory.publish_if_absent` | Move one prepared directory to a vacant name on the same filesystem | Built; [its contract](#conditional-files-and-apt-observations) | Publish a checked release directory |
@@ -1307,7 +1307,7 @@ Any failure with a known outcome, a timeout included, gives each surviving fence
 
 ##### Database reads
 
-`database:query` (without `write`), `database:tables`, `database:schema` and `database:describe` start a `database.read` that runs `database.sql.read` on the server Node's executor, after the usual exact-run container read. No `psql` or `mysql` client runs.
+`database:query` (without `write`), `database:tables`, `database:schema` and `database:describe` start a `database.read` that runs `database.sql.read`. A managed server's read runs on the server Node's executor, after the usual exact-run container read. A registered external database's read runs on the Gateway Node's executor, and a SQLite file's read on the file's Node. No `psql`, `mysql` or `sqlite3` client runs.
 
 `database.sql.read` (read only, sealed to the database recipient) takes `driver`, `run` (as above, with the connection's user as `run.user`), `database`, `mode` (`query`, `tables`, `schema` or `describe`) and `table` (for `describe`). The sealed secret holds the connection's password and, for a query, the caller's SQL. The Gateway stores that SQL only encrypted, so it never enters the order input. The action:
 
@@ -1320,6 +1320,19 @@ Any failure with a known outcome, a timeout included, gives each surviving fence
 4. answers `columns`, `rows` and `truncated`. It stops at 500 rows or 64 KiB of values.
 
 Values are the server's text: PostgreSQL's simple query protocol and MySQL's text protocol. A MySQL value that is not UTF-8 has each invalid byte sequence replaced by U+FFFD. SQL NULL is `null`. An empty PostgreSQL result still names its columns: the action prepares the statement without running it. The Gateway shapes the answer into the Operation's result and redacts the password and credential-shaped text from it. A refused or failed read fails the Operation with `database.query_failed`, and an unknown table with `database.table_missing`.
+
+A registered external PostgreSQL or MySQL database takes `external` (its `host`, `port` and the connection's `user`) in place of `run`, and no container read comes first. The sealed secret holds the stored password. The action checks that the host is one name or address, then logs in the same way, with TLS preferred for both drivers, inside a 40-second limit. The password never enters an argument list, an environment or a log.
+
+A SQLite file takes `file` (its `path` and the `owner` account) in place of `run`, and its sealed secret holds only the SQL. The executor reads the file in a helper: a copy of its own binary, started single-threaded with an empty environment. The executor itself never changes its user, since it runs many threads. The helper:
+
+1. becomes the owner: no supplementary groups, the owner's group, then its user, and refuses uid 0 or a way back to root;
+2. opens the path with `openat2`, refusing a symbolic link anywhere in it, and requires a regular file;
+3. opens it read only with SQLite and checks that it is the same file, by device and inode;
+4. sets `query_only`, a 10-second busy timeout and a limit of no attached databases;
+5. runs the statement under an authorizer that allows only reads and the read pragmas the Gateway allows. It refuses writes, `ATTACH`, `DETACH`, `VACUUM`, extensions and file functions;
+6. answers as the other drivers do, within the same limits, and exits.
+
+Because the helper is the owner, SQLite makes any side file it needs, such as a `-shm` for a WAL file, with the owner's account, as the application would. A file that is missing, unreadable or not the owner's fails the read with `database.query_failed`. SQLite is bundled in the executor (rusqlite, MIT; SQLite is public domain).
 
 Each read takes its own fence (`database_read:<id>`), so reads of one connection run side by side.
 

@@ -493,13 +493,14 @@ pub fn main(args: &[String]) -> i32 {
                 writeln!(io::stdout().lock(), "{}", u32::from(changed))
                     .map_err(|error| error.to_string())
             }),
+        [orbit_executor_host::SQLITE_READ_SUBCOMMAND] => orbit_executor_host::sqlite_read_helper(),
         ["relay"] => relay::relay(
             Path::new(SOCKET_PATH),
             io::stdin().lock(),
             io::stdout().lock(),
         )
         .map_err(|error| error.to_string()),
-        _ => Err("usage: orbit-agent execute serve | relay | firewall-restore <table> <interface> <port> | git-guarded-branch-rename".to_owned()),
+        _ => Err("usage: orbit-agent execute serve | relay | firewall-restore <table> <interface> <port> | git-guarded-branch-rename | sqlite-read".to_owned()),
     };
     match result {
         Ok(()) => 0,
