@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -301,6 +301,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
+| `systemd.unit.active_list` | The local system manager’s active services that match one to eight service globs | Built; [its contract](#bounded-host-reads) | Active database and analytics services of `node.base_inventory` |
 | `systemd.unit.failed_list` | The local system manager’s failed units | Built; [its contract](#bounded-host-reads) | Fleet reboot assessment |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -894,6 +895,7 @@ The sealed message binds the signed action, step, Node and complete input with `
 | Action | Input | Answer |
 | --- | --- | --- |
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
+| `systemd.unit.active_list` | `patterns`, one to eight service globs of letters, digits, `:_.@-` and `*` ending in `.service`, and `timeout_seconds` from 1 to 10 | `{"units":[]}` with the matching active service names, sorted. It runs `systemctl list-units --state=active --type=service` with the patterns after `--`. The read fails with `systemd.unit_active_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
@@ -3294,6 +3296,8 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 With `"replay": "first"` (feature `docker.container.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
+With `presence`, `runtime: true` (feature `docker.container.read_runtime`) adds `runtime` `{"running", "pid", "restart_count"}` from the same inspect: `State.Running`, `State.Pid` (0 without a process) and `RestartCount`. A running container without a process fails. The base inventory reads it for each services container.
+
 `labels` (feature `docker.container.read_membership`) is the list of label names to return. An order without it answers only `id`, `started_at`, `status` and `image`. An executor reports the feature. An older executor refuses the field, so a flow sends it only to a Node that reports it.
 
 The list holds 0 to 32 names. Each name is 1 to 256 bytes, with no whitespace or control character, and no name is repeated. Any other shape fails `docker.input_invalid` before any request. An explicit `null` fails the same way. A positional order has no slot for `labels`, and an added element is still refused.
@@ -3425,6 +3429,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
+| `docker.container.read_runtime` | `docker.container.read` | `runtime: true` with `presence`: whether the run runs, its main process ID and its restart count |
 
 ### The instance family
 

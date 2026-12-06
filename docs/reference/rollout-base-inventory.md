@@ -3,6 +3,7 @@ title: "Read the rollout base inventory"
 description: "Collect fixed, read-only evidence before and after a bounded Node base rollout."
 covers:
   - apps/gateway/app/{Actions,Domain}/Nodes/*BaseInventory*
+  - apps/gateway-rust/src/families/node_tool/{inventory,inventory_receipt}.rs
   - apps/gateway/app/Http/Controllers/Api/NodeBaseInventoryController.php
   - swamp/workflows/workflow-operation-node-base-inventory.yaml
   - swamp/extensions/behaviors/operations/node-base-inventory/**
@@ -10,21 +11,53 @@ covers:
 
 # Read the rollout base inventory
 
-Send a bodyless `POST /api/v1/nodes/{node}/base-inventory` to collect read-only evidence around a bounded Node base rollout. Any query string or request body returns `422 validation.failed`. The endpoint requires an active WireGuard caller with access to the target Node. It accepts only the fixed fleet allowlist (Nodes `4`, `17`, and `209`; others return `422 node.base_inventory_unsupported`). It returns HTTP `202` with an [Operation](/reference/operations), or `503 node.base_inventory_unavailable` if SSH host keys, `agent_secret_hash`, or the WebSocket port are missing. Use a new `Idempotency-Key` per capture.
+Send a bodyless `POST /api/v1/nodes/{node}/base-inventory`, or call the MCP tool `node-base-inventory`, to collect read-only evidence around a bounded Node base rollout. Any query string or request body returns `422 validation.failed`. The endpoint requires an active WireGuard caller with access to the target Node. It returns HTTP `202` with an [Operation](/reference/operations). Use a new `Idempotency-Key` per capture.
+
+## The profile
+
+The Node's active roles choose the profile, in this order:
+
+1. **services:** a `database`, `websocket` or `analytics` role.
+2. **router:** a `router` role.
+3. **swamp:** a `swamp` role.
+
+A Node with none of these roles returns `422 node.base_inventory_unsupported`. In the production fleet the order keeps Node 4 as router, Node 17 as services and Node 209 as swamp.
+
+Only the services profile runs, on the Node's executor. The router profile follows with its native network reads, and the swamp profile retires with Swamp. Until then both return `409 node.executor_unavailable`.
+
+## Refusals
+
+| Code | When |
+| --- | --- |
+| `422 node.base_inventory_unsupported` | The Node has none of the profile roles, or it is not an active, managed Linux Node. |
+| `503 node.base_inventory_unavailable` | The Node has no recorded agent verifier, or the Gateway has no WebSocket port. |
+| `409 node.executor_unavailable` | The profile is router or swamp, or the Node's executor lacks one of the reads below. Run `orbit node:converge <node> --base`. |
+
+Nothing is recorded for a refusal.
 
 ## How it works
 
 <div className="flow-at" data-chart="node/base-inventory"></div>
 
-The Gateway freezes expected base file digests and the pinned SSH target. It runs a read-only collector over pinned SSH and compares the installed agent secret without exposing secret bytes.
+The Gateway freezes the expected base file digests, the WebSocket port and the backing database and analytics containers. The Rust engine then sends typed, signed point reads to the Node's executor over NATS and builds the receipt from their answers. No program runs on the Node for the capture beyond what each read action does itself.
 
-The collector records platform, boot uptime, agent and base policy files, packages, timers, managed CLI paths, executor presence, and role-scoped service state. Router captures add WireGuard, firewall, and publication digests. Swamp captures add serve readiness, worker health, and renewal activity. Services captures add protected workloads, executor socket, WebSocket unit health, and active database or analytics services.
+| Evidence | Read |
+| --- | --- |
+| Base files: owner, group, mode, type and digest against the intent | `file.read`, with names from `/etc/passwd` and `/etc/group` |
+| Platform, kernel, boot id, uptime and kernel policy | `platform.read`, `machine.kernel.read`, `machine.boot.read`, and `file.read` of `/proc` |
+| Units, the running agent and executor | `systemd.unit.read` (runtime and restart count), `systemd.unit.executable.read` |
+| Active database and analytics services | `systemd.unit.active_list` |
+| Packages and the APT cache age | `package.read`, `file.stat` |
+| The managed CLI link and releases | `file.read` with `entries` |
+| Containers: run, process, restart count and start | `docker.container.read` with `runtime`, and `file.read` of `/proc/<pid>/stat` |
+| The WebSocket listener | `http.probe` with `status: "any"` |
+| The agent key | `file.private.match`: only a boolean leaves the Node |
+
+The agent key matches when the file holds the recorded verifier or, while a rekey is unsettled, its [pending key](/reference/node-agent#the-pending-secret). The verifiers travel encrypted in the Operation's private input and leave it when the capture ends. A missing file, unit or container is reported as `missing`, and a failed read as `read_error`.
+
+The receipt keeps the stock shape with two differences. Units no longer report their monotonic start and trigger times. A package's `state` is `installed` for any installed package.
 
 Take one capture before admission and one after settlement. Then compare public file digests, kernel policy, service starts, and network or publication digests.
-
-### Development setup
-
-In the Rust development setup, Node 17 can collect inventory from the Swamp identity holder. The Gateway validates the bounded services receipt and adds Doctor evidence from separately ingested facts. [Gateway environment](/reference/gateway-environment#rust-development-sockets)
 
 ## Read the Doctor evidence
 

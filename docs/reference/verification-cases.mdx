@@ -111,7 +111,7 @@ Each entry in `cases` defines one independent test (no cleanup needed because ba
 
 ## Steps
 
-The runner supports a closed set of steps (`swamp/proof/runner/spec.py`). JSON assertions (`json`, `operation`, `where`) take a `path` and one of `equals`, `absent: true`, `present: true` or `at_most`. The waits of `api`, `mcp`, `events` and `executor_families` run in the guest helpers under `tools/swamp-proof-guest`, never in step code.
+The runner supports a closed set of steps (`swamp/proof/runner/spec.py`). JSON assertions (`json`, `operation`, `where`) take a `path` and one of `equals`, `absent: true`, `present: true` or `at_most`. A path segment in double quotes is one literal key, dots and slashes included: `result.units."orbit-agent.service".active`. The waits of `api`, `mcp`, `events` and `executor_families` run in the guest helpers under `tools/swamp-proof-guest`, never in step code.
 
 | Step | Phase | Purpose |
 | --- | --- | --- |

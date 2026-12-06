@@ -1037,11 +1037,13 @@ The `instance.deploy` receipt plan covers the manual, unpinned host fast-forward
 
 The `instance.rollback` receipt plan selects a retained AppProd guest on an already converted Node. PHP binds the Instance hold, running deployment history and Node-scoped material. Rust owns candidate verification, guarded Caddy and selector publication, worker handover, reversal before verification, and the final independently observed selection. Enable it only on a Node that advertises every required primitive. Supported requests omit database listeners, a separate testing environment and scheduled timers.
 
+#### Node base inventory
+
+The services capture runs in the Rust engine without SSH. It sends typed point reads to the Node's executor, builds the stock receipt and validates it before the finish. It drops the encrypted verifiers when the capture ends. PHP adds Doctor evidence from independently ingested facts. [Rollout base inventory](/reference/rollout-base-inventory)
+
 #### Node operations using the Swamp SSH identity
 
 PHP binds the target, host pin, deadline and Rust owner before publishing an engine start. The worker runs on the Swamp identity holder and opens a fresh pinned SSH session for each admitted read. PHP projects the committed finish and can recover a finish while the worker is offline. [Gateway settings](/reference/gateway-environment#rust-development-sockets)
-
-For Node 17 base inventory, the worker sends the bound verifier on private stdin to the fixed collector, validates the services receipt and drops the private input. PHP adds Doctor evidence from independently ingested facts. [Rollout base inventory](/reference/rollout-base-inventory)
 
 SSH access convergence holds the managed account's key file across PHP and Rust writers. The Rust worker sends one signed append and checks the resulting access in a separate login. The Gateway records readiness and updates the footprint only after that login succeeds. A cancelled or expired operation with an outstanding append keeps its hold until the executor settles the append.
 
