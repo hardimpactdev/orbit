@@ -65,7 +65,11 @@ To prevent ClickHouse's default system log tables and background merges from exh
 
 ### Update Plausible
 
-`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`) and requires an active role and running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409). It never downgrades: a version older than the pinned one is refused (`analytics.version_downgrade`, 422), because migrations are not reversed. The Gateway pins the version's image by its index digest (`analytics.version_unknown` when the registry has no such version, `analytics.registry_unavailable` when the registry cannot be reached or answers an error), refuses while an earlier update's `migrate` still runs on the Node (`analytics.migration_running`, 409), and the analytics Node's executor runs `createdb` and `migrate`, moves the running container aside, starts the new one and checks `/api/health`. A Node whose executor cannot run the update is refused with `analytics.executor_unavailable` (409) before anything is recorded; converge it with `orbit node:converge <node> --base`.
+`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`). It requires an active role and a running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409). It never downgrades: a version older than the pinned one is refused (`analytics.version_downgrade`, 422), because migrations are not reversed.
+
+The Gateway pins the version's image by its index digest. A version the registry lacks is `analytics.version_unknown`. A registry that cannot be reached or answers an error is `analytics.registry_unavailable`. While an earlier update's `migrate` still runs on the Node, the update is refused with `analytics.migration_running` (409).
+
+The analytics Node's executor then runs `createdb` and `migrate`, moves the running container aside, starts the new one and checks `/api/health`. A Node whose executor cannot run the update is refused with `analytics.executor_unavailable` (409) before anything is recorded. Converge it with `orbit node:converge <node> --base`.
 
 The registry lookup honours the `HTTPS_PROXY` and `NO_PROXY` of the Gateway's `/etc/environment`, and only that lookup does; without them it connects directly.
 

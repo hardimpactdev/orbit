@@ -1984,7 +1984,9 @@ An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS 
 
 An order in main's shape runs main's `curl` command line and wait, byte for byte, but for one exception the next paragraph describes: `-q`, `--proto` and `--proto-redir` on its command line, and a cleared environment. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
-On the Node itself (no `at`), a probe of main's shape on an `http://` URL reads natively, without `curl`: one `GET` with no proxy, no redirect followed and the same budget, retried every 250 ms; a status below 400 is curl `--fail`'s success and its body is read as the same lossy text. Every other `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
+On the Node itself (no `at`), a probe of main's shape on an `http://` URL reads natively, without `curl`. It sends one `GET` with no proxy and no redirect followed, retried every 250 ms within the same budget. A status below 400 is curl `--fail`'s success, and its body is read as the same lossy text.
+
+Every other `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
 
 An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body ends the probe with `http.probe_too_large` on that read, without another. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
@@ -3287,15 +3289,36 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 
 #### Process container replacement
 
-`analytics.update` replaces the `plausible` Process container with five more docker actions, four of them writes ([gateway-engine](/reference/gateway-engine#analyticsupdate)). Each talks to the Docker Engine API only, refuses an unknown field or an explicit `null` with `docker.input_invalid`, and reads what is there before it acts, so a repeat of the same order finds its own earlier work and does not act twice. The writes are fenced; `docker.container.owned.read` only reads.
+`analytics.update` replaces the `plausible` Process container with five more docker actions, four of them writes ([gateway-engine](/reference/gateway-engine#analyticsupdate)). Each talks to the Docker Engine API only and refuses an unknown field or an explicit `null` with `docker.input_invalid`. Each reads what is there before it acts, so a repeat of the same order finds its own earlier work and does not act twice. The writes are fenced; `docker.container.owned.read` only reads.
 
-| Action | Input | What it does |
+| Action | Input | Answer |
 | --- | --- | --- |
-| `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart` (`no`, `on-failure`, `always`, `unless-stopped`), `labels`, `timeout_seconds`, and optionally `working_directory`, `ports` (`[ip:]host:container[/tcp\|udp]`), `mounts` (`source`, `target`, `read_only`; an absolute `source` is a bind) and `sealed` | Creates and starts one container at a vacant name and answers `{"id", "started_at"}` (`output`). A container at that name with every ordered label and the ordered image is the order's own earlier work and is answered again; any other fails `docker.container_exists`. A refused start removes the container it made. |
-| `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`, and optionally `mounts` and `sealed` | Runs one container to completion, removes it by its ID and answers `{"exit_code"}` (`output`): never its output. A container at that name with every ordered label is the order's earlier run, and a repeat waits for it. A run still going when the budget ends is left running and answers `docker.oneshot_running`; it is never stopped. |
-| `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`, and optionally `stop` or `start` | Moves the container with that ID from `from` to `to`, stopping it first or starting it after. A container with that ID already at `to` is the move done before: only its state is converged (0 changes). Another container at `from` fails `docker.container_id_mismatch`; another at `to` fails `docker.container_exists`; neither name holding it fails `docker.container_missing`. |
-| `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | Removes by ID every stopped container whose name starts with `prefix` and that carries `label` with a value other than `keep`, and answers how many (`applied`). A running one stays. Docker keeps a stopped container's environment, so `analytics.update` removes the one-shots of earlier Operations. |
-| `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | Lists the containers whose name starts with `prefix` and that carry `label`, and answers `{"containers": [{"name", "owner", "status"}]}` (`output`), `owner` being the label's value. Reads only, outside the journal. |
+| `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
+| `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
+| `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
+| `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
+| `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
+
+`docker.container.process.create` creates and starts one container at a vacant name.
+- `restart` is `no`, `on-failure`, `always` or `unless-stopped`.
+- `ports` take `[ip:]host:container[/tcp|udp]`.
+- `mounts` take `source`, `target` and `read_only`; an absolute `source` is a bind.
+- A container at that name with every ordered label and the ordered image is the order's own earlier work, and is answered again. Any other container there fails `docker.container_exists`.
+- A refused start removes the container it made.
+
+`docker.container.oneshot` runs one container to completion, removes it by its ID and answers its exit code, never its output.
+- A container at that name with every ordered label is the order's earlier run, and a repeat waits for it.
+- At the end of the budget, a run that still goes answers `docker.oneshot_running`.
+- That run is left running and is never stopped.
+
+`docker.container.rename` moves the container with `expected_id` from `from` to `to`, stopping it first or starting it after.
+- A container with that ID already at `to` is the move done before: only its state is converged (0 changes).
+- Another container at `from` fails `docker.container_id_mismatch`, and another at `to` fails `docker.container_exists`.
+- Neither name holding it fails `docker.container_missing`.
+
+`docker.container.sweep` removes by ID every stopped container whose name starts with `prefix` and that carries `label` with a value other than `keep`. A running one stays. Docker keeps a stopped container's environment, so `analytics.update` removes the one-shots of earlier Operations.
+
+`docker.container.owned.read` lists the containers whose name starts with `prefix` and that carry `label`; `owner` is the label's value. It reads only, outside the journal.
 
 `sealed` carries the container's environment as a box sealed to the Node's [database recipient key](#the-database-recipient-key), bound to the exact signed order as a database credential is: it opens to `{"binding", "secret": {"environment": {"KEY": "value"}}}`. The executor opens it before the primitive runs; the values reach Docker only as the create request's `Env`, and never a log, an error or the receipt. A box that does not open fails `database.credential_invalid`.
 
