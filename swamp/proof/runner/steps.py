@@ -1290,6 +1290,14 @@ def reply_call(run, label, args, request, node_id=None, follow='data.id'):
 SECRET_FIELDS = frozenset({'client_secret', 'master_password'})
 
 
+# Names the receipt never keeps: the secrets `vault_credentials` binds.
+SECRET_NAMES = frozenset({'vault_client_secret', 'vault_master_password'})
+
+
+def redacted_names(names):
+    return {name: '[REDACTED]' if name in SECRET_NAMES else value for name, value in names.items()}
+
+
 def redacted(value):
     if isinstance(value, dict):
         return {key: '[REDACTED]' if key in SECRET_FIELDS else redacted(item) for key, item in value.items()}
