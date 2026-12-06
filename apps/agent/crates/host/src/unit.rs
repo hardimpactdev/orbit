@@ -163,10 +163,10 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
     // The budget bounds the whole action: every call gets at most the time left, and a start or stop does not wait on the
     // unit (`--no-block`); the action polls the unit itself.
     let deadline = system.now() + Duration::from_millis(input.budget_ms);
+    // Each call goes to the host's systemd over its D-Bus API, within the time left.
     let systemctl = |args: &[&str]| {
-        let left = deadline.saturating_duration_since(system.now());
-        let seconds = u32::try_from(left.as_secs() + u64::from(left.subsec_nanos() > 0)).unwrap_or(u32::MAX).max(1);
-        system.run(seconds, &[strings(&["/usr/bin/systemctl"]), strings(args), vec![input.unit.clone()]].concat())
+        let left = deadline.saturating_duration_since(system.now()).max(Duration::from_millis(1));
+        crate::systemd_bus::text(system, &[strings(&["/usr/bin/systemctl"]), strings(args), vec![input.unit.clone()]].concat(), left)
     };
     let settled = || -> Result<(bool, bool, bool, bool), String> {
         loop {
@@ -390,11 +390,12 @@ struct UnitCommands<'a, S> {
 impl<S: System> UnitCommands<'_, S> {
     fn run(&self, argv: Vec<String>, code: &'static str) -> Result<crate::Exit, Failure> {
         let limit = Duration::from_millis(self.input.budget_ms);
-        let argv = match self.at {
-            Some(at) => at.exec(limit, &argv),
-            None => argv,
-        };
-        self.system.run_for(limit, &argv).map_err(|detail| Failure::new(code, detail))
+        match self.at {
+            Some(at) => self.system.run_for(limit, &at.exec(limit, &argv)),
+            // On the Node the call goes to systemd's D-Bus API; a blocking start, stop or try-restart waits for its job.
+            None => self.system.unit_bus().systemctl(&argv, limit),
+        }
+        .map_err(|detail| Failure::new(code, detail))
     }
 
     fn systemctl(&self, args: &[&str], code: &'static str) -> Result<String, Failure> {
@@ -617,15 +618,16 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
         return Err(invalid("at requires force: true"));
     }
     let limit = Duration::from_millis(input.budget_ms);
-    let execute = |argv: &[String]| {
-        let exit = system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?;
-        match exit.code {
-            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
-            Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("manager command outlasted {} ms", input.budget_ms))),
-            _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
-        }
+    let answered = |exit: crate::Exit| match exit.code {
+        Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
+        Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("manager command outlasted {} ms", input.budget_ms))),
+        _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
     };
-    let run = |argv: &[&str]| execute(&strings(argv));
+    // Inside a guest `systemctl` runs there; on the Node the manager answers over its D-Bus API.
+    let execute = |argv: &[String]| answered(system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?);
+    let run = |argv: &[&str]| {
+        answered(system.unit_bus().systemctl(&strings(argv), limit).map_err(|error| Failure::new("manager.ensure_failed", error))?)
+    };
     if let Some(at) = at {
         let state = At::query_local(system, limit, &at.state()).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         at.running(&state).map_err(|error| Failure::new("manager.ensure_failed", error))?;

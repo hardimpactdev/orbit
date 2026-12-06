@@ -1925,6 +1925,10 @@ On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.r
 
 On the Node every read of this action (also `template`, `stability`, `effective` and `runtime`) goes through systemd's D-Bus API on the system bus (`/run/dbus/system_bus_socket`): `LoadUnit`, then `Properties.GetAll` of every interface, printed exactly as `systemctl show` prints the same properties, so no `systemctl` process starts. An unreachable bus fails the read like a failed `show`; there is no `systemctl` fallback. systemd's private socket is not used for these reads: zbus 5.19 refuses the sender field of its replies. Inside a guest (`at`) the same `systemctl show` runs there.
 
+On the Node the writes go through the same D-Bus API: `systemd.unit.ensure`, `systemd.unit.restart` and `systemd.unit.signal`, `systemd.manager.ensure`, the reads of `systemd.unit.executable.read`, `systemd.transient.exec.stop` and the reload or restart of `config.apply`. Each `systemctl` verb maps to the manager method of the same job (`StartUnit`, `StopUnit`, `RestartUnit`, `TryRestartUnit`, `ReloadUnit`, `ResetFailedUnit`, `KillUnit`, `EnableUnitFiles` or `DisableUnitFiles` and a reload, `Reload`).
+
+A call that `systemctl` makes without `--no-block` waits for its job: the executor subscribes to the manager's `JobRemoved` signals, filtered by a match rule, before it queues the job, and the job must end `done` or `skipped`. Any other result fails the call, as it fails `systemctl`. `systemd.manager.ensure` reads `NeedDaemonReload` from every loaded unit's primary name. `machine.reboot` keeps `systemctl reboot`, which goes through logind and honours its delay inhibitors. Inside a guest (`at`) every call still runs `systemctl` there.
+
 A parity restart takes, besides `unit` and `budget_ms` (the limit of each read and of the boot policy's call):
 
 | Field | Meaning |
