@@ -13,8 +13,8 @@ cases:
       executor (engine owner rust): the command runs as the copy's agent with the check environment, its delivery receipt's part
       table is kept, and its output reaches the Gateway redacted. The same check with a command that exits 3 settles as a failed
       check on a succeeded Operation; a Project without a check command passes on the snapshots alone; a replay with the same key
-      answers the same Operation; a long check cancelled while it runs ends cancelled and the next check runs; a wrong subtask or
-      phase is refused before any Operation.
+      answers the same Operation; a long check cancelled while it runs ends cancelled and the next check runs; an unknown phase is
+      refused before any Operation.
     timeout: 1800
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
@@ -45,7 +45,7 @@ cases:
           save: {data.id: group}
           expect: {status: 201}
       - api: {method: POST, path: "tasks/${group}/start", body: {}, key: check-copy-start, expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: kind, equals: instance.create}]}}
-      - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy, "data.subtasks[0].id": subtask}, expect: {status: 200}}
+      - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy}, expect: {status: 200}}
       - api: {method: GET, path: "operations?kind=instance.complete&target_type=instance&target_id=${copy}", save: {"data[0].id": complete}, expect: {status: 200}}
       - api: {method: GET, path: "operations/${complete}", expect: {status: 200, operation: [{path: status, equals: succeeded}]}}
       - events_listen: {}
@@ -53,7 +53,7 @@ cases:
       - api:
           method: POST
           path: "tasks/${group}/check"
-          body: {subtask: "${subtask}", phase: baseline}
+          body: {phase: baseline}
           key: check-pass
           save: {data.id: passed}
           expect:
@@ -67,18 +67,17 @@ cases:
               - {path: result.output, equals: "check-ran processes=1 user=agent home=/home/agent\nAPI_TOKEN=[REDACTED]\nTask check PASSED"}
               - {path: "result.parts[0].name", equals: Proof part}
               - {path: "result.parts[0].result", equals: passed}
-      - database_facts: {operation: "${passed}"}
       - api:
           method: POST
           path: "tasks/${group}/check"
-          body: {subtask: "${subtask}", phase: baseline}
+          body: {phase: baseline}
           key: check-pass
           expect: {status: 202, json: [{path: data.id, equals: "${passed}"}]}
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo about to fail; exit 3"}, expect: {status: 200}}
       - api:
           method: POST
           path: "tasks/${group}/check"
-          body: {subtask: "${subtask}", phase: baseline}
+          body: {phase: baseline}
           key: check-fail
           save: {data.id: failed}
           expect:
@@ -89,12 +88,11 @@ cases:
               - {path: result.exit_code, equals: 3}
               - {path: result.output, equals: "about to fail\nTask check FAILED"}
               - {path: result.parts, equals: null}
-      - database_facts: {operation: "${failed}"}
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: null}, expect: {status: 200}}
       - api:
           method: POST
           path: "tasks/${group}/check"
-          body: {subtask: "${subtask}", phase: baseline}
+          body: {phase: baseline}
           key: check-none
           save: {data.id: none}
           expect:
@@ -103,25 +101,26 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.outcome, equals: passed}
               - {path: result.output, equals: Task check PASSED}
-      - database_facts: {operation: "${none}"}
       # A check whose command runs for minutes, cancelled while it runs; the next check on the copy runs, so the unit and the
       # scratch went.
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "sleep 300"}, expect: {status: 200}}
-      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: "${subtask}", phase: baseline}, key: check-long, save: {data.id: long}, expect: {status: 202}}
+      - api: {method: POST, path: "tasks/${group}/check", body: {phase: baseline}, key: check-long, save: {data.id: long}, expect: {status: 202}}
       - api: {method: POST, path: "operations/${long}/cancel", body: {}, expect: {status: 202}}
       - api: {method: GET, path: "operations/${long}", expect: {status: 200, operation: [{path: status, equals: cancelled}]}}
-      - database_facts: {operation: "${long}"}
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo after cancel"}, expect: {status: 200}}
       - api:
           method: POST
           path: "tasks/${group}/check"
-          body: {subtask: "${subtask}", phase: baseline}
+          body: {phase: baseline}
           key: check-after-cancel
           expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: result.output, equals: "after cancel\nTask check PASSED"}]}
-      # A subtask that is not the group's own is refused before any Operation.
-      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: 999999, phase: baseline}, key: check-wrong-subtask, expect: {status: 404}}
-      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: "${subtask}", phase: sideways}, key: check-bad-phase, expect: {status: 422}}
+      # An unknown phase fails validation and admits no Operation.
+      - api: {method: POST, path: "tasks/${group}/check", body: {phase: sideways}, key: check-bad-phase, expect: {status: 422}}
     expect:
+      - database_facts: {operation: "${passed}"}
+      - database_facts: {operation: "${failed}"}
+      - database_facts: {operation: "${none}"}
+      - database_facts: {operation: "${long}"}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${passed}"}, {path: data.data.status, equals: succeeded}]}
@@ -145,10 +144,12 @@ cases:
             orchestration: external
             brief: "**Problem:**\n- A group without a copy.\n\n**Expected outcome:**\n- Its check is refused.\n\n**Guardrails:**\n- Decided: proof only."
             deliverables: [{id: check, type: command, description: Proof check., command: "true"}]
-          save: {data.id: bare, "data.subtasks[0].id": bare_subtask}
+          save: {data.id: bare}
           expect: {status: 201}
     act:
-      - api: {method: POST, path: "tasks/${bare}/check", body: {subtask: "${bare_subtask}", phase: baseline}, key: check-no-copy, expect: {status: 409, code: tasks.no_workspace}}
+      - api: {method: POST, path: "tasks/${bare}/check", body: {phase: baseline}, key: check-no-copy, expect: {status: 409, code: tasks.no_workspace}}
+    expect:
+      - api: {method: GET, path: "operations?kind=tasks.check&target_type=task_group&target_id=${bare}", expect: {status: 200, json: [{path: data, equals: []}]}}
 
 uncovered:
   "path:changed": "A check is `changed` when the work moves between the two snapshots after the commands. Every command runs in its own unit, which is stopped with its whole control group before the snapshots, so no product path moves the work between them; RustTaskCheckTest covers the outcome."

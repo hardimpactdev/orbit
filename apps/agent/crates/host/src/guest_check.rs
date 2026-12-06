@@ -57,7 +57,7 @@ fn failed(detail: impl Into<String>) -> Failure {
 fn open(system: &impl System, at: &At, path: &str, uid: u32) -> Result<Option<(Guest, std::fs::File, u64)>, Failure> {
     let (parent, leaf) = split(path).ok_or_else(|| invalid("path"))?;
     let guest = at.guest(system).map_err(failed)?;
-    let Some(folder) = guest.folder(parent).map_err(failed)? else {
+    let Some(folder) = guest.folder_across_mounts(parent).map_err(failed)? else {
         return Ok(None);
     };
     let Some((file, size, (uid_seen, gid_seen))) = regular(&folder, leaf).map_err(failed)? else {
@@ -221,8 +221,12 @@ pub fn check_path_clear(system: &impl System, input: &Value) -> Result<Value, Fa
     }
     let (parent, leaf) = split(&checked.path).ok_or_else(|| invalid("path"))?;
     let guest = clear.at.guest(system).map_err(failed)?;
-    let Some(folder) = guest.folder(parent).map_err(failed)? else {
-        return Err(failed(format!("{parent} is not there")));
+    let Some(folder) = guest.folder_across_mounts(parent).map_err(failed)? else {
+        // Nothing can be at the path: it is clear. A new folder needs its parent.
+        if clear.then.is_some() {
+            return Err(failed(format!("{parent} is not there")));
+        }
+        return Ok(json!({"removed": 0}));
     };
     let removed = match rustix::fs::statat(&folder, leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => 0,

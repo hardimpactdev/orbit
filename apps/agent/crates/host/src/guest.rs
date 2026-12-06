@@ -331,6 +331,17 @@ impl Guest {
         }
     }
 
+    /// The folder at `path`, reached from the root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`: no link on the way and
+    /// never above the root, but crossing mounts, so a folder on the guest's own `/tmp` mount is reached too. `None` when missing.
+    pub(crate) fn folder_across_mounts(&self, path: &str) -> Result<Option<OwnedFd>, String> {
+        match rustix::fs::openat2(&self.root, relative(path), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS) {
+            Ok(folder) => Ok(Some(folder)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::LOOP) => Err(format!("{path}: a link is on the way")),
+            Err(error) => Err(format!("{path}: {error}")),
+        }
+    }
+
     /// The entry at `path` itself, opened `O_PATH | O_NOFOLLOW` from the root with `openat2(RESOLVE_BENEATH |
     /// RESOLVE_NO_SYMLINKS)`: no link on the way, a final link opened as itself, and mounts crossed, so the file system that
     /// holds the entry is the one it is on. `None` when it is missing.
