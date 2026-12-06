@@ -41,9 +41,10 @@ it('pins the normal image definition and its complete digest', function (): void
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
     // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a. The C toolchain that the pinned Rust links with
     // (`gcc`, `libc6-dev`, `binutils`) changed them from orbit-instance-25768013a3b6 and orbit-instance-nested-b2927fc86ebb.
+    // Marking the three egress proxy files `existing` changed the definition's hash, not the alias: the mark is added after the alias.
     expect($normal['alias'])->toBe('orbit-instance-fcfbc5a76cb2')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('1759ff33fcb1509e5314c43088032605a7a6e9739cfded5dc31799d3f67fd2b2');
+        ->toBe('a1ee5261583453abe7bfb9d18fb1742a944e7a234bc7a40d625be221befa6976');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {

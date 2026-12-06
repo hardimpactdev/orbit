@@ -1,0 +1,11 @@
+order = 1555
+cases = [
+  "test_a_running_container_whose_manager_holds_the_old_address_reloads_systemd_once_after_the_write",
+  "test_a_container_whose_manager_holds_the_file_is_not_reloaded",
+  "test_a_container_that_held_the_file_but_not_in_its_manager_is_reloaded_by_the_next_converge",
+  "test_a_nested_fleet_instance_keeps_its_node_services_bypass_and_reloads_only_while_its_proxy_is_stale",
+  "test_a_stopped_container_gets_the_file_and_reads_it_at_its_boot_and_a_frozen_one_runs_nothing",
+  "test_a_failed_reload_fails_the_container_and_no_other",
+]
+file = "swamp/tests/instance_container_manager_environment_test.py"
+inputs = ["swamp/ansible/instance_container_files.py"]
