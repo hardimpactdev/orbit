@@ -321,8 +321,8 @@ final readonly class RustNodeRemovalPlan
         $answer = ['rcode' => 'NOERROR', 'authoritative' => true, 'matches' => true];
         $missing = ['rcode' => 'NXDOMAIN', 'authoritative' => true, 'matches' => false];
         $tld = is_string($node->tld) && $node->tld !== '' ? $node->tld : null;
-        $named = $tld !== null && self::recordAddress(ValidatedData::string($before['records']), $tld) === $node->wireguard_ip;
-        if ($tld !== null && self::recordAddress($records, $tld) !== null) {
+        $named = $tld !== null && self::names(ValidatedData::string($before['records']), ValidatedData::string($before['catalog']), $tld) === $node->wireguard_ip;
+        if ($tld !== null && self::names($records, ValidatedData::string($after['catalog']), $tld) !== null) {
             // The admitted after records must no longer name the departing Node.
             throw self::unavailable();
         }
@@ -336,6 +336,27 @@ final readonly class RustNodeRemovalPlan
             'after_records' => ['records' => $records, 'catalog' => ValidatedData::string($after['catalog'])],
             'live_records' => $digest($live['records']), 'live_catalog' => $digest($live['catalog']),
         ];
+    }
+
+    /**
+     * The address the private DNS answers for `$name`: a `host-record` line of the records, or a record or suffix of the
+     * catalog the private DNS listener serves.
+     */
+    private static function names(string $records, string $catalog, string $name): ?string
+    {
+        $listed = self::recordAddress($records, $name);
+        if ($listed !== null) {
+            return $listed;
+        }
+        $decoded = json_decode($catalog, true);
+        foreach (['records', 'suffixes'] as $part) {
+            $address = is_array($decoded) && is_array($decoded[$part] ?? null) ? ($decoded[$part][$name] ?? null) : null;
+            if (is_string($address)) {
+                return $address;
+            }
+        }
+
+        return null;
     }
 
     /** The address of one `host-record=<name>,<address>` line, or null. */

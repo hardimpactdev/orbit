@@ -188,3 +188,15 @@ it('lists only the departing artifacts no earlier run removed', function (): voi
 
     expect(RustNodeRemovalPlan::finishedEarlier($this->departing))->toBe(['revoke-key-']);
 });
+
+it('takes the departing name from the catalog suffixes the private DNS listener serves', function (): void {
+    nodeRemoveReads(nodeRemoveLive($this->departing, $this->hubKey, $this->departingKey));
+    $intent = nodeRemoveIntent($this->hub, ['dns' => [['node_id' => $this->hub->id,
+        'before' => ['records' => "host-record=gateway.orbit,10.44.0.9\n", 'catalog' => json_encode(['suffixes' => ['departing' => '10.44.0.2']])],
+        'after' => ['records' => "host-record=gateway.orbit,10.44.0.9\n", 'catalog' => json_encode(['suffixes' => []])]]]]);
+
+    $plan = app(RustNodeRemovalPlan::class)->plan($this->departing, $intent, offline: false);
+
+    expect($plan['steps']['read-departing-dns']['expect']['rcode'])->toBe('NOERROR')
+        ->and($plan['steps']['verify-departing-dns']['expect']['rcode'])->toBe('NXDOMAIN');
+});

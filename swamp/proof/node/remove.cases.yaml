@@ -14,7 +14,6 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "path:resolving-name": "The nested fleet publishes no private name for app-prod (the Hub's records hold no nested-prod line), so its departing read answers NXDOMAIN before and after the cut. The planner tests cover a name that answers before the cut."
   "path:macos": "The nested fleet has no macOS Node; the admission refuses an online macOS removal before any read, and the code path is the same refusal as executor-unavailable."
   "path:executor-reconnect-while-removing": "A reconnect during the run cannot be timed from a case. The retry case restarts the departing executor while the Node is failed, and the bus test covers a Node in removing."
 
@@ -26,7 +25,8 @@ cases:
     timeout: 900
     summary: >-
       An online removal runs on the engine: the role is shed, the agent stops, Orbit's keys go (also a copy behind an
-      options prefix) before the Hub cut while every other key line stays, the Hub peer goes, and the record is deleted.
+      options prefix) before the Hub cut while every other key line stays, the Hub peer goes, the private name
+      nested-prod, which the catalog serves, stops answering, and the record is deleted.
     setup:
       - authorized_keys_plant: {on: app-prod}
     act:
