@@ -195,7 +195,7 @@ final readonly class AdmitNodeRoleOperationAction
             }
             $this->guardMutable($node, $role, removing: true);
             if ($role === RoleName::Swamp) {
-                throw new NodeRoleValidationException("Role [{$role->value}] runs this removal's Swamp run, so it can't remove itself.", [
+                throw new NodeRoleValidationException("Role [{$role->value}] runs the fleet's remaining Swamp work, so it can't be removed.", [
                     'reason' => 'swamp_self_removal', 'role' => $role->value,
                 ]);
             }
