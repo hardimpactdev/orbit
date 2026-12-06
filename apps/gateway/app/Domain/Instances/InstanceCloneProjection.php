@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
@@ -70,7 +71,8 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
             'environment_keys' => array_keys($values), 'processes' => $processes, 'schedules' => $schedules,
             'candidate' => [...$candidate, 'ssh_execution' => $ssh->forNode(Node::query()->findOrFail(ValidatedData::integer($candidate['node_id'])))]],
             'execution_secrets' => [...$git, ...$copies, ...ValidatedData::object($operation->input['route_execution_secrets'] ?? []), 'environment' => app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'instance-clone-environment-operation-'.$operation->id,
-                app(InstanceEnvironmentRenderer::class)->render($context, $values))]];
+                // The whole file this run writes, with the fingerprints of its values staged for the projection.
+                app(EnvironmentFingerprints::class)->staging($operation, app(InstanceEnvironmentRenderer::class)->render($context, $values)))]];
     }
 
     public function apply(Operation $operation, array $data): Operation
@@ -91,6 +93,9 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
                         'branch' => $result['branch'], 'starting_commit' => $result['commit'],
                         'selected_php_version' => $result['php_version'], 'source_is_laravel' => $result['laravel'],
                         'clone_candidate_commit' => $result['candidate_commit'], 'environment_owned_keys' => $result['environment_keys'],
+                        // The clone wrote its whole render as the file (instance-clone-environment): each value is Orbit's write.
+                        'environment_written_fingerprints' => app(EnvironmentFingerprints::class)->staged($operation, $instance) ?: null,
+                        'environment_staged_fingerprints' => null,
                         'vp_environment' => ($result['vp_environment'] ?? null) === null ? null : [...ValidatedData::object($result['vp_environment']), 'status' => 'active', 'checkout_path' => $instance->checkout_path, 'previous' => null],
                         'clone_completed_at' => now(), 'failed_step' => null, 'error_code' => null])->save();
                 } elseif ($projected->status->terminal()) {

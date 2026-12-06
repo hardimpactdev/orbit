@@ -28,7 +28,8 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * `env:sync` on a container Instance. Orbit never renders an existing container's `.env` again, so this writes only the keys of the
- * Instance's attached connections, and the keys env:update stored since the last sync, into the file in place, adds the network paths to their servers, and restarts what runs.
+ * Instance's attached connections, and the keys env:update stored since the last sync, into the file in place, removes the keys Orbit
+ * wrote and no longer stores (a detach's), adds the network paths to their servers, and restarts what runs.
  * The values travel only as one vault copy; the Operation input and result hold key names.
  */
 final readonly class ContainerConnectionEnvironment implements DirectOperationProjection
@@ -57,6 +58,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             }
             // With no key to write, the run still reconciles the websocket path: a removed app closes it in the running container.
             $keys = array_keys($this->lines($instance));
+            $remove = $this->withdrawn($instance, $keys);
             $paths = app(InstanceContainer::class)->connectionPaths($instance, $runtime);
             $container = app(InstanceContainer::class)->intent($instance, $runtime);
             $running = $container['web_config'] === null ? [] : [InstanceContainer::FrankenPhpUnit];
@@ -71,7 +73,7 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
                     'acl' => $container['acl'], 'network' => $container['network'], 'bridge_cidr' => $container['bridge_cidr'],
                     'bridge_admitted_at' => $container['bridge_admitted_at'], 'environment_file' => $container['environment_file'],
                     'app_account' => $container['app_account']],
-                'connection_environment' => ['keys' => $keys, ...$paths,
+                'connection_environment' => ['keys' => $keys, 'remove' => $remove, ...$paths,
                     // The one composed NO_PROXY value when it is not the base, for the one guest writer; null leaves the container's files alone.
                     'proxy_environment' => $container['proxy_environment'] ?? null,
                     // What runs in the Instance: its own web unit and its running Process units. try-restart skips a stopped unit.
@@ -119,22 +121,61 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
         return $lines;
     }
 
+    /**
+     * The keys to remove: owned, no longer stored or rendered, and with a fingerprint of the value Orbit wrote for them
+     * (`environment_written_fingerprints`, EnvironmentFingerprints). The writer then removes only an assignment with that value, so
+     * a line Orbit never wrote, or one someone replaced or appended, stays.
+     *
+     * @param  list<string>  $keys  The keys this sync writes.
+     * @return list<string>
+     */
+    public function withdrawn(Instance $instance, array $keys): array
+    {
+        $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
+        $owned = array_intersect($instance->environment_owned_keys ?? [], array_keys($instance->environment_written_fingerprints ?? []));
+        $remove = array_values(array_diff($owned, $stored, $keys));
+        sort($remove, SORT_STRING);
+
+        return $remove;
+    }
+
     public function input(Operation $operation): array
     {
         $instance = Instance::query()->with('node')->findOrFail($operation->target_id);
-        $admitted = ValidatedData::stringList(ValidatedData::object($operation->input['connection_environment'])['keys']);
+        $plan = ValidatedData::object($operation->input['connection_environment']);
+        $admitted = ValidatedData::stringList($plan['keys']);
         $lines = $this->lines($instance);
-        if (array_keys($lines) !== $admitted) {
+        // A plan admitted before removal existed has no `remove`: it runs as admitted, write-only. A plan with `remove`, also `[]`, is checked.
+        $remove = array_key_exists('remove', $plan) ? $this->withdrawn($instance, array_keys($lines)) : null;
+        if (array_keys($lines) !== $admitted || ($remove !== null && $remove !== ValidatedData::stringList($plan['remove']))) {
             throw new ResourceOperationException('env.connection_changed', 'The attached connections or the stored keys to write changed after admission; run env:sync again.', 409);
         }
         $secrets = ['connection_environment' => ['vault' => 'orbit-control-inputs', 'key' => 'instance-environment-'.$operation->id]];
         if (! $operation->status->terminal()) {
+            $fingerprints = app(EnvironmentFingerprints::class);
+            // The fingerprints of the exact lines this run writes; its projection keeps those of the keys its writer wrote.
+            $fingerprints->stage($operation, $fingerprints->ofContent($instance->id, implode("\n", $lines)));
+            $written = $instance->environment_written_fingerprints ?? [];
             $secrets['connection_environment'] = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'instance-environment-'.$operation->id,
-                json_encode(['lines' => $lines], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+                self::copy($lines, $remove === null ? null : array_intersect_key($written, array_flip($remove)), $fingerprints->key($instance->id)));
         }
 
         return ['intent' => [...$operation->input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($instance->node)],
             'execution_secrets' => $secrets];
+    }
+
+    /**
+     * The vault copy the Node writer reads (swamp/ansible/instance_env_keys.py): `lines` is always a JSON object, also with no line,
+     * so a removal-only sync is valid input. `remove` maps each key to withdraw to the fingerprint of the value Orbit wrote for it, with
+     * the Instance's fingerprint key; both are left out for a plan admitted without `remove`.
+     *
+     * @param  array<string, string>  $lines
+     * @param  array<string, string>|null  $remove
+     */
+    public static function copy(#[\SensitiveParameter] array $lines, ?array $remove, #[\SensitiveParameter] string $fingerprintKey): string
+    {
+        return json_encode(['lines' => (object) $lines, ...($remove === null ? [] : ['remove' => (object) $remove, 'fingerprint_key' => $fingerprintKey])],
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
     public function apply(Operation $operation, array $data): Operation
@@ -145,19 +186,50 @@ final readonly class ContainerConnectionEnvironment implements DirectOperationPr
             $environment = is_array($result['environment'] ?? null) ? $result['environment'] : [];
             $projected = app(DirectOperation::class)->project($operation,
                 [...$data, 'error_code' => $result['error_code'] ?? $data['error_code'] ?? null], $result);
-            if (! $wasTerminal && $projected->status === OperationStatus::Succeeded) {
-                // The keys Orbit now holds in the file; a `${...}` value the Project wrote stays the Project's.
+            $passed = $projected->status === OperationStatus::Succeeded;
+            // A failed run whose writer had already changed the file (a later restart failed) keeps the writer's receipt: those lines are
+            // Orbit's writes all the same.
+            if (! $wasTerminal && ($passed || ($projected->status->terminal() && ($environment['status'] ?? null) === 'changed'))) {
                 $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
-                $keys = [...($instance->environment_owned_keys ?? []), ...ValidatedData::stringList($environment['written'] ?? []),
-                    ...ValidatedData::stringList($environment['added'] ?? []), ...ValidatedData::stringList($environment['unchanged'] ?? [])];
-                $keys = array_values(array_unique($keys));
-                sort($keys, SORT_STRING);
-                // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
-                $admitted = ValidatedData::stringList(ValidatedData::object($operation->input['connection_environment'])['keys']);
-                // A key whose stored value is gone leaves the list too: only a new env:update marks it again.
+                $plan = ValidatedData::object($operation->input['connection_environment']);
                 $stored = array_keys(app(InstanceEnvironmentStore::class)->values($instance));
-                $pending = array_values(array_intersect(array_diff($instance->environment_pending_keys ?? [], $admitted), $stored));
-                $instance->forceFill(['environment_owned_keys' => $keys, 'environment_pending_keys' => $pending === [] ? null : $pending])->saveOrFail();
+                // The lines the writer put into the file: proven Orbit's. A line found `unchanged` already held Orbit's value, so it counts
+                // as owned, but proves no write; a `${...}` value the Project wrote stays the Project's.
+                $wrote = [...ValidatedData::stringList($environment['written'] ?? []), ...ValidatedData::stringList($environment['added'] ?? [])];
+                // A key to remove is no longer Orbit's: its line is gone, or it holds the Project's reference. A passed run settled every
+                // admitted key; a failed one only those its receipt names.
+                $admittedRemove = ValidatedData::stringList($plan['remove'] ?? []);
+                $gone = $passed ? $admittedRemove : array_values(array_intersect($admittedRemove,
+                    [...ValidatedData::stringList($environment['removed'] ?? []), ...ValidatedData::stringList($environment['kept'] ?? [])]));
+                // Each written line's value is the one this run was handed: its staged fingerprint replaces the key's old one. A key without
+                // one (a run started before fingerprints) proves no value, so it loses the old one too.
+                $staged = app(EnvironmentFingerprints::class)->staged($operation, $instance);
+                $written = $instance->environment_written_fingerprints ?? [];
+                foreach ($wrote as $key) {
+                    if (isset($staged[$key])) {
+                        $written[$key] = $staged[$key];
+                    } else {
+                        unset($written[$key]);
+                    }
+                }
+                $written = array_diff_key($written, array_flip($gone));
+                ksort($written, SORT_STRING);
+                $owned = [...($instance->environment_owned_keys ?? []), ...$wrote, ...ValidatedData::stringList($environment['unchanged'] ?? [])];
+                if ($passed) {
+                    // An owned key that is no longer stored, rendered or fingerprinted can never be removed: it is the owner's line.
+                    $owned = array_intersect($owned, [...$stored, ...ValidatedData::stringList($plan['keys']), ...array_keys($written)]);
+                }
+                $owned = array_values(array_diff(array_unique($owned), $gone));
+                sort($owned, SORT_STRING);
+                $instance->forceFill(['environment_owned_keys' => $owned, 'environment_written_fingerprints' => $written === [] ? null : $written,
+                    ...(($instance->environment_staged_fingerprints['operation'] ?? null) === $operation->id ? ['environment_staged_fingerprints' => null] : [])])->saveOrFail();
+                if ($passed) {
+                    // The admitted keys of env:update are written (or kept as the Project's reference): later syncs leave their lines alone.
+                    // A key whose stored value is gone leaves the list too: only a new env:update marks it again. A failed run keeps the list.
+                    $admitted = ValidatedData::stringList($plan['keys']);
+                    $pending = array_values(array_intersect(array_diff($instance->environment_pending_keys ?? [], $admitted), $stored));
+                    $instance->forceFill(['environment_pending_keys' => $pending === [] ? null : $pending])->saveOrFail();
+                }
             }
 
             return $projected;

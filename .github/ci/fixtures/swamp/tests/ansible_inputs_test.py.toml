@@ -9,6 +9,8 @@ cases = [
   "test_observations_precede_pure_composition_and_machine_application",
   "test_chart_exposes_each_observe_compose_variables_and_apply_step",
   "test_removal_waits_for_every_job_including_failed_and_skipped_container_cleanup",
+  "test_loopback_uri_probes_disable_http_proxy",
+  "test_mixed_role_endpoint_probes_bypass_proxy_only_for_loopback",
   "test_composed_observations_keep_literal_jinja_and_private_modes",
   "test_tool_manager_keeps_mirrors_and_both_admitted_checksum_algorithms",
   "test_analytics_and_swamp_resources_keep_the_admitted_pins_and_order",

@@ -22,6 +22,7 @@
   when: power == 'prepared_sleep' and intent.route
   ansible.builtin.uri:
     url: "{{ caddy_admin }}/config/"
+    use_proxy: false
     return_content: true
     timeout: 5
   register: caddy_config

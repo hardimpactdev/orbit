@@ -101,7 +101,7 @@ final readonly class InstanceImage
             // Cloud-init also made the group `lxd` for that user, and it took gid 1000, which no group of a container holds.
             'prepare' => self::prepare($nested).($nested ? "usermod --append --groups incus-admin agent\n" : ''),
             'files' => [
-                ['path' => '/etc/nftables.conf', 'content' => self::firewall($gateway, $nested), 'uid' => 0, 'gid' => 0, 'mode' => '0640'],
+                self::firewallFile($gateway, $nested),
                 ['path' => '/etc/systemd/system/t3.service', 'content' => self::t3Unit(), 'uid' => 0, 'gid' => 0, 'mode' => '0640'],
                 ...($nested ? self::nestedFiles() : [
                     ['path' => '/etc/sysctl.d/90-orbit-no-userns.conf', 'content' => "# Managed by Orbit.\nuser.max_user_namespaces = 0\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
@@ -110,9 +110,8 @@ final readonly class InstanceImage
                 ...self::shared(),
                 // The container environment for units (T3, its agents and every Orbit Process) and login shells; the Instance profile
                 // gives it to `incus exec` sessions. With apt's proxy setting these name the Node's egress proxy (self::proxyFiles).
-                self::proxyFiles($gateway)[1],
                 // A login shell keeps the PATH it inherits, such as the agent folder that T3's unit gives `agent`.
-                self::proxyFiles($gateway)[2],
+                ...self::runtimeFiles($gateway),
                 // Codex reads its update check only from its own configuration; the create flow adds the model provider.
                 ['path' => '/home/agent/.codex/config.toml', 'content' => "check_for_update_on_startup = false\n",
                     'uid' => InstanceHostIntent::AgentUid, 'gid' => InstanceHostIntent::AgentUid, 'mode' => '0600'],
@@ -147,6 +146,35 @@ final readonly class InstanceImage
         $image['files'] = array_map(static fn (array $file): array => in_array($file['path'], self::ProxyPaths, true) ? [...$file, 'existing' => true] : $file, $image['files']);
 
         return ['alias' => ($nested ? self::NestedAlias : self::StableAlias).'-'.substr(hash('sha256', json_encode($named, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)), 0, 12), ...$image];
+    }
+
+    /**
+     * The image's files that name the Node's Instance bridge address beside the egress proxy's (self::proxyFiles): the firewall.
+     * A copy on another Node than its seed's, such as a proof copy on a CI Node, gets it for its own Node before its first start
+     * (InstanceContainer::clone): the seed holds the address of the Node it was taken on (docs/reference/development-containers.md#the-seed-on-each-ci-node).
+     * Every copy gets the proxy files for its own Node anyway (InstanceContainer::bootFiles).
+     *
+     * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
+     */
+    public static function nodeFiles(string $gateway, bool $nested): array
+    {
+        return [self::firewallFile($gateway, $nested)];
+    }
+
+    /** @return array{path: string, content: string, uid: int, gid: int, mode: string} */
+    private static function firewallFile(string $gateway, bool $nested): array
+    {
+        return ['path' => '/etc/nftables.conf', 'content' => self::firewall($gateway, $nested), 'uid' => 0, 'gid' => 0, 'mode' => '0640'];
+    }
+
+    /**
+     * The runtime environment for units and login shells: the last two of self::proxyFiles.
+     *
+     * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
+     */
+    private static function runtimeFiles(string $gateway): array
+    {
+        return array_slice(self::proxyFiles($gateway), 1);
     }
 
     /**

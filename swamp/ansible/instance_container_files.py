@@ -229,15 +229,35 @@ def machine_name(project, name, status, label, presented, code, summary):
         summary["written"].append(label + path)
 
 
+def default_environment(content):
+    """The assignments that the `DefaultEnvironment=` lines of a manager configuration file name, by variable: a later line wins, as in
+    systemd, and an empty one clears what came before."""
+    held = {}
+    for line in content.splitlines():
+        if line.startswith("DefaultEnvironment="):
+            value = line.partition("=")[2].split()
+            if not value:
+                held = {}
+            held.update(assignment.partition("=")[::2] for assignment in value if "=" in assignment)
+    return held
+
+
 def manager_environment_current(project, name, files):
-    """True when the running container's manager holds every assignment that `DefaultEnvironment=` names in its environment file
-    (`systemctl show-environment` lists them as `NAME=value`), or when `files` carries no such file."""
+    """True when the running container's manager holds every variable that `DefaultEnvironment=` names in its environment file, with the
+    value it has after the drop-ins that systemd reads later (`systemctl show-environment` lists them as `NAME=value`), or when `files`
+    carries no such file. A nested fleet's Instance has its own `NO_PROXY` in `99-orbit-node-services.conf` (instance_node_services.py,
+    proxy_files), which wins over this file's: its manager holds that value, and is current."""
     content = next((file["content"] for file in files if file["path"] == MANAGER_ENVIRONMENT), None)
     if content is None:
         return True
-    wanted = content.partition("DefaultEnvironment=")[2].split("\n")[0].split()
+    wanted = default_environment(content)
+    folder, own = MANAGER_ENVIRONMENT.rsplit("/", 1)
+    listed = incus("exec", "--project", project, name, "--", "ls", "-1", folder, ok=(0, 2)).stdout.split()
+    for later in sorted(entry for entry in listed if entry.endswith(".conf") and entry > own):
+        overrides = default_environment(pull(project, name, f"{folder}/{later}") or "")
+        wanted.update((key, value) for key, value in overrides.items() if key in wanted)
     held = set(incus("exec", "--project", project, name, "--", "systemctl", "show-environment").stdout.splitlines())
-    return all(assignment in held for assignment in wanted)
+    return all(f"{key}={value}" in held for key, value in wanted.items())
 
 
 def container(project, row, files, trust, browser, libraries, names, libraries_changed, summary, presented=None, code=""):

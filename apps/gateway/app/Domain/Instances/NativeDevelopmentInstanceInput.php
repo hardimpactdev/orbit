@@ -9,6 +9,7 @@ use App\Domain\DatabaseServers\DatabaseCreateProjection;
 use App\Domain\DatabaseServers\DatabaseStatements;
 use App\Domain\Instances\Deployment\DevelopmentDeploySteps;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
+use App\Domain\Instances\Environment\EnvironmentFingerprints;
 use App\Domain\Processes\ProcessInstanceOperation;
 use App\Domain\Processes\ProcessLifecycleInput;
 use App\Infrastructure\Swamp\SwampCommandStep;
@@ -27,6 +28,8 @@ final readonly class NativeDevelopmentInstanceInput
         $instance = Instance::query()->with(['node', 'project'])->findOrFail($operation->target_id);
         $plan = ValidatedData::object($input['direct_provisioning']);
         $environment = app(DevelopmentCreateEnvironment::class);
+        // The render this run writes, with the fingerprints of its values staged for the projection (EnvironmentFingerprints).
+        $content = app(EnvironmentFingerprints::class)->staging($operation, $environment->content($instance));
         $container = $plan['container'] ?? null;
         $programs = ValidatedData::object(app(NativeInstanceProvisioningSetup::class)->resolve($operation, $instance->id, '', 'setup_programs')->value);
         $seeded = ($input['seed_path'] ?? null) !== $plan['checkout'];
@@ -54,7 +57,7 @@ final readonly class NativeDevelopmentInstanceInput
         // A clone's workspace phase takes one private JSON value through native SSH stdin: its rendered .env, its Process files
         // and the key names that merge the render into the default's .env of the seed copy.
         if ($container !== null && (ValidatedData::object($container)['clone'] ?? null) !== null) {
-            $processEnvironments = json_encode(['environment' => $environment->content($instance),
+            $processEnvironments = json_encode(['environment' => $content,
                 'processes' => json_decode(ValidatedData::string($processEnvironments), false, 512, JSON_THROW_ON_ERROR),
                 // A create admitted before `environment_clone` existed has none: the clone writes the render as before.
                 'merge' => isset($input['environment_clone']) ? ValidatedData::object($input['environment_clone']) : null], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
@@ -108,7 +111,7 @@ final readonly class NativeDevelopmentInstanceInput
                 ...($clone ? ['clone_launch' => CloneStage::reference($operation)] : []),
                 // A nested-fleet container's Club key, delivered into its /run at its start.
                 ...$club['copies'],
-                'environment' => $vault->executionCopy('orbit-control-inputs', 'instance-create-environment-input-'.$operation->id, $environment->content($instance)),
+                'environment' => $vault->executionCopy('orbit-control-inputs', 'instance-create-environment-input-'.$operation->id, $content),
                 ...($testing === null ? [] : ['environment_testing' => $vault->executionCopy('orbit-control-inputs', 'instance-create-environment-testing-'.$operation->id, $testing)]),
                 ...($server === null ? [] : ['server_database_create' => ValidatedData::object(ValidatedData::object($server['secrets'])['create']), 'server_database_check' => ValidatedData::object(ValidatedData::object($server['secrets'])['check'])]),
                 ...($valkey === null ? [] : ['server_valkey_create' => ValidatedData::object(ValidatedData::object($valkey['secrets'])['create']), 'server_valkey_check' => ValidatedData::object(ValidatedData::object($valkey['secrets'])['check'])]),

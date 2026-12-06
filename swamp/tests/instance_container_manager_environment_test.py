@@ -2,7 +2,9 @@
 (instance_container_files.py, MANAGER_ENVIRONMENT; docs/reference/development-containers.md#egress-and-dns): the egress proxy's address
 of a container that was made from another Node's seed. The manager is asked, not the write, so a container that was frozen at the write or
 whose reload failed is reloaded by the next converge that finds it running. A stopped container reads the file at its next boot, and a
-frozen one refuses `exec`. Real systemd 255 re-reads `DefaultEnvironment` on `daemon-reload`; this fake manager does the same."""
+frozen one refuses `exec`. Real systemd 255 re-reads `DefaultEnvironment` on `daemon-reload`, from every drop-in in name order with a later
+assignment winning; this fake manager does the same. A nested fleet's Instance has a longer `NO_PROXY` in `99-orbit-node-services.conf`,
+so its manager holds that value and is current."""
 
 import importlib.util
 import subprocess
@@ -16,13 +18,27 @@ FILES = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FILES)
 
 PROJECT = "orbit-instances"
-WRONG = "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/bin HTTP_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,10.253.0.1\n"
-RIGHT = "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/bin HTTP_PROXY=http://10.253.4.1:3128 NO_PROXY=localhost,10.253.4.1\n"
+WRONG = ("# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/bin HTTP_PROXY=http://10.253.0.1:3128 NO_PROXY=localhost,10.253.0.1 "
+         "no_proxy=localhost,10.253.0.1\n")
+RIGHT = ("# Managed by Orbit.\n[Manager]\nDefaultEnvironment=PATH=/bin HTTP_PROXY=http://10.253.4.1:3128 NO_PROXY=localhost,10.253.4.1 "
+         "no_proxy=localhost,10.253.4.1\n")
+NODE_SERVICES = "/etc/systemd/system.conf.d/99-orbit-node-services.conf"
+# The nested fleet's bypass (instance_node_services.py, proxy_files): it names the Node services beside what RIGHT names.
+OVERRIDE = ("# Managed by Orbit.\n[Manager]\nDefaultEnvironment=NO_PROXY=localhost,10.253.4.1,10.44.0.7 "
+            "no_proxy=localhost,10.253.4.1,10.44.0.7\n")
 APT = "// Managed by Orbit.\nAcquire::http::Proxy \"http://10.253.4.1:3128\";\n"
 
 
 def assignments(content):
     return content.partition("DefaultEnvironment=")[2].split("\n")[0].split()
+
+
+def manager(held):
+    """What systemd holds after reading every drop-in in name order: a later assignment of a variable wins."""
+    environment = {}
+    for path in sorted(path for path in held if path.startswith("/etc/systemd/system.conf.d/") and path.endswith(".conf")):
+        environment.update(assignment.split("=", 1) for assignment in assignments(held[path]))
+    return [f"{key}={value}" for key, value in environment.items()]
 
 
 class Containers:
@@ -44,7 +60,11 @@ class Containers:
             if command == ("systemctl", "show-environment"):
                 return subprocess.CompletedProcess(args, 0, "\n".join(self.manager) + "\n", "")
             if command == ("systemctl", "daemon-reload"):
-                self.manager = assignments(self.held[FILES.MANAGER_ENVIRONMENT])
+                self.manager = manager(self.held)
+            if command[:2] == ("ls", "-1"):
+                folder = command[2] + "/"
+                listed = sorted(path[len(folder):] for path in self.held if path.startswith(folder) and "/" not in path[len(folder):])
+                return subprocess.CompletedProcess(args, 0 if listed else 2, "\n".join(listed) + "\n" if listed else "", "")
         return subprocess.CompletedProcess(args, 0, "", "")
 
     def execs(self):
@@ -89,6 +109,19 @@ class InstanceContainerManagerEnvironmentTest(unittest.TestCase):
         summary = self.run_container("Running", incus)
         self.assertEqual((summary["written"], summary["reload"], len(incus.reloads())), ([], [f"{PROJECT}/app"], 1))
         self.assertEqual(incus.manager, assignments(RIGHT))
+        self.run_container("Running", incus)
+        self.assertEqual(len(incus.reloads()), 1)
+
+    def test_a_nested_fleet_instance_keeps_its_node_services_bypass_and_reloads_only_while_its_proxy_is_stale(self):
+        # The incident review of 4 December 2026: the later drop-in's longer NO_PROXY wins, so a current manager never equals this file.
+        incus = Containers({FILES.MANAGER_ENVIRONMENT: WRONG, NODE_SERVICES: OVERRIDE}, [])
+        incus.manager = manager(incus.held)
+        summary = self.run_container("Running", incus)
+        self.assertEqual((summary["reload"], len(incus.reloads())), ([f"{PROJECT}/app"], 1))
+        self.assertEqual(incus.held[NODE_SERVICES], OVERRIDE)
+        self.assertIn("HTTP_PROXY=http://10.253.4.1:3128", incus.manager)
+        self.assertIn("NO_PROXY=localhost,10.253.4.1,10.44.0.7", incus.manager)
+        self.assertIn("no_proxy=localhost,10.253.4.1,10.44.0.7", incus.manager)
         self.run_container("Running", incus)
         self.assertEqual(len(incus.reloads()), 1)
 
