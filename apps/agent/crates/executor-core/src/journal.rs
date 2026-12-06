@@ -65,10 +65,14 @@ impl Lookup {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        matches!(self.action, Action::Sleep | Action::SystemdUnitEnsure)
+        Self::supports(self.action)
             && self.signed_ms > 0
             && self.signed_ms < self.expires_ms
             && self.expires_ms - self.signed_ms <= crate::order::MAX_EXPIRY_AHEAD_MS
+    }
+
+    fn supports(action: Action) -> bool {
+        matches!(action, Action::Sleep | Action::SystemdUnitEnsure)
     }
 }
 
@@ -173,6 +177,7 @@ impl Default for Compaction {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Live {
     nonces: HashMap<Nonce, (DoneKey, u64)>,
+    expired: HashMap<Nonce, u64>,
     open: HashMap<Nonce, (PowerCheck, serde_json::Value)>,
     notes: HashMap<Nonce, (DoneKey, serde_json::Value)>,
     done: HashMap<DoneKey, (Nonce, Outcome, u64)>,
@@ -223,8 +228,9 @@ impl Live {
                 self.notes.remove(nonce);
                 if ends_operation(outcome, key.action) {
                     self.done.insert(key.clone(), (*nonce, outcome.clone(), *at_ms));
-                } else if matches!(outcome, Outcome::Failed { code, .. } if code == ORDER_EXPIRED) {
-                    self.nonces.remove(nonce);
+                } else if Lookup::supports(key.action) {
+                    // This nonce can no longer act, but still rejects a replay until its signed expiry.
+                    self.expired.insert(*nonce, *at_ms);
                 }
             }
         }
@@ -241,15 +247,18 @@ impl Live {
                 .is_some_and(|(key, _)| !done.contains_key(key))
         });
         let open = &self.open;
+        let expired = &self.expired;
         self.notes.retain(|nonce, _| open.contains_key(nonce));
         self.nonces
             .retain(|nonce, (key, expires_ms)| {
                 *expires_ms > now_ms || open.contains_key(nonce)
                     // The lock holder may have checked expiry and still be writing Open.
-                    || (matches!(key.action, Action::Sleep | Action::SystemdUnitEnsure)
+                    || (Lookup::supports(key.action)
                         && !done.contains_key(key)
+                        && !expired.contains_key(nonce)
                         && now_ms.saturating_sub(*expires_ms) < DONE_RETENTION_MS)
             });
+        self.expired.retain(|nonce, _| self.nonces.contains_key(nonce));
         self.done
             .retain(|_, (_, _, at_ms)| now_ms.saturating_sub(*at_ms) < DONE_RETENTION_MS);
     }
@@ -287,6 +296,7 @@ impl Live {
             .iter()
             .filter(|(nonce, (key, _))| {
                 !self.open.contains_key(*nonce)
+                    && !self.expired.contains_key(*nonce)
                     && !self.done.contains_key(key)
                     && !open_keys.contains(&key)
             })
@@ -345,6 +355,10 @@ impl Live {
             .map(|(nonce, (key, note))| Record::Note { nonce: *nonce, key: key.clone(), note: note.clone() });
         let seen = records.iter().position(|record| matches!(record, Record::Seen { .. })).unwrap_or(records.len());
         records.splice(seen..seen, notes);
+        records.extend(self.expired.iter().filter_map(|(nonce, at_ms)| {
+            let (key, _) = self.nonces.get(nonce)?;
+            Some(Record::Done { nonce: *nonce, key: key.clone(), outcome: Outcome::failed(ORDER_EXPIRED), at_ms: *at_ms })
+        }));
         records.extend(
             self.done
                 .iter()
@@ -661,7 +675,7 @@ impl Writer {
             return json!({"state": "receipt", "line": line});
         }
         let state = if now <= query.expires_ms
-            || self.live.nonces.values().any(|(seen, _)| *seen == key)
+            || self.live.nonces.iter().any(|(nonce, (seen, _))| *seen == key && !self.live.expired.contains_key(nonce))
         {
             "open"
         } else if now.saturating_sub(query.signed_ms) < DONE_RETENTION_MS
@@ -922,6 +936,26 @@ mod tests {
         assert_eq!(result["line"]["receipt"]["sleep"], "frozen");
         let other_target = Lookup { target: "8".parse().expect("target"), ..query(NOW - 8_000, NOW - 1) };
         assert_eq!(journal.lookup(other_target).expect("other lookup")["state"], "absent");
+    }
+
+    #[test]
+    fn an_abandoned_timer_write_keeps_its_nonce_until_signed_expiry() {
+        let mut key = key("42:quiesce");
+        key.action = Action::SystemdUnitEnsure;
+        let nonce = nonce(1);
+        let expiry = NOW + 1000;
+        let mut live = Live::from_records([
+            Record::Seen { nonce, key: key.clone(), expires_ms: expiry },
+            Record::Done { nonce, key, at_ms: NOW, outcome: Outcome::failed(ORDER_EXPIRED) },
+        ]);
+        live.prune(NOW);
+        let mut live = Live::from_records(live.records());
+        assert_eq!(live.nonces().count(), 1);
+        assert!(live.expired.contains_key(&nonce));
+        assert!(live.abandoned().is_empty());
+        live.prune(expiry);
+        assert_eq!(live.nonces().count(), 0);
+        assert!(live.expired.is_empty());
     }
 
     #[test]
