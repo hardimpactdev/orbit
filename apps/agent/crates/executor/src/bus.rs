@@ -996,6 +996,7 @@ mod tests {
             "incus.snapshot.ensure_created_at",
             "incus.volume.ensure_take",
             "incus.acl.ensure_etag",
+            "systemd.guest_service.environment",
         ]),
         ("proof", &[
         ]),
