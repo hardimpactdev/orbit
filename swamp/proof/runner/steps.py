@@ -1619,22 +1619,18 @@ if [ -s "$f" ]; then journalctl -u orbit-agent.service -u orbit-executor.service
 
 
 def agent_key(run, args):
-    """See agent_key_once. With `seconds`, reads again until every assertion holds or the time is up."""
-    deadline = time.time() + float(args.get('seconds', 0))
-    while True:
-        failures = agent_key_once(run, args)
-        if not failures or time.time() >= deadline:
-            return failures
-        time.sleep(3)
-
-
-def agent_key_once(run, args):
     """The agent key of one Node against the Gateway's record (tools/swamp-proof-guest/agent-key-facts.php): `disk` is current, pending,
     other or missing; `pending` and `transfer` whether a pending key and its sealed transfer are recorded; `mode` the file's owner and
     mode; `agent` the unit's state; `wireguard_public_key` and `gateway_pub_sha256` the Node's other identities; `leaked` whether the
-    key appears in the Node's agent or executor journal, in an Operation of the Node or in the Gateway's logs. The digest and the key
-    pass from the Node to the guest program on stdin only; no verifier or key reaches the evidence."""
+    key appears in the Node's agent or executor journal, in an Operation of the Node or in the Gateway's logs. With `seconds`, the guest
+    program first waits up to that long for a pending key to settle. The digest and the key pass from the Node to the guest program
+    on stdin only; no verifier or key reaches the evidence."""
     node = nodes_of(run, 'agent_key', args['on'])[0]
+    guest = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+             + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    settle = int(args.get('seconds', 0))
+    if settle:
+        run.fleet.sh('gateway', guest, timeout=settle + 60, stdin_text=json.dumps({'node': run.fleet.nodes[node]['node_id'], 'settle_seconds': settle}))
     read = run.fleet.sh(node, AGENT_KEY_READ, timeout=60)
     lines = read.stdout.strip().splitlines()
     if read.returncode or len(lines) != 6:
@@ -1642,9 +1638,7 @@ def agent_key_once(run, args):
     digest, mode, unit, wireguard, gateway_pub, journal = lines
     secret = run.fleet.sh(node, 'cat /etc/orbit/agent/secret 2>/dev/null || true').stdout.strip() if digest != '-' else ''
     request = {'node': run.fleet.nodes[node]['node_id'], 'disk_sha256': None if digest == '-' else digest, 'secret': secret or None}
-    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
-               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
-    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    done = run.fleet.sh('gateway', guest, timeout=90, stdin_text=json.dumps(request))
     secret = request = None
     out = done.stdout.strip().splitlines()
     recorded = json_line(out[-1]) if out else {}

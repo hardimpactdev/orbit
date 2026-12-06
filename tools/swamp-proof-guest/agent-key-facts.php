@@ -20,6 +20,19 @@ $app = require __DIR__.'/../../apps/gateway/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 
+// {"node": <id>, "settle_seconds": <n>} only waits, up to n seconds, until the Node has no pending key, and answers whether it settled.
+if (isset($input['settle_seconds'])) {
+    $deadline = microtime(true) + max(0, min(600, (int) $input['settle_seconds']));
+    $settled = false;
+    while (! $settled && microtime(true) < $deadline) {
+        $settled = DB::table('nodes')->where('id', (int) $input['node'])->whereNull('agent_secret_pending_hash')->exists();
+        $settled || usleep(500_000);
+    }
+    echo json_encode(['settled' => $settled], JSON_THROW_ON_ERROR)."\n";
+
+    exit(0);
+}
+
 $node = Node::query()->findOrFail((int) $input['node']);
 $disk = is_string($input['disk_sha256'] ?? null) ? $input['disk_sha256'] : null;
 $current = $node->agent_secret_hash;
