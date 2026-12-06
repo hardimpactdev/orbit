@@ -146,6 +146,45 @@ fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::
         .ok_or_else(|| engine::fail("engine.evidence_missing"))
 }
 
+/// Why a step's `input_from` or `expect_from` can never resolve, or `None` while it still can.
+///
+/// `prepare` fails both when the referenced step has not finished yet and when it finished without the value. The first
+/// must wait for a later advance. The second never changes, so the advance loop fails the step with this code instead
+/// of returning the error to the bus, which redelivers the same advance until the run budget.
+fn unresolved_reference(spec: &Value, step: &StepRow, steps: &[StepRow]) -> Option<&'static str> {
+    for (key, text) in [("input_from", true), ("expect_from", false)] {
+        let source = &spec[key];
+        if source.is_null() {
+            continue;
+        }
+        let Some(field) = source["field"].as_str() else {
+            return Some("engine.order_invalid");
+        };
+        let matching: Vec<&StepRow> = steps
+            .iter()
+            .filter(|other| other.id < step.id && source["step"] == other.name)
+            .collect();
+        let Some(done) = matching.iter().find(|other| other.status == "done") else {
+            let ended = |other: &&StepRow| matches!(other.status.as_str(), "failed" | "skipped");
+            if !matching.is_empty() && matching.iter().all(ended) {
+                return Some("engine.evidence_missing");
+            }
+            continue;
+        };
+        let Some(output) = done.output.as_deref() else {
+            return Some("engine.evidence_missing");
+        };
+        let value = serde_json::from_str::<Value>(output)
+            .ok()
+            .and_then(|data| data.get(field).cloned())
+            .filter(|value| if text { value.is_string() } else { !value.is_null() });
+        if value.is_none() {
+            return Some("engine.evidence_invalid");
+        }
+    }
+    None
+}
+
 fn local_resource(
     steps: &[StepRow],
     step: &StepRow,
@@ -725,7 +764,25 @@ pub(super) async fn advance_plan(
                         order["namespace_from"] = Value::Null;
                     }
                 }
-                let prepared = prepare(&order, step, &steps)?;
+                let prepared = match prepare(&order, step, &steps) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        let Some(code) = unresolved_reference(&order, step, &steps)
+                            .filter(|_| step.first_order_expires_ms.is_none())
+                        else {
+                            return Err(error);
+                        };
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='failed', done_ms=?, error_code=?, resend_at_ms=null",
+                            vec![json!(now), json!(code)],
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                };
                 let prepared = if analytics && !local {
                     match analytics_enable::prepare_host(&row, step, &steps, prepared) {
                         Err(_) if step.first_order_expires_ms.is_none() => {
