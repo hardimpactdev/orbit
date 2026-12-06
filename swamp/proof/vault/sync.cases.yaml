@@ -149,7 +149,7 @@ cases:
       - use: {fixture: known, slug: proof-b, key: proof_b}
       - vault_items:
           save: {"sources.database-connection:${proof_a_id}.ids[0]": a_item}
-      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-2}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-2}, expect: {status: 202, json: [{path: data.status, equals: succeeded}]}}
       - vault_plant: {edit: {source: "database-connection:${proof_b_id}", password: someone-else-typed-this}}
     act:
       - api:
@@ -179,7 +179,7 @@ cases:
     setup:
       - use: configured
       - use: {fixture: known, slug: proof-b, key: proof_b}
-      - api: {method: PATCH, path: database-connections/proof-b, body: {password: null}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-b, body: {password: null}, expect: {status: 202, json: [{path: data.status, equals: succeeded}]}}
     act:
       - api:
           method: POST
@@ -260,8 +260,8 @@ cases:
       - api: {method: POST, path: vault/sync, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
       - vault_plant: {collection: Proof other collection}
       - vault_plant: {share: {source: "database-connection:${proof_a_id}", collections: [orbit, Proof other collection]}}
-      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-3}, expect: {status: 200}}
-      - api: {method: PATCH, path: database-connections/proof-c, body: {password: proof-password-c-2}, expect: {status: 200}}
+      - api: {method: PATCH, path: database-connections/proof-a, body: {password: proof-password-a-3}, expect: {status: 202, json: [{path: data.status, equals: succeeded}]}}
+      - api: {method: PATCH, path: database-connections/proof-c, body: {password: proof-password-c-2}, expect: {status: 202, json: [{path: data.status, equals: succeeded}]}}
     act:
       - api:
           method: POST

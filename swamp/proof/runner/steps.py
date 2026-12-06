@@ -1646,7 +1646,8 @@ def websocket_facts(run, args):
     run.calls += 1
     run.evidence_text(f'websocket-facts-{run.calls}.json', json.dumps({'args': args, 'facts': facts}, indent=2))
     for path, name in (args.get('save') or {}).items():
-        run.names[name] = json_value(facts, path)
+        # The runner resolves step values, not keys: a source in the path is resolved here.
+        run.names[name] = json_value(facts, run.resolve(path))
     return check_json(facts, args.get('expect') or [])
 
 
@@ -1724,7 +1725,8 @@ def vault_items(run, args):
     its source. `expect` checks paths of those facts. No field value leaves the guest."""
     facts = vault_checker(run, 'vault-items', {'read': {'passwords': args.get('passwords') or {}}})
     for path, name in (args.get('save') or {}).items():
-        run.names[name] = json_value(facts, path)
+        # The runner resolves step values, not keys: a source in the path is resolved here.
+        run.names[name] = json_value(facts, run.resolve(path))
     return check_json(facts, args.get('expect') or [])
 
 
@@ -1913,7 +1915,8 @@ def agent_key(run, args):
     run.calls += 1
     run.evidence_text(f'agent-key-{run.calls}.json', json.dumps({'node': node, 'facts': facts}, indent=2))
     for path, name in (args.get('save') or {}).items():
-        run.names[name] = json_value(facts, path)
+        # The runner resolves step values, not keys: a source in the path is resolved here.
+        run.names[name] = json_value(facts, run.resolve(path))
     return check_json(facts, args.get('expect') or [])
 
 

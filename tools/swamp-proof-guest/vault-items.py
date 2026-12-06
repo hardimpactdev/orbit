@@ -58,8 +58,8 @@ class Account:
             raise Fail(f'bw {args[0]} {args[1] if len(args) > 1 else ""} failed'.strip())
         return done.stdout
 
-    def json(self, *args):
-        return json.loads(self.run(*args))
+    def json(self, *args, stdin=None):
+        return json.loads(self.run(*args, stdin=stdin))
 
     def login(self):
         account = self.account
@@ -153,7 +153,8 @@ def plant(account, request):
     if 'share' in request:
         spec = request['share']
         item = account.by_source(spec['source'])
-        account.write('edit', 'item-collections', item['id'], value=[account.collection_id(name) for name in spec['collections']])
+        account.write('edit', 'item-collections', item['id'], '--organizationid', account.organization,
+                      value=[account.collection_id(name) for name in spec['collections']])
         return {'shared': True}
     if 'edit' in request:
         spec = request['edit']
