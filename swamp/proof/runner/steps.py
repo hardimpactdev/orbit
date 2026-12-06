@@ -1674,6 +1674,8 @@ def database_facts(run, args):
     of those facts. No credential leaves the guest."""
     if 'operation' in args:
         request = {'operation': args['operation']}
+    elif 'transient_recipient' in args:
+        request = {'transient_recipient': nodes_of(run, 'database_facts', args['transient_recipient'])[0]}
     elif 'tables' in args:
         request = {'tables': args['tables']}
     elif 'role_login' in args:

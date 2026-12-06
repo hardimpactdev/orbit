@@ -140,7 +140,24 @@ final readonly class NodeExecutorInput
         // of the agent phase's digest, so a converge of a Node without a recorded key never skips the phase that makes and reports it.
         return [...$intent, 'unit' => self::unit($guard !== null), 'bus_url' => NodeBusAccess::url(),
             'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath,
-            'database_recipient' => $node->executor_database_recipient];
+            'database_recipient' => $node->executor_database_recipient,
+            // The transient exec catalogue and the recorded transient recipient (docs/reference/executor.md#the-transient-recipient-key).
+            // Both are in the agent phase's digest: a release that changes the catalogue, or a Node without a recorded recipient,
+            // never skips the phase that installs the catalogue and makes and reports the key.
+            ...self::transient($node)];
+    }
+
+    /** @return array{transient_catalogue:string,transient_catalogue_sha256:string,transient_recipient:string|null} */
+    public static function transient(Node $node): array
+    {
+        // The fixed profiles every Node installs as /etc/orbit/executor/transient-profiles.json; RustScheduleRun certifies its digest.
+        $catalogue = file_get_contents(resource_path('agent/schedule-transient-profiles.json'));
+        if ($catalogue === false) {
+            throw new \RuntimeException('The transient exec catalogue is unreadable.');
+        }
+
+        return ['transient_catalogue' => base64_encode($catalogue), 'transient_catalogue_sha256' => hash('sha256', $catalogue),
+            'transient_recipient' => $node->executor_transient_recipient];
     }
 
     /**
