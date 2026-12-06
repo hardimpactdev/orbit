@@ -3,7 +3,7 @@
     "agent": null,
     "ubuntu": {
         "release": "26.04",
-        "snapshot": "20261103T000000Z"
+        "snapshot": "20261206T000000Z"
     },
     "architectures": [
         "amd64"
@@ -27,7 +27,7 @@
         "bind9-dnsutils": {
             "source": "ubuntu",
             "package": "bind9-dnsutils",
-            "version": "1:9.20.24-1ubuntu0.4"
+            "version": "1:9.20.24-1ubuntu0.5"
         },
         "btrfs-progs": {
             "source": "ubuntu",
@@ -57,7 +57,7 @@
         "ca-certificates": {
             "source": "ubuntu",
             "package": "ca-certificates",
-            "version": "20260816ubuntu0.26.04.1"
+            "version": "20261130ubuntu0.26.04.1"
         },
         "caddy": {
             "source": "artifact",
@@ -183,7 +183,7 @@
         "libasound2t64": {
             "source": "ubuntu",
             "package": "libasound2t64",
-            "version": "1.2.15.3-1ubuntu1.1"
+            "version": "1.2.15.3-1ubuntu1.3"
         },
         "libatk-bridge2.0-0t64": {
             "source": "ubuntu",
@@ -203,7 +203,7 @@
         "libc6-dev": {
             "source": "ubuntu",
             "package": "libc6-dev",
-            "version": "2.43-2ubuntu2.4"
+            "version": "2.43-2ubuntu2.7"
         },
         "libcairo2": {
             "source": "ubuntu",
@@ -223,12 +223,12 @@
         "libdrm2": {
             "source": "ubuntu",
             "package": "libdrm2",
-            "version": "2.4.131-1"
+            "version": "2.4.134-3~ubuntu0.26.04.1"
         },
         "libgbm1": {
             "source": "ubuntu",
             "package": "libgbm1",
-            "version": "26.0.8-1ubuntu0.3"
+            "version": "26.2.4-1ubuntu1~26.04.1"
         },
         "libgd3": {
             "source": "artifact",
@@ -313,7 +313,7 @@
         "mysql-client": {
             "source": "ubuntu",
             "package": "mysql-client",
-            "version": "8.4.11-0ubuntu0.26.04.1"
+            "version": "8.4.13-0ubuntu0.26.04.2"
         },
         "nftables": {
             "source": "ubuntu",
@@ -343,7 +343,7 @@
         "openssl": {
             "source": "ubuntu",
             "package": "openssl",
-            "version": "3.5.5-1ubuntu3.7"
+            "version": "3.5.5-1ubuntu3.8"
         },
         "php-common": {
             "source": "artifact",
@@ -773,7 +773,7 @@
         "rsync": {
             "source": "ubuntu",
             "package": "rsync",
-            "version": "3.4.1+ds1-7ubuntu0.3"
+            "version": "3.5.2+ds1-2ubuntu0.26.04.1"
         },
         "rust": {
             "source": "artifact",
@@ -808,7 +808,7 @@
         "sqlite3": {
             "source": "ubuntu",
             "package": "sqlite3",
-            "version": "3.46.1-9ubuntu0.3"
+            "version": "3.46.1-9ubuntu0.5"
         },
         "sudo": {
             "source": "ubuntu",

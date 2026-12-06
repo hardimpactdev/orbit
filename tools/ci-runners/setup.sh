@@ -311,8 +311,26 @@ register() {
       sh -c 'IFS= read -r token; exec ./config.sh --unattended --url "$1" --token "$token" --name "$2" --labels "$3" --runnergroup Default --work /home/runner/work --replace' \
       config "$REPO_URL" "$name" "$LABELS" >/dev/null
   fi
-  in_ct "$name" bash -c "cd /home/runner/actions-runner && { [ -f .service ] || ./svc.sh install runner >/dev/null; } && ./svc.sh start >/dev/null && systemctl is-active \$(cat .service)"
+  in_ct "$name" bash -c "cd /home/runner/actions-runner && { [ -f .service ] || ./svc.sh install runner >/dev/null; }"
+  in_ct "$name" bash -euo pipefail -c "$RUNNER_RESTART"
+  in_ct "$name" bash -c "cd /home/runner/actions-runner && ./svc.sh start >/dev/null && systemctl is-active \$(cat .service)"
 }
+
+# The unit that svc.sh installs has no restart policy, so a runner that the kernel's OOM killer ends stays failed until someone
+# starts it (sabre, 2026-12-04: all five runners `Result=oom-kill`, two days without a runner). systemd restarts it after a failure:
+# an OOM kill, a crash or a non-zero exit. A stop through systemctl, such as svc.sh stop or a proof-place hold, is no failure and
+# keeps it stopped. The drop-in is written only when its text differs, and systemd reloads only then.
+# shellcheck disable=SC2016
+RUNNER_RESTART='
+unit=$(cat /home/runner/actions-runner/.service)
+folder=/etc/systemd/system/$unit.d
+text=$(printf "%s\n" "# Managed by Orbit (tools/ci-runners/setup.sh)." "[Service]" "Restart=on-failure" "RestartSec=15")
+if [ "$(cat "$folder/50-orbit-restart.conf" 2>/dev/null)" != "$text" ]; then
+  mkdir -p "$folder"
+  printf "%s\n" "$text" > "$folder/50-orbit-restart.conf"
+  systemctl daemon-reload
+fi
+'
 
 # One exact runner: its root pool, whether it pins that pool in its own devices, its status, and whether `move`
 # stopped it. Any failed read fails the caller.
