@@ -26,6 +26,8 @@ Operations execute on one of these backends depending on kind and configuration:
 
 Analytics enable takes an exclusive [Route publication hold](/reference/routes#coordinate-publication) for all Nodes whose Caddyfiles it will render. Admission rolls back if any Node is busy. Terminal settlement releases the hold under the same rules as other Route publishers.
 
+Role removal (`node.role_remove`) takes the same hold for each Node whose Caddyfile, PHP pools or DNS records it rewrites. A busy Node refuses the removal with `route.publication_held` before anything is recorded. Terminal settlement releases the hold.
+
 A whole-Node Caddy publication (`route.caddy_converge`) holds its one Node the same way and records it in `write_nodes`. A Node Caddy build admits one and waits for it. App-dev and app-prod Caddy, websocket publication, ai-router setup and `orbit:caddy-build` all build this way. When another write holds the Node, the publication waits as `waiting` and the build returns at once:
 
 - **The publication:** it starts once the Node is free and renders the Caddyfile then, so it includes the write it waited for.
