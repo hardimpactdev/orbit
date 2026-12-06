@@ -128,8 +128,10 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
                 $data['failure'] = ['failed_step' => $label, 'stderr_recorded' => false];
             }
             // A preview site written before the failure stays recorded as published, so that destroying the pending Route withdraws it.
-            $data['preview_published'] = OperationEngineStep::query()->where('operation_id', $operation->id)
-                ->where('name', 'like', 'site-%-caddy')->where('status', 'done')->exists();
+            // An earlier attempt's site stays on the Node until the retry publishes it again, so it stays recorded as well.
+            $data['preview_published'] = ($operation->input['preview_was_published'] ?? false) === true
+                || OperationEngineStep::query()->where('operation_id', $operation->id)
+                    ->where('name', 'like', 'site-%-caddy')->where('status', 'done')->exists();
             $this->apply($operation, $data);
         });
     }
@@ -202,13 +204,22 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
     private function completePreviewRoute(Operation $operation, Operation $projected, array $data = []): void
     {
         $route = $operation->input['route_id'] ?? null;
-        if (! is_int($route) || ! $projected->status->terminal() || $projected->status === OperationStatus::Cancelled) {
+        if (! is_int($route) || ! $projected->status->terminal()) {
+            return;
+        }
+        // A site an earlier attempt or this one wrote stays recorded as published on the pending Route, whatever ended this
+        // attempt, so that destroying the Route withdraws it (admission cleared the record for this attempt's republication).
+        $published = ($data['preview_published'] ?? false) === true || ($operation->input['preview_was_published'] ?? false) === true;
+        if ($projected->status === OperationStatus::Cancelled) {
+            if ($published) {
+                Route::query()->whereKey($route)->update(['sites_published' => true]);
+            }
+
             return;
         }
         Route::query()->whereKey($route)->update($projected->status === OperationStatus::Succeeded
             ? ['status' => RouteStatus::Active, 'sites_published' => true, 'replacement_step' => null, 'failed_step' => null, 'error_code' => null]
-            : ['failed_step' => 'instance-clone', 'error_code' => $projected->error_code,
-                ...($data['preview_published'] ?? false ? ['sites_published' => true] : [])]);
+            : ['failed_step' => 'instance-clone', 'error_code' => $projected->error_code, ...($published ? ['sites_published' => true] : [])]);
     }
 
     /** The Schedule install view of this clone: its admitted Schedule members under the shared members key. */

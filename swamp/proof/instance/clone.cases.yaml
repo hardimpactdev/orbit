@@ -94,7 +94,6 @@ cases:
 
   - id: retry-adopts-its-own-account
     batch: prod-clone-retry
-    fails_today: after a failed preview the identical retry is refused with 409 instance.executor_unavailable (its preview Route plan no longer qualifies); under investigation
     covers: []
     summary: >-
       A clone fails at its preview probe (fault) after it created the account and wrote its marker. The identical request, repeated

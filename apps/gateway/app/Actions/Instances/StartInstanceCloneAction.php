@@ -223,6 +223,13 @@ final readonly class StartInstanceCloneAction
      */
     private function previewPlan(Route $route, Instance $target, Node $node): array
     {
+        // A failed attempt left its site recorded as published on this pending Route, so that destroying the Route withdraws it. The
+        // plan writes and probes a site only when the Node's render changes, so the retry renders "before" without that site and
+        // publishes it again; the projection records it as published again if this attempt fails too.
+        $wasPublished = $route->sites_published;
+        if ($wasPublished) {
+            $route->update(['sites_published' => false]);
+        }
         $capture = app(NativeRouteAdmission::class)->capture('route.create', $route->refresh(),
             ['mode' => 'converge', 'created' => true, 'instance_id' => $target->id], $node->id);
         $plan = ValidatedData::object($capture['route_create']);
@@ -232,7 +239,8 @@ final readonly class StartInstanceCloneAction
         }
 
         return ['route_id' => $route->id, 'route_lifecycle' => $capture['route_lifecycle'], 'route_create' => $plan,
-            'certificates' => $capture['certificates'], 'route_execution_secrets' => $capture['execution_secrets']];
+            'certificates' => $capture['certificates'], 'route_execution_secrets' => $capture['execution_secrets'],
+            'preview_was_published' => $wasPublished];
     }
 
     private function conflict(string $code, string $message): ResourceOperationException
