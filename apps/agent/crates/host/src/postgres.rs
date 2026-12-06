@@ -191,6 +191,12 @@ struct Session {
     database: String,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 impl Session {
     fn open(&self, code: &'static str) -> Result<Client, Failure> {
         Client::open(

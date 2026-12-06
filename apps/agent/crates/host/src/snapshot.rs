@@ -877,6 +877,9 @@ async fn connect(
                 .password(password)
                 .database(database)
                 .ssl_mode(sqlx::mysql::MySqlSslMode::Preferred)
+                // Keep the server's time zone, as the client did: sqlx would set `+00:00`, which changes how a
+                // `TIMESTAMP` column reads and how a restored one is stored.
+                .timezone(None)
                 .disable_statement_logging()
                 .connect()
                 .await?,

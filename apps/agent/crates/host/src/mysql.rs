@@ -278,6 +278,12 @@ struct Session {
     database: String,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 impl Session {
     fn checked(
         host: &str,

@@ -484,3 +484,25 @@ fn postgres_live_wrong_password_and_unsupported_schema() {
     live_refusals(Kind::Postgres);
 }
 
+
+/// The session keeps the server's time zone, as the `mysql` client did: sqlx's own default (`+00:00`) would change how a
+/// `TIMESTAMP` column reads in a dump and how a restore stores it.
+#[test]
+fn mysql_live_session_keeps_the_server_time_zone() {
+    let Some(live) = Live::from_env(Kind::Mysql) else { return };
+    let mut client = crate::snapshot::Client::open(
+        crate::snapshot::Engine::Mysql,
+        &live.host,
+        live.port,
+        &live.user,
+        &live.password,
+        "mysql",
+        "mysql.dump_failed",
+    )
+    .expect("a session");
+    let rows = client
+        .exec("SELECT @@session.time_zone = @@global.time_zone, @@session.time_zone")
+        .expect("time zone");
+    client.close().expect("close");
+    assert_eq!(rows[0][0], "1", "session time zone {} is not the server's", rows[0][1]);
+}
