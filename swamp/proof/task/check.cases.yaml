@@ -176,6 +176,8 @@ cases:
       - database_facts: {operation: "${longcommand}"}
       - database_facts: {operation: "${handoff}"}
       - database_facts: {operation: "${handoff_failed}"}
+      # The fixture Node takes one task in motion: cancel this group so the next case can start its own copy.
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: check-copy-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${passed}"}, {path: data.data.status, equals: succeeded}]}
@@ -240,6 +242,8 @@ cases:
               - {path: result.evidence.commands.needs-head.base_exit_code, equals: 1}
     expect:
       - database_facts: {operation: "${based}"}
+      # The fixture Node takes one task in motion: cancel this group so the next case can start its own copy.
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: check-base-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
 
   - id: fails-on-base-missing-overlay
     batch: fresh-fleet
