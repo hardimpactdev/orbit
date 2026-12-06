@@ -28,7 +28,6 @@ final readonly class NodeConvergeDeferral
         }
         $stored = $node->converge_deferral['since'] ?? null;
         $since = is_string($stored) && $this->since($node) !== null ? $stored : now()->utc()->toIso8601ZuluString();
-        $containers = array_values($containers);
         if ($node->converge_deferral === ['since' => $since, 'containers' => $containers]) {
             return;
         }
