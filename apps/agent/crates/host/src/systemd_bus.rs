@@ -349,8 +349,9 @@ async fn show_loaded(connection: &zbus::Connection) -> Result<String, Read> {
         .await?
         .body()
         .deserialize()?;
-    // As `systemctl show` expands `*`: the units `list-units` shows without `--all`, those not inactive or with a pending job.
-    let mut paths: Vec<&OwnedObjectPath> = units.iter().filter(|unit| unit.3 != "inactive" || unit.7 != 0).map(|unit| &unit.6).collect();
+    // As `systemctl show` expands `*`: the units `list-units` shows without `--all`, those not inactive or with a pending job, and
+    // not a unit that follows another (systemd hides a follower device or swap unit behind the unit it follows).
+    let mut paths: Vec<&OwnedObjectPath> = units.iter().filter(|unit| unit.5.is_empty() && (unit.3 != "inactive" || unit.7 != 0)).map(|unit| &unit.6).collect();
     paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     paths.dedup();
     let mut out = String::new();

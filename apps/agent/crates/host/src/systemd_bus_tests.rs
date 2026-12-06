@@ -275,11 +275,16 @@ async fn serve(
                 // An inactive unit with a pending job still shows, as in `systemctl list-units`.
                 let queued = OwnedObjectPath::try_from(unit_path("queued.service")).expect("path");
                 listed.push(("queued.service".into(), String::new(), "loaded".into(), "inactive".into(), "dead".into(), String::new(), queued, 7, "start".into(), none.clone()));
+                // A follower: an active device unit with its own path that follows another unit. `systemctl show '*'` hides it.
+                let follower = OwnedObjectPath::try_from(unit_path("dev-follower.device")).expect("path");
+                listed.push(("dev-follower.device".into(), String::new(), "loaded".into(), "active".into(), "plugged".into(), "sys-devices-follower.device".into(), follower, 0, String::new(), none.clone()));
                 connection.reply(&header, &listed).await?;
             }
             (unit, "Get") => {
                 let (_, property): (String, String) = message.body().deserialize()?;
-                let name = table.keys().find(|name| unit_path(name) == unit).cloned().unwrap_or_else(|| "queued.service".to_owned());
+                let name = table.keys().find(|name| unit_path(name) == unit).cloned()
+                    .or_else(|| ["queued.service", "dev-follower.device"].into_iter().find(|name| unit_path(name) == unit).map(str::to_owned))
+                    .unwrap_or_default();
                 let value = match property.as_str() {
                     "Id" => owned(&Value::from(name.clone())),
                     "NeedDaemonReload" => owned(&Value::from(name == "web.service")),
@@ -599,6 +604,7 @@ fn show_of_every_loaded_unit_gives_one_block_per_primary_id() {
     assert!(blocks.contains(&"Id=web.service\nNeedDaemonReload=yes"), "{out}");
     assert!(blocks.contains(&"Id=queued.service\nNeedDaemonReload=no"), "an inactive unit with a pending job shows: {out}");
     assert!(!out.contains("Id=idle.service"), "an inactive unit with no job does not show, as in systemctl: {out}");
+    assert!(!out.contains("Id=dev-follower.device"), "a unit that follows another does not show, as in systemctl: {out}");
     assert!(!out.contains("alias-of-"), "{out}");
 }
 
