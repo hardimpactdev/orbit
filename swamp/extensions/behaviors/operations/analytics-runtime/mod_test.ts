@@ -77,6 +77,9 @@ Deno.test("owned current spec selects replacement and already-current spec skips
     assertEquals(observe(intent, row(intent.before.spec)), { replace: true });
     assertEquals(observe(intent, row(intent.after.spec)), { replace: false });
     assertThrows(() => observe(intent, row("c".repeat(64))));
+    assertEquals(observe(intent, row("c".repeat(64)), "c".repeat(64)), {
+        replace: true,
+    });
     assertThrows(() =>
         observe(intent, row(intent.before.spec).replace("process", "foreign"))
     );

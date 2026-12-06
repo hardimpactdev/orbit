@@ -35,6 +35,20 @@ inputs:
           - vault
           - key
           additionalProperties: false
+        legacy_spec:
+          type: object
+          properties:
+            vault:
+              type: string
+              enum:
+              - orbit-control-inputs
+            key:
+              type: string
+              pattern: ^analytics-legacy-spec-operation-[1-9][0-9]*$
+          required:
+          - vault
+          - key
+          additionalProperties: false
       required:
       - environment
       additionalProperties: false
@@ -109,6 +123,7 @@ jobs:
       inputs:
         intent: ${{ inputs.intent }}
         stdout: ${{ steps.inspect.outputs.stdout }}
+        legacy_spec: '${{ has(inputs.execution_secrets.legacy_spec) ? vault.get(inputs.execution_secrets.legacy_spec.vault, inputs.execution_secrets.legacy_spec.key) : "" }}'
     dependsOn:
     - step: inspect
       condition:
@@ -224,6 +239,7 @@ jobs:
       inputs:
         intent: ${{ inputs.intent }}
         stdout: ${{ steps.reinspect.outputs.stdout }}
+        legacy_spec: '${{ has(inputs.execution_secrets.legacy_spec) ? vault.get(inputs.execution_secrets.legacy_spec.vault, inputs.execution_secrets.legacy_spec.key) : "" }}'
     dependsOn:
     - step: reinspect
       condition:

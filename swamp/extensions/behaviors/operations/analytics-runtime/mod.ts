@@ -90,13 +90,14 @@ export function plan(raw: unknown, rawRunId: string) {
         migrate_argv: initialize(i.after, runId, "migrate"),
     };
 }
-export function observe(raw: unknown, stdout: string) {
+export function observe(raw: unknown, stdout: string, legacySpec?: string) {
     const i = Input.parse(raw),
         [managed, kind, id, spec, state] = stdout.trimEnd().split("\n");
     if (
         managed !== "true" || kind !== "process" ||
         id !== String(i.process_id) ||
-        ![i.before.spec, i.after.spec].includes(spec) || state !== "running"
+        ![i.before.spec, i.after.spec, legacySpec].includes(spec) ||
+        spec === undefined || state !== "running"
     ) throw new Error("analytics.runtime_changed");
     return { replace: spec !== i.after.spec };
 }
@@ -132,9 +133,17 @@ export const behavior = {
         },
         observe: {
             description: "Check the public owned container observation",
-            arguments: z.object({ intent: Input, stdout: z.string() }),
+            arguments: z.object({
+                intent: Input,
+                stdout: z.string(),
+                legacy_spec: z.string().regex(/^(?:[0-9a-f]{64})?$/).optional(),
+            }),
             execute: async (
-                args: { intent: z.infer<typeof Input>; stdout: string },
+                args: {
+                    intent: z.infer<typeof Input>;
+                    stdout: string;
+                    legacy_spec?: string;
+                },
                 ctx: {
                     writeResource(
                         s: string,
@@ -143,7 +152,7 @@ export const behavior = {
                     ): Promise<unknown>;
                 },
             ) => {
-                const v = observe(args.intent, args.stdout);
+                const v = observe(args.intent, args.stdout, args.legacy_spec);
                 await ctx.writeResource("metadata", "metadata", v);
                 return v;
             },

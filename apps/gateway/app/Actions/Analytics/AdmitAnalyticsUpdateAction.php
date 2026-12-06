@@ -89,8 +89,11 @@ final readonly class AdmitAnalyticsUpdateAction
             [...$input, 'ssh_execution' => app(SwampSshExecutionInput::class)->forNode($target->node)],
             'operator', request()->attributes->getString('orbit.request_id'), lockKey: OperationStore::lockKey('process', $process->id));
         if ($operation->wasRecentlyCreated) {
-            $reference = app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'process-create-operation-'.$operation->id, $environmentContent);
-            $operation->update(['input' => [...$operation->input, 'execution_secrets' => ['environment' => $reference]]]);
+            $copies = app(SwampCommandStep::class);
+            $operation->update(['input' => [...$operation->input, 'execution_secrets' => [
+                'environment' => $copies->executionCopy('orbit-control-inputs', 'process-create-operation-'.$operation->id, $environmentContent),
+                'legacy_spec' => $copies->executionCopy('orbit-control-inputs', 'analytics-legacy-spec-operation-'.$operation->id, $this->docker->legacySpecHash($process, $target)),
+            ]]]);
         }
 
         return $operation;
