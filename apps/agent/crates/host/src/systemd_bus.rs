@@ -340,7 +340,7 @@ async fn read(connection: &zbus::Connection, request: &Request) -> Result<String
     }
 }
 
-/// `systemctl show --property=Id --property=NeedDaemonReload -- '*'`: one block per loaded unit, by its primary `Id` (an alias
+/// `systemctl show --property=Id --property=NeedDaemonReload -- '*'`: one block per unit `systemctl list-units` shows, by its primary `Id` (an alias
 /// shares its unit's object path and is not its own block), as `systemctl` prints it.
 async fn show_loaded(connection: &zbus::Connection) -> Result<String, Read> {
     type Listed = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
@@ -349,7 +349,8 @@ async fn show_loaded(connection: &zbus::Connection) -> Result<String, Read> {
         .await?
         .body()
         .deserialize()?;
-    let mut paths: Vec<&OwnedObjectPath> = units.iter().map(|unit| &unit.6).collect();
+    // As `systemctl show` expands `*`: the units `list-units` shows without `--all`, those not inactive or with a pending job.
+    let mut paths: Vec<&OwnedObjectPath> = units.iter().filter(|unit| unit.3 != "inactive" || unit.7 != 0).map(|unit| &unit.6).collect();
     paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     paths.dedup();
     let mut out = String::new();
@@ -493,7 +494,8 @@ pub(crate) fn format_property(name: &str, value: &Value<'_>) -> Result<Vec<Strin
             Value::Bool(flag) => one(if *flag { "yes" } else { "no" }.to_owned()),
             _ => Err(wrong()),
         },
-        "NRestarts" | "MainPID" | "ControlPID" | "ExecMainCode" | "ExecMainStatus" | "ExecMainExitTimestampMonotonic" => {
+        "NRestarts" | "MainPID" | "ControlPID" | "ExecMainCode" | "ExecMainStatus" | "ExecMainExitTimestampMonotonic"
+        | "ActiveEnterTimestampMonotonic" => {
             number(value).map(|text| vec![text]).ok_or_else(wrong)
         }
         "InvocationID" => match value {
