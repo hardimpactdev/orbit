@@ -82,6 +82,7 @@ enum Answer {
 struct Writer {
     main: PathBuf,
     identity: Identity,
+    pool: laravel::db::Connection<Sqlite>,
     connection: Mutex<Option<PoolConnection<Sqlite>>>,
 }
 
@@ -89,20 +90,30 @@ impl Writer {
     async fn open(main: &Path) -> laravel::Result<Self> {
         let metadata = canonical_file(main)?;
         let identity = Identity::from(&metadata);
-        let mut connection = laravel::db::connection_for::<Sqlite>("gateway")?
-            .acquire()
-            .await?;
+        let pool = laravel::db::connection_for::<Sqlite>("gateway")?;
+        let connection = Self::connect(&pool, main, identity).await?;
+        Ok(Self {
+            main: main.to_path_buf(),
+            identity,
+            pool,
+            connection: Mutex::new(Some(connection)),
+        })
+    }
+
+    /// One connection of the writer's pool, proven to be the open writable `main` before any SQL runs on it.
+    async fn connect(
+        pool: &laravel::db::Connection<Sqlite>,
+        main: &Path,
+        identity: Identity,
+    ) -> laravel::Result<PoolConnection<Sqlite>> {
+        let mut connection = pool.acquire().await?;
         if !matches_open_writer(&mut connection, main, identity).await? {
             return Err(unqualified().into());
         }
         if trace_enabled() {
             install_trace(&mut connection).await?;
         }
-        Ok(Self {
-            main: main.to_path_buf(),
-            identity,
-            connection: Mutex::new(Some(connection)),
-        })
+        Ok(connection)
     }
 
     async fn record(&self, request: &Request) -> Answer {
@@ -110,6 +121,19 @@ impl Writer {
             return Answer::StoreMismatch;
         }
         let mut retained = self.connection.lock().await;
+        // A failed write closed the last connection: open another, proven the same writer, instead of failing every later cancel.
+        if retained.is_none() {
+            match Self::connect(&self.pool, &self.main, self.identity).await {
+                Ok(connection) => *retained = Some(connection),
+                Err(error) => {
+                    tracing::error!(
+                        request_id = request.request_id,
+                        "Task cancel writer could not reopen: {error}"
+                    );
+                    return Answer::WriteFailed;
+                }
+            }
+        }
         let Some(connection) = retained.as_mut() else {
             return Answer::WriteFailed;
         };
@@ -199,13 +223,15 @@ async fn record(db: &mut SqliteConnection, request: &Request) -> sqlx::Result<An
     if version_closed {
         return Ok(Answer::VersionDeprecated);
     }
-    let node: Option<i64> = sqlx::query_scalar(
-        "SELECT node_id FROM node_roles WHERE role = 'swamp'
-        AND status IN ('active', 'provisioning') LIMIT 1",
+    // The cancel records on the serving Gateway's Node: no Swamp Node takes part.
+    let gateway: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM node_roles r JOIN nodes n ON n.id = r.node_id
+        WHERE r.node_id = ? AND r.role = 'gateway' AND r.status = 'active' AND n.status = 'active')",
     )
-    .fetch_optional(&mut *db)
+    .bind(request.node_id)
+    .fetch_one(&mut *db)
     .await?;
-    if node != Some(request.node_id) {
+    if !gateway {
         return Ok(Answer::ScopeChanged);
     }
 
@@ -222,8 +248,9 @@ async fn record(db: &mut SqliteConnection, request: &Request) -> sqlx::Result<An
         .bind(&request.caller).bind(&request.request_id).bind(&request.key).bind(&request.fingerprint)
         .bind(request.version).fetch_one(&mut *db).await?;
     let created_notice = operation_snapshot(db, id, true).await?;
-    let state = json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": "operation-task-cancel"},
-        "task_cancel_writer": "rust"}).to_string();
+    let state = json!({"engine": {"owner": "rust", "local_plan": "tasks.cancel"},
+        "task_cancel_writer": "rust"})
+    .to_string();
     sqlx::query("UPDATE operations SET status = 'succeeded', sequence = 2, state = ?, result = ?, lock_key = NULL,
         started_at = datetime('now'), finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
         .bind(state).bind(result).bind(id).execute(&mut *db).await?;
@@ -314,17 +341,8 @@ pub(crate) fn serve(
             runtime.block_on(async {
                 let app = app?;
                 app.boot().await.map_err(io::Error::other)?;
-                let writer = Arc::new(
-                    app.scope(async || Writer::open(main).await)
-                        .await
-                        .map_err(io::Error::other)?,
-                );
-                let (listener, _guard) = firewall_ingress::bind_private(socket)?;
-                let lock_root = Arc::new(lock_root);
-                loop {
-                    let (stream, _) = listener.accept().await?;
-                    tokio::spawn(serve_one(stream, writer.clone(), lock_root.clone()));
-                }
+                app.scope(async || listen(socket, main, lock_root).await)
+                    .await
             })
         });
     match started {
@@ -333,6 +351,18 @@ pub(crate) fn serve(
             eprintln!("private Task cancellation listener: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Serves the private exchange on `socket` for the open writer of `main`, inside a booted app's scope, until the listener
+/// fails. The engine worker runs it beside its own work (`ORBIT_RUST_TASK_CANCEL_SOCKET`); `serve` runs it alone.
+pub(crate) async fn listen(socket: &Path, main: &Path, lock_root: PathBuf) -> io::Result<()> {
+    let writer = Arc::new(Writer::open(main).await.map_err(io::Error::other)?);
+    let (listener, _guard) = firewall_ingress::bind_private(socket)?;
+    let lock_root = Arc::new(lock_root);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        tokio::spawn(serve_one(stream, writer.clone(), lock_root.clone()));
     }
 }
 

@@ -198,6 +198,10 @@ Dependency merges run the existing dependency policy through a read-only provide
 
 The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
 
+## Task cancel writer
+
+The `engine:worker` also serves the private Task cancel writer on `task-cancel.sock` in its runtime directory. PHP admits `task:cancel` and sends only a group whose cancel ends records ([Cancel a stuck task](/reference/tasks#cancel-a-stuck-task)). The writer checks the SQLite pin, the Project and the gateway-role Node, then commits the cancel with engine owner `rust`. When nothing accepts the socket, PHP records the cancel itself. A writer whose write failed opens a new database connection for the next request. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
+
 ## Conn held-session admission
 
 The `conn` family switch sends held-session requests to Rust. The private credential worker opens a usable session for its caller. The Gateway returns its bearer credential with `Cache-Control: no-store`. If a session is pending, the Gateway returns that Operation. Otherwise Rust records one hold and queues its native start. [Held sessions](/reference/conn#held-sessions)
