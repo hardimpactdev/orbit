@@ -4,6 +4,7 @@ A step that cannot run raises `Infra`. A failure of a `setup` step makes the cas
 """
 import json
 import math
+import os
 import random
 import re
 import shlex
@@ -1526,6 +1527,43 @@ ACTION = 'ufw.ensure_rule'
 FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
 
 
+def unit_facts(run, args):
+    """One unit on a Node: `load_state`, `active_state`, `sub_state`, `unit_file_state` and `user` as systemd reports them, and its
+    file under /etc/systemd/system: `file` (present or absent), its `mode` and `owner`, and `marker`, whether it holds the line
+    `marker` names (Orbit's X-Orbit-Process-ID=<id>) as one whole line. `expect` checks paths of those facts."""
+    node = nodes_of(run, 'unit_facts', args['on'])[0]
+    unit = str(args['unit'])
+    if not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra(f'unit_facts: not a service unit name: {unit}')
+    path = '/etc/systemd/system/' + unit
+    marker = str(args.get('marker') or '')
+    script = ('systemctl show -p LoadState -p ActiveState -p SubState -p UnitFileState -p User -- "$1"; '
+              'if [ -f "$2" ]; then echo "File=present"; stat -c "Mode=%a" "$2"; stat -c "Owner=%U:%G" "$2"; '
+              'if [ -n "$3" ] && grep -qxF -- "$3" "$2"; then echo "Marker=true"; else echo "Marker=false"; fi; '
+              'else echo "File=absent"; fi')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', unit, path, marker]))
+    if done.returncode:
+        raise Infra(f'unit_facts {node} {unit}: {done.stderr.strip()[-200:]}')
+    raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    facts = {'load_state': raw.get('LoadState'), 'active_state': raw.get('ActiveState'), 'sub_state': raw.get('SubState'),
+             'unit_file_state': raw.get('UnitFileState'), 'user': raw.get('User'), 'file': raw.get('File'),
+             'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'marker': raw.get('Marker') == 'true'}
+    run.evidence_text(f'unit-{unit}.json', json.dumps(facts, indent=2))
+    return [f'unit_facts {unit}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
+def unit_plant(run, args):
+    """An outside change to a unit's file on a Node, a case input no product path makes: `kind: strip_marker` removes Orbit's
+    X-Orbit-Process-ID line, so the file is no longer the Process's own."""
+    node = nodes_of(run, 'unit_plant', args['on'])[0]
+    unit = str(args['unit'])
+    if args['kind'] != 'strip_marker' or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra('unit_plant: kind strip_marker on a service unit')
+    path = '/etc/systemd/system/' + unit
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', 'test -f "$1" && sed -i "/^X-Orbit-Process-ID=/d" "$1" && systemctl daemon-reload', 'sh', path]))
+    return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
+
+
 def executor_families(run, args):
     """Restart a Node's executor without some of its families, and wait until the Gateway reads its report without ufw.ensure_rule
     (`firewall`). The case's cleanup puts the families back and waits for the report with it again."""
@@ -2219,6 +2257,81 @@ def agent_plant(run, args):
     return []
 
 
+ENV_GUEST = 'tools/swamp-proof-guest/env-import-facts.php'
+
+
+def env_guest(run, request, what):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/' + ENV_GUEST]))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return json_line(lines[-1])
+
+
+def env_host_fixture(run, args):
+    """Setup only. Case input, historical: a host checkout not yet migrated by instance:migrate. Orbit makes no new host
+    (non-container) Instance, so the row stands for one an older Orbit made (tools/swamp-proof-guest/env-import-facts.php); its
+    Project comes from the public API and its folder is made on app-dev as the Node user. `env` is the `.env` it holds (none
+    without it), owned by `owner` (default the Node user; `root` for someone else's file). Saves the Instance ID as `save`."""
+    node = 'app-dev'
+    node_id = run.fleet.nodes[node]['node_id']
+    if getattr(run, 'env_project', None) is None:
+        # One Project for every case: a repository belongs to one Project, so a later case reuses the first case's.
+        listed = run.fleet.api({'method': 'GET', 'path': '/api/v1/projects', 'body': None, 'headers': {}, 'follow': None, 'seconds': 60})
+        rows = (listed.get('body') or {}).get('data') or []
+        run.env_project = next((int(row['id']) for row in rows if str(row.get('slug', '')).startswith('proof-env-')), None)
+    if run.env_project is None:
+        slug = 'proof-env-' + os.urandom(4).hex()
+        answer = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'headers': {}, 'follow': None, 'seconds': 60,
+                                'body': {'slug': slug, 'type': 'laravel-package', 'repository_url': 'https://github.com/laravel/prompts.git',
+                                         'default_branch': 'main', 'root': '.'}})
+        if answer.get('status') != 201:
+            raise Infra(f"env_host_fixture: project admission answered {answer.get('status')}")
+        run.env_project = int(answer['body']['data']['id'])
+    name = 'proof-env-' + os.urandom(4).hex() + '-' + str(args['name'])
+    path = '/home/orbit/' + name
+    owner = args.get('owner', 'orbit')
+    script = 'install -d -o orbit -g orbit -m 755 "$1"'
+    if 'env' in args:
+        # Not `install /dev/stdin`: under incus exec the stdin pipe cannot be reopened.
+        script += ' && (umask 077 && cat > "$1/.env") && chown "$2:$2" "$1/.env"'
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, owner]), stdin_text=str(args.get('env', '')))
+    if done.returncode:
+        raise Infra(f'env_host_fixture: {done.stderr.strip()[-200:]}')
+    planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
+                        'env_host_fixture')
+    run.names[args['save']] = int(planted['instance'])
+    run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
+    return []
+
+
+def env_prod_fixture(run, args):
+    """Setup only, product path: the production clone of app-dev's default Instance onto app-prod (the public instance:clone),
+    with no deploy. The clone makes the production account, its home and that home's `.env` from the candidate's stored values;
+    no release serves it, so an import reads the production home on the Node. Saves the new Instance ID as `save`."""
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    candidate = default_candidate(rows, run.fleet.nodes['app-dev']['node_id'])
+    name = 'proof-env-' + os.urandom(3).hex()
+    cloned = cli_document(run, ['instance:clone', candidate, run.fleet.nodes['app-prod']['node_id'], name, f'--preview-name={name}-preview'],
+                          'instance:clone', operation=True)
+    instance = (cloned.get('result') or {}).get('instance_id')
+    if not isinstance(instance, int):
+        raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id')}))
+    run.names[args['save']] = instance
+    return []
+
+
+def env_values(run, args):
+    """What the Gateway stores for an Instance after an import: its keys, and each value's SHA-256 (never the value)."""
+    facts = env_guest(run, {'values': int(args['instance'])}, 'env_values')
+    run.calls += 1
+    run.evidence_text(f'env-values-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
 # What a Laravel candidate needs before its release serves: Orbit copies no dependencies into a clone, and its production deploy
 # runs only the steps the Instance records (docs/reference/instance-cloning#next-steps). Without them the release has no
 # vendor/, the candidate answers HTTP 500 on /up and the deploy fails at `Check the Instance candidate` with deployment.not_ready.
@@ -2424,7 +2537,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'agent_verifier_plant': agent_verifier_plant, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
@@ -2434,7 +2547,7 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'clone_fixture': lambda run, args: clone_fixture(run, args, anonymous=True), 'clone_create': clone_step('create'), 'clone_create_failed': clone_step('create_failed'), 'clone_destroy': clone_step('destroy'), 'clone_work': clone_step('work'), 'clone_work_compose': clone_step('work_compose'),
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
-                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts,
+                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts, 'unit_facts': unit_facts, 'unit_plant': unit_plant,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),

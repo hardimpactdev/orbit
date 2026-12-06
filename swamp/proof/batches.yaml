@@ -32,6 +32,11 @@ batches:
     summary: As fresh-fleet, and app-prod has no access grant to app-dev.
     setup:
       - node_access_remove: {consumer: app-prod, serving: app-dev}
+  process-create:
+    summary: >-
+      As fresh-fleet. process:create's cases each make a Node systemd Process on app-dev through the public API or MCP, and one runs
+      app-dev's executor without its host family, so they keep apart from the clone cases.
+    budget_seconds: 1800
   conn-renew:
     summary: >-
       As fresh-fleet. conn:environment:renew's cases each make a disposable Project, its seeded default and one clone on app-dev, and
@@ -87,6 +92,18 @@ batches:
       no other case may share it.
   agent-rekey-foreign:
     summary: As agent-rekey. A case puts someone else's key in app-dev's agent key file, so no other case may share it.
+  env-import:
+    summary: >-
+      As fresh-fleet. The cases' own setup plants labelled host checkouts on app-dev and clones app-dev's default onto app-prod through
+      instance:clone, so the cases run one after another.
+    # The production clone took 71 s in a migration clone; x 1.5 plus the reset and setup bounds, rounded up.
+    budget_seconds: 3000
+  env-import-release:
+    summary: >-
+      As fresh-fleet, apart from env-import: a production Instance on app-prod that serves a release (production_release), and an
+      env-import batch holds a production Instance of the same Project on app-prod with no release.
+    # The production clone and deploy took about 2 minutes; x 1.5 plus the reset and setup bounds, rounded up.
+    budget_seconds: 2400
   database-foreign-owner:
     summary: >-
       As database, apart so that no case of the same run records an owner for the Instance on proof-pgsql first: a case plants

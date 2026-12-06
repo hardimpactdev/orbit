@@ -9,6 +9,7 @@ use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Actions\Tools\ManageToolPolicyAction;
 use App\Actions\Tools\StartToolOperationAction;
 use App\Data\Fleet\DesiredCliReleaseData;
+use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\ConnServer\ConnServerRollout;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Fleet\CliReleaseCatalog;
@@ -1068,12 +1069,15 @@ it('fingerprints a base play change for the roles whose units it applies', funct
     }
     $node = SwampNodeFixture::ensure();
     // The control role adds no executor family and applies no units, so the base play is not among its inputs.
-    $node->roles()->create(['role' => RoleName::AppProd, 'status' => LifecycleStatus::Active]);
+    $this->mock(LeafCertificateSigner::class)->shouldReceive('rootCertificate')->andReturn('fixture-root-certificate');
+    $cluster = Cluster::query()->create(['name' => 'control-fixture', 'tld' => 'control.test', 'state' => 'active']);
+    $node->forceFill(['cluster_id' => $cluster->id])->saveQuietly();
+    $node->roles()->create(['role' => RoleName::Ingress, 'status' => LifecycleStatus::Active, 'cluster_id' => $cluster->id]);
     if ($role !== RoleName::Swamp) {
         $node->roles()->create(['role' => $role, 'status' => LifecycleStatus::Active]);
     }
     $assignment = $node->roles()->where('role', $role)->sole();
-    $database = $node->roles()->where('role', RoleName::AppProd)->sole();
+    $database = $node->roles()->where('role', RoleName::Ingress)->sole();
     $inputs = app(ReleaseNodeInputs::class);
     $before = $inputs->roles($node, root: $root);
     file_put_contents($root.'/'.$play, "\n# Changed unit application.\n", FILE_APPEND);

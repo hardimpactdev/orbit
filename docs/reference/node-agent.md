@@ -54,7 +54,7 @@ Recent agent versions changed the executor as follows.
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
 - **Route withdrawal read-back:** Agent `0.35.0` makes `route.withdraw_site` read Caddy's admin API for up to about 5 s after the reload, until the Route is gone ([action primitives](/reference/executor#action-primitives)).
-- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev and vpn Nodes.
+- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev, vpn and app-prod Nodes.
 - **Account read:** Agent `0.37.0` adds `account.read`, which reads one account's uid, primary group and home through the host's NSS ([the host family](/reference/executor#the-host-family)).
 - **ACL tree scope:** Agent `0.38.0` adds `scope: tree` to `posix.acl.ensure`, one entry over one folder tree, and reports the `posix.acl.tree` feature ([the host family](/reference/executor#the-host-family)).
 - **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)). Every managed Linux Node has the host family from agent `0.36.0`, whatever its roles.
@@ -119,7 +119,7 @@ A Node reports `directory.publish_if_absent` when its executor can publish a pre
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
 
-For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. [Host action contracts](/reference/executor#the-host-family)
+For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. A Process create requires `file.ensure.owner_line`, which replaces a unit file only when it holds the Process's own marker line. [Host action contracts](/reference/executor#the-host-family)
 
 The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
 

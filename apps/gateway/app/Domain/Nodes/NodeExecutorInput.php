@@ -30,8 +30,8 @@ final readonly class NodeExecutorInput
      * (`app-prod` gets `power` when ADR 0265 brings sleep to production). A VPN Node places the private DNS records (`dns`). `process`
      * (Process start and stop, Node-timer enable) is on app-dev only; app-prod joins in a later rollout. `host` holds the host-resource
      * primitives (files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name) that the Route flows compose
-     * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (instances, network
-     * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev.
+     * (ADR 0271, Actions that predate the rule), so it goes where Route steps run, app-dev and vpn, and to app-prod for the production `.env` reads. `incus` holds the Incus primitives (instances, network
+     * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev, and app-prod's release containers.
      * `git` holds the Git primitives (one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle written, one commit graph read) that
      * replace the Instance checkout and task sync actions, which run on app-dev only. `docker` holds the Docker primitives (one container) and goes where Processes run as host
      * Docker containers: app-dev.
@@ -52,6 +52,13 @@ final readonly class NodeExecutorInput
         RoleName::Vpn->value => [
             'dns',
             'host',
+        ],
+        // An app-prod Node holds production homes and, in Incus, the serving release containers: `env:import` reads an
+        // Instance's `.env` there through owner-guarded sealed file reads (`host`) and checks the release container's identity
+        // (`incus`, incus.instance.read).
+        RoleName::AppProd->value => [
+            'host',
+            'incus',
         ],
         // A services Node (a database, websocket or analytics role) answers the base inventory's typed reads: files, units and
         // probes (`host`) and its Docker containers (`docker`).

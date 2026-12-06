@@ -14,11 +14,13 @@ orbit env:import --instance=SELECTOR [--replace] [--json]
 
 The Gateway answers at once with the started `instance.env_import` Operation. The CLI follows it until it ends and prints the outcome, the failed step and error code if any, the Operation ID, and the request ID. With `--json`, it prints only the final Operation. The command exits nonzero unless the Operation succeeds. Ctrl-C stops following; the Operation keeps running, and `orbit operation:show ID` shows it.
 
-Swamp reads the file through official SSH, stores its private bytes in a one-shot vault key, and returns only its size and hash. The Gateway reads that key, checks both fields, imports the values, and deletes the key. Cleanup removes temporary copies after success or failure. The Node agent reports key names only; import reads no values through it.
+The Gateway's engine reads the file on the Node's executor in owner-guarded ranges, each sealed to the Gateway. The file must be a regular file of the Instance user, at most 1 MiB. Every range must match the first range's size and digest, or the import fails with `env.import_unconfirmed`. The Gateway then opens the ranges, parses the values, checks them and stores them. No copy of the file is written anywhere. A Node whose executor cannot do these reads is refused with `env.executor_unavailable` (HTTP 409) before anything is recorded.
+
+For a production Instance that a release container serves, the engine reads `.env` in that container. It reads the release selection before and after, and checks the container's identity. Any change, or a switch in progress, fails the import with `env.import_unconfirmed`.
 
 Without `--replace`, a file key that is already stored fails the Operation with `env.import_conflict`, and nothing is stored. For a Laravel Instance, import stores `APP_URL` as `https://{{instance.domain}}`.
 
-An Instance in a container is refused with `operation.kind_unavailable`: import reads a file from a checkout on the Node.
+A development container Instance is refused with `operation.kind_unavailable`.
 
 ```bash
 orbit env:import --instance=12
