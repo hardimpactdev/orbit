@@ -52,7 +52,7 @@ cases:
       - probe: {id: gateway-blocked, from: gateway, to: app-dev, proto: tcp, port: "${port}", expect: blocked}
       - probe: {from: app-prod, to: app-dev, proto: tcp, port: "${port}", expect: connect}
       - probe: {from: gateway, to: app-dev, proto: tcp, port: "${control}", expect: connect}
-      - rules: {on: app-dev, family: 4, rows: [{to: "${port}/tcp", action: DENY, from: "${gateway.src}"}, {action: ALLOW, comment: proof-network}]}
+      - rules: {on: app-dev, family: 4, rows: [{to: "${port}/tcp", action: DENY, from: "${gateway.src}"}, {to: "1:65535/tcp", action: ALLOW, from: 10.232.2.0/24}]}
       - record: {list: firewall:list, via: api, node: app-dev, where: {id: "${rule}", port: "${port}", action: deny, protocol: tcp, source: "${gateway.src}", status: active}, count: 1}
       - unchanged: {since: act, except: {port: "${port}"}}
       - events:

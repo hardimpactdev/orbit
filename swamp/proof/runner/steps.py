@@ -1168,7 +1168,14 @@ def busy_node(run, args):
         raise NotBuilt(f'busy_node of {command} is not built')
     seconds = int(args.get('seconds', BUSY_SECONDS))
     install_shim(run, node)
-    holder = f'setsid nohup flock -x {SHIM_DIR}/stall sleep {seconds} >/dev/null 2>&1 </dev/null & echo $! > {SHIM_DIR}/holder.pid'
+    if node_backend(run, node) == 'nft':
+        # Orbit's nftables table runs no ufw program to stall: pause the executor instead, so the order stays in flight and the
+        # Operation holds the Node. The holder resumes it when it ends, at the timeout or when the case's cleanup ends it.
+        resume = 'pkill -CONT -f "orbit-executor serve"'
+        script = f'pkill -STOP -f "orbit-executor serve"; trap \'{resume}\' EXIT TERM; sleep {seconds}'
+        holder = f'setsid nohup sh -c {shlex.quote(script)} >/dev/null 2>&1 </dev/null & echo $! > {SHIM_DIR}/holder.pid'
+    else:
+        holder = f'setsid nohup flock -x {SHIM_DIR}/stall sleep {seconds} >/dev/null 2>&1 </dev/null & echo $! > {SHIM_DIR}/holder.pid'
     run.fleet.sh(node, f'touch {SHIM_DIR}/stall; {holder}')
     port = free_run(run.fleet.sh(node, 'ss -Htlun').stdout, {int(value) for value in run.names.values() if str(value).isdigit()}, 1)
     process = run.fleet.cli_background([command, str(port), '--node=' + str(run.fleet.nodes[node]['node_id']), '--protocol=tcp', '--label=proof-busy'])
