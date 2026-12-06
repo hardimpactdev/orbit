@@ -22,7 +22,7 @@ Operations execute on one of these backends depending on kind and configuration:
 - **Gateway engine:** Runs firewall allow, deny and remove over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
 - **Node role removal:** The Rust Gateway runs `node.role_remove` as a receipt plan of typed executor orders on each Node it names ([Gateway engine](/reference/gateway-engine#node-role-removal)).
 - **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
-- **Metrics exporter enable:** The Rust Gateway runs `metrics.exporter_enable` as one receipt plan across the member and the Metrics Node. Without a Metrics Node, it records only the preference.
+- **Metrics exporters:** The Rust Gateway runs `metrics.exporter_enable` and `metrics.exporter_disable` as receipt plans across the member and the Metrics Node. Without a Metrics Node, they settle the preference without executor orders.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 

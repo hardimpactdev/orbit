@@ -57,6 +57,14 @@ struct Input {
     /// Converge activity without changing how the unit is enabled.
     #[serde(default)]
     preserve_enabled: bool,
+    expected_identity: Option<UnitIdentity>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnitIdentity {
+    fragment_path: String,
+    drop_in_paths: String,
 }
 
 /// The fields the positional form takes: `unit`, `enabled`, `state` and `budget_ms`.
@@ -108,7 +116,7 @@ pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
 pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Result<Ensured, Failure> {
     // `null` is not absence: only an omitted field takes its default. The positional form keeps its four fields, so a
     // new field is only ever named.
-    if ["enabled", "state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation", "preserve_enabled"]
+    if ["enabled", "state", "report", "final_stop", "reset_failed", "try_restart", "from_invocation", "preserve_enabled", "expected_identity"]
         .iter()
         .any(|field| input.get(field).is_some_and(serde_json::Value::is_null))
         || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL)
@@ -134,6 +142,21 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     }
     if input.from_invocation.is_some() != (input.try_restart == Some(true)) {
         return Err(invalid("try_restart"));
+    }
+    if let Some(identity) = input.expected_identity.as_ref() {
+        let withdraw = matches!(input.state, Some(State::Stopped)) && input.try_restart.is_none();
+        let restart = input.state.is_none() && input.try_restart == Some(true);
+        if (!withdraw && !restart) || at.is_some() || input.strict || input.enabled != Some(false)
+            || input.report.is_some() || input.final_stop.is_some() || input.preserve_enabled
+            || !identity.fragment_path.starts_with('/') || !bounded(&identity.fragment_path)
+            || identity.drop_in_paths.len() > 4096 || identity.drop_in_paths.contains(['\n', '\r', '\0'])
+        {
+            return Err(invalid("expected_identity"));
+        }
+        let changes = system.unit_bus()
+            .change_guarded(&input.unit, &identity.fragment_path, &identity.drop_in_paths, input.from_invocation.as_deref(), Duration::from_millis(input.budget_ms))
+            .map_err(|detail| Failure::new("unit.apply_failed", detail))?;
+        return Ok(Ensured { changes, report: None });
     }
     if input.try_restart == Some(true) {
         if input.strict || input.state.is_some() || input.report.is_some() || input.final_stop.is_some() {
@@ -509,6 +532,8 @@ struct ManagerInput {
     /// Run one explicit reload without inferring whether it is needed from the loaded units.
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    native: bool,
 }
 
 /// One exposed variable in the system manager's environment.
@@ -617,6 +642,13 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
         return Err(invalid("at requires force: true"));
     }
     let limit = Duration::from_millis(input.budget_ms);
+    if input.native {
+        if at.is_some() || !input.force || input.files.is_some() {
+            return Err(invalid("native reload requires force on the Node"));
+        }
+        system.unit_bus().reload(limit).map_err(|detail| Failure::new("manager.ensure_failed", detail))?;
+        return Ok(1);
+    }
     let execute = |argv: &[String]| {
         let exit = system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         match exit.code {

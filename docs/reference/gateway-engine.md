@@ -19,11 +19,11 @@ Operation kinds move off Swamp one at a time. The owner recorded on the Operatio
 
 The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. The listener accepts HTTP requests from the FrankenPHP account and uses its own system account to access the mounted SQLite store and worker RPC socket. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
 
-## Preference-only Metrics exporter Operations in the development spike
+## Metrics exporter Operations
 
-For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement. After `live-after`, the worker reads the agent unit's restart count (`live-restarts`) and reads it again 10 s later (`live-stable`); a Node converges only when `live-stable` is done, so an agent that systemd keeps restarting fails with `agent.observer_unhealthy`.
+An exporter change with a Metrics Node uses a Rust receipt plan across the member and scraper. Disable holds the Metrics fence and any affected Caddy publication Node. PHP binds the plan before commit after signed live reads, and Rust sends the ordered executor steps over NATS. An executor that cannot take the plan gives `metrics.executor_unavailable` (409) before admission. [Exporter ownership and retries](/reference/metrics#exporter-selection)
 
-Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
+A root exporter request with no Metrics assignment or unfinished role transition uses the preference-only plan. The PHP Gateway and Rust worker share the SQLite database and `ORBIT_RUST_ENGINE_SOCKET`. The worker confirms its plan support and the database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer.
 
 PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
 

@@ -30,6 +30,24 @@ pub trait UnitBus {
     ///
     /// An argv outside the known read shapes.
     fn systemctl(&self, argv: &[String], limit: Duration) -> Result<Exit, String>;
+
+    /// Stop and disable a unit, or replace its still-running invocation, after checking the effective unit identity.
+    ///
+    /// # Errors
+    ///
+    /// A changed identity, refusal, unreachable bus or exhausted budget.
+    fn change_guarded(&self, _unit: &str, _fragment: &str, _drop_ins: &str, _invocation: Option<&str>, _limit: Duration) -> Result<u32, String> {
+        Err("guarded systemd writes are unavailable".to_owned())
+    }
+
+    /// Reload the system manager over D-Bus.
+    ///
+    /// # Errors
+    ///
+    /// A refused reload, unreachable bus or exhausted budget.
+    fn reload(&self, _limit: Duration) -> Result<(), String> {
+        Err("systemd reload is unavailable".to_owned())
+    }
 }
 
 /// What a read prints on standard error when no connection to the system bus opens, as when a Node has no running dbus.
@@ -63,6 +81,29 @@ impl SystemdBus {
     #[must_use]
     pub fn at(address: &str) -> Self {
         Self { address: address.to_owned() }
+    }
+
+    fn write<T>(
+        &self,
+        limit: Duration,
+        action: impl AsyncFnOnce(&zbus::Connection) -> Result<T, Read>,
+    ) -> Result<T, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("systemd bus runtime: {error}"))?;
+        runtime.block_on(async {
+            tokio::time::timeout(limit, async {
+                let connection = zbus::connection::Builder::address(self.address.as_str())
+                    .map_err(|_| UNREACHABLE.to_owned())?
+                    .build().await.map_err(|_| UNREACHABLE.to_owned())?;
+                action(&connection).await.map_err(|error| match error {
+                    Read::Bus(error) => bus_detail(&error),
+                    Read::Unreachable => UNREACHABLE.to_owned(),
+                    Read::Format(detail) => detail,
+                })
+            }).await.map_err(|_| "the systemd bus write outlasted its limit".to_owned())?
+        })
     }
 }
 
@@ -133,6 +174,70 @@ impl UnitBus for SystemdBus {
             Ok(Err(Read::Unreachable)) => Exit { code: Some(1), stdout: Vec::new(), stderr: UNREACHABLE.as_bytes().to_vec() },
             Ok(Err(Read::Format(detail))) => Exit { code: Some(1), stdout: Vec::new(), stderr: detail.into_bytes() },
             Err(_) => Exit { code: Some(124), stdout: Vec::new(), stderr: b"the systemd bus call outlasted its limit".to_vec() },
+        })
+    }
+
+    fn reload(&self, limit: Duration) -> Result<(), String> {
+        self.write(limit, async |connection| {
+            connection.call_method(Some(DESTINATION), MANAGER_PATH, Some(MANAGER), "Reload", &()).await?;
+            Ok(())
+        })
+    }
+
+    fn change_guarded(&self, unit: &str, fragment: &str, drop_ins: &str, invocation: Option<&str>, limit: Duration) -> Result<u32, String> {
+        self.write(limit, async |connection| {
+            let properties = ["LoadState", "ActiveState", "UnitFileState", "InvocationID", "FragmentPath", "DropInPaths"];
+            let request = Request::Show {
+                unit: unit.to_owned(), properties: properties.map(str::to_owned).to_vec(), value: false,
+            };
+            let observe = async || {
+                let shown = read(connection, &request).await?;
+                let get = |key| shown.lines().find_map(|line| {
+                    let (field, value) = line.split_once('=')?;
+                    (field == key).then_some(value)
+                }).unwrap_or_default();
+                if get("LoadState") != "loaded" || get("FragmentPath") != fragment || get("DropInPaths") != drop_ins {
+                    return Err(Read::Format(format!("{unit}: effective unit identity changed")));
+                }
+                Ok((get("ActiveState").to_owned(), get("UnitFileState").to_owned(), get("InvocationID").to_owned()))
+            };
+            let manager = zbus::Proxy::new(connection, DESTINATION, MANAGER_PATH, MANAGER).await?;
+            let (mut active, enabled, running) = observe().await?;
+            if let Some(invocation) = invocation {
+                if active != "active" || running != invocation {
+                    return Ok(0);
+                }
+                let _: OwnedObjectPath = manager.call("TryRestartUnit", &(unit, "replace")).await?;
+                loop {
+                    let (active, _, running) = observe().await?;
+                    if active == "active" && !running.is_empty() && running != invocation {
+                        return Ok(1);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+
+            let mut changes = 0;
+            if !matches!(active.as_str(), "inactive" | "failed") {
+                let _: OwnedObjectPath = manager.call("StopUnit", &(unit, "replace")).await?;
+                changes += 1;
+                loop {
+                    (active, _, _) = observe().await?;
+                    if matches!(active.as_str(), "inactive" | "failed") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            if active == "failed" {
+                let _: () = manager.call("ResetFailedUnit", &(unit,)).await?;
+                changes += 1;
+            }
+            if matches!(enabled.as_str(), "enabled" | "enabled-runtime") {
+                let _: Vec<(String, String, String)> = manager.call("DisableUnitFiles", &(vec![unit], enabled == "enabled-runtime")).await?;
+                changes += 1;
+            }
+            Ok(changes)
         })
     }
 }

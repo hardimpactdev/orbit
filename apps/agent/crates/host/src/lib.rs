@@ -1081,7 +1081,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_activity_at"]),
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_preserve_enabled"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
-        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed", "systemd.unit.ensure_expected_identity"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
         // that invocation. The command itself is not conditional on it, and a stopped unit stays stopped.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart", "systemd.unit.ensure_try_restart_at"]),
@@ -1123,7 +1123,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
-        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
+        (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at", "systemd.manager.ensure_native"]),
         // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
         (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
     ]
