@@ -199,7 +199,6 @@ final readonly class RustMetricsEnableAdmission
         ];
     }
 
-    /** @return array<string,mixed> */
     /**
      * The Node's recorded executor recipient key, which its converge reported (docs/reference/executor.md#the-database-recipient-key),
      * as raw public key bytes, or null when the Node has none.
@@ -212,6 +211,7 @@ final readonly class RustMetricsEnableAdmission
         return is_string($public) && strlen($public) === SODIUM_CRYPTO_BOX_PUBLICKEYBYTES ? $public : null;
     }
 
+    /** @return array<string,mixed> */
     private static function package(string $package, string $version): array
     {
         return self::step('package.ensure', ['package' => $package, 'state' => 'present', 'version' => $version, 'verify_only' => true]);
