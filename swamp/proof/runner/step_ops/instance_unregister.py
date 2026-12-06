@@ -107,7 +107,8 @@ def unregister_timer(run, args):
     # The Node's timer is a peer caller. A proof fleet may lack the grant for its own Schedules.
     label = 'timer caller access'
     access, _ = steps.reply_call(run, label, {'as': node},
-                                 {'method': 'GET', 'path': f'/api/v1/schedules/{schedule}', 'body': None})
+                                 {'method': 'GET', 'path': f'/api/v1/schedules/{schedule}', 'body': None,
+                                  'ca': '/etc/orbit/agent/ca.pem'})
     body = access.get('body')
     error = body.get('error') if isinstance(body, dict) else None
     if access['status'] == 403 and isinstance(error, dict) and error.get('code') == 'node_access.required':
