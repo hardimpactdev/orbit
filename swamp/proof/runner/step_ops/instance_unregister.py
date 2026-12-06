@@ -191,7 +191,7 @@ def unregister_cron_fire(run, args):
         query = urlencode({'kind': 'schedule.run', 'target_type': 'instance_schedules', 'target_id': args['instance']})
         # Swamp reconciliation may take a full minute after the command writes its marker.
         deadline = time.monotonic() + 135
-        while True:
+        while time.monotonic() < deadline:
             rows = operation_history(run, '?' + query)
             if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                 raise steps.Infra('unregister cron history: expected an Operations list at data')
@@ -205,9 +205,8 @@ def unregister_cron_fire(run, args):
             if fires:
                 run.unregister_cron_history = fires
                 return []
-            if time.monotonic() >= deadline:
-                return [f'cron Schedule {schedule} wrote its marker but no finished fire reached Operation history in 135 seconds']
-            time.sleep(5)
+            run.sleep(5)
+        return [f'cron Schedule {schedule} wrote its marker but no finished fire reached Operation history in 135 seconds']
     # Let the next complete minute and Swamp's trigger scan pass.
     before, after = host(run, 'app-dev', 'sh "$1" quiet 72 "$2"', HOST_PROBE, path, timeout=85).splitlines()
     failures = [] if before == after else ['the legacy cron workflow fired again after unregister']
