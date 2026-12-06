@@ -25,7 +25,7 @@ use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{Answer, error};
-use crate::engine::{self, WRITER};
+use crate::engine::WRITER;
 #[cfg(test)]
 use crate::firewall::fingerprint_for;
 use crate::firewall::{self, Admission, Created, Kind};
@@ -548,7 +548,7 @@ mod tests {
 
             let mut expected_order = case["intent"]["rule"].clone();
             expected_order["ensure"] = case["intent"]["ensure"].clone();
-            let order = engine::rule_input(&input).unwrap();
+            let order = crate::engine::rule_input(&input).unwrap();
             assert_eq!(order, expected_order, "{name}");
 
             let node_rule = plan::validated(serde_json::from_value(order).unwrap()).unwrap();

@@ -124,7 +124,7 @@ pub(crate) fn contains(wide: &str, narrow: &str) -> bool {
     if rest == 0 {
         return true;
     }
-    let mask = (0xFFu8 << (8 - rest)) & 0xFF;
+    let mask = 0xFFu8 << (8 - rest);
     wide.get(whole).zip(narrow.get(whole)).is_some_and(|(w, n)| w & mask == n & mask)
 }
 

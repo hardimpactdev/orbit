@@ -22,6 +22,7 @@ fn desired(comment: &str, direction: &str, source: &str, destination: &str, port
 }
 
 /// One rule as the agent's `ufw` fact reports it.
+#[expect(clippy::too_many_arguments, reason = "the fact's own fields, spelled out per rule")]
 fn live(action: &str, port: &str, protocol: &str, source: &str, destination: &str, interface: Option<&str>, comment: &str, family: &str) -> Value {
     json!({"action": action, "protocol": protocol, "port": port, "destination": destination, "source_port": "any", "source": source,
         "direction": "in", "in_interface": interface, "out_interface": null, "family": family, "comment": comment, "app": false})
