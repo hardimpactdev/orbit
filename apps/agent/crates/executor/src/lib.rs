@@ -270,6 +270,7 @@ impl Run for Families {
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitExecStartRead => host(order, orbit_executor_host::unit_exec_start_read, output),
             Action::SystemdUnitExecutableRead => host(order, orbit_executor_host::unit_executable_read, output),
+            Action::SystemdUnitActiveList => host(order, orbit_executor_host::unit_active_list, json),
             Action::SystemdUnitFailedList => host(order, orbit_executor_host::unit_failed_list, json),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),

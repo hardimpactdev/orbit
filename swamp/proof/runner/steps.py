@@ -375,10 +375,25 @@ def operation_failures(failures, document):
     return [f'{message} ({fields})' for message in failures] if fields else failures
 
 
+def path_parts(path):
+    """The segments of a dotted path. A segment in double quotes is one literal key, dots and slashes included:
+    result.files."/etc/orbit/agent/config.toml".digest."""
+    parts = re.findall(r'"([^"]*)"|([^.]+)', path)
+    if '.'.join(f'"{quoted}"' if quoted or (not plain) else plain for quoted, plain in parts) != path:
+        raise Infra(f'JSON path {path}: malformed')
+    return [(quoted, True) if quoted or not plain else (plain, False) for quoted, plain in parts]
+
+
 def json_value(document, path):
-    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles. Missing is not null."""
+    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles; a quoted segment is one literal
+    key. Missing is not null."""
     value = document
-    for part in path.split('.'):
+    for part, literal in path_parts(path):
+        if literal:
+            if not isinstance(value, dict) or part not in value:
+                raise Infra(f'JSON path {path}: missing {part}')
+            value = value[part]
+            continue
         match = re.fullmatch(r'([^\[\]]+)(?:\[(?:([a-z_][a-z0-9_]*)=)?([a-zA-Z0-9_-]+)\])?', part)
         if not match or not isinstance(value, dict) or match[1] not in value:
             raise Infra(f'JSON path {path}: missing {part}')
@@ -1262,6 +1277,7 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restore_agent_verifiers(run)
     restart_grafana(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
@@ -2200,6 +2216,38 @@ def agent_plant(run, args):
     return []
 
 
+def agent_verifier_plant(run, args):
+    """Setup only, a case input: the Gateway's record as a rekey leaves it before its key settles. The digest of the key on
+    the Node becomes the pending verifier and a planted random verifier the current one (tools/swamp-proof-guest/
+    agent-key-facts.php). Stop the agent first, or its next login promotes the pending key. The case's cleanup puts the
+    record back. The digest passes on stdin only."""
+    node = nodes_of(run, 'agent_verifier_plant', args['on'])[0]
+    read = run.fleet.sh(node, 'sha256sum < /etc/orbit/agent/secret | cut -d" " -f1')
+    digest = read.stdout.strip()
+    if read.returncode or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise Infra(f'agent_verifier_plant {node}: cannot read the agent key digest')
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    node_id = run.fleet.nodes[node]['node_id']
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'plant_pending': digest}))
+    lines = done.stdout.strip().splitlines()
+    answer = json_line(lines[-1]) if lines else {}
+    if done.returncode or not answer.get('planted'):
+        raise Infra(f'agent_verifier_plant {node}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.setdefault(node_id, answer['held'])
+    return []
+
+
+def restore_agent_verifiers(run):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    for node_id, held in sorted(run.agent_verifiers.items()):
+        done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'restore': held}))
+        if done.returncode:
+            raise Infra(f'agent_verifier_plant cleanup {node_id}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -2209,7 +2257,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
