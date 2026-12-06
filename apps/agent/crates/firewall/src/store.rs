@@ -370,7 +370,7 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
     }
 
     /// At boot: drops an unconfirmed pending policy, loads the applied one, and on an `nft` Node without a readable
-    /// applied policy loads the fallback floor with both policies drop. On a ufw Node without an applied policy it
+    /// applied policy, or whose applied policy fails to load, loads the fallback floor with both policies drop. On a ufw Node without an applied policy it
     /// changes nothing. `unit` is the floor the boot unit names, used when the last apply left none.
     ///
     /// # Errors
@@ -388,16 +388,22 @@ impl<N: Netfilter, C: Clock> Store<N, C> {
             })?;
             self.drop_file("pending.json")?;
         }
-        let state = if let Some(applied) = self.load::<Record>("applied.json") {
+        let loaded = self.load::<Record>("applied.json").map(|applied| {
             let ports = self.ports_with_saved(&applied.policy);
-            self.net.replace(&policy::render(&applied.policy, &ports))?;
-            "applied"
-        } else if self.backend_is_nft() {
-            let floor: Floor = self.load("floor.json").unwrap_or_else(|| unit.clone());
-            self.load_fallback(floor, &unit.ports)?;
-            "fallback"
-        } else {
-            "absent"
+            self.net.replace(&policy::render(&applied.policy, &ports))
+        });
+        let state = match loaded {
+            Some(Ok(())) => "applied",
+            // An nft Node whose applied policy is unreadable or no longer loads must not boot without a firewall.
+            Some(Err(_)) | None if self.backend_is_nft() => {
+                let floor: Floor = self.load("floor.json").unwrap_or_else(|| unit.clone());
+                self.load_fallback(floor, &unit.ports)?;
+                "fallback"
+            }
+            Some(Err(failure)) => return Err(failure),
+            None => {
+                "absent"
+            }
         };
         self.refresh_locked();
         Ok(state)

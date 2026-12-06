@@ -47,7 +47,7 @@ Admission runs the **complete-diff gate** over the agent's last `ufw` fact. Each
 | --- | --- | --- |
 | `catalog` | Its comment is a rule the catalog renders | Rendered from the catalog |
 | `row` | It matches a recorded firewall rule | Rendered from the record |
-| `floor` | The `WireGuard` port from anywhere, or SSH on the `WireGuard` interface | The executor's floor holds it |
+| `floor` | The `WireGuard` port from anywhere, or SSH (TCP 22) on the `WireGuard` interface; nothing else on that interface | The executor's floor holds it |
 | `retire` | A catalog allow covers it, or it is a deny with an interface the drop policy covers | Dropped, with its note in the result |
 | `adopt` | Another rule Orbit's firewall rules can express: allow or deny, in, no interface, any destination, TCP, UDP or any, a port, a range or any (as `1:65535`) | Recorded as an `active` firewall rule with `origin` `ufw-adopted` and its comment as label |
 | `unsupported` | Anything else, an unreadable rule, or an Orbit comment the catalog does not render | Refuses the migration |
