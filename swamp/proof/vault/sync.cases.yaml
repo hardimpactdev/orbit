@@ -380,6 +380,9 @@ cases:
       clears.
     setup:
       - use: configured
+      # Undo the person's share of shared-item-skipped, so its item syncs again and nothing else is skipped.
+      - use: {fixture: known, slug: proof-a, key: proof_a}
+      - vault_plant: {share: {source: "database-connection:${proof_a_id}", collections: [orbit]}}
       - use: {fixture: source, slug: proof-q1, key: proof_q1, password: proof-password-q}
       - use: {fixture: source, slug: proof-q2, key: proof_q2, password: proof-password-q}
       - use: {fixture: source, slug: proof-q3, key: proof_q3, password: proof-password-q}
