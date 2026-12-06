@@ -52,14 +52,19 @@ final readonly class NativeInstanceEnvironmentProjection implements DirectOperat
             $result = [];
             $code = null;
             if ($status === 'succeeded') {
-                $write = OperationEngineStep::query()->where('operation_id', $current->id)
-                    ->where('name', RustInstanceEnvironmentSync::Write)->where('action', 'file.ensure')->where('status', 'done')->sole();
-                if (! in_array($write->output, ['0', '1'], true)) {
-                    throw new RuntimeException('engine.environment_outcome_invalid');
+                $testing = ValidatedData::object($current->input['direct_environment'])['testing'] !== null;
+                foreach ([RustInstanceEnvironmentSync::Write => 'environment_write', ...($testing ? [RustInstanceEnvironmentSync::WriteTesting => 'testing_write'] : [])] as $name => $field) {
+                    $write = OperationEngineStep::query()->where('operation_id', $current->id)
+                        ->where('name', $name)->where('action', 'file.ensure')->where('status', 'done')->sole();
+                    if (! in_array($write->output, ['0', '1'], true)) {
+                        throw new RuntimeException('engine.environment_outcome_invalid');
+                    }
+                    $result[$field] = $write->output === '0' ? 'compliant' : 'applied';
                 }
-                $result['environment_write'] = $write->output === '0' ? 'compliant' : 'applied';
             } elseif ($status === 'failed') {
-                $code = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out' : 'operation.native_failed';
+                $refresh = OperationEngineStep::query()->where('operation_id', $current->id)->where('status', 'failed')
+                    ->where('name', 'like', RustInstanceEnvironmentSync::Refresh.'%')->exists();
+                $code = ($outcome['timed_out'] ?? false) === true ? 'operation.timed_out' : ($refresh ? 'env.runtime_refresh_failed' : 'operation.native_failed');
             }
             $this->apply($current, [
                 ...(new EngineRun($current->id, [], $started, $finished))->times(),
