@@ -113,7 +113,7 @@ struct RevertInput {
 
 /// `{"link", "state": "reverted", "unless_path"}` (feature `resolved.link.ensure_revert`): `resolvectl revert <link>`, run
 /// only while the link exists and `unless_path` is absent, the guard a Gateway DNS role keeps when its link is owned by
-/// a WireGuard DNS hook. Answers `1` when it reverted and `0` when a guard held. The command and its argument are fixed.
+/// a `WireGuard` DNS hook. Answers `1` when it reverted and `0` when a guard held. The command and its argument are fixed.
 fn link_revert(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let input: RevertInput = parse(input)?;
     if input.state != "reverted" || !link_name(&input.link) || !crate::bounded(&input.unless_path) {
