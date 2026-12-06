@@ -30,9 +30,12 @@ final readonly class NativeInstanceEnvironmentImportProjection implements Direct
 
     public static function owns(Operation $operation): bool
     {
+        $engine = $operation->state['engine'] ?? null;
+
         return $operation->kind === 'instance.env_import'
-            && ($operation->state['engine']['owner'] ?? null) === 'rust'
-            && ($operation->state['engine']['instance_plan'] ?? null) === 'instance.env_import.host';
+            && is_array($engine)
+            && ($engine['owner'] ?? null) === 'rust'
+            && ($engine['instance_plan'] ?? null) === 'instance.env_import.host';
     }
 
     public function assertPlacement(Operation $operation): void
