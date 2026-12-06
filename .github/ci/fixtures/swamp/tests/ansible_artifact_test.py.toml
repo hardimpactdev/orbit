@@ -18,5 +18,6 @@ inputs = [
   "swamp/ansible/requirements.txt",
   "swamp/ansible/requirements.yml",
   "swamp/ansible/shape-gate-requirements.txt",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/ansible/transport-exit-codes.json",
 ]

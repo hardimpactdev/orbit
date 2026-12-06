@@ -165,6 +165,7 @@ inputs = [
   "swamp/ansible/tasks/instance-host.yml",
   "swamp/ansible/tasks/instance-container-files.yml",
   "swamp/ansible/tasks/instance-folder.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/tests/_support/instance_host.ts",
   "swamp/tests/fixtures/instance-bridge-curl.ts",
   "swamp/tests/fixtures/instance-container-incus.ts",

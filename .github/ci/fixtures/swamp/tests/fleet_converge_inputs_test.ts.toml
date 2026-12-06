@@ -49,4 +49,5 @@ inputs = [
   "swamp/ansible/tasks/node-hub-source.yml",
   "swamp/ansible/tasks/node-kernel-policy.yml",
   "swamp/ansible/tasks/node-update-policy.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
 ]

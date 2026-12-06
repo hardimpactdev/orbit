@@ -41,6 +41,7 @@ inputs = [
   "swamp/ansible/tasks/instance-container-files.yml",
   "swamp/ansible/tasks/instance-egress.yml",
   "swamp/ansible/tasks/instance-folder.yml",
+  "swamp/ansible/tasks/phase-clock.yml",
   "swamp/ansible/tasks/instance-host.yml",
   "swamp/ansible/tasks/instance-image.yml",
   "swamp/ansible/tasks/instance-network-*.yml",
