@@ -60,6 +60,11 @@ STEPS = {
     # X-Orbit-Process-ID marker; `unit_plant` is an outside change to that file (a labelled case input).
     'unit_facts': (('setup', 'expect'), {'on', 'unit'}, {'expect', 'marker'}),
     'unit_plant': (('setup', 'act'), {'on', 'unit', 'kind'}, set()),
+    # process:create's Process containers: `container_facts` reads one by name (labels and environment names only, never a value);
+    # `container_plant` replaces it with an unlabelled one (a labelled case input). `path_facts` reads one path's type, mode and owner.
+    'container_facts': (('setup', 'expect'), {'on', 'name'}, {'expect', 'env_name'}),
+    'container_plant': (('setup', 'act'), {'on', 'name', 'kind'}, set()),
+    'path_facts': (('setup', 'expect'), {'on', 'path'}, {'expect'}),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),

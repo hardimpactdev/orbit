@@ -1561,6 +1561,75 @@ def unit_plant(run, args):
     return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
 
 
+
+def container_facts(run, args):
+    """One Docker container on a Node, by its exact name: `container` (present or absent), and when present its `status`, the
+    `image` it was made from, `pinned` (that image is `repository@sha256:`), `restart_policy`, `restarts`, Orbit's labels under
+    `labels` (`managed`, `kind`, `process_id`, `spec_set`), and `env_has`: whether its environment names `env_name`. Only names
+    are read from the environment, never a value. `expect` checks paths of those facts."""
+    node = nodes_of(run, 'container_facts', args['on'])[0]
+    name = str(args['name'])
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,200}', name):
+        raise Infra(f'container_facts: not a container name: {name}')
+    template = ('Status={{.State.Status}}\nImage={{.Config.Image}}\nRestarts={{.RestartCount}}\n'
+                'RestartPolicy={{.HostConfig.RestartPolicy.Name}}\nManaged={{index .Config.Labels "orbit.managed"}}\n'
+                'Kind={{index .Config.Labels "orbit.container.kind"}}\nProcessId={{index .Config.Labels "orbit.process.id"}}\n'
+                'Spec={{index .Config.Labels "orbit.process.spec"}}')
+    script = ('if docker inspect -- "$1" >/dev/null 2>&1; then echo Container=present; docker inspect -f "$2" -- "$1"; '
+              'docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" -- "$1" | cut -d= -f1 | sed "s/^/EnvName=/"; '
+              'else echo Container=absent; fi')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', name, template]))
+    if done.returncode:
+        raise Infra(f'container_facts {node} {name}: {done.stderr.strip()[-200:]}')
+    lines = done.stdout.splitlines()
+    raw = dict(line.split('=', 1) for line in lines if '=' in line and not line.startswith('EnvName='))
+    names = [line.split('=', 1)[1] for line in lines if line.startswith('EnvName=')]
+
+    def label(key):
+        return '' if raw.get(key) in (None, '<no value>') else raw.get(key)
+
+    facts = {'container': raw.get('Container')}
+    if facts['container'] == 'present':
+        image = raw.get('Image') or ''
+        facts.update({'status': raw.get('Status'), 'image': image, 'pinned': re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', image) is not None,
+                      'restart_policy': raw.get('RestartPolicy'), 'restarts': int(raw.get('Restarts') or 0),
+                      'labels': {'managed': label('Managed'), 'kind': label('Kind'), 'process_id': label('ProcessId'),
+                                 'spec_set': label('Spec') != ''},
+                      'env_has': str(args.get('env_name') or '') in names})
+    run.evidence_text(f'container-{name}.json', json.dumps(facts, indent=2))
+    return [f'container_facts {name}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
+def container_plant(run, args):
+    """An outside change to a Process container on a Node, a case input no product path makes: `kind: foreign` replaces it with a
+    container of the same name and image that carries none of Orbit's labels, so it is no longer the Process's own."""
+    node = nodes_of(run, 'container_plant', args['on'])[0]
+    name = str(args['name'])
+    if args['kind'] != 'foreign' or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,200}', name):
+        raise Infra('container_plant: kind foreign on a container name')
+    script = ('image=$(docker inspect -f "{{.Config.Image}}" -- "$1") && docker rm -f -- "$1" >/dev/null && '
+              'docker run -d --name "$1" --entrypoint sleep "$image" infinity >/dev/null')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', name]), timeout=120)
+    return [] if done.returncode == 0 else [f'container_plant {node} {name}: {done.stderr.strip()[-200:]}']
+
+
+def path_facts(run, args):
+    """One path on a Node: `type` (file, directory or absent), and when present its octal `mode` and `owner` (user:group).
+    `expect` checks paths of those facts."""
+    node = nodes_of(run, 'path_facts', args['on'])[0]
+    path = str(args['path'])
+    if not path.startswith('/') or '..' in path.split('/'):
+        raise Infra(f'path_facts: not an absolute path: {path}')
+    script = ('if [ -d "$1" ]; then echo Type=directory; elif [ -f "$1" ]; then echo Type=file; else echo Type=absent; exit 0; fi; '
+              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path]))
+    if done.returncode:
+        raise Infra(f'path_facts {node} {path}: {done.stderr.strip()[-200:]}')
+    raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner')}
+    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + '.json', json.dumps(facts, indent=2))
+    return [f'path_facts {path}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
 def executor_families(run, args):
     """Restart a Node's executor without some of its families, and wait until the Gateway reads its report without ufw.ensure_rule
     (`firewall`). The case's cleanup puts the families back and waits for the report with it again."""
@@ -2421,6 +2490,7 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
                   'renew_fixture': renew_fixture, 'renew_facts': renew_facts, 'unit_facts': unit_facts, 'unit_plant': unit_plant,
+                  'container_facts': container_facts, 'container_plant': container_plant, 'path_facts': path_facts,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),
