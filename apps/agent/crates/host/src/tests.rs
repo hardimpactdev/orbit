@@ -116,6 +116,14 @@ fn me() -> (u32, u32) {
 }
 
 impl System for Fake {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -1151,6 +1159,14 @@ struct Late {
 }
 
 impl System for Late {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.fake.root()
     }
@@ -1778,6 +1794,21 @@ fn file_read_content_of_anything_but_a_plain_file_fails_and_a_missing_file_answe
     }
     assert_eq!(file_read(&fake, &json!({"path": "/etc/gone.conf", "content": range})).expect("absent"), Read::Absent);
     assert_eq!(fake.read("/etc/app.conf"), b"listen = 9000\n");
+}
+
+#[test]
+fn file_read_answers_the_type_owner_and_mode_of_a_socket_without_opening_it() {
+    let fake = Fake::new();
+    fs::create_dir_all(fake.path("/run")).expect("run");
+    let _listener = std::os::unix::net::UnixListener::bind(fake.path("/run/x.sock")).expect("socket");
+    fs::set_permissions(fake.path("/run/x.sock"), fs::Permissions::from_mode(0o660)).expect("mode");
+    let meta = fs::symlink_metadata(fake.path("/run/x.sock")).expect("meta");
+    assert_eq!(
+        file_read(&fake, &json!({"path": "/run/x.sock"})).expect("socket"),
+        Read::Present { kind: "socket", sha256: None, link_sha256: None, uid: meta.uid(), gid: meta.gid(), mode: "0660".to_owned(), content: None, size: None, listing: None },
+    );
+    let range = json!({"offset": 0, "length": 1});
+    assert_eq!(file_read(&fake, &json!({"path": "/run/x.sock", "content": range})).expect_err("content").code, "file.read_failed");
 }
 
 #[test]
@@ -2729,6 +2760,14 @@ impl Systemd {
 }
 
 impl System for Systemd {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

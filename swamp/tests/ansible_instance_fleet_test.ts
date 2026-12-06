@@ -92,12 +92,17 @@ const exportedBridge = { "ipv4.address": "10.232.2.1/24", "ipv4.nat": "true", "i
 const ruledBridge = { ...exportedBridge, "raw.dnsmasq": "no-resolv" };
 const push = (name: string, path: string) => `incus file push --create-dirs --uid 0 --gid 0 --mode 0644 - ${name}${path}`;
 
+/** The device that makes Docker in each nested Node read AppArmor as off. */
+const apparmorDevice = { type: "disk", source: "/etc/orbit/apparmor-off", path: "/sys/module/apparmor/parameters/enabled", readonly: "true" };
+/** The live fleet lacks it on the nested Gateway: the refresh adds it there. */
+const gatewayApparmorAdd = "incus config device add nested-gateway apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true";
 /** The shape a fleet has after the fleet rules: the exported shape with the devices and keys the rules give each container. */
 function ruled() {
   const containers = structuredClone(shapes);
   const checkout = { path: "/home/orbit/orbit", shift: "false", source: "/srv/workspace", type: "disk" };
-  const apparmor = { type: "disk", source: "/etc/orbit/apparmor-off", path: "/sys/module/apparmor/parameters/enabled", readonly: "true" };
+  const apparmor = apparmorDevice;
   containers["nested-gateway"].devices.checkout = checkout;
+  containers["nested-gateway"].devices["apparmor-off"] = apparmor;
   containers["nested-gateway"].devices["club-key"] = { path: "/home/orbit/.config/swamp/club", required: "false", shift: "false", source: "/run/orbit-club", type: "disk" };
   containers["nested-app-dev"].devices.checkout = checkout;
   containers["nested-app-dev"].devices["apparmor-off"] = apparmor;
@@ -413,6 +418,7 @@ Deno.test({
       const proxyKeys = Object.entries(environment).map(([key, value]) => `${key}=${value}`);
       assertEquals(calls, [
         ...reads,
+        "incus config device add nested-gateway apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true",
         "incus config device add nested-app-dev apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true",
         "incus config device add nested-app-prod checkout disk source=/srv/workspace path=/home/orbit/orbit shift=false",
         "incus config device add nested-app-prod apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true",
@@ -1227,7 +1233,11 @@ Deno.test({
         want.config["boot.autostart"] = "true";
         // The live fleet was built before the egress files and the marker; they are owned rules, which the refresh writes.
         want.files = { ...(want.files ?? {}), ...(name === "nested-gateway" ? { [units[2]]: dropIn, [units[3]]: dropIn, [pool]: poolFile, [marker]: markerFile } : {}), ...ownedBy(name) };
+        // The live fleet was built before the nested Gateway had the AppArmor device; it is an owned rule, which the refresh writes.
+        if (name === "nested-gateway") want.devices["apparmor-off"] = apparmorDevice;
         assertEquals(state[name].devices, want.devices, name);
+        // Each of the three nested Nodes runs Docker: each reads AppArmor as off.
+        assertEquals(state[name].devices["apparmor-off"], apparmorDevice, name);
         assertEquals(state[name].files ?? {}, want.files ?? {}, name);
         const keys = ["raw.idmap", "boot.autostart", ...Object.keys(environment)];
         const pick = (config: Record<string, string>) => Object.fromEntries(keys.filter((key) => key in config).map((key) => [key, config[key]]));
@@ -1255,7 +1265,7 @@ Deno.test({
       const calls = f.calls();
       const egressWrites = names.flatMap((name) => [...(name === "nested-gateway" ? [units[2], units[3], pool, marker] : []), ...Object.keys(ownedBy(name))].map((path) => push(name, path)));
       assertEquals(writes(calls).filter((call) => !/ (stop|snapshot) /.test(call)),
-        [...egressWrites, ...names.flatMap((name) => ["boot.autostart=true", ...(name === "nested-app-dev" ? Object.entries(instanceHostKeys).map(([key, value]) => `${key}=${value}`) : []),
+        [...egressWrites, gatewayApparmorAdd, ...names.flatMap((name) => ["boot.autostart=true", ...(name === "nested-app-dev" ? Object.entries(instanceHostKeys).map(([key, value]) => `${key}=${value}`) : []),
           ...(name === "nested-gateway" ? [] : [`limits.memory=${memory[name]}`]), `limits.memory.swap=${memory[name]}`]
           .map((key) => `incus config set ${name} ${key}`))]);
       assert(calls.indexOf(egressWrites.at(-1)!) < calls.findIndex((call) => call.includes("/converge ")), calls.join("\n"));

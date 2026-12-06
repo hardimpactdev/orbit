@@ -161,6 +161,10 @@ struct StopSystem {
 }
 
 impl System for StopSystem {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.host.root()
     }

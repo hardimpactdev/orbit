@@ -1,17 +1,15 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, DECISIONS R2-R4, swamp-vault-design (Vaultwarden = human copy). docs/reference/vaultwarden.md.
-  %% Tightened: flow-tighten 2026-11-02, rule 22 (no script-read step; the Bitwarden CLI calls run on 209).
+  %% Target design: ADR 0244 task, DECISIONS R2-R4 (Vaultwarden = human copy). docs/reference/vaultwarden.md.
+  %% Engine flow (phase 1): the Gateway's own Rust engine worker runs the setup with the pinned Bitwarden CLI (plan vault.setup.r1); no executor order and no Node target. Without the CLI or the plan, 409 vault.worker_unavailable before anything is recorded. No Swamp path.
   %% status: draft
   %% command: vault:setup
   %% kind: vault.setup
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane VW icon=server pill=target tone=purple
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>serve on Node 209
+  participant GW as Gateway<br/>Rust engine worker
   participant VW as Vaultwarden<br/>vault.orbit Route
   CLI->>GW: vault:setup<br/>--url=… --collection=… …
   %%> Command:
@@ -19,73 +17,61 @@ sequenceDiagram
   %%> - syntax: `--url=ORIGIN --client-id=ID --client-secret-file=PATH --master-password-file=PATH --organization=NAME|ID --collection=NAME|ID`
   %%> Input:
   %%> - the Vaultwarden origin, the Gateway account's API key and master password, and the organization and collection
-  %%> - the CLI reads the secrets from files, never from arguments
-  Note over GW: Validate, store the intent<br/>task #5167 · secrets to vault
+  %%> - the CLI reads the secrets from files, never from arguments; the MCP tool `vault-setup` sends the same request
+  Note over GW: Validate, check the worker
   %%> Requirements:
-  %%> - the `vault` extension is on; your Node has an access grant to the Gateway
-  %%> - the URL is HTTPS on a `.orbit` host, else `vault.url_invalid`
-  %%> - no other setup, sync or teardown runs, else `vault.sync_busy`
-  %%> - with items published, the organization and collection stay the same, else `vault.items_published`
+  %%> - the `vault` extension is on (`extension.disabled`); your Node has an access grant to the Gateway
+  %%> - a JSON object with the six fields; the URL is an HTTPS origin on a `.orbit` host (`validation.failed`)
+  %%> - one active Gateway Node (`vault.gateway_missing`)
+  %%> - the engine worker advertises the plan `vault.setup.r1` and runs the pinned CLI 2026.6.0 named by `ORBIT_RUST_VAULT_CLI`; otherwise `vault.worker_unavailable` (HTTP 409, `details.reason` `plan_unavailable` or `cli_unavailable`) before anything is recorded, with no Swamp fallback
+  %%> - no other setup, sync or teardown runs (`vault.sync_busy`)
+  Note over GW: Record the Operation<br/>task #5167 · sealed snapshot
   %%> What it does:
-  %%> - stores the setup intent encrypted, then pushes the client secret and master password to the Swamp vault under a setup key after commit (R3)
+  %%> - the serving process holds no key: the key-holding worker admits the Operation over its local admission socket
+  %%> - the Operation keeps the intent without the secrets; the secrets go into a snapshot encrypted with the application key, bound to the run by its SHA-256
+  %%> - the Activity row stores `client_secret` and `master_password` as `[REDACTED]`; the Idempotency-Key fingerprint leaves both out
   %%> Result:
-  %%> - task #5167 recorded; the current setup, if any, stays in force
-  GW->>SW: Start run, full intent<br/>operation-vault-setup
-  %%> What it does:
-  %%> - starts one Swamp run on serve (Node 209); no Node is a target
-  %%> Inputs:
-  %%> - the URL, client ID, organization and collection, and the vault key names; never the secrets
+  %%> - task #5167 recorded and its start published; the current setup, if any, stays in force
   GW-->>CLI: 202 Accepted<br/>task #5167
   %%> What you get:
-  %%> - the task number, at once
+  %%> - the task, at once
   %%> Next:
   %%> - the CLI follows the task with `operation:show`, then prints `vault:status`
-  Note over SW: Prepare public data
+  GW->>VW: Log in, unlock<br/>pinned CLI
+  %%> How:
+  %%> - the worker runs the CLI in a private 0700 workspace, pinned to the admitted origin and the Orbit root CA, with redirects refused
+  %%> - the API key and master password reach the CLI only in its own environment; item data goes over stdin; the CLI's output is parsed, never logged
+  GW->>VW: Read the account
+  %%> What it checks:
+  %%> - the account's KDF is PBKDF2 (`vault.kdf_unsupported`)
+  %%> - exactly one organization and one collection match the name or ID (`vault.organization_missing`, `vault.collection_missing`); the collection is writable (`vault.collection_read_only`)
+  %%> - with items published, the organization and collection stay the same (`vault.items_published`)
+  GW->>VW: Write the probe item
   %%> What it does:
-  %%> - compares the frozen public and private configuration, then stores credentials as native sensitive fields
-  Note over SW: workspace
-  Note over SW: Prepare session file
-  SW->>VW: Configure the server
-  SW->>VW: Log in
-  SW->>VW: Unlock the vault
-  Note over SW: Resolve the session
+  %%> - journals the claim, creates a secure note named for this task, and reads it back in the exact organization and collection
+  %%> - an existing item with that name stops the setup (`vault.effect_ambiguous`); Orbit never touches an item it did not create
+  GW->>VW: Delete the probe item
   %%> What it does:
-  %%> - shapes private CLI data; credentials stay in native vault storage and cipher stdin stays in the 0700 scratch directory
-  SW->>VW: Read account status
-  SW->>VW: Read organizations
-  SW->>VW: Read collections
-  Note over SW: Check account KDF
-  Note over SW: Select the organization
-  Note over SW: Select the collection
-  SW->>VW: Probe write access
-  Note over SW: Read probe identity
-  Note over SW: Verify the account
-  SW->>VW: Clear the session
-  SW->>VW: Log out
-  Note over SW: Remove CLI session
-  Note over SW: Confirm the setup
-  %% Each command step runs one pinned CLI command. Typed shapers expose only bounded public metadata.
+  %%> - journals the claim, deletes the note permanently, and reads back that it is gone (`vault.setup_cleanup_failed`)
+  GW->>VW: Log out
+  %%> What it does:
+  %%> - ends the CLI session and removes the workspace
   alt the account can write
-    VW-->>SW: collection writable
+    VW-->>GW: collection writable
     %%> Returns:
-    %%> - the account email and the organization and collection IDs
-    SW-->>GW: Run succeeded<br/>terminal event · IDs
-    %%> How the Gateway learns it:
-    %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
+    %%> - the account email and the organization and collection IDs and names
     Note over GW: Store the setup<br/>configured · admit vault.sync
     %%> Result:
-    %%> - the setup is stored encrypted and `vault:status` shows `configured`
-    %%> - task #5167 succeeds, and the Gateway admits a first `vault.sync`
-  else login, unlock or write fails
-    VW--xSW: refused or no answer
+    %%> - in one transaction: the setup is stored encrypted, the verification time is cleared, the snapshot is deleted and the task succeeds with `backend: configured`
+    %%> - `vault:status` shows `configured`, and the Gateway admits a first `vault.sync`
+  else login, read or write fails
+    VW--xGW: refused or no answer
     %%> When:
     %%> - a wrong API key or master password, an unknown organization or collection, no write access, or TLS fails
-    SW--xGW: Run failed<br/>error_code, failed step
-    %%> The Gateway reads:
-    %%> - which step failed and its safe error code
     Note over GW: Keep the old setup<br/>task failed · rerun after a fix
     %%> Result:
-    %%> - the new setup is not stored; an earlier setup stays in force; task #5167 fails
+    %%> - task #5167 fails with its error code, which is also the last error `vault:status` shows; the snapshot is deleted
+    %%> - the new setup is not stored; an earlier setup stays in force
     %%> Retry:
     %%> - run the same command again with fixed values; it is a new task
   end

@@ -5,6 +5,8 @@ import { parse as parseYaml } from "jsr:@std/yaml@1.0.12";
 
 const ROOT = fromFileUrl(new URL("../../", import.meta.url));
 const SELECTION_PATH = join(ROOT, "swamp/proof/selection.txt");
+/** A repository-shaped root whose only cases file, `database/import.cases.yaml`, declares no cases. */
+const EMPTY_CASES_ROOT = join(ROOT, "swamp/tests/fixtures/proof-selection-empty-cases/");
 const GLOB_PATTERN = /^[^\s\\\[\]{}!/][^\s\\\[\]{}!]*$/;
 const COMMAND_PATTERN = /^[a-z][a-z0-9_-]*(?::[a-z][a-z0-9_-]*)+$/;
 
@@ -91,8 +93,8 @@ function casesFileFor(command: string): string {
 
 type CasesSpec = { command?: unknown; cases?: unknown };
 
-function readCasesSpec(command: string): CasesSpec | null {
-    const path = join(ROOT, casesFileFor(command));
+function readCasesSpec(command: string, root: string = ROOT): CasesSpec | null {
+    const path = join(root, casesFileFor(command));
     try {
         if (!Deno.statSync(path).isFile) return null;
     } catch {
@@ -101,8 +103,13 @@ function readCasesSpec(command: string): CasesSpec | null {
     return parseYaml(Deno.readTextFileSync(path)) as CasesSpec;
 }
 
-function assertCommandValid(command: string, context: string, uncovered: Set<string> = UNCOVERED_COMMANDS): void {
-    const spec = readCasesSpec(command);
+function assertCommandValid(
+    command: string,
+    context: string,
+    uncovered: Set<string> = UNCOVERED_COMMANDS,
+    root: string = ROOT,
+): void {
+    const spec = readCasesSpec(command, root);
     if (uncovered.has(command)) {
         assert(
             spec === null,
@@ -125,13 +132,13 @@ function assertCommandValid(command: string, context: string, uncovered: Set<str
     );
 }
 
-function validateSelection(text: string, uncovered: Set<string> = UNCOVERED_COMMANDS): ParsedRule[] {
+function validateSelection(text: string, uncovered: Set<string> = UNCOVERED_COMMANDS, root: string = ROOT): ParsedRule[] {
     const rules = parseSelection(text);
     assert(rules.length > 0, "selection.txt must not be empty");
     for (const rule of rules) {
         if (rule.kind !== "commands") continue;
         for (const command of rule.commands) {
-            assertCommandValid(command, `selection.txt line ${rule.line} (${rule.glob})`, uncovered);
+            assertCommandValid(command, `selection.txt line ${rule.line} (${rule.glob})`, uncovered, root);
         }
         assert(
             rule.commands.some((command) => !uncovered.has(command)),
@@ -229,7 +236,7 @@ Deno.test("rejects a command whose cases file declares a different command name"
 
 Deno.test("rejects a command whose cases file has no runnable cases", () => {
     assertThrows(
-        () => validateSelection("apps/gateway-rust/src/families/database/import.rs database:import\n"),
+        () => validateSelection("apps/gateway-rust/src/families/database/import.rs database:import\n", UNCOVERED_COMMANDS, EMPTY_CASES_ROOT),
         Error,
         "swamp/proof/database/import.cases.yaml has no cases",
     );

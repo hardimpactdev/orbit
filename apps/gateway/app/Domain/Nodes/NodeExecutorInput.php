@@ -60,6 +60,24 @@ final readonly class NodeExecutorInput
             'host',
             'route',
         ],
+        // A services Node (a database, websocket or analytics role) answers the base inventory's typed reads: files, units and
+        // probes (`host`) and its Docker containers (`docker`).
+        RoleName::Database->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::WebSocket->value => [
+            'docker',
+            'host',
+        ],
+        RoleName::Analytics->value => [
+            'docker',
+            'host',
+        ],
+        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate).
+        RoleName::Metrics->value => [
+            'host',
+        ],
     ];
 
     /**

@@ -13,7 +13,18 @@ covers:
 
 # Caddy configuration
 
-Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it over pinned SSH with validation before replacement. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state. It publishes the file as one `route.caddy_converge` Operation and validates it before replacement. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+
+Every whole-Node build admits that Operation and waits up to 240 seconds. Route projection, app-dev and app-prod Caddy, websocket and ai-router publication, and `orbit:caddy-build` all build this way.
+
+- **Native publication:** the default. It runs over pinned SSH.
+- **Rust plan:** used only with both settings below. It runs `config.apply` with its staged Caddy publication on the Node's executor.
+  - The Route family routes to Rust.
+  - The Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`).
+- **Executor refusal:** a Node without `config.caddy_staged_publication` refuses the Rust plan with `route.executor_unavailable`.
+- **Failure:** a refused or failed build changed nothing on the Node.
+- **Pending:** the wait ended before the build did. Its Operation runs on.
+- **Agent:** the frozen agent has no publish command.
 
 ## Native publication
 
@@ -87,7 +98,7 @@ When relocating `websocket`, the old Node keeps serving `reverb.orbit` (with dua
 
 ### When Caddy is absent
 
-Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. On a Node without `/usr/bin/caddy` and without a running `caddy` service, a build skips cleanly when no site renders or no Caddy role is active or converging, moving any stale `/etc/caddy/Caddyfile` aside into `/etc/caddy/orbit-backups/<UTC timestamp>/` so a later start cannot fail on removed certificates.
+Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. On a Node without `/usr/bin/caddy` and without a running `caddy` service, the native publication skips cleanly when no site renders or no Caddy role is active or converging, moving any stale `/etc/caddy/Caddyfile` aside into `/etc/caddy/orbit-backups/<UTC timestamp>/` so a later start cannot fail on removed certificates. The Rust plan has no such skip: on a Node without Caddy (no `caddy` account) it fails with `route.account_invalid`.
 
 ### When a build fails
 

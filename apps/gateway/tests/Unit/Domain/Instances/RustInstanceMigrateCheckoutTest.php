@@ -83,7 +83,16 @@ it('ties first seed and guarded private publication to the prepared guest and th
         ->and(array_keys($workload['seed']))->toBe([
             'stop-web-for-first-seed', 'stop-process-for-first-seed', 'create-first-seed',
             'read-first-seed', 'restart-web-after-first-seed', 'restart-process-after-first-seed', 'verify-migrated-guest-process',
+            'read-migrated-guest-web-restarts', 'read-migrated-guest-process-restarts', 'verify-migrated-guest-web-stable',
+            'verify-migrated-guest-process-stable',
         ])
+        ->and($workload['seed']['read-migrated-guest-process-restarts'])->toBe(['node' => 2, 'action' => 'systemd.unit.read',
+            'input' => ['unit' => $name, 'budget_ms' => 20_000, 'at' => ['instance' => ['project' => 'copies', 'name' => 'copy-1']],
+                'stability' => true], 'expect' => ['active_state' => 'active'], 'capture' => true])
+        ->and($workload['seed']['verify-migrated-guest-process-stable'])->toMatchArray(['delay_after' => 'read-migrated-guest-process-restarts',
+            'delay_ms' => 10_000, 'expect_from' => ['step' => 'read-migrated-guest-process-restarts', 'field' => 'n_restarts']])
+        ->and($workload['recovery']['verify-restored-host-process-stable']['input'])->toBe(['unit' => $name, 'budget_ms' => 20_000, 'stability' => true])
+        ->and($workload['recovery']['verify-restored-host-process-stable']['cleanup_after'])->toBe('read-restored-host-process-restarts')
         ->and($workload['recovery']['restart-migration-host-process']['before_cutover'])->toBe('retire-host-checkout')
         ->and($route['forward']['probe-migrated-route']['input']['resolve'])->toBe('fixture.orbit:443:192.0.2.1')
         ->and($route['restore_route']['restore-caddy-2']['before_cutover'])->toBe('retire-host-checkout')

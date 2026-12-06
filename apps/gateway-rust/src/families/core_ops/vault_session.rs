@@ -41,6 +41,16 @@ fn private_write(path: &std::path::Path, value: &[u8]) -> Result<()> {
         .map_err(|_| "vault.custody_failed")
 }
 
+/// The CLI's application ID is the device it logs in as. Each run has a fresh workspace, so without a seed every login would register
+/// a new Vaultwarden device. The stored setup's `device_identifier` is seeded where the pinned CLI keeps it (its global
+/// `applicationId` state), so every run logs in as the same device.
+fn seed_device(home: &Path, configuration: &Value) -> Result<()> {
+    let device = setting(configuration, "device_identifier")?;
+    let device = uuid::Uuid::parse_str(device).map_err(|_| "vault.intent_changed")?;
+    let data = serde_json::json!({"global_applicationId_appId": device.hyphenated().to_string()});
+    private_write(&home.join("data.json"), data.to_string().as_bytes())
+}
+
 fn workspace(ca_file: &Path, operation: i64) -> Result<tempfile::TempDir> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let home = ca_file
@@ -82,6 +92,71 @@ fn workspace(ca_file: &Path, operation: i64) -> Result<tempfile::TempDir> {
         .map_err(|_| "vault.custody_failed")
 }
 
+/// The pinned CLI from `ORBIT_RUST_VAULT_CLI`, or `vault.cli_unavailable` when the variable is unset, not an absolute path to
+/// an executable file, or not version 2026.6.0. A passing check is kept per binary (path, size and modification time), so
+/// admission and each run spawn `--version` only once per installed CLI.
+pub(super) async fn cli() -> Result<PathBuf> {
+    cli_at(std::env::var_os("ORBIT_RUST_VAULT_CLI")).await
+}
+
+async fn cli_at(configured: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    type Stamp = (PathBuf, u64, std::time::SystemTime);
+    static CHECKED: std::sync::Mutex<Option<Stamp>> = std::sync::Mutex::new(None);
+    fn unavailable<E>(_: E) -> &'static str {
+        "vault.cli_unavailable"
+    }
+    let program = PathBuf::from(
+        configured
+            .filter(|value| !value.is_empty())
+            .ok_or("vault.cli_unavailable")?,
+    );
+    if !program.is_absolute() {
+        return Err("vault.cli_unavailable");
+    }
+    let metadata = std::fs::metadata(&program).map_err(unavailable)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err("vault.cli_unavailable");
+    }
+    let stamp = (
+        program.clone(),
+        metadata.len(),
+        metadata.modified().map_err(unavailable)?,
+    );
+    if CHECKED
+        .lock()
+        .is_ok_and(|checked| checked.as_ref() == Some(&stamp))
+    {
+        return Ok(program);
+    }
+    let home = tempfile::tempdir().map_err(unavailable)?;
+    let version = Command::new(&program)
+        .arg("--version")
+        .kill_on_drop(true)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .env("HOME", home.path())
+        .env("BITWARDENCLI_APPDATA_DIR", home.path())
+        .env("BW_NOINTERACTION", "true")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(15), version)
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != CLI_VERSION {
+        return Err("vault.cli_unavailable");
+    }
+    if let Ok(mut checked) = CHECKED.lock() {
+        *checked = Some(stamp);
+    }
+    Ok(program)
+}
+
 impl Session {
     pub(super) fn discard(configuration: &Value, operation: i64) -> Result<()> {
         workspace(Path::new(setting(configuration, "ca_file")?), operation)?
@@ -101,11 +176,7 @@ impl Session {
         {
             return Err("vault.intent_changed");
         }
-        let program =
-            PathBuf::from(std::env::var_os("ORBIT_RUST_VAULT_CLI").ok_or("vault.cli_unavailable")?);
-        if !program.is_absolute() {
-            return Err("vault.cli_unavailable");
-        }
+        let program = cli().await?;
         let ca_file = Path::new(setting(configuration, "ca_file")?);
         let folder = workspace(ca_file, operation)?;
         let ca = std::fs::File::open(ca_file).map_err(|_| "vault.unreachable")?;
@@ -120,19 +191,13 @@ impl Session {
             &folder.path().join("origin.cjs"),
             include_bytes!("vault_origin.cjs"),
         )?;
+        seed_device(folder.path(), configuration)?;
         let mut client = Self {
             program,
             folder,
             origin: url.origin().ascii_serialization(),
             session: String::new(),
         };
-        let version = client
-            .run(&["--version"], &[], None)
-            .await
-            .map_err(|_| "vault.cli_unavailable")?;
-        if version.trim() != CLI_VERSION {
-            return Err("vault.cli_unavailable");
-        }
         let opened = client.log_in(configuration).await;
         if opened.is_err() {
             let _ = client.run(&["logout"], &[], None).await;
@@ -291,6 +356,84 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_cli(directory: &Path, name: &str, version: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn only_the_pinned_executable_cli_is_available() {
+        let directory = tempfile::tempdir().unwrap();
+        let pinned = fake_cli(directory.path(), "bw", CLI_VERSION, 0o755);
+        let other = fake_cli(directory.path(), "bw-old", "2025.1.0", 0o755);
+        let plain = fake_cli(directory.path(), "bw-plain", CLI_VERSION, 0o644);
+        for configured in [
+            None,
+            Some(std::ffi::OsString::new()),
+            Some("bw".into()),
+            Some(directory.path().join("missing").into_os_string()),
+            Some(directory.path().as_os_str().to_owned()),
+            Some(other.clone().into_os_string()),
+            Some(plain.into_os_string()),
+        ] {
+            assert_eq!(cli_at(configured).await, Err("vault.cli_unavailable"));
+        }
+        assert_eq!(
+            cli_at(Some(pinned.clone().into_os_string())).await,
+            Ok(pinned.clone())
+        );
+        // The cache is per binary: a replaced CLI is checked again.
+        std::fs::write(&pinned, "#!/bin/sh\necho 2025.1.0 version\n").unwrap();
+        assert_eq!(
+            cli_at(Some(pinned.into_os_string())).await,
+            Err("vault.cli_unavailable")
+        );
+    }
+
+    #[test]
+    fn every_run_logs_in_as_the_stored_device() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let device = "0F1E2D3C-4B5A-4978-8695-A4B3C2D1E0F9";
+        seed_device(
+            home.path(),
+            &serde_json::json!({"device_identifier": device}),
+        )
+        .unwrap();
+        let path = home.path().join("data.json");
+        let data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({"global_applicationId_appId": device.to_lowercase()})
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        for configuration in [
+            serde_json::json!({}),
+            serde_json::json!({"device_identifier": ""}),
+        ] {
+            assert_eq!(
+                seed_device(other.path(), &configuration),
+                Err("vault.intent_missing")
+            );
+        }
+        assert_eq!(
+            seed_device(
+                other.path(),
+                &serde_json::json!({"device_identifier": "not-a-uuid"})
+            ),
+            Err("vault.intent_changed")
+        );
+        assert!(!other.path().join("data.json").exists());
+    }
 
     #[test]
     fn a_recovered_operation_removes_only_its_own_scratch() {

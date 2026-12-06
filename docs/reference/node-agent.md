@@ -57,6 +57,7 @@ Recent agent versions changed the executor as follows.
 - **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev and vpn Nodes.
 - **Account read:** Agent `0.37.0` adds `account.read`, which reads one account's uid, primary group and home through the host's NSS ([the host family](/reference/executor#the-host-family)).
 - **ACL tree scope:** Agent `0.38.0` adds `scope: tree` to `posix.acl.ensure`, one entry over one folder tree, and reports the `posix.acl.tree` feature ([the host family](/reference/executor#the-host-family)).
+- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset. The `metrics` role turns on the host family, so a converge of a Metrics Node lets it run the reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)).
 - **ACL read-back:** Agent `0.38.0` makes `posix.acl.ensure` read and write each list through the path's own descriptor and take a `user` or a `group`. It answers its changes and skipped paths as output.
 
 The Incus and Git families follow, each on app-dev Nodes only.
@@ -118,7 +119,7 @@ A Node reports `directory.publish_if_absent` when its executor can publish a pre
 
 The `file.executable.version_typed_probe` capability identifies a Node that can check a pinned executable with one of its fixed version probes. [Executable version checks](/reference/executor#conditional-files-and-apt-observations)
 
-For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. [Host action contracts](/reference/executor#the-host-family)
+For guarded unit installation and removal on the Node, check the capability report for `file.ensure.path_guard`, `file.read_root`, `systemd.manager.ensure_force` and `systemd.unit.read_runtime`. The report identifies support for these options on the selected Node. Reading a concrete host template instance requires the reported `systemd.unit.read_template` feature. A Process create requires `file.ensure.owner_line`, which replaces a unit file only when it holds the Process's own marker line. [Host action contracts](/reference/executor#the-host-family)
 
 The transient execution actions check the boot and launch identity of one systemd service. The executor advertises `systemd.transient.exec.protected_stdin` when the selected Node has a valid local profile catalogue and recipient key. [Transient service start and stop](/reference/executor#transient-service-start-and-stop)
 
@@ -382,7 +383,7 @@ Artifacts are cached in `ORBIT_HOME/agent-artifacts/<sha256>` and SHA-256 verifi
 
 `node:add`, `node:converge`, and [fleet rollout](/reference/gateway-recovery#fleet-rollout) install `/usr/local/bin/orbit-agent` (`0755`), `/etc/orbit/agent/{config.toml,ca.pem,secret}` (`0700` dir), and `/etc/systemd/system/orbit-agent.service`.
 
-The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, read-only binds for `apps_root`, Tool Manager paths, and production homes, `SupplementaryGroups=orbit-env`, `PrivateTmp=yes`, and `MemoryMax=128M`. Binary replacements synchronize on `/run/lock/orbit-self-update.lock`. Each channel auth reports `<cargo-version>+<16-hex-sha256>` so the fleet rollout detects binary drift.
+The systemd unit runs as `root` with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, read-only binds for `apps_root`, Tool Manager paths, and production homes, `SupplementaryGroups=orbit-env`, `PrivateTmp=yes`, and `MemoryMax=128M`. Binary replacements synchronize on `/run/lock/orbit-self-update.lock`. Each channel auth reports `<cargo-version>+<16-hex-sha256>` so the fleet rollout detects binary drift. After it restarts `orbit-agent`, the Rust fleet rollout, like `node.agent_rekey`, reads the unit twice, 10 s apart: both reads must be `active` with the same systemd restart count, so an agent that crash-loops fails the Node.
 
 ## Doctor
 

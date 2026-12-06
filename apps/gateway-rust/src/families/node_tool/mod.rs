@@ -13,11 +13,6 @@ use crate::route_engine::Step;
 
 pub(crate) mod add;
 pub(crate) mod agent_rekey;
-#[allow(
-    dead_code,
-    reason = "private candidate transport pending Operation qualification"
-)]
-mod base_inventory;
 #[allow(dead_code, reason = "first-Router bind and projection pending")]
 mod cluster_router_set;
 #[allow(
@@ -26,6 +21,7 @@ mod cluster_router_set;
 )]
 mod control_ssh;
 pub(crate) mod converge;
+pub(crate) mod inventory;
 mod inventory_receipt;
 pub(crate) mod remove;
 pub(crate) mod role_relocate;
@@ -45,6 +41,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     worker_known_hosts_runtime::HANDLER,
     update::HANDLER,
     ssh_operations::HANDLER,
+    inventory::HANDLER,
     agent_rekey::HANDLER,
     converge::HANDLER,
     remove::HANDLER,

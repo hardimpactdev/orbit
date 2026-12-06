@@ -7,6 +7,7 @@ namespace App\Domain\Instances;
 use App\Domain\Nodes\ManagedUserAccount;
 use App\Domain\Processes\ProcessInstallationBatch;
 use App\Domain\Processes\ProcessTarget;
+use App\Infrastructure\Engine\UnitStability;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Models\Operation;
 use App\Models\Process;
@@ -55,6 +56,7 @@ final readonly class RustInstanceTransferProcesses
     public static function steps(#[SensitiveParameter] array $members, string $cutover): array
     {
         $stages = ['preflight' => [], 'quiesce' => [], 'install' => [], 'remove' => [], 'recovery' => []];
+        $stable = [];
         foreach (['source', 'destination'] as $placement) {
             foreach ($members[$placement] as $member) {
                 $id = $member['id'];
@@ -106,6 +108,12 @@ final readonly class RustInstanceTransferProcesses
                     'expect' => ['load_state' => 'loaded', 'active_state' => 'active',
                         'unit_file_state' => $member['on_demand'] ? 'disabled' : 'enabled'],
                 ];
+                // A unit that crash-loops reads `active` right after its start: read its restart count, and read it again once
+                // every destination unit has started (UnitStability).
+                $restarts = "read-destination-unit-restarts-{$id}";
+                $read = ['unit' => $unit, 'budget_ms' => 20_000];
+                $stages['install'][$restarts] = UnitStability::first($read, ['node' => $node]);
+                $stable["verify-destination-unit-stable-{$id}"] = UnitStability::second($restarts, $read, ['node' => $node]);
                 $stages['recovery']["stop-destination-unit-{$id}"] = [
                     ...self::unit($node, $unit, false), 'cleanup_after' => $load, 'before_cutover' => $cutover, 'requires_route_restore' => true,
                 ];
@@ -117,6 +125,8 @@ final readonly class RustInstanceTransferProcesses
                 ];
             }
         }
+
+        $stages['install'] = [...$stages['install'], ...$stable];
 
         return $stages;
     }

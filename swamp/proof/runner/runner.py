@@ -46,6 +46,7 @@ class Run:
         self.shimmed, self.background = set(), []
         self.role_firewall_faults = set()
         self.executor_families = {}   # Node -> the executor families file executor_families changed, put back at cleanup
+        self.agent_verifiers = {}   # Node ID -> the raw verifier columns agent_verifier_plant replaced, put back at cleanup
         self.database_recipients = {}   # Node -> the database recipient database_recipient_clear took off its record, put back at cleanup
         self.event_capture = None   # the file events_listen keeps the case's Reverb events in, on the nested Gateway
         self.failed_calls = []   # steps.failed_call of each CLI call whose expectation failed
@@ -58,11 +59,11 @@ class Run:
         try:
             result = self.fleet.cli(args, timeout=timeout, form=form, **({'node': node} if node else {}))
         except subprocess.TimeoutExpired as error:
-            if fleet_module.node_operation(args):
+            if fleet_module.long_operation(args):
                 raise OperationTimeout(f'{args[0]} CLI timed out after {error.timeout} seconds; Operation may still be running; batch stopped') from error
             raise
         finally:
-            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.node_operation(args):
+            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.long_operation(args):
                 self.operation_wait += time.monotonic() - started
         return self.keep(result, 'json' if form == 'json' else 'txt')
 
@@ -200,7 +201,7 @@ def execute(case, fleet, spec, evidence, negative=False):
         result['failed'] = failures
         if run.failed_calls:
             result['calls'] = run.failed_calls[:CALL_LIMIT]
-    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': run.names, 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
+    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': steps.redacted_names(run.names), 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
     return result, receipt
 
 

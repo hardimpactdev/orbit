@@ -12,7 +12,7 @@ use Throwable;
  * A Node Caddy build that changed nothing on the Node. The calling operation keeps its own error
  * code and records these details: the Node, the failed stage, and Caddy's or the renderer's message.
  */
-final class NodeCaddyBuildException extends RuntimeException
+class NodeCaddyBuildException extends RuntimeException
 {
     /** The detail of every stage is at most this many bytes of UTF-8, so API and CLI details keep it whole. */
     public const int MaxDetailBytes = 2000;

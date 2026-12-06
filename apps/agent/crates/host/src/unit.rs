@@ -415,11 +415,8 @@ impl<S: System> UnitCommands<'_, S> {
 }
 
 fn require_running(system: &impl System, at: &At, limit: Duration, code: &'static str) -> Result<(), Failure> {
-    let exit = system.run_for(limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
-    if exit.code != Some(0) {
-        return Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
-    }
-    at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new(code, detail))
+    let state = At::query_local(system, limit, &at.state()).map_err(|detail| Failure::new(code, detail))?;
+    at.running(&state).map_err(|detail| Failure::new(code, detail))
 }
 
 /// One run as `try_restart` reads it.
@@ -630,9 +627,8 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
     };
     let run = |argv: &[&str]| execute(&strings(argv));
     if let Some(at) = at {
-        let mut query = at.state();
-        query[2].insert_str(0, "local:");
-        at.running(&execute(&query)?).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+        let state = At::query_local(system, limit, &at.state()).map_err(|error| Failure::new("manager.ensure_failed", error))?;
+        at.running(&state).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         execute(&at.exec_local(limit, &strings(&[SYSTEMCTL, "daemon-reload"])))?;
         return Ok(1);
     }

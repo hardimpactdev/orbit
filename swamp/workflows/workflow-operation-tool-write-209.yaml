@@ -79,21 +79,16 @@ jobs:
     guard: ${{ !("Apply the package" in steps) || steps["Apply the package"].status == "skipped" || !("Prepare package commands" in steps) || steps["Prepare package commands"].status != "succeeded" || steps["Prepare package commands"].outputs.readable == null }}
     writes: true
     task: {type: behavior, behaviorType: '@swamp/ssh', behaviorName: '${{ "tool-brew-readable-" + string(inputs.node_id) }}', methodName: exec, inputs: {hosts: 'name:target', timeoutSec: 305, argv: '${{ ["timeout","300"] + steps["Prepare package commands"].outputs.readable }}'}, globalArgs: {name: '${{ "tool-brew-readable-" + string(inputs.node_id) }}', transport: {kind: ssh, user: '${{ inputs.ssh.target.user }}', port: '${{ inputs.ssh.target.port }}', identityFile: '${{ inputs.ssh.identity_file }}', hostKeys: '${{ inputs.ssh.target.host_keys }}', identitiesOnly: true}, hosts: [{name: target, address: '${{ inputs.ssh.target.host }}'}]}}
-  - name: Check apt package
-    labels: {role: swamp}
-    dependsOn: [{step: Apply the package, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}]
-    guard: ${{ !steps["Choose package action"].outputs.mutate || inputs.intent.manager != "apt" }}
-    task: {type: behavior, behaviorType: '@swamp/cfgmgmt/apt', behaviorName: '${{ "tool-apt-end-" + string(inputs.node_id) }}', methodName: check, inputs: {}, globalArgs: {nodeHost: '${{ inputs.ssh.target.host }}', nodeUser: '${{ inputs.ssh.target.user }}', nodePort: '${{ inputs.ssh.target.port }}', nodeIdentityFile: '${{ inputs.ssh.identity_file }}', packages: ['${{ inputs.intent.package }}'], ensure: present}}
   - name: Check the package
     labels: {role: swamp}
     dependsOn: [{step: Apply the package, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}]
-    guard: ${{ !steps["Choose package action"].outputs.mutate || inputs.intent.manager == "apt" }}
+    guard: ${{ !steps["Choose package action"].outputs.mutate }}
     task: {type: behavior, behaviorType: '@swamp/ssh', behaviorName: '${{ "tool-command-end-" + string(inputs.node_id) }}', methodName: exec, inputs: {hosts: 'name:target', timeoutSec: 65, argv: '${{ ["timeout","60"] + steps["Prepare package commands"].outputs.inventory }}', okExitCodes: [0, 1]}, globalArgs: {name: '${{ "tool-command-end-" + string(inputs.node_id) }}', transport: {kind: ssh, user: '${{ inputs.ssh.target.user }}', port: '${{ inputs.ssh.target.port }}', identityFile: '${{ inputs.ssh.identity_file }}', hostKeys: '${{ inputs.ssh.target.host_keys }}', identitiesOnly: true}, hosts: [{name: target, address: '${{ inputs.ssh.target.host }}'}]}}
   - name: Decode package state
     labels: {role: swamp}
-    dependsOn: [{step: Check apt package, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}, {step: Check the package, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}]
+    dependsOn: [{step: Check the package, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}]
     guard: ${{ !steps["Choose package action"].outputs.mutate }}
-    task: {type: behavior, behaviorType: '@nckrtl/tool-write-command', behaviorName: '${{ "tool-package-observation-" + string(inputs.node_id) }}', methodName: observe, inputs: {input: '${{ inputs.intent }}', after: '${{ !((inputs.intent.manager == "apt" ? "Check apt package" : "Check the package") in steps) || steps[(inputs.intent.manager == "apt" ? "Check apt package" : "Check the package")].status != "succeeded" ? null : inputs.intent.manager == "apt" ? data.latest("tool-apt-end-" + string(inputs.node_id), inputs.ssh.target.host).attributes : steps["Check the package"].outputs }}'}}
+    task: {type: behavior, behaviorType: '@nckrtl/tool-write-command', behaviorName: '${{ "tool-package-observation-" + string(inputs.node_id) }}', methodName: observe, inputs: {input: '${{ inputs.intent }}', after: '${{ !("Check the package" in steps) || steps["Check the package"].status != "succeeded" ? null : steps["Check the package"].outputs }}'}}
   - name: Prefer the verified package
     labels: {role: swamp}
     dependsOn: [{step: Choose package action, condition: {type: always}}, {step: Decode package state, condition: {type: always}}]
@@ -102,5 +97,5 @@ jobs:
     task: {type: behavior, behaviorType: '@swamp/cfgmgmt/file', behaviorName: '${{ "prefer-the-verified-package-" + string(inputs.node_id) }}', methodName: apply, globalArgs: {nodeHost: '${{ inputs.ssh.target.host }}', nodeUser: '${{ inputs.ssh.target.user }}', nodePort: '${{ inputs.ssh.target.port }}', nodeIdentityFile: '${{ inputs.ssh.identity_file }}', become: true, path: '${{ "/etc/apt/preferences.d/orbit-" + steps["Prepare package commands"].outputs.repository.name + ".pref" }}', content: '${{ steps["Prepare package commands"].outputs.repository_preferences }}', mode: '0644', owner: root, ensure: present}, inputs: {}}
   - name: Assert package state
     labels: {role: swamp}
-    dependsOn: [{step: Choose package action, condition: {type: always}}, {step: Check apt package, condition: {type: always}}, {step: Check the package, condition: {type: always}}, {step: Decode package state, condition: {type: always}}, {step: Prefer the verified package, condition: {type: always}}]
+    dependsOn: [{step: Choose package action, condition: {type: always}}, {step: Check the package, condition: {type: always}}, {step: Decode package state, condition: {type: always}}, {step: Prefer the verified package, condition: {type: always}}]
     task: {type: assert, expr: '"Choose package action" in steps && steps["Choose package action"].status == "succeeded" && steps["Choose package action"].outputs.ready && (!steps["Choose package action"].outputs.mutate || ("Decode package state" in steps && steps["Decode package state"].status == "succeeded" && steps["Decode package state"].outputs.compliant && steps["Decode package state"].outputs.present)) && (!("Prefer the verified package" in steps) || steps["Prefer the verified package"].status != "failed")', severity: high, message: The native package end check must match the admitted Tool intent.}
