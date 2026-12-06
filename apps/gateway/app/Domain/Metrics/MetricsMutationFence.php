@@ -20,7 +20,7 @@ final class MetricsMutationFence
         if (Operation::query()
             ->where(fn ($query) => $query->where('lock_key', self::LockKey)
                 ->orWhere(fn ($query) => $query->whereIn('status', OperationStatus::openValues())
-                    ->where(fn ($query) => $query->whereIn('kind', ['metrics.enable', 'metrics.disable', 'metrics.credentials_reset', 'metrics.exporter_enable'])
+                    ->where(fn ($query) => $query->whereIn('kind', ['metrics.enable', 'metrics.disable', 'metrics.credentials_reset', 'metrics.exporter_enable', 'metrics.exporter_disable'])
                         ->orWhere(fn ($query) => $query->whereIn('kind', ['node.role_add', 'node.role_converge', 'node.role_remove', 'node.role_relocate'])
                             ->where('input->role', RoleName::Metrics->value)))))
             ->exists()) {

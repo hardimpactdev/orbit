@@ -125,6 +125,16 @@ it('binds the member and Metrics Node steps under the Metrics fence, with no Swa
     Bus::assertNotDispatched(StartAdmittedSwampRun::class);
 });
 
+it('refuses while a Swamp exporter disable still rewrites prometheus.yml', function (): void {
+    exporterNodes(ExporterMemberActions, ExporterFeatures);
+    Operation::query()->create(['kind' => 'metrics.exporter_disable', 'target_type' => 'metrics', 'target_id' => $this->gateway->id,
+        'node_id' => $this->member->id, 'input' => [], 'status' => 'running', 'lock_key' => 'node:'.$this->member->id]);
+
+    $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
+        ->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
+    expect(Operation::query()->count())->toBe(1);
+});
+
 it('refuses while another Metrics Operation holds the fence', function (): void {
     exporterNodes(ExporterMemberActions, ExporterFeatures);
     Operation::query()->create(['kind' => 'metrics.credentials_reset', 'target_type' => 'metrics', 'target_id' => $this->gateway->id,
