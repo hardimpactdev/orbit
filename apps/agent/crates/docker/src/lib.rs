@@ -8,6 +8,7 @@
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image. With `labels`, also the named
 //!   labels and the networks it is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
+//! - [`image_pull`] (`docker.image.pull`): one image pulled by tag or digest, answered as its pinned repository digest.
 //! - [`promtool_validate`] (`docker.promtool.validate`): one configuration checked with a pinned local image.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //! - [`volume_read`] (`docker.volume.read`): one named volume and the ownership labels ordered by the Gateway.
@@ -25,6 +26,7 @@ mod create;
 mod image;
 mod process;
 mod promtool;
+mod pull;
 mod volume;
 
 #[cfg(test)]
@@ -33,7 +35,7 @@ mod tests;
 pub use api::NodeSystem;
 pub use configured::{container_configured_create, container_configured_health};
 pub use container::{
-    container_ensure, container_read, container_read_presence, container_restart, Attempt,
+    container_ensure, container_read, container_read_presence, container_restart, container_signal, Attempt,
     Container, Restart,
 };
 pub use image::image_ensure;
@@ -41,6 +43,7 @@ pub use process::{
     container_oneshot, container_owned_read, container_process_create, container_rename, container_sweep,
 };
 pub use promtool::promtool_validate;
+pub use pull::image_pull;
 pub use volume::{volume_dedicated, volume_ensure, volume_read, DedicatedVolume};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
@@ -86,6 +89,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
             7,
             "docker.container.ensure",
             &["docker.container.expected_id"],
+        ),
+        // `docker.container.ensure` `stopped` takes a full expected ID and stops only that run.
+        (
+            7,
+            "docker.container.ensure",
+            &["docker.container.stop_expected"],
         ),
         (
             7,

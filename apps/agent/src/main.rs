@@ -120,7 +120,10 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let secret = AgentSecret::load(SECRET_PATH)?;
     let client = gateway_client(config.gateway_address, &secret)?;
     let tls = tls_config()?;
-    let connection = Connection::system().await?;
+    // Units, facts and the executor's systemd reads all go over the system bus; a Node without dbus cannot run the agent.
+    let connection = Connection::system()
+        .await
+        .map_err(|error| format!("systemd bus unreachable at /run/dbus/system_bus_socket: {error}"))?;
     let manager = Proxy::new(
         &connection,
         SYSTEMD_DEST,

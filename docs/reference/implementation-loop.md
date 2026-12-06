@@ -43,7 +43,7 @@ Address every blocking finding and repeat affected checks before merging.
 | `sdk-tests` | PHP SDK static checks and Pest suite |
 | `docs` | Generated contracts (`bin/build-api`, web API types), `composer docs-build`, `composer docs-lint`, `bin/docs-impact --gate` and the CLI dev dependencies for the contract replay (PRs and `merge_group`), Docs Pest suite, `bin/check-executor-actions`, and `bin/check-flows` (3 min timeout) |
 | `web` | `bun run check`, `bun run test:unit`, `bun run test:browser`, and `bun run build` (PRs and `merge_group`) |
-| `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Each job has a four-minute limit, and both gate `Required checks`. |
+| `agent` | `cargo check --locked --all-targets` and `cargo clippy --locked --workspace --all-targets -- -D warnings` run in parallel with `scripts/check-crates test --locked` for the agent and its composed extensions. Both gate `Required checks`. |
 | `agent-release` | The agent selector also starts a 30-minute job that runs `scripts/build-delivery` for `x86_64-unknown-linux-musl`. Both the agent and executor must compile for `Required checks` to pass. |
 | `swamp` | Swamp control checks, workflow validation, and Deno operation tests |
 | `proof-run` | Selected command proofs when `ORBIT_PROOF_ENABLED=true` |
@@ -51,7 +51,7 @@ Address every blocking finding and repeat affected checks before merging.
 
 Pull requests and merge queue runs restore caches saved on `main`. The `gateway-test-caches`, `web-test-caches`, `agent-test-caches` and `agent-release-cache` jobs warm those caches on pushes to `main` and gate no checks.
 
-The `agent` test job then installs nftables and runs the firewall's kernel tests as root in a private network namespace (`crates/firewall/scripts/netns-tests`).
+The `agent` check-and-lint job has four minutes and the test job has eight. The test job installs nftables and wireguard-tools after the crate tests and runs the firewall's kernel tests as root (`crates/firewall/scripts/netns-tests`). Each test gets separate network, mount and PID namespaces and a 30-second limit.
 
 The two Rust agent caches hold the registry, Git dependencies and compiled dependencies in `apps/agent/target`. The musl release build uses a separate key from lint and tests. Both warm jobs use the same pinned compiler as the checks and clear workspace outputs before saving. After a lockfile change, each build can restore its latest dependencies for the same compiler, OS and architecture.
 
@@ -110,6 +110,26 @@ Pull requests into `feat/gateway-rust-migration` select no proof, so both jobs s
 A base change does not start CI, and a rerun keeps the old base. So a pull request retargeted from `feat/gateway-rust-migration` to `main` keeps a green `Required checks` without a proof. Before it merges, give it a new CI run on its new base: push a new commit, or close and reopen it.
 
 Merging the phase 1 branch into `main` retargets its open pull requests on its own, because the branch is deleted on merge. Before that merge, close those pull requests, or retarget each one and start a new run, or turn off branch auto-delete for that merge.
+
+### The standalone proof job (shadow)
+
+[ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) moves CI proof to the standalone [proof job](/reference/verification-cases#the-proof-job). Its jobs in `ci.yml` run in shadow: they report and never gate `Required checks`.
+
+`standalone-proof-plan` turns the planner's `proof_cases` into a matrix with `tools/ci-proof/ci_proof.py matrix`. The matrix has one entry per command with something to run. An entry runs the whole cases file, or only the selected cases (`runner.py job --case`). The plan runs for every pull request, including those into `feat/gateway-rust-migration`.
+
+The repository variable `ORBIT_CI_PROOF_RUNNER` names the runner as a JSON list of labels. While it is unset, `standalone-proof-inert` prints what was selected and that no case ran. Nothing else starts.
+
+With the variable set, `standalone-proof-binary` builds the head's Rust Gateway. Then `standalone-proof` runs `tools/ci-proof/ci_proof.py run` on that runner once per matrix entry, for same-repository pull requests. That script:
+
+1. waits for a host slot and the memory floor;
+2. copies the newest `base-*` snapshot of `ci-proof-base` and its inner volume in the Incus project `orbit-ci-proof`;
+3. checks out the head, installs the prebuilt Rust Gateway into the nested Gateway, and retakes the nested `base`;
+4. pushes the Swamp Club key from the host's tmpfs cache on standard input;
+5. runs the proof job, keeps the verdict and the evidence as artifacts, and destroys the copy on every end.
+
+A cancel or timeout can kill the script before it cleans up, so the job's always-run step `ci_proof.py destroy` removes the copy by its name. Each run also first removes copies older than three hours and inner volumes that no copy uses. `ci_proof.py janitor` does the same on demand. The job checks that the Rust build's `rust-gateway-version.json` names the head commit.
+
+A new push cancels the previous push's proof of the same command. The script exits with the job's own code (0, 1 or 3), or 10 for infrastructure, 11 for no capacity and 12 for a missing Club key.
 
 ## Local checks and gates
 

@@ -331,6 +331,12 @@ pub(super) async fn receipt(node: i64, line: Value) -> laravel::Result<()> {
     advance(id, false).await
 }
 
+crate::families::engine_handler!(crate::families::EngineHandler {
+    supports: |kind| kind == KIND,
+    advance: |id, deadline| Box::pin(advance(id, deadline)),
+    on_receipt: |node, line| Box::pin(receipt(node, line)),
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

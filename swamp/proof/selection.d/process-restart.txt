@@ -1,0 +1,3 @@
+# process:restart's cases prove the signed restart and its Swamp fallback.
+swamp/proof/process/restart.cases.yaml                   process:restart
+swamp/workflows/workflow-operation-process-control.yaml  process:restart

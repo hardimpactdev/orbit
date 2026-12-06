@@ -269,10 +269,14 @@ actions! {
     DockerContainerRename = "docker.container.rename", Docker, Node, fenced;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
+    /// Send one reload signal (HUP, USR1 or USR2) to one running container and prove its run is unchanged. Its target is the Node.
+    DockerContainerSignal = "docker.container.signal", Docker, Node, fenced;
     /// Remove the stopped one-shot containers of other Operations by ID. Its target is the Node.
     DockerContainerSweep = "docker.container.sweep", Docker, Node, fenced;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
+    /// Pull one Docker image by tag or digest and answer its pinned repository digest. Its target is the Node.
+    DockerImagePull = "docker.image.pull", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
     DockerPromtoolValidate = "docker.promtool.validate", Docker, Node, fenced;
     /// Ensure one dedicated unused local Docker volume with exact ownership labels.
@@ -299,6 +303,8 @@ actions! {
     FileExecutableVersion = "file.executable.version", Host, Node, fenced, at_most_once;
     /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
     FileLineEnsure = "file.line.ensure", Host, Node, fenced;
+    /// Rewrite one existing regular file through its own inode, guarded by its current digest. Its target is the Node.
+    FileOverwriteInPlace = "file.overwrite_in_place", Host, Node, fenced;
     /// Compare one private file to a digest and answer only a boolean.
     FilePrivateMatch = "file.private.match", Host, Node, read_only;
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
@@ -327,6 +333,9 @@ actions! {
     GitCheckout = "git.checkout", Git, Node, fenced;
     /// One untracked worktree entry: remove it or make its directory writable while holding the worktree lock.
     GitCleanupEntry = "git.cleanup_entry", Git, Node, fenced;
+    /// Record one guest work tree as one commit with the order's identity and message, as its non-root user, and answer the
+    /// facts that carry an approval to it. Its target is the Node.
+    GitCommit = "git.commit", Git, Node, fenced, at_most_once;
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
@@ -340,6 +349,9 @@ actions! {
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
     /// Node.
     GitHistoryRead = "git.history.read", Git, Node, read_only;
+    /// Merge one fetched default head into one guest work tree when Git merges it cleanly, through a private index, as its
+    /// non-root user; a conflict or refusal changes nothing. Its target is the Node.
+    GitMerge = "git.merge", Git, Node, fenced;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Fast-forward one remote Git branch under an expected-head lease.

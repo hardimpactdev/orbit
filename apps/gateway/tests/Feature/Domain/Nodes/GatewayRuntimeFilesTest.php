@@ -48,6 +48,8 @@ it('converges the Gateway runtime with the gateway role and retires the release 
             'ORBIT_TASK_VMS_WIREGUARD_RANGE', 'ORBIT_TASK_VMS_SWAMP_HOST', 'ORBIT_TASK_VMS_MEDIUM_PROJECTS', 'ORBIT_TASK_VMS_LARGE_PROJECTS',
             'ORBIT_TASK_VMS_PI_ARTIFACT_PATH', 'ORBIT_TASK_VMS_PI_ARTIFACT_SHA256', 'ORBIT_TASK_VMS_PI_MODELS', 'ORBIT_TASK_VMS_INCUS_HOSTS', 'ORBIT_TASK_VMS_TOPOLOGY_PATHS',
             'ORBIT_PI_PORT', 'ORBIT_SWAMP_PROOF_CLUB_API_KEY'],
+        'default_settings' => [['name' => 'ORBIT_GITHUB_API_URL', 'default' => 'https://api.github.com'],
+            ['name' => 'ORBIT_PACKAGIST_URL', 'default' => 'https://packagist.org'], ['name' => 'ORBIT_NPM_REGISTRY_URL', 'default' => 'https://registry.npmjs.org']],
         'tmpfiles' => '/etc/tmpfiles.d/orbit-gateway.conf', 'retired_host_units' => ['/etc/systemd/system/orbit-gateway-engine.service',
             '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer']])
         ->and($files['/etc/tmpfiles.d/orbit-gateway.conf'])->toMatchArray(['ensure' => 'present', 'owner' => 'root', 'group' => 'root', 'mode' => '0644'])
