@@ -10,6 +10,7 @@ use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Instances\Environment\InstanceEnvironmentStore;
 use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\DirectOperationLateResult;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\DirectOperationWorkflowInput;
@@ -35,7 +36,7 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
 /** Full native input and one terminal clone projection; no phase callbacks. */
-final readonly class InstanceCloneProjection implements DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationWorkflowInput, NativeOperationProjection
+final readonly class InstanceCloneProjection implements DirectOperationLateResult, DirectOperationProjection, DirectOperationReceiptProjection, DirectOperationWorkflowInput, NativeOperationProjection
 {
     public function __construct(private DirectOperation $direct) {}
 
@@ -43,6 +44,22 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
     {
         return true;
     }
+
+    /**
+     * A retry cancelled before its run (waiting on another Route write, or queued before its Swamp start) never reaches the
+     * projection. Its admission cleared the pending Route's published record so that its run could publish the site again; nothing
+     * reached the Node, so the earlier attempt's site is still there and the record goes back, so that destroying the Route withdraws it.
+     */
+    public function neverRan(Operation $operation): void
+    {
+        $route = $operation->input['route_id'] ?? null;
+        if (is_int($route) && ($operation->input['preview_was_published'] ?? false) === true) {
+            Route::query()->whereKey($route)->update(['sites_published' => true]);
+        }
+    }
+
+    /** A timed-out clone's projection already ran with its failure, which kept the published record; a late terminal changes nothing. */
+    public function late(Operation $operation, string $status, array $result, array $run): void {}
 
     public function input(Operation $operation): array
     {
