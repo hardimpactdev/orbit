@@ -198,7 +198,8 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// With `template: true`, reads one concrete template instance.
 /// With `runtime: true`, one `show` returns the load, active, sub and boot states, both PIDs, cgroup and job
 /// even for an unloaded unit. Every property must be present.
-/// With `stability: true`, one host service observation returns `active_state` and `n_restarts`.
+/// With `stability: true`, one service observation returns `active_state` and `n_restarts`, on the host or, with `at`, in a
+/// running guest (`systemd.unit.read_stability_at`).
 /// With `diagnostics: true`, read the service's guest-side state, result, exit status, and restart count.
 ///
 /// # Errors
@@ -226,8 +227,8 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
     };
     let stability = match input.as_object_mut().and_then(|fields| fields.remove("stability")) {
         None => false,
-        Some(Value::Bool(true)) if at.is_none() && !runtime => true,
-        Some(_) => return Err(invalid("stability: true, on the host without runtime")),
+        Some(Value::Bool(true)) if !runtime => true,
+        Some(_) => return Err(invalid("stability: true without runtime")),
     };
     let input: ReadInput = parse(&input)?;
     let valid_name = if input.template {
@@ -257,24 +258,17 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         if !input.unit.ends_with(".service") {
             return Err(invalid("stability requires a service unit"));
         }
-        return stability_snapshot(system, &input);
+        if let Some(at) = &at {
+            guest_running(system, at, &input)?;
+        }
+        return stability_snapshot(system, at.as_ref(), &input);
     }
     if input.processes {
         let at = at.as_ref().ok_or_else(|| invalid("processes requires a local guest"))?;
         return crate::unit_once::guest_processes(system, &input.unit, input.budget_ms, at);
     }
     if let Some(at) = &at {
-        let limit = Duration::from_millis(input.budget_ms);
-        let failed =
-            |detail: String| Failure::new("unit.read_failed", format!("{}: {detail}", input.unit));
-        let exit = system.run_for(limit, &at.state()).map_err(failed)?;
-        if exit.code != Some(0) {
-            return Err(failed(
-                String::from_utf8_lossy(&exit.stderr).trim().to_owned(),
-            ));
-        }
-        at.running(&String::from_utf8_lossy(&exit.stdout))
-            .map_err(failed)?;
+        guest_running(system, at, &input)?;
     }
     if input.diagnostics {
         return diagnostic_snapshot(system, at.as_ref(), &input);
@@ -325,9 +319,21 @@ fn runtime_property<'a>(shown: &'a str, unit: &str, name: &str) -> Result<&'a st
     }
 }
 
-fn stability_snapshot(system: &impl System, input: &ReadInput) -> Result<String, Failure> {
+/// `incus query` reads the guest's state within the read's budget; a guest that is not running fails the read and is never
+/// started.
+fn guest_running(system: &impl System, at: &At, input: &ReadInput) -> Result<(), Failure> {
+    let limit = Duration::from_millis(input.budget_ms);
+    let failed = |detail: String| Failure::new("unit.read_failed", format!("{}: {detail}", input.unit));
+    let exit = system.run_for(limit, &at.state()).map_err(failed)?;
+    if exit.code != Some(0) {
+        return Err(failed(String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
+    }
+    at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(failed)
+}
+
+fn stability_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {
     let code = "unit.read_failed";
-    let shown = systemctl(system, None, &input.unit, input.budget_ms,
+    let shown = systemctl(system, at, &input.unit, input.budget_ms,
         &["show", "--property=LoadState,ActiveState,NRestarts"], code)?;
     let get = |name| runtime_property(&shown, &input.unit, name);
     if get("LoadState")? != "loaded" {

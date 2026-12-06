@@ -160,7 +160,8 @@ fn result(member: &Value, steps: &[StepRow], stop: Option<&str>) -> Value {
         .is_some_and(|step| step.error_code.as_deref() == Some("node.update_busy"))
     {
         ("deferred", Some("node.update_busy"), "admission", true)
-    } else if local("live-after").is_some_and(|step| step.status == "done") {
+    } else if local("live-stable").is_some_and(|step| step.status == "done") {
+        // `live-after` proves the new executable runs; `live-stable` proves it keeps running.
         let changed = output(steps, node, "download").is_some_and(|data| data["changes"] == 1)
             || local("restart").is_some_and(|step| step.status == "done");
         (
@@ -353,5 +354,25 @@ mod tests {
             "agent.restart_failed"
         );
         assert_eq!(result(&second, &steps, None)["outcome"], "pending");
+    }
+
+    #[test]
+    fn a_node_converges_only_once_its_agent_stays_up() {
+        let member = json!({"node_id": 2, "agent": {"version": "1.0.0"}});
+        let restart = step(2, "restart", "systemd.unit.restart", Some(json!({"restarted": "now"})));
+        let live = step(2, "live-after", "systemd.unit.executable.read", Some(json!({"active_state": "active"})));
+        let restarts = step(2, "live-restarts", "systemd.unit.read", Some(json!({"active_state": "active", "n_restarts": 0})));
+        let mut stable = step(2, "live-stable", "systemd.unit.read", None);
+        let steps = [restart.clone(), live.clone(), restarts.clone(), stable.clone()];
+        assert_eq!(result(&member, &steps, None)["outcome"], "pending");
+        stable.status = "failed".into();
+        let steps = [restart.clone(), live.clone(), restarts.clone(), stable.clone()];
+        let failed = result(&member, &steps, None);
+        assert_eq!((&failed["outcome"], &failed["error_code"], &failed["step"]),
+            (&json!("failed"), &json!("agent.observer_unhealthy"), &json!("verify")));
+        stable.status = "done".into();
+        let steps = [restart, live, restarts, stable];
+        let converged = result(&member, &steps, None);
+        assert_eq!((&converged["outcome"], &converged["ok"]), (&json!("converged"), &json!(true)));
     }
 }

@@ -335,7 +335,7 @@ it('renders ordered guest service inputs with the required manager and unit fiel
     $method = new ReflectionMethod(RustInstanceCompleteServices::class, 'steps');
     $graph = $method->invoke(app(RustInstanceCompleteServices::class), $at, $git, $unit, 1, 'unit bytes', 'helper bytes', $digest, $workspace);
 
-    expect(array_keys($graph))->toBe(['node-helper', 'workspace-0', 'write-unit', 'reload-manager', 'start-unit', 'check-mark', 'check-git', 'check-unit'])
+    expect(array_keys($graph))->toBe(['node-helper', 'workspace-0', 'write-unit', 'reload-manager', 'start-unit', 'check-mark', 'check-git', 'check-unit', 'check-unit-stable'])
         ->and($graph['node-helper']['input']['owner'])->toBe(['uid' => 0, 'gid' => 0, 'mode' => '0755'])
         ->and($graph['workspace-0'])->toBe($workspace['workspace-0'])
         ->and($graph['write-unit']['input'])->toMatchArray(['state' => 'file', 'path' => '/etc/systemd/system/'.$unit,
@@ -347,7 +347,8 @@ it('renders ordered guest service inputs with the required manager and unit fiel
         ->and($graph['check-git']['input'])->toBe($git)
         ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'diagnostics' => true])
         ->and($graph['check-unit']['expect'])->toBe(['active_state' => 'active'])
-        ->and($graph['check-unit']['process_id'])->toBe(1);
+        ->and($graph['check-unit']['process_id'])->toBe(1)
+        ->and($graph['check-unit-stable'])->toBe([...$graph['check-unit'], 'stable_after' => 'check-unit', 'delay_ms' => 10_000]);
 });
 
 /** @param array<string, mixed> $result */
