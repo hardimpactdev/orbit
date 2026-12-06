@@ -48,7 +48,8 @@ fn the_policy_shape_is_checked_field_by_field() {
         rule(json!({"family": "ip6", "saddr": "10.0.0.0/8"})),
         rule(json!({"family": "inet"})),
     ] {
-        assert!(!ok(json!([bad.clone()]), json!([])), "{bad}");
+        let shown = bad.to_string();
+        assert!(!ok(json!([bad]), json!([])), "{shown}");
     }
     let mut zero = policy("enforce", json!([]), json!([]));
     zero["generation"] = json!(0);
