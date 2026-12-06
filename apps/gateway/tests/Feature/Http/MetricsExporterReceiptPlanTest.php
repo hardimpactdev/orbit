@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
+use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Metrics\MetricsMutationFence;
@@ -11,8 +12,10 @@ use App\Domain\Nodes\RoleName;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Jobs\Operations\StartAdmittedSwampRun;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Project;
 use Basis\Nats\Client;
 use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -52,25 +55,32 @@ beforeEach(function (): void {
     Bus::fake();
 });
 
-/** Every Node reports `$actions` and `$features`; reads answer the package absent, every path absent, and prometheus.yml as `old`. */
-function exporterNodes(array $actions, array $features): void
+/**
+ * Every Node reports `$actions` and `$features`. Reads answer from `$paths` (path => file.read result), else absent; the
+ * package is absent, and the Metrics Node's prometheus.yml holds `old`.
+ *
+ * @param  list<string>  $actions
+ * @param  list<string>  $features
+ * @param  array<string, array<string, mixed>>  $paths
+ */
+function exporterNodes(array $actions, array $features, array $paths = []): void
 {
     $client = Mockery::mock(Client::class);
     $client->shouldReceive('dispatch')->andReturn(new Payload(json_encode(['actions' => $actions, 'node_targets' => $actions, 'features' => $features], JSON_THROW_ON_ERROR)));
     app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
-    $gateway = test()->gateway->id;
+    $paths[MetricsExporterPrometheus] = ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', "old\n"), 'uid' => 0, 'gid' => 0, 'mode' => '0644'];
     test()->mock(NodeReadBus::class)->shouldReceive('readAll')->andReturnUsing(static fn (int $node, array $orders): array => array_map(
-        static function ($order, int $index) use ($node, $gateway): array {
-            [$action, $value] = match (true) {
-                $node === $gateway => ['file.read', ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', "old\n"), 'uid' => 0, 'gid' => 0, 'mode' => '0644']],
-                $index === 0 => ['package.read', ['present' => false, 'held' => false, 'coordinate' => null]],
-                default => ['file.read', ['state' => 'absent']],
-            };
+        static function ($order) use ($node, $paths): array {
+            $payload = json_decode(base64_decode(explode('.', $order->wire)[0]), true, flags: JSON_THROW_ON_ERROR);
+            $value = $payload['action'] === 'package.read'
+                ? ['present' => false, 'held' => false, 'coordinate' => null]
+                : $paths[$payload['input']['path']] ?? ['state' => 'absent'];
 
-            return ['status' => 'output', 'action' => $action, 'target' => (string) $node, 'operation' => $order->operation, 'stdout' => json_encode($value, JSON_THROW_ON_ERROR)];
-        }, $orders, array_keys($orders)));
+            return ['status' => 'output', 'action' => $payload['action'], 'target' => (string) $node, 'operation' => $order->operation, 'stdout' => json_encode($value, JSON_THROW_ON_ERROR)];
+        }, $orders));
 }
 
+const MetricsExporterPrometheus = '/etc/orbit/metrics/prometheus.yml';
 const ExporterMemberActions = ['apt.candidates_install', 'config.apply', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure',
     'file.read', 'package.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.restart', 'ufw.ensure_rule',
     'docker.container.signal', 'docker.promtool.validate', 'file.overwrite_in_place', 'http.probe'];
@@ -123,4 +133,26 @@ it('refuses while another Metrics Operation holds the fence', function (): void 
     $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
         ->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
     expect(Operation::query()->count())->toBe(1);
+});
+
+it('refuses a PHP pool Orbit did not render, recording nothing', function (): void {
+    $this->member->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
+    $project = Project::query()->create(['name' => 'monitored', 'slug' => 'monitored', 'repository_url' => 'https://example.test/monitored.git', 'default_branch' => 'main', 'root' => 'public']);
+    $user = 'orbit-app-'.$project->id;
+    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $this->member->id, 'name' => 'default', 'environment' => 'production', 'status' => 'active',
+        'checkout_path' => '/home/'.$user.'/releases/initial', 'production_user' => $user, 'production_home' => '/home/'.$user, 'root' => 'public', 'selected_php_version' => '8.5']);
+    $instance->update(ProductionPhpRuntimeIdentity::forProvisioning($instance, '8.5')->attributes());
+    $user = (string) $instance->refresh()->production_user;
+    $file = ['state' => 'present', 'type' => 'file', 'uid' => 0, 'gid' => 0, 'mode' => '0644'];
+    exporterNodes(ExporterMemberActions, ExporterFeatures, [
+        "/etc/orbit/php-fpm/{$user}/generated/php-fpm.conf" => [...$file, 'sha256' => hash('sha256', 'main')],
+        "/etc/orbit/php-fpm/{$user}/generated/pool.conf" => [...$file, 'sha256' => hash('sha256', 'hand-edited')],
+    ]);
+
+    $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
+        ->assertConflict()
+        ->assertJsonPath('error.code', 'metrics.exporter_footprint_foreign')
+        ->assertJsonPath('error.details.path', "/etc/orbit/php-fpm/{$user}/generated/pool.conf");
+    expect(Operation::query()->count())->toBe(0)
+        ->and($this->preferences->get($this->member->id))->toBe(ExporterPreference::Disabled);
 });
