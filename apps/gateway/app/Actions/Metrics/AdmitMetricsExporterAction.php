@@ -10,6 +10,8 @@ use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Metrics\MetricsExporterProjection;
 use App\Domain\Metrics\MetricsFleetCapture;
+use App\Domain\Metrics\MetricsMutationFence;
+use App\Domain\Metrics\RustMetricsExporterAdmission;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
@@ -17,6 +19,7 @@ use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustEngineWorker;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Metrics\PrometheusConfigRenderer;
 use App\Infrastructure\Metrics\ServiceMetricsProjection;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -68,6 +71,11 @@ final readonly class AdmitMetricsExporterAction
                 return $existing;
             }
             $this->rejectDisableOnMetricsNode($node, $enabled);
+            // With a Metrics Node, an exporter enable rewrites its Prometheus configuration: it holds the Metrics fence.
+            $receiptBound = $enabled && $metrics instanceof Node;
+            if ($receiptBound) {
+                MetricsMutationFence::assertAvailable();
+            }
             $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
             $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
             $this->preferences->put($node->id, $preference);
@@ -97,6 +105,19 @@ final readonly class AdmitMetricsExporterAction
 
                 return app(RustLocalOperation::class)->admit($kind, 'metrics', $node->id, $node->id, $input, $requestId,
                     RustLocalOperation::MetricsExporter, ['observed_preference' => $observed->value]);
+            }
+
+            if ($receiptBound) {
+                // The Rust receipt plan runs the member and Metrics Node steps; there is no Swamp start. A Node whose executor
+                // cannot run them refuses inside this transaction, so nothing is recorded.
+                $operation = $this->operations->execute($kind, 'metrics', $metrics->id, $node->id, $input, 'operator', $requestId,
+                    lockKey: MetricsMutationFence::LockKey, start: false);
+                if ($operation->wasRecentlyCreated) {
+                    $plan = app(RustMetricsExporterAdmission::class)->plan($node, $metrics, $operation->id, $input);
+                    app(RustReceiptPlan::class)->bindAcrossNodes($operation, $plan['steps'], $plan['participants']);
+                }
+
+                return $operation;
             }
 
             return $this->operations->execute($kind, 'metrics', $metrics instanceof Node ? $metrics->id : $node->id, $node->id, $input, 'operator', $requestId);

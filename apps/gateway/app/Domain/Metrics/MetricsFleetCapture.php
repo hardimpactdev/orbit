@@ -219,6 +219,30 @@ final readonly class MetricsFleetCapture
         return array_map(self::canonical(...), $value);
     }
 
+    /**
+     * The SHA-256 of every pool file Orbit renders for each production Instance on the target, by its user: the release and
+     * the initial-release pool, with FPM metrics on and off. An exporter change rewrites a pool file only while it holds
+     * one of these, because the Instance owns that file.
+     *
+     * @return array<string, list<string>>
+     */
+    public function knownPoolDigests(Node $metrics, Node $target): array
+    {
+        $known = [];
+        foreach ($this->pools($this->services->forNode($metrics, $target, true)) as $pool) {
+            foreach (['enabled', 'disabled'] as $mode) {
+                $runtime = ValidatedData::object($pool[$mode]);
+                $user = ValidatedData::string($runtime['user']);
+                $configuration = ValidatedData::object($runtime['configuration']);
+                $known[$user] ??= [];
+                array_push($known[$user], hash('sha256', ValidatedData::string($configuration['pool'])),
+                    hash('sha256', ValidatedData::string($configuration['initial_pool'])));
+            }
+        }
+
+        return array_map(static fn (array $digests): array => array_values(array_unique($digests)), $known);
+    }
+
     /** Full public configuration for official exporter models; no host work.
      * @return array<string,mixed>
      */
