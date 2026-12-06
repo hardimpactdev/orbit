@@ -64,7 +64,7 @@
                 "last_pass_ms": 6.125,
                 "unsettled_count": 0
             },
-            "forge_overrides": []
+            "forge_overrides": {}
         },
         "meta": {
             "request_id": "0198e15c-bf97-7c23-8f1f-61b8fe67a844"

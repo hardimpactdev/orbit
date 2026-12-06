@@ -385,6 +385,7 @@ it('shows three open groups with both first-seen bounds, a single resource and n
     $reconcile = ['finished_at' => '2026-11-12T12:00:00.000000Z', 'last_pass_ms' => 6.125, 'unsettled_count' => 0];
     $response->assertJsonPath('data.reconcile', $reconcile);
     $response->assertJsonPath('data.forge_overrides', []);
+    expect($response->getContent())->toContain('"forge_overrides":{}');
     $body = $response->json();
     $body['meta']['request_id'] = '0198e15c-bf97-7c23-8f1f-61b8fe67a844';
     $fixture = ['schema' => 1, 'request' => ShowGatewayStatusRequest::class, 'route' => 'GET /api/v1/gateway/status', 'status' => 200, 'body' => $body];
