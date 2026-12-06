@@ -218,5 +218,7 @@ AI router commands and endpoints return these error codes:
 | `ai_router.forwarder_refused` | 409 | Node is the router Node or holds `swamp` or `vpn` |
 | `ai_router.gateway_unaddressed` | 409 | Active Gateway has no WireGuard IPv4 address for copy routes |
 | `ai_router.upstream_failed` | 502 | Collector refused or could not be reached for an account toggle |
+| `ai_router.collector_failed` | 502 | The collector Process Operation failed or was cancelled; `details.operation_id`, `details.error_code` |
+| `ai_router.collector_pending` | 409 | The collector Process Operation is still running after the wait; `details.operation_id` |
 | `extension.required` | 409 | Teardown attempted while `tasks` extension is enabled |
 | `operation.target_busy` | 409 | Another guard or forwarder Operation holds the guard lock |
