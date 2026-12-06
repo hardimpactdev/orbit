@@ -129,7 +129,6 @@ final readonly class RustNodeSshPlan
         return $operation;
     }
 
-    /** Whether the Rust engine and the Node's executor can run the services inventory's typed reads. */
     /** Whether the engine and the Node's executor can read this profile: `services` or `router`. */
     public function inventoryAvailable(int $node, string $profile = 'services'): bool
     {

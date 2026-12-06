@@ -704,7 +704,6 @@ fn ufw(order: &VerifiedOrder) -> Outcome {
         }
 }
 
-/// `ufw.rule.list`: the added rules under one comment prefix as JSON in the receipt's output. It changes nothing.
 /// One netlink read of the router inventory (`network.link.read`, `nft.ruleset.read`, `wireguard.device.read`). A failure's
 /// code goes to the Gateway, its detail only to the log; an answer too large for one reply fails.
 fn netread<T: serde::Serialize>(
@@ -725,6 +724,7 @@ fn netread<T: serde::Serialize>(
     )
 }
 
+/// `ufw.rule.list`: the added rules under one comment prefix as JSON in the receipt's output. It changes nothing.
 fn ufw_list(order: &VerifiedOrder) -> Outcome {
     orbit_executor_firewall::rule_list(&orbit_executor_firewall::NodeUfw, order.input()).map_or_else(
         |failure| {
