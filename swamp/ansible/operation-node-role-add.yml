@@ -171,7 +171,7 @@
       changed_when: true
     - { name: Reload Prometheus before checking, ansible.builtin.meta: flush_handlers }
     - name: Check Prometheus and every exporter endpoint
-      ansible.builtin.uri: { url: "{{ item }}" }
+      ansible.builtin.uri: { url: "{{ item }}", use_proxy: false }
       loop: "{{ ['http://127.0.0.1:9090/-/ready'] + prom.checks | map(attribute='url') | list }}"
       register: endpoint
       until: endpoint is succeeded
