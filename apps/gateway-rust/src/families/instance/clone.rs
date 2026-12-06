@@ -1010,4 +1010,13 @@ mod tests {
         assert_eq!(composer_bytes(&outputs).expect("absent"), None);
         assert!(order(&input, &step(1), &outputs).expect("order").is_none());
     }
+
+    #[test]
+    fn the_preview_probe_settles_before_its_step_is_sent_again() {
+        // probe_tls: three 5 s attempts with a 1 s pause between them. A slower check is dropped as stale at every resend and the
+        // clone never fails (found by the failed-preview proof case).
+        assert!(route_engine::LOCAL_RESEND_MS > 3 * 5_000 + 2 * 1_000);
+        let graph = vec![Step::local("probe-0", "route.probe", vec![], 60_000)];
+        assert_eq!(graph[0].resend_ms, route_engine::LOCAL_RESEND_MS);
+    }
 }

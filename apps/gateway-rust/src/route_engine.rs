@@ -57,10 +57,15 @@ impl Step {
             target: "gateway".into(),
             after,
             budget_ms,
-            resend_ms: 10_000,
+            resend_ms: LOCAL_RESEND_MS,
         }
     }
 }
+
+/// How long a local step runs before its deadline sends it again. It must outlast the slowest local check: a result that lands
+/// after the next send is recorded against a stale send and dropped, so a check slower than this never settles. The TLS probe
+/// takes up to three 5 s attempts with a pause between them (`probe_tls`).
+pub(crate) const LOCAL_RESEND_MS: i64 = 30_000;
 
 pub(crate) fn validate(graph: &[Step]) -> laravel::Result<()> {
     let mut resolved = BTreeSet::<&str>::new();
