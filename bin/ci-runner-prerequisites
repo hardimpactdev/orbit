@@ -4,9 +4,10 @@ set -euo pipefail
 
 case "${1:-}" in
     nftables) tools=(nft); primary_budget=10 ;;
+    wireguard-tools) tools=(wg); primary_budget=10 ;;
     dpkg-dev) tools=(dpkg-scanpackages); primary_budget=25 ;;
     valkey-server) tools=(valkey-server valkey-cli); primary_budget=25 ;;
-    *) echo 'Usage: ci-runner-prerequisites {nftables|valkey-server|dpkg-dev}' >&2; exit 2 ;;
+    *) echo 'Usage: ci-runner-prerequisites {nftables|wireguard-tools|valkey-server|dpkg-dev}' >&2; exit 2 ;;
 esac
 package=$1
 

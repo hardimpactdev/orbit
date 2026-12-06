@@ -1244,6 +1244,8 @@ fn online(probe: &Value, roles: &[&str]) -> bool {
         && operator_key
 }
 
+crate::families::engine_handler!(handler!("instance.start", self));
+
 #[cfg(test)]
 mod tests {
     use super::*;

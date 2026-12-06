@@ -30,6 +30,8 @@ laravel-events = { package = "laravel-rust-events", version = "=0.1.2", default-
 libc = "=0.2.191"
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 hex = "0.4"
+# Per-operation registration of engine handlers, local plans and Activity commands (families/mod.rs).
+inventory = "=0.3.25"
 hmac = { version = "0.13", default-features = false }
 jiff = { version = "=1.0.3", default-features = false, features = ["std"] }
 ring = "0.17"

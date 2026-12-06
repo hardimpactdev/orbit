@@ -2828,6 +2828,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac",
+ "inventory",
  "jiff 1.0.3",
  "laravel-rust",
  "laravel-rust-events",

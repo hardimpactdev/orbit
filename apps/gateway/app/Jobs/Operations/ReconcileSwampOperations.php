@@ -23,6 +23,7 @@ use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Projects\ProjectRustSettlement;
 use App\Domain\Proof\ProofRunWatch;
 use App\Domain\Proof\ProofWarmPool;
+use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskRustPublish;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -122,6 +123,7 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         // A task copy's cancel has no run either: this ends one whose destroy a worker without its follow-up recorded.
         try {
             app(TaskEnd::class)->sweep();
+            app(TaskCheckBase::class)->sweep();
         } catch (Throwable $exception) {
             Log::warning('The task copy cancels could not be settled; the next pass tries again.', ['exception_type' => $exception::class]);
         }

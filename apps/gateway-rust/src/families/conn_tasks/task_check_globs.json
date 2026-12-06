@@ -1,0 +1,3152 @@
+[
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Foo.php",
+  "matches": true
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Foo.php",
+  "matches": true
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "app/Foo.php",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "src/a/b/c.php",
+  "matches": true
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "src/c.php",
+  "matches": true
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "src/**/*.php",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "README.md",
+  "matches": true
+ },
+ {
+  "glob": "**/*.md",
+  "path": "docs/x/y.md",
+  "matches": true
+ },
+ {
+  "glob": "**/*.md",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "docs/a.md",
+  "matches": true
+ },
+ {
+  "glob": "**/*.md",
+  "path": "docs/c.md",
+  "matches": true
+ },
+ {
+  "glob": "**/*.md",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "**/*.md",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "tests/UserTest.php",
+  "matches": true
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "tests/*Test.php",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "docs/a.md",
+  "matches": true
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "docs/{a,b}.md",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "abc.txt",
+  "matches": true
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "a?c.txt",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "ax.txt",
+  "matches": true
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "[ab]x.txt",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "cx.txt",
+  "matches": true
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "[!ab]x.txt",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "x.js",
+  "matches": true
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "x.ts",
+  "matches": true
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "*.{js,ts}",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "src/a/b/c.php",
+  "matches": true
+ },
+ {
+  "glob": "src/**",
+  "path": "src/c.php",
+  "matches": true
+ },
+ {
+  "glob": "src/**",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "src/deep/file",
+  "matches": true
+ },
+ {
+  "glob": "src/**",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "src/**",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "**",
+  "path": "app/Foo.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "app/Bar.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "src/a/b/c.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "src/c.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "README.md",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "docs/x/y.md",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "tests/UserTest.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "tests/sub/UserTest.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "docs/a.md",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "docs/c.md",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "abc.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "ac.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "ax.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "cx.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "x.js",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "x.ts",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "x.tsx",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "src/deep/file",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "lib/x/m.rs",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "lib/a/b/x/m.rs",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "aa.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "ab.txt",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "dir",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "a.b",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "axb",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "a+b(c)",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "1x",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "{unclosed",
+  "matches": true
+ },
+ {
+  "glob": "**",
+  "path": "a*b",
+  "matches": true
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "lib/x/m.rs",
+  "matches": true
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "lib/a/b/x/m.rs",
+  "matches": true
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "lib/**/x/*.rs",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "aa.txt",
+  "matches": true
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "ab.txt",
+  "matches": true
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "+(a|b).txt",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "dir",
+  "matches": true
+ },
+ {
+  "glob": "dir/",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "dir/",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "a.b",
+  "matches": true
+ },
+ {
+  "glob": "a.b",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "a.b",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "a+b(c)",
+  "matches": true
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "a+b(c)",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "1x",
+  "matches": true
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "[[:digit:]]x",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": true
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "app/**/Controllers/*.php",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "{unclosed",
+  "path": "{unclosed",
+  "matches": true
+ },
+ {
+  "glob": "{unclosed",
+  "path": "a*b",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "app/Foo.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "app/Bar.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "src/a/b/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "src/c.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "README.md",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "docs/x/y.md",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "tests/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "tests/sub/UserTest.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "docs/a.md",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "docs/c.md",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "abc.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "ac.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "ax.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "cx.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "x.js",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "x.ts",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "x.tsx",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "src/deep/file",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "lib/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "lib/a/b/x/m.rs",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "aa.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "ab.txt",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "dir",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "a.b",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "axb",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "a+b(c)",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "1x",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "app/Http/Controllers/Home.php",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "{unclosed",
+  "matches": false
+ },
+ {
+  "glob": "a\\*b",
+  "path": "a*b",
+  "matches": true
+ }
+]
