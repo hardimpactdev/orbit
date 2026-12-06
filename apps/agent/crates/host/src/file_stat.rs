@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
@@ -141,11 +141,14 @@ pub fn file_stat(system: &impl System, input: &serde_json::Value) -> Result<File
     let parent = system
         .root()
         .join(parent.strip_prefix("/").map_err(|_| invalid("path"))?);
-    let parent = File::options()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-        .open(parent)
-        .map_err(|_| failed())?;
+    // Through rustix: std drops `O_PATH` from `custom_flags` on musl, the executor's target.
+    let parent = rustix::fs::open(
+        &parent,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| failed())?;
     let file = match openat(
         &parent,
         name,

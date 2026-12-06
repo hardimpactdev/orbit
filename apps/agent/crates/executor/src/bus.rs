@@ -920,6 +920,7 @@ mod tests {
             "systemd.manager.ensure_force",
             "systemd.manager.ensure_force_at",
             "systemd.manager.ensure_environment_at",
+            "resolved.link.ensure_revert",
         ]),
         ("git", &[
             "git.host_account",
@@ -944,6 +945,7 @@ mod tests {
             "docker.container.expected_id",
             "docker.container.read_presence",
             "docker.container.read_membership",
+            "docker.volume.ensure_unlabelled",
             "docker.container.read_runtime",
         ]),
         ("git", &[

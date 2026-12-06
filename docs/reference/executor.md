@@ -18,7 +18,9 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `app-prod` adds `git`, `host` and `route`, which a production clone's signed plan composes.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds `host`. Any Linux Node can be a Metrics exporter member, and [role removal](/reference/node-provisioning#remove-a-role) reads and withdraws units and files on it, so `host` doesn't depend on a role.
+
+Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `docker`; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `ci-runner` adds `incus`, which its removal uses for the `orbit-ci` project. `app-prod` adds `host` and `incus` for [`env:import`](/cli/env/import), which reads a production home's or serving release container's `.env` and checks that container's identity, and `git` and `route` (with `host`) for a production clone's signed plan.
 
 | Path | Content |
 | --- | --- |
@@ -232,6 +234,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.instance.launch` | One stopped container from a pinned local Incus image | Built; [its contract](#incus-image-launch) | Create the destination container before checkout migration |
 | `incus.instance.push` | One stopped Incus instance at a pinned remote | Built; [its contract](#incus-push) | The remote holder of `instance.seed_copy` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.listener.ensure` | One proof seed listener taken down: its listener address unset and its named trust entries removed | Built; [its contract](#incus-push) | The seed listener teardown of `node.role_remove` for a CI runner |
 | `incus.listener.read` | One Incus listener's address and public TLS identity, read only | Built; [its contract](#incus-push) | Qualifying the destination of `instance.seed_copy` |
 | `incus.network.ensure` | One managed bridge in one project, or its absence | Built; [its contract](#incusnetworkensure) | The container-host bridge: its address, DHCP range, NAT, disabled DNS and ACL defaults |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
@@ -639,6 +642,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
+
+With `state: "reverted"` and an absolute `unless_path` (feature `resolved.link.ensure_revert`), `resolved.link.ensure` runs `resolvectl revert <link>` only while the link exists and `unless_path` is absent, and answers `1`. Otherwise it answers `0` and runs nothing. A Gateway role's removal sends it for `orbit` with `/etc/wireguard/orbit.dns-link`.
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
@@ -1460,6 +1465,8 @@ Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH |
 - A read stops at its cap plus one byte. A larger file is refused.
 - A write creates a fresh entry in the parent with `O_CREAT | O_EXCL | O_NOFOLLOW`. A name that is there fails, whether it is a link or another hard link of some file.
 
+**Owner of a sealed guest read.** `file.read` with `seal_to` and `at` answers the file's `uid` and `gid` as the instance sees them (through its `uid_map` and `gid_map`, as `account.read` with `at` answers an account) and its `mode`, from the descriptor whose bytes it read. [`env:import`](/cli/env/import) requires that owner to be the Instance user.
+
 **Path bounds.** The path of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
 **`file.read` `filesystem: true`** (feature `file.read_filesystem`): `{"path", "filesystem": true}`, alone, with an optional `at`, and with no `content` or `seal_to`. It answers `{"state": "present", "filesystem"}`, where `filesystem` is the type that `fstatfs` reports for the path itself, opened `O_PATH | O_NOFOLLOW`. The names are `tmpfs`, `ext4`, `btrfs`, `xfs`, `zfs`, `overlayfs`, `fuse`, `proc`, `sysfs`, `cgroup2`, `devtmpfs` or `ramfs`, else the magic number in hex. A missing path answers `absent`.
@@ -2126,6 +2133,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.ensure.guest_link` | `file.ensure` | Guest `state: "link"` takes `target`, `uid`, and `gid`. A null target removes a link. An existing entry of another kind is kept. |
 | `incus.device.grow_only` | `incus.device.ensure` | `grow_only: true` raises an existing local root disk to a whole GiB minimum. Other fields must match, and growth requires a current Incus revision. |
 | `systemd.manager.ensure_environment_at` | `systemd.manager.ensure` | `environment: {name, value}`, `at` and `budget_ms` converge `NO_PROXY` or `no_proxy` in the guest manager and verify it after a change. |
+| `resolved.link.ensure_revert` | `resolved.link.ensure` | `state: "reverted"` with `unless_path`: `resolvectl revert` behind its two guards |
 | `file.read_entries_at` | `file.read` | Set `entries.allow_stopped: true` to read bounded directory names or a symlink target through Incus file access, including on stopped instances |
 | `file.ensure.link_at` | `file.ensure` | One symlink created through Incus file access, with its exact target read back |
 | `file.ensure.private_at` | `file.ensure` | A `0600` guest file with `private: true`, supplied to the Node without writing the content to the executor cache |
@@ -3121,6 +3129,8 @@ The container is initialized stopped, non-ephemeral and with an isolated ID map.
 
 `incus.listener.read` takes the expected socket `address`, `timeout_ms` and optional local Incus `socket`. It reads the local daemon and returns the address and public server certificate when the configured listener matches.
 
+`incus.listener.ensure` takes `state: "absent"`, the admitted socket `address`, a plain `trust_name`, `timeout_ms` and optional local Incus `socket`. It unsets `core.https_address` only while it is that address, and deletes only the trust entries with that name, by fingerprint. Another address or entry stays. It answers the number of changes.
+
 `incus.remote.read` takes `remote`, `address`, `certificate`, `client_config` and `project`. It uses the same temporary configuration as a push and performs an authenticated TLS probe. A successful response contains the admitted address and `trusted: true`.
 
 Each push takes a `destination` with `remote`, `address`, `certificate`, `client_config` and `project`, plus `source_project`, `source_name` and `target_name`. The client uses its own temporary remote configuration, with the supplied certificate as its TLS trust root and the existing local client credentials from `client_config`. It verifies the authenticated server identity before it sends a copy. Both actions push and refresh snapshots.
@@ -3244,6 +3254,8 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 | `docker.image.ensure` | `name`, `digest`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one image to the digest the order names: `present` pulls only when that digest is not local, and `absent` removes that image. See below. |
 | `docker.volume.ensure` | `name`, `labels`, `state` (`present` or `absent`), `timeout_seconds` (1 to 600), and optionally `socket` | Converges one named volume: `present` creates a missing one with the order's labels, and `absent` removes it only when unused and those labels match. See below. |
+
+With `absent`, `unlabelled: true` (feature `docker.volume.ensure_unlabelled`) also removes an unused volume of the exact name that carries none of the order's label keys: Orbit's older volume. A volume that names another value in one of those keys stays (`docker.volume_label_mismatch`). A role's removal with `purge_data` sends it.
 
 The input refuses an unknown field, so it carries no command or argument list. On an order without `create` or `parity`, `image` is an unknown field. A `parity` order's `image` is only compared and is never sent to Docker. A `create` order's `image` is `repository@digest`, the reference sent to Docker, below. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -3506,6 +3518,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
+| `docker.volume.ensure_unlabelled` | `docker.volume.ensure` | `unlabelled: true` with `absent`: an older Orbit volume of the exact name without the order's labels |
 | `docker.container.read_runtime` | `docker.container.read` | `runtime: true` with `presence`: whether the run runs, its main process ID and its restart count |
 
 ### The instance family

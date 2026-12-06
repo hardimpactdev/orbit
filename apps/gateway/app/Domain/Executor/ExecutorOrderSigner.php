@@ -115,6 +115,7 @@ final readonly class ExecutorOrderSigner
         'incus.instance.launch',
         'incus.instance.push',
         'incus.instance.read',
+        'incus.listener.ensure',
         'incus.listener.read',
         'incus.network.ensure',
         'incus.pool.read',

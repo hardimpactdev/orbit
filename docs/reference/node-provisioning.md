@@ -3,13 +3,13 @@ title: "Node provisioning"
 description: "How node:add enrolls or converges a Node, how roles share and lock a Node, how the Orbit CLI and footprint reach it, and how node:remove hands it back."
 covers:
   - swamp/{ansible/**,extensions/behaviors/operations/ansible-input/**,manifest.yaml,extensions/behaviors/operations/{fleet/{cli_converge_local,cli_install,release,release_local}.ts,node-enrollment-plan/**,node-removal-command/**},workflows/workflow-{operation-node-add,operation-node-remove,operation-node-role-relocate,node-role-remove,node-caddy-package,node-private-dns,node-cli-install,fleet-release-node}.yaml}
-  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,RustNodeRoleRelocateAdmission,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
+  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,RustNodeRoleRelocateAdmission,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,RustNodeRoleRemoval,NodeRoleRemovalPlanner,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
   - apps/gateway/app/Infrastructure/{WireGuard/NativeGatewayPeerProjectionManager.php,Nodes/{Roles/{CiRunnerRoleBaseline,NativeNodeRoleFirewallManager},CiRunnerHostProgram,NativeNodeConverger,MacOsNodeConverger,NodeSshJump,NodeBootstrapCommandFactory,NodeBootstrapPackageCatalog,RemotePhpPackageManager,NodeLocks,NodeLock}.php}
   - apps/gateway/app/{Console/Commands/{ProvisionNodeCommand,BootstrapPlanCommand,BootstrapControlPlanCommand,RoleAddCommand,NodeAddCommand,NodeConvergeCommand},Domain/Gateway/{GatewayBootstrapPlan,GatewayControlPlan}}.php
   - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_08_000000_add_node_untouched_to_node_roles_table,2027_03_01_000000_add_ci_hold_digest_to_nodes,2027_03_01_000001_add_ci_nested_hosting_to_nodes,2027_03_04_000000_add_converge_digests_to_nodes,2027_03_11_000000_add_converge_digests_full_to_nodes}.php,app/{Infrastructure/MachineSoftware/NodeRecipe*.php,Domain/Nodes/RoleRegistry.php,Models/NodeRole.php}}
   - apps/gateway/app/Infrastructure/{Swamp/SwampSshExecutionInput,Firewall/NodeFirewallRuleCatalog,Ssh/NativeSshExecutor,Ssh/SshConnection,Ssh/SshHostKeyScanner,Ssh/HostKeyScanner}.php
   - apps/gateway/app/{Infrastructure/Nodes/*Cli*.php,Domain/Fleet/NodeFootprint*.php,Domain/Fleet/CliConverge*.php,Infrastructure/Fleet/Footprint/**,Http/Controllers/Api/NodeFootprintsController.php}
-  - apps/agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**}
+  - apps/{agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**},gateway-rust/src/families/node_tool/role_remove.rs}
 ---
 
 # Node provisioning
@@ -89,7 +89,7 @@ Each CI Node has a pool of [CI places](/reference/node-settings#ci-places) set v
 
 The role never changes the host's `default` pool. Once every runner is on `orbit-ci`, the operator removes an old `dir` `default` pool with `setup.sh drop_dir_pool`. It refuses before any change when the pool is not `dir` or holds anything but profiles. It points each profile's root at `orbit-instances`, the `orbit-ci` project's at `orbit-ci`, then deletes the pool.
 
-Before removing `ci-runner`, deregister and delete all runner containers; role removal refuses any non-empty `orbit-ci` project even with `--force`. `--purge-data` also removes the empty project, bridge, and ACL after cached images and custom volumes are removed.
+Before removing `ci-runner`, deregister and delete all runner containers. Role removal refuses with `node_role.ci_busy` while any instance is in the `orbit-ci` project, even with `--force`. `--purge-data` also removes the empty project, bridge, and ACL after cached images and custom volumes are removed.
 
 ### Runner state for the runner view
 
@@ -362,6 +362,23 @@ Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `064
 `node:role:add`, role convergence, and `node:role:remove` claim the Node's Operation lock (`node:<id>`); competing admissions fail with `operation.target_busy` (HTTP 409) until the run settles. Stale `provisioning` or `removing` claims older than 11 minutes without an active Operation can be taken over.
 
 Each role assignment tracks `node_roles.node_untouched`: if an initial `node:role:add` fails at the OS check before changing the Node, `node:role:remove` deletes the record directly without contacting the Node.
+
+### Remove a role
+
+`node:role:remove` runs on the Gateway's Rust engine ([chart](/cli/node/role-remove)). Admission reads each Node the removal touches through signed executor reads, then records the ordered steps:
+
+1. Keep public SSH (`ufw.ensure_rule`). This step runs only when the last role leaves.
+2. Withdraw the role's Caddy sites, PHP pools and private DNS records on the publishing Nodes (`config.apply`).
+3. Retire the seed listener of a `ci-runner` (`incus.listener.ensure` absent).
+4. Stop and disable the role's units, and remove its containers by ID (`systemd.unit.ensure`, `docker.container.ensure`).
+5. Remove the role's files and folders by exact path (`file.ensure`, `directory.discard`).
+6. Reload systemd, then withdraw the role's firewall rules.
+7. Remove the role's volumes and Incus resources. This step runs only with `--purge-data`.
+8. Revert the `orbit` link's DNS of a `gateway` (`resolved.link.ensure`).
+
+The Node skips the DNS revert when the WireGuard hook owns the link (`/etc/wireguard/orbit.dns-link`). Each publication write is guarded by the digest that admission read. Admission writes a file only when that digest differs from the bytes the Node should hold. So a retry after a failed removal still withdraws a site that the record already leaves out.
+
+A step whose target is already gone is left out, so a rerun after a failure plans only what is left. A Node that can't answer a read, or whose executor lacks an action or feature of its steps, refuses the removal with `node.executor_unavailable` before anything is recorded. Each removable role enables the executor families its steps need ([where it runs](/reference/executor#where-it-runs)). A `node:remove` child still runs the `node-role-remove` Swamp workflow until `node:remove` migrates.
 
 ### Role Ansible phases
 
