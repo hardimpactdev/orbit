@@ -106,10 +106,12 @@ it('pins the browser libraries and fonts as Debian packages of the recipe\'s Ubu
         // The GPU drivers stay out: libgbm loads them only on demand, and a headless browser in a container has no GPU.
         ->not->toContain('browser-mesa-libgallium', 'browser-libllvm21');
     foreach ($browser as $name => $part) {
-        expect($part->bin)->toBe([])
+        // Each part is a digest-pinned file of an Ubuntu snapshot: the recipe's own, or an earlier one whose file the digest still
+        // names. Raising the recipe snapshot for its package pins does not move the runtime folder's files.
+        expect(preg_match('#^https://snapshot\.ubuntu\.com/ubuntu/(\d{8}T\d{6}Z)/pool/.+\.deb$#', $part->artifact->location, $match))->toBe(1)
+            ->and($part->bin)->toBe([])
             ->and($part->artifact->algorithm)->toBe('sha256')
-            ->and($part->artifact->location)->toStartWith("https://snapshot.ubuntu.com/ubuntu/{$snapshot}/pool/")
-            ->and($part->artifact->location)->toEndWith('.deb');
+            ->and(strcmp($match[1], $snapshot) <= 0)->toBeTrue("{$name} comes from snapshot {$match[1]}, after the recipe's {$snapshot}");
     }
     expect(array_column(InstanceFolderPlan::for($recipe->instances)['runtime']['parts'], 'archive', 'name')['browser-libnss3'])->toBe('deb');
 });
