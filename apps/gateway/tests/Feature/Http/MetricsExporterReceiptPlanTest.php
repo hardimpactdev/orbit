@@ -15,6 +15,7 @@ use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Project;
 use Basis\Nats\Client;
 use Basis\Nats\Message\Payload;
@@ -118,6 +119,8 @@ it('binds the member and Metrics Node steps under the Metrics fence, with no Swa
         ->and($steps['publish-prometheus']['node'])->toBe($this->gateway->id)
         ->and($steps['reload-prometheus']['action'])->toBe('docker.container.signal')
         ->and($steps['reload-prometheus']['input']['signal'])->toBe('HUP')
+        ->and($steps['reload-prometheus']['receipt_expect'])->toBe(['signal' => 'HUP'])
+        ->and(OperationEngineStep::query()->where('operation_id', $id)->where('name', 'reload-prometheus')->value('success'))->toBe('output')
         ->and($steps['remove-prometheus-candidate']['cleanup_after'])->toBe('stage-prometheus')
         ->and($steps['scrape-target']['input']['contains'])->toBe(['"10.44.0.2:9100"'])
         ->and(collect($steps)->filter(fn (array $step): bool => $step['action'] === 'ufw.ensure_rule')->every(

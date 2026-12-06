@@ -212,9 +212,10 @@ final readonly class RustMetricsExporterAdmission
             $steps['publish-prometheus'] = ['node' => $metrics->id, ...self::step('file.overwrite_in_place', [
                 'path' => self::PrometheusConfig, 'from_sha256' => $published, 'content' => ['blob' => ['content' => $configuration]],
             ])];
+            // The signal answers {"id", "started_at", "signal"}: an output receipt, checked for the signal sent.
             $steps['reload-prometheus'] = ['node' => $metrics->id, ...self::step('docker.container.signal', [
                 'name' => self::PrometheusContainer, 'signal' => 'HUP', 'timeout_seconds' => 20,
-            ])];
+            ]), 'receipt_expect' => ['signal' => 'HUP']];
             $steps['remove-prometheus-candidate'] = ['node' => $metrics->id,
                 ...self::step('file.delete_if_digest', ['path' => $candidate, 'sha256' => $desired]), 'cleanup_after' => 'stage-prometheus'];
         }
