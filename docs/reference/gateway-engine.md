@@ -921,7 +921,7 @@ For `firewall`, only the public allow, deny and remove POST routes pass through 
 
 With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for the firewall writes, `database:create`, `database:destroy`, `database:import`, `websocket:app:create` and `websocket:app:destroy` (`activity_hooks` in `firewall_notices.rs`). PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
 
-The subscriber deletes a notice only after the serving Reverb took it. A failed broadcast stays and is sent again, after the notices before it, so an Operation's events keep their order. After a failed broadcast the relay rests for 10 seconds, so a Reverb outage does not slow every engine tick.
+The subscriber publishes each notice's `orbit` event to the machine bus (NATS `EVENTS`) once, in id order, whatever Reverb does. It deletes a notice only after the serving Reverb also took it. A refused broadcast stays and is sent again, after the notices before it, so an Operation's events keep their order on Reverb. After a refusal only Reverb rests, for 10 seconds; the bus keeps receiving later notices.
 
 A notice that cannot be read is logged and dropped. A notice that cannot be built, because its record lookup or snapshot fails, is reported and kept, and only its own record's later notices wait behind it. After 10 minutes it is logged and dropped.
 

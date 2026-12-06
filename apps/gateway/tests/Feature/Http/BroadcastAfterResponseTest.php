@@ -288,8 +288,9 @@ it('keeps a Rust notice whose broadcast failed and sends it, in order, on the ne
     $reverb = reverb_recorder(failing: true);
     app(RustFirewallNotices::class)->relay();
 
+    // Both readable notices stay for Reverb; the unreadable one is dropped in the same pass.
     expect($reverb->sent)->toBe([])
-        ->and(DB::table('rust_firewall_notices')->count())->toBe(3);
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(2);
 
     $reverb->failing = false;
     app(RustFirewallNotices::class)->relay();
@@ -350,6 +351,40 @@ it('rests the relay for a while after the serving Reverb refused a broadcast', f
 
     expect($reverb->sent)->toBe([])
         ->and(DB::table('rust_firewall_notices')->count())->toBe(1);
+});
+
+it('keeps publishing later notices to the machine bus once each while Reverb refuses the head notice', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder(failing: true);
+    $bus = NatsTestClient::install();
+    foreach ([21, 22, 23] as $id) {
+        DB::table('rust_firewall_notices')->insert([
+            'type' => 'activity.created', 'fleet' => true, 'notice' => json_encode([
+                'id' => $id, 'request_id' => "11111111-2222-4333-8444-0000000000{$id}", 'command' => 'firewall:allow', 'status' => 'running',
+                'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null, 'duration_ms' => null,
+                'occurred_at' => '2026-01-01T00:00:00+00:00',
+            ], JSON_THROW_ON_ERROR),
+        ]);
+    }
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+    $relay->relay();
+
+    // Reverb refused the head notice and rests; the bus still got every notice, in order, once.
+    expect($reverb->sent)->toBe([])
+        ->and($bus->published)->toBe(array_fill(0, 3, 'orbit.events.activity.created'))
+        ->and(array_column(array_map(static fn (string $body): array => json_decode($body, true), [$bus->requests['orbit.events.activity.created']->body]), 'id'))->toBe([23])
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(3);
+
+    // Reverb is back once the rest is over: it gets all three in order, and the bus nothing again.
+    $reverb->failing = false;
+    (fn () => $this->resumeAt = 0.0)->call($relay);
+    $relay->relay();
+
+    expect(array_column($reverb->sent, 'id'))->toBe([21, 22, 23])
+        ->and($bus->published)->toHaveCount(3)
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });
 
 it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {
