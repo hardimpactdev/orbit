@@ -222,9 +222,11 @@ mod registry_tests {
         out
     }
 
-    /// A dropped `local_plan!` or `engine_handler!` line fails here: every plan constant (`PLAN`, `*_PLAN`) and every handler
-    /// constant (`HANDLER`, `ENGINE_HANDLER`) of these families is declared in its own file, unless the line above it says
-    /// `// not declared with local_plan!: <reason>`.
+    /// A dropped `local_plan!` or `engine_handler!` line fails here. Every crate-visible plan constant (`pub(crate)` or
+    /// `pub(super)` `PLAN`, `*_PLAN`) of these families is declared in its own file, unless the line above it says
+    /// `// not declared with local_plan!: <reason>`; the old shared `local_plans()` list could only name such constants. A
+    /// private plan constant names a plan inside its module and is not served locally. Every handler constant (`HANDLER`,
+    /// `ENGINE_HANDLER`) is declared with `engine_handler!`.
     #[test]
     fn every_plan_and_handler_constant_is_declared() {
         let mut missing = Vec::new();
@@ -232,17 +234,18 @@ mod registry_tests {
             let code = text.split("#[cfg(test)]").next().unwrap_or("");
             let lines: Vec<&str> = code.lines().collect();
             for (index, line) in lines.iter().enumerate() {
-                let Some(rest) = line
+                let visible = line
                     .strip_prefix("pub(crate) const ")
-                    .or_else(|| line.strip_prefix("pub(super) const "))
-                    .or_else(|| line.strip_prefix("const "))
-                else {
+                    .or_else(|| line.strip_prefix("pub(super) const "));
+                let Some(rest) = visible.or_else(|| line.strip_prefix("const ")) else {
                     continue;
                 };
                 let Some((name, kind)) = rest.split_once(": ") else {
                     continue;
                 };
-                let plan = (name == "PLAN" || name.ends_with("_PLAN")) && kind.starts_with("&str");
+                let plan = visible.is_some()
+                    && (name == "PLAN" || name.ends_with("_PLAN"))
+                    && kind.starts_with("&str");
                 let handler = (name == "HANDLER" || name == "ENGINE_HANDLER")
                     && kind.contains("EngineHandler");
                 let excused = index > 0
