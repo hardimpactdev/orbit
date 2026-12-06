@@ -10,7 +10,14 @@ import api_call
 import registry
 from clone_lifecycle import wait_for
 from route_lifecycle import RouteLane
-from steps import Infra, analytics_processes, api_from, check_json, fleet_module, newest_operation
+from steps import (
+    Infra,
+    analytics_processes,
+    api_from,
+    check_json,
+    fleet_module,
+    newest_operation,
+)
 
 CADDY = '/etc/caddy/Caddyfile'
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'

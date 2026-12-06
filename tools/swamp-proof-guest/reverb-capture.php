@@ -5,7 +5,7 @@ declare(strict_types=1);
 // Test support of the proof runner (swamp/proof/runner/steps.py `events_listen` and `events`), never installed in a release. Runs inside
 // the nested Gateway, as its managed user, from the Gateway app:
 //
-//   php reverb-capture.php <capture file> <gateway url> <peer address> <Reverb address> <CA file>
+//   php reverb-capture.php <capture file> <gateway url> <peer address> <Reverb address> <CA file> [follow kind]
 //
 // It joins the nested fleet's Reverb as the Node at <peer address>, subscribes to private-orbit, touches <capture file>.ready once the
 // subscription holds, and appends one JSON line to <capture file> for every application event: {received_ms, channel, event, data}.
@@ -45,14 +45,14 @@ function gatewayRequest(string $base, string $peer, string $path, string $ca, ?a
 }
 
 try {
-    capture($capture, $gateway, $peer, $reverbAddress, $ca, $argv[6] ?? '');
+    capture($capture, $gateway, $peer, $reverbAddress, $ca, $argv[6] ?? null);
 } catch (Throwable $exception) {
     file_put_contents($capture.'.closed', $exception::class.': '.$exception->getMessage()."\n");
 
     throw $exception;
 }
 
-function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca, string $watchKind): never
+function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca, ?string $follow): never
 {
     $realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
     $host = (string) parse_url($realtime['url'], PHP_URL_HOST);
@@ -64,8 +64,7 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
             $event = $frame['event'];
             if ($event === 'pusher:connection_established') {
                 $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
-                $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket]);
-                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
+                subscribe($ws, $gateway, $peer, $ca, $socket, 'private-orbit');
             } elseif ($event === 'pusher_internal:subscription_succeeded') {
                 $channel = $frame['channel'] ?? '';
                 if ($channel === 'private-orbit') {
@@ -79,11 +78,9 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
                 throw new RuntimeException('Reverb refused the subscription');
             } elseif (isset($frame['channel']) && ! str_starts_with($event, 'pusher')) {
                 $data = is_string($frame['data']) ? json_decode($frame['data'], true) : $frame['data'];
-                if ($watchKind !== '' && $event === 'operation.created' && $socket !== null
-                    && ($data['data']['kind'] ?? null) === $watchKind && is_int($data['id'] ?? null)) {
-                    $channel = 'private-operation.'.$data['id'];
-                    $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
-                    $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
+                if ($follow !== null && isset($socket) && $event === 'operation.created'
+                    && ($data['data']['kind'] ?? null) === $follow && is_int($data['id'] ?? null)) {
+                    subscribe($ws, $gateway, $peer, $ca, $socket, 'private-operation.'.$data['id']);
                 }
                 file_put_contents($capture, json_encode([
                     'received_ms' => (int) (microtime(true) * 1000), 'channel' => $frame['channel'], 'event' => $event, 'data' => $data,
@@ -92,4 +89,11 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
         }
     }
     throw new RuntimeException('Reverb disconnected');
+}
+
+
+function subscribe(StreamWebSocketClient $ws, string $gateway, string $peer, string $ca, string $socket, string $channel): void
+{
+    $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
+    $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
 }

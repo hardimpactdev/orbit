@@ -31,6 +31,8 @@ final readonly class OperationKinds
         'instance.finalize' => ['executor' => 'gateway'],
         'metrics.credentials_reset' => ['executor' => 'gateway'],
         'analytics.disable' => ['executor' => 'gateway'],
+        'tasks.cancel' => ['executor' => 'gateway'],
+        'tasks.maintenance_finish' => ['executor' => 'gateway'],
     ];
 
     /** The form of every kind name, `<family>.<verb>` in lower case, such as `instance.deploy`. */
