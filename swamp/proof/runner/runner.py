@@ -58,11 +58,11 @@ class Run:
         try:
             result = self.fleet.cli(args, timeout=timeout, form=form, **({'node': node} if node else {}))
         except subprocess.TimeoutExpired as error:
-            if fleet_module.node_operation(args):
+            if fleet_module.long_operation(args):
                 raise OperationTimeout(f'{args[0]} CLI timed out after {error.timeout} seconds; Operation may still be running; batch stopped') from error
             raise
         finally:
-            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.node_operation(args):
+            if timeout == fleet_module.COPY_OPERATION_SECONDS and fleet_module.long_operation(args):
                 self.operation_wait += time.monotonic() - started
         return self.keep(result, 'json' if form == 'json' else 'txt')
 

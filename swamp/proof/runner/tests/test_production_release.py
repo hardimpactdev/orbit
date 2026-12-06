@@ -1,6 +1,7 @@
 """The production release fixture: a production Instance on app-prod made through the public CLI only (clone, deploy steps, deploy),
 whose Route must answer 200 from app-prod and app-dev; and its read-back step."""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fleet
 import runner
 import spec
 import steps
@@ -22,23 +24,37 @@ class ProductionFleet(FakeFleet):
 
     def __init__(self):
         super().__init__()
-        self.instances = [{'id': 2, 'name': 'default', 'node_id': NODE_IDS['app-dev'], 'status': 'active'}]
+        self.instances = [{'id': 2, 'project_id': 2, 'name': 'default', 'node_id': NODE_IDS['app-dev'], 'status': 'active'}]
+        self.deployments = []           # the deployment history of Instance 4, newest first
+        self.timeout = None             # a command whose CLI times out
         self.deploy = {'status': 'succeeded', 'result': {'release': 'f32d7019cbd0', 'commit': 'f' * 40}}
         self.clone_status = 'succeeded'
         self.pages = {'app-prod': completed(out='200'), 'app-dev': completed(out='200')}
 
+    def cli_timeout(self, args):
+        return fleet.COPY_OPERATION_SECONDS if fleet.release_operation(args) else fleet.CLI_SECONDS
+
     def cli(self, args, timeout=240, form='json', node=None):
         self.cli_calls.append(args)
+        if args[0] == self.timeout:
+            raise subprocess.TimeoutExpired(['orbit', *args], timeout)
         document, code = {}, 0
         if args[0] == 'instance:list':
             document = {'instances': self.instances}
         elif args[0] == 'instance:clone':
             document = {'id': 432, 'status': self.clone_status, 'result': {'instance_id': 4}}
+            if self.clone_status == 'succeeded':
+                self.instances = [*self.instances, {'id': 4, 'project_id': 2, 'name': args[3], 'node_id': int(args[2]), 'status': 'active'}]
+        elif args[0] == 'instance:deployment:list':
+            document = {'deployments': self.deployments}
         elif args[0] == 'instance:deploy-step:create':
             document = {'name': args[2], 'phase': 'before_activation'}
         elif args[0] == 'instance:deploy':
             document = {'id': 435, **self.deploy}
             code = 0 if self.deploy['status'] == 'succeeded' else 1
+            if code == 0:
+                self.deployments.insert(0, {'status': 'succeeded', 'release': self.deploy['result']['release'],
+                                            'selected_release': self.deploy['result']['release'], 'commit': self.deploy['result']['commit']})
         elif args[0] == 'instance:show':
             document = {'id': 4, 'status': 'active', 'domain': 'preview.nested-prod', 'production_home': '/home/orbit-app-2'}
         else:
@@ -77,11 +93,11 @@ class ProductionReleaseTest(unittest.TestCase):
         evidence = json.loads((self.run.evidence / 'production-release-prod.json').read_text())
         self.assertEqual((evidence['clone_operation'], evidence['deploy_operation'], evidence['steps']), (432, 435, ['composer']))
 
-    def test_a_named_candidate_and_its_own_steps_skip_the_lookup_and_keep_the_phase(self):
+    def test_a_named_candidate_and_its_own_steps_keep_their_name_preview_and_phase(self):
         steps.production_release(self.run, {'as': 'p', 'candidate': 7, 'name': 'primary', 'preview': 'shop', 'health': '/',
                                             'steps': [{'name': 'warm', 'command': 'php artisan optimize', 'phase': 'after_activation'}]})
-        self.assertEqual(self.fleet.cli_calls[0], ['instance:clone', '7', str(NODE_IDS['app-prod']), 'primary', '--preview-name=shop'])
-        self.assertEqual(self.fleet.cli_calls[1], ['instance:deploy-step:create', '4', 'warm', '--command=php artisan optimize', '--timeout=300',
+        self.assertEqual(self.fleet.cli_calls[1], ['instance:clone', '7', str(NODE_IDS['app-prod']), 'primary', '--preview-name=shop'])
+        self.assertEqual(self.fleet.cli_calls[2], ['instance:deploy-step:create', '4', 'warm', '--command=php artisan optimize', '--timeout=300',
                                                    '--phase=after_activation'])
         self.assertTrue(self.fleet.commands[-1][1].endswith('https://preview.nested-prod/'))
 
@@ -111,6 +127,43 @@ class ProductionReleaseTest(unittest.TestCase):
             self.fleet.instances = instances
             with self.assertRaises(steps.Infra):
                 steps.production_release(self.run, {'as': 'prod'})
+
+    def test_a_second_use_in_the_batch_binds_the_serving_instance_and_changes_nothing(self):
+        self.assertEqual(steps.production_release(self.run, {'as': 'first'}), [])
+        self.fleet.cli_calls.clear()
+        self.assertEqual(steps.production_release(self.run, {'as': 'again'}), [])
+        self.assertEqual([call[0] for call in self.fleet.cli_calls], ['instance:list', 'instance:deployment:list', 'instance:show'])
+        self.assertEqual({key: self.run.names[f'again.{key}'] for key in ('instance', 'release', 'commit', 'domain')},
+                         {key: self.run.names[f'first.{key}'] for key in ('instance', 'release', 'commit', 'domain')})
+        evidence = json.loads((self.run.evidence / 'production-release-again.json').read_text())
+        self.assertTrue(evidence['bound'])
+        self.assertNotIn('deploy_operation', evidence)
+
+    def test_a_bound_instance_must_serve_and_another_name_is_a_placement_conflict(self):
+        prod = {'id': 4, 'project_id': 2, 'name': 'production', 'node_id': NODE_IDS['app-prod'], 'status': 'active'}
+        self.fleet.instances = [*self.fleet.instances, prod]
+        with self.assertRaisesRegex(steps.Failed, 'exists but serves no release'):
+            steps.production_release(self.run, {'as': 'prod'})
+        with self.assertRaisesRegex(steps.Failed, "already holds this Project's production Instance 'production', not 'primary'"):
+            steps.production_release(self.run, {'as': 'prod', 'name': 'primary'})
+        self.fleet.instances[-1] = {**prod, 'status': 'removing'}
+        with self.assertRaisesRegex(steps.Failed, 'is removing, not active'):
+            steps.production_release(self.run, {'as': 'prod'})
+        self.assertFalse(any(call[0] in ('instance:clone', 'instance:deploy') for call in self.fleet.cli_calls))
+
+    def test_clone_and_deploy_get_the_long_cli_limit_and_a_timeout_stops_the_batch(self):
+        self.assertEqual(self.fleet.cli_timeout(['instance:clone', '2']), 600)
+        self.assertEqual(self.fleet.cli_timeout(['instance:deploy', '4']), 600)
+        self.assertEqual(self.fleet.cli_timeout(['instance:show', '4']), 240)
+        for command in ('instance:clone', 'instance:deploy'):
+            fleet_ = ProductionFleet()
+            fleet_.timeout = command
+            loaded = spec.load(PROOF / 'instance' / 'deploy.cases.yaml', BATCHES)
+            with tempfile.TemporaryDirectory() as directory:
+                result = runner.execute(loaded.case('production-release-serves'), fleet_, loaded, directory)[0]
+            self.assertTrue(result.get('stop_batch'), result)
+            self.assertEqual((result['verdict'], result['cause']), ('failed', 'infrastructure'))
+            self.assertIn(f'{command} CLI timed out after 600 seconds', str(result['failed']))
 
     def test_production_route_reads_the_bound_release_again(self):
         with self.assertRaises(steps.Infra):

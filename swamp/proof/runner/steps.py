@@ -2195,14 +2195,23 @@ def cli_document(run, argv, what, operation=False):
     return document
 
 
-def default_candidate(run):
+def default_candidate(rows, app_dev):
     """The fleet's one active default Instance on app-dev: the candidate a production clone starts from."""
-    app_dev = run.fleet.nodes['app-dev']['node_id']
-    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
     found = [row['id'] for row in rows if row.get('name') == 'default' and row.get('node_id') == app_dev and row.get('status') == 'active']
     if len(found) != 1:
         raise Infra(f'production_release: the fleet needs one active default Instance on app-dev, found {found}')
     return found[0]
+
+
+def serving_release(run, instance):
+    """The release and commit of an Instance's newest succeeded deploy or rollback, from the Gateway's deployment history."""
+    rows = cli_document(run, ['instance:deployment:list', instance], 'instance:deployment:list').get('deployments') or []
+    done = next((row for row in rows if row.get('status') == 'succeeded'), None)   # newest first
+    release = done and (done.get('selected_release') or done.get('release'))
+    if not release:
+        raise Failed(f'production_release: production Instance {instance} on app-prod exists but serves no release; '
+                     'an earlier production_release in this batch did not finish')
+    return release, done.get('commit')
 
 
 def route_pages(run, domain, health):
@@ -2222,30 +2231,46 @@ def production_release(run, args):
     (`steps`, or composer install), deploys, and requires the Instance's Route to answer 200 on `health` from app-prod and app-dev.
     It binds `<as>.instance`, `<as>.domain`, `<as>.release`, `<as>.commit` and `<as>.home`. Batches restore `base` afterwards."""
     label = args['as']
-    candidate = args.get('candidate') or default_candidate(run)
     name, preview, health = args.get('name', 'production'), args.get('preview', 'preview'), args.get('health', '/up')
     node = run.fleet.nodes['app-prod']['node_id']
-    cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone', operation=True)
-    instance = (cloned.get('result') or {}).get('instance_id')
-    if not isinstance(instance, int):
-        raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
-    recorded = []
-    for step in args.get('steps') or PRODUCTION_STEPS:
-        argv = ['instance:deploy-step:create', instance, step['name'], f"--command={step['command']}", f"--timeout={step.get('timeout', 300)}"]
-        if step.get('phase'):
-            argv.append(f"--phase={step['phase']}")
-        recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
-    deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy', operation=True)
-    release = (deployed.get('result') or {}).get('release')
-    if not release:
-        raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    candidate = args.get('candidate') or default_candidate(rows, run.fleet.nodes['app-dev']['node_id'])
+    project = next((row.get('project_id') for row in rows if row.get('id') == candidate), None)
+    # One production Instance per Project and Node: a second use in the batch binds the first one's release instead of cloning,
+    # recording its steps and deploying again (a deploy never overwrites the serving commit).
+    placed = [row for row in rows if row.get('node_id') == node and row.get('project_id') == project and row.get('name') != 'default']
+    existing = next((row for row in placed if row.get('name') == name), None)
+    if placed and existing is None:
+        raise Failed(f"production_release: app-prod already holds this Project's production Instance {placed[0].get('name')!r}, not {name!r}")
+    facts = {'candidate': candidate, 'bound': existing is not None}
+    if existing:
+        instance = existing['id']
+        if existing.get('status') != 'active':
+            raise Failed(f"production_release: production Instance {instance} is {existing.get('status')}, not active")
+        release, commit = serving_release(run, instance)
+    else:
+        cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone', operation=True)
+        instance = (cloned.get('result') or {}).get('instance_id')
+        if not isinstance(instance, int):
+            raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+        recorded = []
+        for step in args.get('steps') or PRODUCTION_STEPS:
+            argv = ['instance:deploy-step:create', instance, step['name'], f"--command={step['command']}", f"--timeout={step.get('timeout', 300)}"]
+            if step.get('phase'):
+                argv.append(f"--phase={step['phase']}")
+            recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
+        deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy', operation=True)
+        release, commit = (deployed.get('result') or {}).get('release'), (deployed.get('result') or {}).get('commit')
+        if not release:
+            raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')
+        facts.update(steps=recorded, clone_operation=cloned.get('id'), deploy_operation=deployed.get('id'))
     shown = cli_document(run, ['instance:show', instance], 'instance:show')
     pages = route_pages(run, shown['domain'], health)
     run.evidence_text(f'production-release-{label}.json', json.dumps(
-        {'candidate': candidate, 'instance': instance, 'steps': recorded, 'clone_operation': cloned.get('id'), 'deploy_operation': deployed.get('id'),
-         'release': release, 'domain': shown['domain'], 'home': shown.get('production_home'), 'health': health, 'pages': pages}, indent=2))
+        {**facts, 'instance': instance, 'release': release, 'commit': commit, 'domain': shown['domain'], 'home': shown.get('production_home'),
+         'health': health, 'pages': pages}, indent=2))
     run.names.update({f'{label}.instance': instance, f'{label}.domain': shown['domain'], f'{label}.release': release,
-                      f'{label}.commit': (deployed.get('result') or {}).get('commit'), f'{label}.home': shown.get('production_home')})
+                      f'{label}.commit': commit, f'{label}.home': shown.get('production_home')})
     return [f'production_release {label}: {shown["domain"]}{health} from {reader} answered {code}, not 200'
             for reader, code in pages.items() if code != '200']
 
