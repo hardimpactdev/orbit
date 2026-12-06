@@ -32,7 +32,7 @@ STEPS = {
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
     'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
-    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'expect', 'save'}),
+    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'env', 'within', 'since', 'expect', 'save'}),
     'websocket_hold': (('setup',), {'app', 'as'}, set()),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
