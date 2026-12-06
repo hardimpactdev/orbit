@@ -253,6 +253,8 @@ actions! {
     /// Run one container from a pinned image to completion and answer only its exit code; a repeat adopts its own run by name
     /// and labels, and a run past the budget is left running. Its target is the Node.
     DockerContainerOneshot = "docker.container.oneshot", Docker, Node, fenced;
+    /// List the containers of one name prefix and owner label with their state. Read-only. Its target is the Node.
+    DockerContainerOwnedRead = "docker.container.owned.read", Docker, Node, read_only;
     /// Create and start one Process container at a vacant name from a pinned image, its environment from the sealed box.
     /// Its target is the Node.
     DockerContainerProcessCreate = "docker.container.process.create", Docker, Node, fenced;
@@ -267,8 +269,6 @@ actions! {
     DockerContainerSweep = "docker.container.sweep", Docker, Node, fenced;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
-    /// Pull one image tag and answer the repository digest it resolved to. Its target is the Node.
-    DockerImageResolve = "docker.image.resolve", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
     DockerPromtoolValidate = "docker.promtool.validate", Docker, Node, fenced;
     /// Ensure one dedicated unused local Docker volume with exact ownership labels.

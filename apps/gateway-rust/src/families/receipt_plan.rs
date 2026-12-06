@@ -959,12 +959,6 @@ pub(super) async fn advance_plan(
                         if rollback && stop {
                             input["rollback_stopping"] = json!(true);
                         }
-                        if row.kind == analytics_update::KIND {
-                            analytics_update::bind_resolved(
-                                &mut tx, &row, &mut state, &steps, &mut input,
-                            )
-                            .await?;
-                        }
                         match planner(&input, &steps)? {
                             Next::Step { name, mut spec } => {
                                 if rollback && stop {

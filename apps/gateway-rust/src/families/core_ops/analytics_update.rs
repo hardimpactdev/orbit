@@ -3,9 +3,9 @@
 //! steps is refused with `409 analytics.executor_unavailable` and nothing is recorded.
 //!
 //! Admission pins the version's multi-platform index digest from the registry, outside any transaction and before the
-//! writer lock. When the Gateway cannot reach the registry, the Node resolves the tag in the first step instead and the
-//! later steps bind to its answer. The steps are planned one at a time ([`next`]): settle leftovers of an earlier run,
-//! run `createdb` and `migrate` in one-shot containers, move the current container aside, create the new one and check
+//! writer lock; a registry it cannot reach answers `503 analytics.registry_unavailable`. It also refuses while another
+//! Operation's `createdb` or `migrate` one-shot still runs on the Node. The steps are planned one at a time ([`next`]):
+//! settle leftovers of an earlier run, run `createdb` and `migrate` in one-shot containers, move the current container aside, create the new one and check
 //! its health. Rollback steps are engine cleanup steps, so they run on a failure, a timeout or a cancellation alike, and
 //! each one checks what it finds before it acts. The worker projects the terminal result ([`project`]).
 
@@ -45,7 +45,7 @@ const REQUIRED: [&str; 9] = [
     "docker.container.rename",
     "docker.container.sweep",
     "docker.image.ensure",
-    "docker.image.resolve",
+    "docker.container.owned.read",
     "http.probe",
 ];
 /// The optional inputs those actions must take.
@@ -293,7 +293,6 @@ fn render(target: &Target, version: &str, previous: &str, digest: Option<&str>) 
     Some(json!({
         "version":version,"previous_version":previous,"assignment_id":target.assignment_id,"process_id":id,
         "node_id":target.node_id,"before":before,"after":after,"digest":digest,
-        "digest_source":if digest.is_some() { "gateway" } else { "node" },
         "health_url":format!("http://{}:8000/api/health",target.wireguard_ip.as_ref()?),
     }))
 }
@@ -304,10 +303,8 @@ enum Registry {
     Digest(String),
     /// The registry has no such manifest.
     Unknown,
-    /// The registry answered with an error or a rate limit, or its answer could not be read.
+    /// The registry could not be reached or answered with an error or a rate limit, or its answer could not be read.
     Unavailable,
-    /// The Gateway could not connect: the Node resolves the tag instead.
-    Unreachable,
 }
 
 /// One manifest answer: only a missing manifest is an unknown version.
@@ -320,14 +317,6 @@ fn classify(status: u16, digest: Option<&str>) -> Registry {
             }),
         404 => Registry::Unknown,
         _ => Registry::Unavailable,
-    }
-}
-
-fn transport(error: &reqwest::Error) -> Registry {
-    if error.is_connect() {
-        Registry::Unreachable
-    } else {
-        Registry::Unavailable
     }
 }
 
@@ -344,15 +333,15 @@ async fn resolve(version: &str) -> Registry {
     if base.starts_with("https://") {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let Ok(bundle) = tokio::fs::read("/etc/ssl/certs/ca-certificates.crt").await else {
-            return Registry::Unreachable;
+            return Registry::Unavailable;
         };
         let Ok(roots) = reqwest::Certificate::from_pem_bundle(&bundle) else {
-            return Registry::Unreachable;
+            return Registry::Unavailable;
         };
         builder = builder.tls_certs_only(roots);
     }
     let Ok(client) = builder.build() else {
-        return Registry::Unreachable;
+        return Registry::Unavailable;
     };
     let work = async {
         let token = match client
@@ -368,7 +357,7 @@ async fn resolve(version: &str) -> Registry {
                 .ok()
                 .and_then(|body| body["token"].as_str().map(str::to_owned)),
             Ok(_) => return Registry::Unavailable,
-            Err(error) => return transport(&error),
+            Err(_) => return Registry::Unavailable,
         };
         let Some(token) = token else {
             return Registry::Unavailable;
@@ -389,7 +378,7 @@ async fn resolve(version: &str) -> Registry {
                     .get("docker-content-digest")
                     .and_then(|value| value.to_str().ok()),
             ),
-            Err(error) => transport(&error),
+            Err(_) => Registry::Unavailable,
         }
     };
     tokio::time::timeout(REGISTRY_TIMEOUT + Duration::from_secs(1), work)
@@ -439,6 +428,55 @@ fn busy() -> Answer {
         "operation.target_busy",
         "Another Operation owns the Plausible Process or Analytics role.",
     )
+}
+
+fn migration_running() -> Answer {
+    reject(
+        StatusCode::CONFLICT,
+        "analytics.migration_running",
+        "An earlier update's createdb or migrate still runs on the analytics Node. Try again once it has ended.",
+    )
+}
+
+/// The read of the one-shot containers on the Node: `{"containers": [{"name", "owner", "status"}]}`.
+fn owned_read() -> Value {
+    json!({"prefix":ONESHOT_PREFIX,"label":OWNER_LABEL,"timeout_seconds":5})
+}
+
+/// Whether a one-shot `createdb` or `migrate` of another Operation still runs on the Node, from a read of the Node's
+/// one-shot containers. `None` when the Node does not answer.
+fn others_running(observed: &Value, operation: Option<i64>) -> Option<bool> {
+    let keep = operation.map(|id| id.to_string());
+    Some(observed["containers"].as_array()?.iter().any(|found| {
+        found["status"] != "exited"
+            && found["status"] != "created"
+            && found["status"] != "dead"
+            && found["owner"]
+                .as_str()
+                .is_some_and(|owner| Some(owner) != keep.as_deref())
+            && found["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-migrate") || name.ends_with("-createdb"))
+    }))
+}
+
+async fn oneshots_running(node: i64) -> Option<bool> {
+    let read = engine::request_read(
+        node,
+        node,
+        &format!("analytics-oneshots-{}", uuid::Uuid::new_v4()),
+        "docker.container.owned.read",
+        owned_read(),
+    );
+    let line = tokio::time::timeout(Duration::from_secs(8), read)
+        .await
+        .ok()?
+        .ok()??;
+    if line["status"] != "output" {
+        return None;
+    }
+    let observed: Value = serde_json::from_str(line["stdout"].as_str()?).ok()?;
+    others_running(&observed, None)
 }
 
 fn executor_unavailable() -> Answer {
@@ -497,9 +535,13 @@ pub(crate) async fn admit(
     if recipient.is_none() || !executor_ready(initial.node_id).await {
         return Ok(executor_unavailable());
     }
+    match oneshots_running(initial.node_id).await {
+        Some(false) => {}
+        Some(true) => return Ok(migration_running()),
+        None => return Ok(executor_unavailable()),
+    }
     let digest = match resolve(version).await {
-        Registry::Digest(digest) => Some(digest),
-        Registry::Unreachable => None,
+        Registry::Digest(digest) => digest,
         Registry::Unknown => {
             return Ok(reject(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -515,7 +557,7 @@ pub(crate) async fn admit(
             ));
         }
     };
-    let Some(intent) = render(&initial, version, &previous, digest.as_deref()) else {
+    let Some(intent) = render(&initial, version, &previous, Some(&digest)) else {
         return Ok(reject(
             StatusCode::UNPROCESSABLE_ENTITY,
             "analytics.runtime_invalid",
@@ -681,17 +723,9 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
         .ok_or_else(|| engine::fail("engine.plan_input_invalid"))?;
     let previous = format!("{main}-previous");
 
-    // The version's digest: pinned by admission, or resolved on the Node when the Gateway could not reach the registry.
-    if input["digest"].is_null() {
-        if step("resolve-image").is_none() {
-            let tag = format!("v{}", input["version"].as_str().unwrap_or_default());
-            return emit(
-                "resolve-image",
-                json!({"action":"docker.image.resolve","receipt_expect":{},
-                    "input":{"name":REPOSITORY,"tag":tag,"timeout_seconds":540}}),
-            );
-        }
-        return Ok(Next::Fail("analytics.version_unknown"));
+    // Admission pinned the version's digest; there is no other source.
+    if !input["digest"].is_string() {
+        return Ok(Next::Fail("analytics.runtime_invalid"));
     }
     if !input["after"]["spec"].is_string() {
         return Ok(Next::Fail("analytics.runtime_invalid"));
@@ -774,6 +808,17 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
     }
     let before_id = id_of(&current);
 
+    if step("check-oneshots").is_none() {
+        return emit(
+            "check-oneshots",
+            json!({"action":"docker.container.owned.read","observe":true,"input":owned_read()}),
+        );
+    }
+    if output("check-oneshots").and_then(|observed| others_running(&observed, Some(operation)))
+        != Some(false)
+    {
+        return Ok(Next::Fail("analytics.migration_running"));
+    }
     if step("sweep").is_none() {
         return emit(
             "sweep",
@@ -781,7 +826,7 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
                 "prefix":ONESHOT_PREFIX,"label":OWNER_LABEL,"keep":operation.to_string(),"timeout_seconds":60}}),
         );
     }
-    if input["digest_source"] == "gateway" && step("pull-image").is_none() {
+    if step("pull-image").is_none() {
         return emit(
             "pull-image",
             json!({"action":"docker.image.ensure","input":{
@@ -848,46 +893,6 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
         return emit("remove-previous", remove(&previous, &before_id));
     }
     Ok(Next::Finish(result))
-}
-
-/// Binds a digest the Node resolved: the new container's definition and spec, from the Process as it is now.
-pub(crate) async fn bind_resolved(
-    tx: &mut AnyTransaction<'_>,
-    row: &OpRow,
-    state: &mut Value,
-    steps: &[StepRow],
-    input: &mut Value,
-) -> laravel::Result<()> {
-    if !input["digest"].is_null() {
-        return Ok(());
-    }
-    let Some(digest) = steps
-        .iter()
-        .find(|step| step.name == "resolve-image" && step.status == "done")
-        .and_then(|step| step.output.as_deref())
-        .and_then(|output| serde_json::from_str::<Value>(output).ok())
-        .and_then(|output| output["digest"].as_str().map(str::to_owned))
-        .filter(|digest| digest_ok(digest))
-    else {
-        return Ok(());
-    };
-    let Some(target) = tx.query(TARGET).select_one_as::<Target>().await? else {
-        return Ok(());
-    };
-    if target.process_id != input["process_id"].as_i64() {
-        return Ok(());
-    }
-    let Some(after) = target.process_id.and_then(|id| {
-        after_config(&target, &digest).and_then(|config| container(&config, &target, id))
-    }) else {
-        return Ok(());
-    };
-    let intent = &mut state["engine"]["receipt_plan"]["intent"];
-    intent["digest"] = json!(digest);
-    intent["after"] = after.clone();
-    input["digest"] = json!(digest);
-    input["after"] = after;
-    engine::change(tx, row.id, false, "state=?", vec![state.clone()]).await
 }
 
 /// Signs one order whose sealed box carries the Process environment, bound to that exact order and opened only by the
@@ -968,7 +973,7 @@ pub(crate) async fn sign_sealed(
 fn failure_code(steps: &[StepRow], failed: Option<&str>) -> &'static str {
     let step = failed.and_then(|name| steps.iter().find(|step| step.name == name));
     match (failed, step.and_then(|step| step.error_code.as_deref())) {
-        (Some("resolve-image"), Some("docker.pull_failed")) => "analytics.version_unknown",
+        (Some("pull-image"), _) => "analytics.image_pull_failed",
         (Some("createdb" | "migrate"), Some("docker.oneshot_running")) => {
             "analytics.migration_unknown"
         }
@@ -984,6 +989,7 @@ fn planned_code(code: &str) -> &'static str {
         "analytics.runtime_changed" => "analytics.runtime_changed",
         "analytics.runtime_invalid" => "analytics.runtime_invalid",
         "analytics.migration_failed" => "analytics.migration_failed",
+        "analytics.migration_running" => "analytics.migration_running",
         _ => "analytics.update_failed",
     }
 }
@@ -1176,12 +1182,15 @@ mod tests {
         for id in 1..=40 {
             match next(input, &steps).expect("planned") {
                 Next::Step { name, .. } => {
-                    let (status, output) = answers
-                        .iter()
-                        .find(|(step, _, _)| *step == name)
-                        .map_or(("done", None), |(_, status, output)| {
-                            (*status, output.clone())
-                        });
+                    let (status, output) =
+                        answers.iter().find(|(step, _, _)| *step == name).map_or(
+                            (
+                                "done",
+                                (name == "check-oneshots")
+                                    .then(|| r#"{"containers":[]}"#.to_owned()),
+                            ),
+                            |(_, status, output)| (*status, output.clone()),
+                        );
                     steps.push(step(id, &name, status, output.as_deref()));
                     planned.push(name);
                 }
@@ -1213,8 +1222,6 @@ mod tests {
             !input.to_string().contains("fixture"),
             "no environment value in the public input"
         );
-        let unpinned = render(&target, "3.2.1", "3.2.0", None).expect("rendered");
-        assert!(unpinned["after"].is_null() && unpinned["digest_source"] == "node");
     }
 
     #[test]
@@ -1269,6 +1276,7 @@ mod tests {
             [
                 "read-main",
                 "read-previous",
+                "check-oneshots",
                 "sweep",
                 "pull-image",
                 "createdb",
@@ -1292,6 +1300,7 @@ mod tests {
         for (id, name) in [
             "read-main",
             "read-previous",
+            "check-oneshots",
             "sweep",
             "pull-image",
             "createdb",
@@ -1304,6 +1313,7 @@ mod tests {
                 "read-main" => Some(observed(&input, "before", 'a')),
                 "read-previous" => Some("null".into()),
                 "createdb" | "migrate" => Some(r#"{"exit_code":0}"#.into()),
+                "check-oneshots" => Some(r#"{"containers":[]}"#.into()),
                 _ => None,
             };
             steps.push(step(
@@ -1375,7 +1385,7 @@ mod tests {
                 "read-previous",
                 "settle-restore",
                 "settle-read",
-                "sweep"
+                "check-oneshots"
             ]
         );
     }
@@ -1421,7 +1431,7 @@ mod tests {
                 "settle-remove-main",
                 "settle-restore",
                 "settle-read",
-                "sweep"
+                "check-oneshots"
             ]
         );
     }
@@ -1450,14 +1460,43 @@ mod tests {
     }
 
     #[test]
-    fn an_unpinned_digest_is_resolved_on_the_node_first() {
+    fn an_unpinned_input_never_reaches_the_node() {
         let mut input = render(&target(), "3.2.1", "3.2.0", None).expect("rendered");
         input["operation"] = json!(41);
-        let Next::Step { name, spec } = next(&input, &[]).expect("planned") else {
-            panic!("a step");
-        };
-        assert_eq!(name, "resolve-image");
-        assert_eq!(spec["input"]["tag"], "v3.2.1");
+        assert!(matches!(
+            next(&input, &[]).expect("planned"),
+            Next::Fail("analytics.runtime_invalid")
+        ));
+    }
+
+    #[test]
+    fn another_operations_running_migration_stops_the_update_before_createdb() {
+        let input = input();
+        let running = json!({"containers":[{"name":"orbit-analytics-7-migrate","owner":"7","status":"running"}]})
+            .to_string();
+        let planned = walk(
+            &input,
+            &[
+                ("read-main", "done", Some(observed(&input, "before", 'a'))),
+                ("read-previous", "done", Some("null".into())),
+                ("check-oneshots", "done", Some(running)),
+            ],
+        );
+        assert_eq!(
+            planned,
+            [
+                "read-main",
+                "read-previous",
+                "check-oneshots",
+                "fail:analytics.migration_running"
+            ]
+        );
+        let own = json!({"containers":[
+            {"name":"orbit-analytics-41-migrate","owner":"41","status":"running"},
+            {"name":"orbit-analytics-7-migrate","owner":"7","status":"exited"}]});
+        assert_eq!(others_running(&own, Some(41)), Some(false));
+        assert_eq!(others_running(&own, None), Some(true));
+        assert_eq!(others_running(&json!({}), Some(41)), None);
     }
 
     #[test]
@@ -1468,11 +1507,11 @@ mod tests {
             failure_code(&[migrate], Some("migrate")),
             "analytics.migration_unknown"
         );
-        let mut resolve = step(1, "resolve-image", "failed", None);
-        resolve.error_code = Some("docker.pull_failed".into());
+        let mut pull = step(1, "pull-image", "failed", None);
+        pull.error_code = Some("docker.pull_failed".into());
         assert_eq!(
-            failure_code(&[resolve], Some("resolve-image")),
-            "analytics.version_unknown"
+            failure_code(&[pull], Some("pull-image")),
+            "analytics.image_pull_failed"
         );
         assert_eq!(failure_code(&[], Some("health")), "analytics.update_failed");
     }

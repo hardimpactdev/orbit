@@ -9,7 +9,8 @@
 #
 # Case inputs (labelled, never product setup): `plausible_fault park_main` leaves what an interrupted earlier update left (historical:
 # its stop-aside done, its create never run); `plausible_fault stop_clickhouse` is an outside fault that fails Plausible's health while
-# its container keeps running.
+# its container keeps running; `plausible_fault plant_migrate` leaves another Operation's migrate one-shot running (historical: a
+# migrate that outlived its budget).
 command: analytics:update
 chart: analytics/update
 target: app-dev
@@ -18,8 +19,8 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:registry-unreachable": "Needs the nested Gateway cut off from ghcr.io while its Node still reaches it. The Node-side resolution (docker.image.resolve) is covered by the planner tests in analytics_update.rs and the docker crate's fake-engine tests."
-  "case:registry-unavailable": "Needs a registry that answers 429 or 5xx. The classification is covered by the Rust unit tests."
+  "case:registry-unavailable": "Needs a registry that cannot be reached or answers 429 or 5xx (503 analytics.registry_unavailable). The classification is covered by the Rust unit tests."
+  "case:image-pull-failed": "Needs a Node that cannot pull the pinned digest. Its code (analytics.image_pull_failed) is covered by the Rust unit tests."
   "case:migration-outlives-budget": "Needs a migrate that runs past its 170 s budget. The one-shot that leaves its run and answers docker.oneshot_running is covered by the docker crate tests."
   "case:replacement-fails-health": "Needs a new container that fails health after the move. The staged rollback (remove the created container by its ID, rename the previous back, probe it) is covered by the planner tests; the both-containers settle path covers the same primitives."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
@@ -85,6 +86,28 @@ cases:
           expect:
             - {path: main.image, equals: "ghcr.io/plausible/community-edition:v3.2.1"}
             - {path: previous, equals: null}
+
+  - id: concurrent-migration-refused
+    batch: analytics
+    covers: [refused]
+    summary: "While a createdb or migrate one-shot of another Operation still runs on the Node, the update answers 409 analytics.migration_running before anything is recorded, and the running one-shot is left alone."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - plausible_fault: {on: app-dev, do: plant_migrate}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.2"}
+          expect: {status: 409, code: analytics.migration_running, request: none}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition:v3.2.1"}
+            - {path: previous, equals: null}
+            - {path: oneshots, equals: [orbit-analytics-999999-migrate]}
+      - plausible_fault: {on: app-dev, do: remove_planted}
 
   - id: update-replaces-plausible
     batch: analytics

@@ -8,7 +8,7 @@
 //!   only the exit code, never the container's output.
 //! - [`container_rename`] (`docker.container.rename`): one container, matched by its full ID, moved to another name.
 //! - [`container_sweep`] (`docker.container.sweep`): exited one-shot containers of other Operations, removed by ID.
-//! - [`image_resolve`] (`docker.image.resolve`): one tag pulled, answering the repository digest it resolved to.
+//! - [`container_owned_read`] (`docker.container.owned.read`): the containers of one name prefix and owner label, read only.
 //!
 //! Every write first reads what is there: a repeat of the same order finds its own earlier work by name, labels or ID and
 //! does not act twice.
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{immutable_id, invalid, name_ok, system, target, unexpected};
 use crate::create::path_ok;
-use crate::image::{digest_ok, reference_ok, repository_ok};
+use crate::image::reference_ok;
 use crate::Failure;
 
 /// How long a one-shot waits between two reads of its state.
@@ -146,12 +146,13 @@ struct SweepInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResolveInput {
+struct OwnedInput {
     #[serde(default)]
     socket: Option<String>,
-    /// The repository, without tag or digest.
-    name: String,
-    tag: String,
+    /// Only containers whose name starts with this text.
+    prefix: String,
+    /// Only containers that carry this label; its value is the owner the answer names.
+    label: String,
     timeout_seconds: u64,
 }
 
@@ -603,6 +604,74 @@ pub fn container_rename(input: &Value) -> Result<u32, Failure> {
     Ok(changes)
 }
 
+/// The containers whose name starts with `prefix` and that carry `label`: `(id, name, owner, state)`, from one
+/// `GET /containers/json?all=1` filtered by the label.
+fn owned(
+    docker: &NodeSystem,
+    prefix: &str,
+    label: &str,
+) -> Result<Vec<(String, String, String, String)>, Failure> {
+    let filters = json!({"label": [label]}).to_string();
+    let url = format!("/containers/json?all=1&filters={}", encode(&filters));
+    let answer = docker.request("GET", &url)?;
+    if answer.status != 200 {
+        return Err(unexpected(&url, &answer));
+    }
+    let items = answer
+        .body
+        .as_array()
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: a list that is not an array")))?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let id = item["Id"].as_str().filter(|id| immutable_id(id))?;
+            let name = item["Names"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|name| name.strip_prefix('/'))
+                .find(|name| name.starts_with(prefix))?;
+            let owner = item["Labels"][label].as_str()?;
+            let state = item["State"].as_str().unwrap_or("");
+            Some((
+                id.to_owned(),
+                name.to_owned(),
+                owner.to_owned(),
+                state.to_owned(),
+            ))
+        })
+        .collect())
+}
+
+/// Lists the containers whose name starts with `prefix` and that carry `label`, and changes nothing. Answers
+/// `{"containers": [{"name", "owner", "status"}]}`, `owner` being the label's value: so the Gateway sees a one-shot of another
+/// Operation that still runs before it starts its own.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.api_failed` for a request Docker refuses;
+/// `docker.timeout` past the budget.
+pub fn container_owned_read(input: &Value) -> Result<Value, Failure> {
+    refuse_nulls(input)?;
+    let input: OwnedInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(
+        input.socket.as_deref(),
+        &input.prefix,
+        input.timeout_seconds,
+    )?;
+    if input.prefix.len() < 8 || !label_ok(&input.label, "") {
+        return Err(invalid("owned read"));
+    }
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let mut containers: Vec<Value> = owned(&docker, &input.prefix, &input.label)?
+        .into_iter()
+        .map(|(_, name, owner, state)| json!({"name": name, "owner": owner, "status": state}))
+        .collect();
+    containers.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    Ok(json!({"containers": containers}))
+}
+
 /// Removes, by ID, every stopped container whose name starts with `prefix` and that carries `label` with a value other than
 /// `keep`: one-shot runs of earlier Operations, whose configuration still holds their environment. A running one stays.
 /// Answers the number removed.
@@ -624,96 +693,13 @@ pub fn container_sweep(input: &Value) -> Result<u32, Failure> {
         return Err(invalid("sweep"));
     }
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
-    let filters = json!({"label": [input.label]}).to_string();
-    let url = format!("/containers/json?all=1&filters={}", encode(&filters));
-    let answer = docker.request("GET", &url)?;
-    if answer.status != 200 {
-        return Err(unexpected(&url, &answer));
-    }
-    let items = answer
-        .body
-        .as_array()
-        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: a list that is not an array")))?;
     let mut removed = 0;
-    for item in items {
-        let named = item["Names"].as_array().is_some_and(|names| {
-            names.iter().filter_map(Value::as_str).any(|name| {
-                name.strip_prefix('/')
-                    .is_some_and(|name| name.starts_with(&input.prefix))
-            })
-        });
-        let owner = item["Labels"][&input.label].as_str();
-        let stopped = matches!(item["State"].as_str(), Some("exited" | "created" | "dead"));
-        let Some(id) = item["Id"].as_str().filter(|id| immutable_id(id)) else {
-            continue;
-        };
-        if named && owner.is_some_and(|owner| owner != input.keep) && stopped {
-            removed += delete(&docker, id, Removal::Stopped)?;
+    for (id, _, owner, state) in owned(&docker, &input.prefix, &input.label)? {
+        if owner != input.keep && matches!(state.as_str(), "exited" | "created" | "dead") {
+            removed += delete(&docker, &id, Removal::Stopped)?;
         }
     }
     Ok(removed)
-}
-
-/// Pulls `name:tag` and answers `{"digest"}`: the repository digest Docker recorded for it, which for a multi-platform tag
-/// is the index digest.
-///
-/// # Errors
-///
-/// `docker.input_invalid` for an input outside the admitted shape; `docker.pull_failed` when the registry has no such tag
-/// or the pull fails; `docker.api_failed` for another request Docker refuses; `docker.timeout` past the budget;
-/// `docker.readback_mismatch` when the pulled image names no digest of that repository.
-pub fn image_resolve(input: &Value) -> Result<Value, Failure> {
-    refuse_nulls(input)?;
-    let input: ResolveInput =
-        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    if input.socket.as_deref().is_some_and(|socket| {
-        !socket.starts_with('/') || socket.split('/').any(|part| part == "..")
-    }) || input.timeout_seconds == 0
-        || input.timeout_seconds > 600
-    {
-        return Err(invalid("budget"));
-    }
-    let tag_ok = !input.tag.is_empty()
-        && input.tag.len() <= 128
-        && input
-            .tag
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        && !input.tag.starts_with(['.', '-']);
-    if !repository_ok(&input.name) || !tag_ok {
-        return Err(invalid("image"));
-    }
-    let docker = system(input.socket.as_deref(), input.timeout_seconds);
-    docker.pull(&format!(
-        "/images/create?fromImage={}&tag={}",
-        encode(&input.name),
-        encode(&input.tag)
-    ))?;
-    let url = format!(
-        "/images/{}/json",
-        encode(&format!("{}:{}", input.name, input.tag))
-    );
-    let answer = docker.request("GET", &url)?;
-    if answer.status != 200 {
-        return Err(unexpected(&url, &answer));
-    }
-    let prefix = format!("{}@", input.name);
-    let digest = answer
-        .body
-        .pointer("/RepoDigests")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(|held| held.strip_prefix(&prefix))
-        .find(|digest| digest_ok(digest))
-        .ok_or_else(|| {
-            Failure::new(
-                "docker.readback_mismatch",
-                format!("{}:{} has no digest", input.name, input.tag),
-            )
-        })?;
-    Ok(json!({"digest": digest}))
 }
 
 #[cfg(test)]

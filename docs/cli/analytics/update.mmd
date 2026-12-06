@@ -25,7 +25,8 @@ sequenceDiagram
   %%> - not older than the pinned version (`analytics.version_downgrade`): migrations are not reversed
   %%> - the Node's executor reports the docker actions and has an enrolled recipient (`analytics.executor_unavailable`, nothing recorded)
   %%> Decides:
-  %%> - the version's index digest from the registry, before the writer lock (`analytics.version_unknown`, `analytics.registry_unavailable`); when the registry cannot be reached the Node resolves it first
+  %%> - the version's index digest from the registry, before the writer lock (`analytics.version_unknown`; `analytics.registry_unavailable` when it cannot be reached or answers an error)
+  %%> - no `createdb` or `migrate` of another Operation still runs on the Node (`analytics.migration_running`, nothing recorded)
   GW-->>CLI: 202 Accepted<br/>task #5128
   %%> What you get:
   %%> - the task number at once; the CLI follows it with `operation:show`

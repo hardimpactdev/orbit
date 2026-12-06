@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_oneshot, container_process_create, container_rename, container_sweep, image_resolve,
+    container_oneshot, container_owned_read, container_process_create, container_rename,
+    container_sweep,
 };
 
 const IMAGE: &str =
@@ -548,29 +549,33 @@ fn sweep_removes_only_stopped_runs_of_other_operations() {
 }
 
 #[test]
-fn image_resolve_answers_the_repository_digest_of_the_tag() {
+fn owned_read_lists_the_one_shots_with_their_owner_and_state_and_changes_nothing() {
     let fake = Fake::new();
-    let digest = "sha256:33e60bfb40f2df5da00f8753b76fad04f67dba3abe6d73eb516e440e3fb62985";
-    fake.state.lock().expect("state").digests = vec![
-        "other/repo@sha256:0000".into(),
-        format!("ghcr.io/plausible/community-edition@{digest}"),
-    ];
-    let order = json!({"socket": fake.socket, "name": "ghcr.io/plausible/community-edition", "tag": "v3.2.2", "timeout_seconds": 5});
-    assert_eq!(
-        image_resolve(&order).expect("resolved"),
-        json!({"digest": digest})
+    fake.hold(
+        "orbit-analytics-7-migrate",
+        "running",
+        &[("orbit.analytics.operation", "7")],
     );
-    fake.state.lock().expect("state").pull_missing = true;
-    assert_eq!(
-        image_resolve(&order).expect_err("unknown").code,
-        "docker.pull_failed"
+    fake.hold(
+        "orbit-analytics-8-createdb",
+        "exited",
+        &[("orbit.analytics.operation", "8")],
     );
-    let mut bad = order;
-    bad["tag"] = json!("v3/../x");
-    assert_eq!(
-        image_resolve(&bad).expect_err("bad tag").code,
-        "docker.input_invalid"
+    fake.hold(
+        "unrelated",
+        "running",
+        &[("orbit.analytics.operation", "9")],
     );
+    let order = json!({"socket": fake.socket, "prefix": "orbit-analytics-", "label": "orbit.analytics.operation",
+        "timeout_seconds": 5});
+    assert_eq!(
+        container_owned_read(&order).expect("read"),
+        json!({"containers": [
+            {"name": "orbit-analytics-7-migrate", "owner": "7", "status": "running"},
+            {"name": "orbit-analytics-8-createdb", "owner": "8", "status": "exited"},
+        ]})
+    );
+    assert!(fake.writes().is_empty(), "a read changes nothing");
 }
 
 #[test]

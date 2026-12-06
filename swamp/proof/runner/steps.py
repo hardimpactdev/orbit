@@ -1582,6 +1582,13 @@ def analytics_processes(run, node_name):
     return {row.get('name'): row for row in body.get('data') or [] if isinstance(row, dict)}
 
 
+def analytics_role_call(run, node_id, body, label):
+    """One POST of the analytics role, followed to its Operation's end; whether the role is active after it."""
+    status, answer, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', body, 'data.id', 1500)
+    run.evidence_text(f'analytics-fixture-{label}.json', json.dumps({'status': status, 'body': answer, 'operation': operation}, indent=2)[:20000])
+    return analytics_roles(run, node_id).get('analytics') == 'active'
+
+
 def analytics_fixture(run, args):
     """Setup only, through product APIs: the analytics role on a Node, as an operator assigns it (docs/reference/analytics.md). The
     Node gets the `database` role, a canonical `plausible-db` owner connection on the managed fixture server proof-pgsql (database.create
@@ -1619,14 +1626,13 @@ def analytics_fixture(run, args):
         _, servers, _ = analytics_api(run, 'GET', 'database-servers')
         postgres = next((row.get('process_id') for row in (servers.get('data') or []) if row.get('slug') == 'proof-pgsql'), None)
         storage = {'postgres_process_id': postgres, 'clickhouse_process_id': processes['plausible-clickhouse']['id']}
-        for attempt in range(3):
-            body = {'role': 'analytics', **storage, **({'converge_existing': True} if attempt or roles.get('analytics') else {})}
-            status, answer, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', body, 'data.id', 1500)
-            run.evidence_text(f'analytics-fixture-{attempt}.json', json.dumps({'status': status, 'body': answer, 'operation': operation}, indent=2)[:20000])
-            if analytics_roles(run, node_id).get('analytics') == 'active':
-                break
-            roles = {'analytics': 'failed'}
-        else:
+        # One assignment; a first convergence that ends failed (Plausible's first start can outlast its 60 s wait on a loaded
+        # host) is converged once more, as an operator would, through the same endpoint.
+        assigned = analytics_role_call(run, node_id, {'role': 'analytics', **storage,
+                                                      **({'converge_existing': True} if roles.get('analytics') else {})}, 'assign')
+        if not assigned:
+            assigned = analytics_role_call(run, node_id, {'role': 'analytics', 'converge_existing': True, **storage}, 'converge')
+        if not assigned:
             raise Infra('analytics_fixture: the analytics role did not converge')
     plausible = analytics_processes(run, name).get('plausible')
     _, shown, _ = analytics_api(run, 'GET', f'nodes/{node_id}')
@@ -1683,14 +1689,20 @@ def plausible_facts(run, args):
 def plausible_fault(run, args):
     """Case inputs on the analytics Node, labelled as such in the cases file, never product setup: `park_main` leaves the state an
     interrupted earlier update left (its stop-aside done, its create never run: the `plausible` container stopped and renamed
-    `-previous`); `stop_clickhouse` makes Plausible's health fail while its container keeps running; `start_clickhouse` undoes that."""
+    `-previous`); `stop_clickhouse` makes Plausible's health fail while its container keeps running; `start_clickhouse` undoes that;
+    `plant_migrate` leaves a `migrate` one-shot of another Operation still running (historical: Operation 999999's migrate past its
+    budget), and `remove_planted` removes it."""
     name = nodes_of(run, 'plausible_fault', args['on'])[0]
     main = f"orbit-process-{run.names['plausible']}-plausible"
     commands = {
         'park_main': f'docker stop -t 30 {main} >/dev/null && docker rename {main} {main}-previous',
         'stop_clickhouse': 'docker stop -t 30 $(docker ps -q --filter name=plausible-clickhouse) >/dev/null',
         'start_clickhouse': ('docker start $(docker ps -aq --filter name=plausible-clickhouse) >/dev/null && '
-                             f"for i in $(seq 90); do curl -fs -m 3 -o /dev/null {shlex.quote(str(run.names['analytics_health']))} && exit 0; sleep 2; done; exit 1"),
+                             'curl -fs -m 180 --retry 80 --retry-all-errors --retry-delay 2 -o /dev/null '
+                             + shlex.quote(str(run.names['analytics_health']))),
+        'plant_migrate': ('docker run -d --name orbit-analytics-999999-migrate --label orbit.analytics.operation=999999 '
+                          '--entrypoint sleep ghcr.io/plausible/community-edition:v3.2.1 900 >/dev/null'),
+        'remove_planted': 'docker rm -f orbit-analytics-999999-migrate >/dev/null',
     }
     if args['do'] not in commands:
         raise Infra(f"plausible_fault: unknown {args['do']}")
