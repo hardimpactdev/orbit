@@ -146,49 +146,62 @@ fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::
         .ok_or_else(|| engine::fail("engine.evidence_missing"))
 }
 
+fn input_references(input_from: &Value) -> &[Value] {
+    match input_from {
+        Value::Null => &[],
+        Value::Array(sources) => sources,
+        source => std::slice::from_ref(source),
+    }
+}
+
 /// Why a step's `input_from` or `expect_from` can never resolve, or `None` while it still can.
 ///
 /// `prepare` fails both when the referenced step has not finished yet and when it finished without the value. The first
 /// must wait for a later advance. The second never changes, so the advance loop fails the step with this code instead
 /// of returning the error to the bus, which redelivers the same advance until the run budget.
 fn unresolved_reference(spec: &Value, step: &StepRow, steps: &[StepRow]) -> Option<&'static str> {
-    for (key, text) in [("input_from", true), ("expect_from", false)] {
-        let source = &spec[key];
-        if source.is_null() {
-            continue;
-        }
-        let Some(field) = source["field"].as_str() else {
-            return Some("engine.order_invalid");
-        };
-        let matching: Vec<&StepRow> = steps
-            .iter()
-            .filter(|other| other.id < step.id && source["step"] == other.name)
-            .collect();
-        let Some(done) = matching.iter().find(|other| other.status == "done") else {
-            let ended = |other: &&StepRow| matches!(other.status.as_str(), "failed" | "skipped");
-            if !matching.is_empty() && matching.iter().all(ended) {
-                return Some("engine.evidence_missing");
-            }
-            continue;
-        };
-        let Some(output) = done.output.as_deref() else {
+    let input = input_references(&spec["input_from"]);
+    let expect = &spec["expect_from"];
+    input
+        .iter()
+        .map(|source| (source, true))
+        .chain((!expect.is_null()).then_some((expect, false)))
+        .find_map(|(source, text)| reference_error(source, text, step, steps))
+}
+
+fn reference_error(
+    source: &Value,
+    text: bool,
+    step: &StepRow,
+    steps: &[StepRow],
+) -> Option<&'static str> {
+    let Some(field) = source["field"].as_str() else {
+        return Some("engine.order_invalid");
+    };
+    let matching: Vec<&StepRow> = steps
+        .iter()
+        .filter(|other| other.id < step.id && source["step"] == other.name)
+        .collect();
+    let Some(done) = matching.iter().find(|other| other.status == "done") else {
+        let ended = |other: &&StepRow| matches!(other.status.as_str(), "failed" | "skipped");
+        if !matching.is_empty() && matching.iter().all(ended) {
             return Some("engine.evidence_missing");
-        };
-        let value = serde_json::from_str::<Value>(output)
-            .ok()
-            .and_then(|data| data.get(field).cloned())
-            .filter(|value| {
-                if text {
-                    value.is_string()
-                } else {
-                    !value.is_null()
-                }
-            });
-        if value.is_none() {
-            return Some("engine.evidence_invalid");
         }
-    }
-    None
+        return None;
+    };
+    let Some(output) = done.output.as_deref() else {
+        return Some("engine.evidence_missing");
+    };
+    let valid = serde_json::from_str::<Value>(output).is_ok_and(|data| {
+        data.get(field).is_some_and(|value| {
+            if text {
+                value.is_string()
+            } else {
+                !value.is_null()
+            }
+        })
+    });
+    (!valid).then_some("engine.evidence_invalid")
 }
 
 fn local_resource(
@@ -395,23 +408,7 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
             return Ok(None);
         }
     }
-    let source = &spec["input_from"];
-    if !source.is_null() {
-        let output = previous(steps, step, &source["step"])?;
-        let data = serde_json::from_str::<Value>(output)
-            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
-        let key = source["field"]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
-        let target = source["target"]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.order_invalid"))?
-            .to_owned();
-        let value = data[key]
-            .as_str()
-            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
-        spec["input"][target] = json!(value);
-    }
+    apply_input_from(&mut spec, step, steps)?;
     let source = &spec["expect_from"];
     if !source.is_null() {
         let output = previous(steps, step, &source["step"])?;
@@ -429,6 +426,36 @@ fn prepare(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<O
     }
     bind_network_resources(&mut spec, step, steps)?;
     Ok(Some(spec))
+}
+
+/// `input_from`: one `{step, field, target}`, or a list of them, each copying a string field of an earlier step's output into
+/// the order's input. A `target` with a dot (`expect.id`) names a field of an object in the input.
+fn apply_input_from(spec: &mut Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<()> {
+    let sources = input_references(&spec["input_from"]).to_vec();
+    for source in sources {
+        let output = previous(steps, step, &source["step"])?;
+        let data = serde_json::from_str::<Value>(output)
+            .map_err(|_| engine::fail("engine.evidence_invalid"))?;
+        let key = source["field"]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+        let target = source["target"]
+            .as_str()
+            .filter(|target| !target.is_empty() && target.split('.').all(|part| !part.is_empty()))
+            .ok_or_else(|| engine::fail("engine.order_invalid"))?;
+        let value = data[key]
+            .as_str()
+            .ok_or_else(|| engine::fail("engine.evidence_invalid"))?;
+        let mut slot = &mut spec["input"];
+        for part in target.split('.') {
+            if !slot.is_object() {
+                *slot = json!({});
+            }
+            slot = &mut slot[part];
+        }
+        *slot = json!(value);
+    }
+    Ok(())
 }
 
 fn delay_due(spec: &Value, step: &StepRow, steps: &[StepRow]) -> laravel::Result<Option<i64>> {
@@ -2250,6 +2277,40 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_list_of_sources_fills_nested_fields_from_the_pinned_read() {
+        let restart = step(3, "restart", None);
+        let spec = json!({"input": {"parity": true, "name": "box"}, "input_from": [
+            {"step": "read", "field": "id", "target": "expect.id"},
+            {"step": "read", "field": "started_at", "target": "expect.started_at"},
+        ]});
+        for status in ["pending", "sent"] {
+            let mut waiting = step(1, "read", None);
+            waiting.status = status.into();
+            let waiting = [waiting];
+            assert!(prepare(&spec, &restart, &waiting).is_err());
+            assert_eq!(unresolved_reference(&spec, &restart, &waiting), None);
+        }
+        let incomplete = [step(1, "read", Some(r#"{"id":"abc"}"#))];
+        assert_eq!(
+            unresolved_reference(&spec, &restart, &incomplete),
+            Some("engine.evidence_invalid")
+        );
+        let read = [step(
+            1,
+            "read",
+            Some(r#"{"id":"abc","started_at":"t1","status":"running"}"#),
+        )];
+        assert_eq!(unresolved_reference(&spec, &restart, &read), None);
+        let prepared = prepare(&spec, &restart, &read).unwrap().unwrap();
+        assert_eq!(
+            prepared["input"],
+            json!({"parity": true, "name": "box", "expect": {"id": "abc", "started_at": "t1"}})
+        );
+        let bad = json!({"input": {}, "input_from": [{"step": "read", "field": "id", "target": "expect..id"}]});
+        assert!(prepare(&bad, &restart, &read).is_err());
     }
 
     #[test]

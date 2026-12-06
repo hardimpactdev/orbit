@@ -13,6 +13,8 @@ use crate::{activity_http::gateway_db, engine as bus};
 
 mod receipt;
 
+const PROJECTION_FAILED: &str = "engine.projection_failed";
+
 pub(super) type Projection<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<Value>> + Send + 'a>>;
 
@@ -625,11 +627,33 @@ async fn fail_run_with(
     detail: Option<Value>,
 ) -> laravel::Result<()> {
     settle_step(tx, run, None, Some(code)).await?;
-    let public_step = match def.project_failure {
-        Some(project) => project(tx, &run.intent, status, run.spec.name, code).await?,
-        None => run.spec.name,
-    };
-    if def.kind == super::user_create::KIND
+    let public_step = failure_step(tx, def, run, status, code).await?;
+    finish_failure(tx, id, run, status, code, public_step, detail).await
+}
+
+async fn failure_step(
+    tx: &mut AnyTransaction<'_>,
+    def: &Definition,
+    run: &Run,
+    status: &str,
+    code: &str,
+) -> laravel::Result<&'static str> {
+    match def.project_failure {
+        Some(project) => project(tx, &run.intent, status, run.spec.name, code).await,
+        None => Ok(run.spec.name),
+    }
+}
+
+async fn finish_failure(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    run: &mut Run,
+    status: &str,
+    code: &str,
+    public_step: &str,
+    detail: Option<Value>,
+) -> laravel::Result<()> {
+    if run.op.kind == super::user_create::KIND
         && run
             .previous
             .as_ref()
@@ -643,6 +667,63 @@ async fn fail_run_with(
         result.extend(detail);
     }
     finish(tx, id, run, status, Some(code), failed, result).await
+}
+
+async fn finish_receipt(
+    mut tx: AnyTransaction<'_>,
+    id: i64,
+    def: &Definition,
+    run: &mut Run,
+    proof: &Value,
+) -> laravel::Result<()> {
+    // Keep projector writes atomic with settlement, even when the projector fails midway.
+    let mut projection = tx.begin().await?;
+    let error = match (def.project)(&mut projection, &run.intent, proof).await {
+        Ok(result) => {
+            projection.commit().await?;
+            finish(&mut tx, id, run, "succeeded", None, None, result).await?;
+            return tx.commit().await;
+        }
+        Err(error) => {
+            projection.rollback().await?;
+            error
+        }
+    };
+
+    settle_step(&mut tx, run, None, Some(PROJECTION_FAILED)).await?;
+    let mut failure = tx.begin().await?;
+    let (public_step, failure_error) =
+        match failure_step(&mut failure, def, run, "failed", PROJECTION_FAILED).await {
+            Ok(step) => {
+                failure.commit().await?;
+                (step, None)
+            }
+            Err(error) => {
+                // A failed cleanup projection must leave the receipt settled too.
+                failure.rollback().await?;
+                (run.spec.name, Some(error))
+            }
+        };
+    let detail = extension(def.kind).map(|extension| (extension.failure_result)(run.spec.name));
+    finish_failure(
+        &mut tx,
+        id,
+        run,
+        "failed",
+        PROJECTION_FAILED,
+        public_step,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    crate::engine_worker::report_projection_failure(
+        id,
+        run.spec.name,
+        PROJECTION_FAILED,
+        &error,
+        failure_error.as_ref(),
+    );
+    Ok(())
 }
 
 async fn settle_step(
@@ -730,9 +811,7 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
                     let record = (extension.step_record)(run.spec.name, &proof);
                     settle_step(&mut tx, &run, Some(&record), None).await?;
                     if run.final_step {
-                        let result = (def.project)(&mut tx, &run.intent, &proof).await?;
-                        finish(&mut tx, id, &mut run, "succeeded", None, None, result).await?;
-                        return tx.commit().await;
+                        return finish_receipt(tx, id, def, &mut run, &proof).await;
                     }
                     tx.commit().await?;
                     drop(_writer);
@@ -843,9 +922,7 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
             record_steps(&mut tx, id, node, &run.step.target, Some(&name), &suffix).await?;
         }
         if run.final_step {
-            let result = (def.project)(&mut tx, &run.intent, &proof).await?;
-            finish(&mut tx, id, &mut run, "succeeded", None, None, result).await?;
-            return tx.commit().await;
+            return finish_receipt(tx, id, def, &mut run, &proof).await;
         }
         tx.commit().await?;
     }

@@ -22,7 +22,6 @@ instance.register
 instance.restore
 instance.rollback
 instance.run_steps
-instance.sync_environment
 instance.transfer
 instance.unregister
 metrics.disable
@@ -37,7 +36,6 @@ process.restart
 process.start
 process.stop
 process.update
-project.detect
 project.observe
 project.pr_merge
 project.routine

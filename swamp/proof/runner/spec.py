@@ -234,24 +234,29 @@ def bound_names(steps, extra):
     for step in steps:
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
-        if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key'):
-            names.update((step.args.get('save') or {}).values())
+        saved = step.args.get('save')
+        if isinstance(saved, dict):
+            names.update(saved.values())
         if step.name in ('env_host_fixture', 'env_prod_fixture'):
             names.add(step.args['save'])
+        if step.name == 'env_host_fixture':
+            names.add(step.args['save'] + '.path')
+        if step.name == 'env_prod_fixture':
+            names.add(step.args['save'] + '.home')
         if step.name == 'renew_fixture':
             names.update(('env', 'instance'))
-        if step.name == 'renew_facts':
-            names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
         if step.name == 'database_plant':
             names.update((step.args.get('save') or {}).values())
         if step.name == 'production_release':
             names.update(f"{step.args['as']}.{part}" for part in ('instance', 'domain', 'release', 'commit', 'home'))
+        if step.name == 'detect_fixture':
+            names.add('project')
+        if step.name == 'detect_facts':
+            names.update((step.args.get('save') or {}).values())
         if step.name == 'analytics_fixture':
             names.update(('plausible', 'analytics_node', 'analytics_health'))
-        if step.name == 'plausible_facts':
-            names.update((step.args.get('save') or {}).values())
         if step.name == 'vault_credentials':
             names.update(VAULT_NAMES)
         if step.name == 'listener':
@@ -342,15 +347,15 @@ def build_case(raw, file_vars, fixtures, static, batches):
 
 def check_read_only(where, setup, stages, negative):
     """A case marked `read_only` changes nothing, so the proof runs it in a batch without a reset of its own (docs/cli/proof/run.mmd).
-    It has no setup and no negative run, each CLI call proves that it created no Operation, and every other step is a read."""
+    It has no setup and no negative run, each cli, api or mcp call proves that it created no Operation, and every other step is a read."""
     if setup or negative:
         raise SpecError(f'{where}: a read_only case has no setup and no negative')
     for step in (step for stage in stages for step in stage.act + stage.expect):
-        if step.name == 'cli' and (step.args.get('expect') or {}).get('request') == 'none':
+        if step.name in ('cli', 'api', 'mcp') and (step.args.get('expect') or {}).get('request') == 'none':
             continue
         if step.name not in registry.locked('read'):
             raise SpecError(f'{where}: a read_only case can change the fleet with its {step.name} step; '
-                            'each cli call expects request: none and every other step is a read')
+                            'each cli, api or mcp call expects request: none and every other step is a read')
 
 
 def case_steps(case):

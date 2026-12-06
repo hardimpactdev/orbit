@@ -1,0 +1,3 @@
+apps/agent/crates/host/src/laravel_cache.rs env:sync
+apps/gateway/app/Domain/Instances/Environment/RustInstanceEnvironmentSync.php env:sync
+swamp/proof/env/sync.cases.yaml                          env:sync
