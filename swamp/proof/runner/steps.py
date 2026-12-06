@@ -893,12 +893,22 @@ def first_result(line):
     return {key: value for key, value in (line or {}).items() if key not in ('repeat', 'node_clock_ms')}
 
 
-@registry.step('executor_power', ('act', 'expect'), {'on', 'instance', 'operation'}, {'action'})
+@registry.step('executor_power', ('act', 'expect'), {'on', 'instance', 'operation'}, {'action', 'vite_port'})
 def executor_power(run, args):
     """One signed sleep/discard on a durable proof Operation, with an independent read of its on-Node receipt.
-    A real clone fixture with T3/Vite is required by the case; it is not created or reset by this step."""
+    When given a Vite port, confirm the clone's T3 service is active and Vite serves its client before sending the order."""
     node = nodes_of(run, 'executor_power', args['on'])[0]
     action = args.get('action', 'sleep')
+    if 'vite_port' in args:
+        instance, port = int(args['instance']), int(args['vite_port'])
+        command = shlex.join(['incus', '--project', 'orbit-instances', 'exec', f'instance-{instance}', '--',
+                              'sh', '-ec', 'systemctl is-active --quiet t3 && exec curl "$@"', 'sh',
+                              '--noproxy', '*', '--fail', '--silent', '--show-error', '--max-time', '2', '--retry', '5',
+                              '--retry-connrefused', '--retry-max-time', '15', '--output', '/dev/null',
+                              f'http://127.0.0.1:{port}/@vite/client'])
+        ready = run.fleet.sh(node, command, timeout=30)
+        if ready.returncode:
+            raise Infra(f'executor power: T3 or Vite is not ready in Instance {instance}: {ready.stderr.strip()[-200:]}')
     answer = executor_guest(run, {'mode': 'power', 'node': run.fleet.nodes[node]['node_id'],
                                  'instance': args['instance'], 'action': action})
     line = answer.get('line') or {}
@@ -915,7 +925,8 @@ def executor_power(run, args):
     if action == 'sleep':
         read = run.fleet.sh(node, f'cat {base}/receipt.json')
         if read.returncode:
-            raise Infra('executor power: no readable sleep receipt')
+            reason = line.get('code') or answer.get('status')
+            raise Infra(f'executor power: no readable sleep receipt for Operation {operation} ({reason})')
         receipt = json.loads(read.stdout)
         answer['receipt'] = receipt
         if receipt.get('sleep') != 'frozen' or receipt.get('plan') != 'ready' or receipt.get('residual_anon_bytes', 1 << 63) > 32 << 20:
