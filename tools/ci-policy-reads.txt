@@ -115,7 +115,6 @@ swamp/workflows/workflow-operation-instance-connection-environment.yaml
 apps/gateway/tests/Feature/Domain/Nodes/GatewayRuntimeFilesTest.php
 apps/gateway/tests/Feature/NestedFleetHostingTest.php
 apps/gateway/tests/Feature/Extensions/Conn/ConnThreadStartTest.php
-apps/gateway/tests/Feature/Domain/Proof/ProofRunCopiesTest.php
 apps/gateway/tests/Feature/InstanceNodeServiceTargetsTest.php
 apps/gateway/tests/Feature/Http/CollectionAccessContractTest.php
 # tools/test_ci_task_check.py:48,109 pass these to the Pest and PHPStan plans, which check that they exist (bin/task-check test_files, phpstan_files).
@@ -267,10 +266,6 @@ swamp/tests/project_extensions_test.ts
 swamp/tests/project_fleet_test.ts
 swamp/tests/project_inputs_test.ts
 swamp/tests/proof_observers_test.ts
-swamp/tests/proof_restore_order_test.ts
-swamp/tests/proof_run_copy_workflow_test.ts
-swamp/tests/proof_verify_copy_test.ts
-swamp/tests/proof_workspace_commit_test.ts
 swamp/tests/release_container_test.py
 swamp/tests/route_create_merge_native_test.ts
 swamp/tests/route_create_names_test.ts
