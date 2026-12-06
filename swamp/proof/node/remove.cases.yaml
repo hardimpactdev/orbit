@@ -2,8 +2,9 @@
 # They assert outcomes and events only: the CLI reply, the Operation and who ran it, the record, and the Nodes' state.
 # The same cases prove the PHP or the Rust Gateway.
 #
-# app-prod is the departing Node: it holds the app-prod role, an Orbit agent, Orbit's two management keys
-# (`orbit-gateway`, `orbit@beast-base`) and a peer on the Gateway Node, the WireGuard Hub. Every case changes the fleet, so
+# app-prod is the departing Node: it holds the app-prod role, an Orbit agent, Orbit's management key (`orbit-gateway`;
+# the nested fleet's Swamp identity is the same key), the base image's own key (`orbit@beast-base`), and a peer on the
+# Gateway Node, the WireGuard Hub. Every case changes the fleet, so
 # each runs in its own batch.
 command: node:remove
 chart: node/remove
@@ -46,7 +47,7 @@ cases:
             - {path: engine_owner, equals: rust}
             - {path: swamp_run, equals: false}
             - {path: keys_before_hub, equals: true}
-      - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, has: [proof-unrelated], lacks: [orbit-gateway, orbit@beast-base]}
+      - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, has: [proof-unrelated, orbit@beast-base], lacks: [orbit-gateway]}
       - file_text: {on: app-prod, path: /usr/local/bin/orbit-agent, absent: true}
       - file_text: {on: app-prod, path: /etc/orbit/agent, absent: true}
       - service: {on: app-prod, name: orbit-agent.service, state: inactive}
@@ -77,7 +78,7 @@ cases:
           - cli: {run: [node:remove, "${app-prod.id}", --force], save: {id: retry}, expect: {exit: 0, status: succeeded}}
         expect:
           - database_facts: {operation: "${retry}", expect: [{path: engine_owner, equals: rust}, {path: keys_before_hub, equals: true}]}
-          - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, lacks: [orbit-gateway, orbit@beast-base]}
+          - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, lacks: [orbit-gateway]}
           - file_text: {on: gateway, path: /etc/wireguard/orbit-peers.d/4.conf, absent: true}
           - api: {method: GET, path: "nodes/${app-prod.id}", expect: {status: 404}}
 
@@ -96,7 +97,7 @@ cases:
           - cli: {run: [node:remove, "${app-prod.id}", --force], save: {id: first}, expect: {exit: 1, status: failed}}
         expect:
           - database_facts: {operation: "${first}", expect: [{path: failed_step, equals: publish-dns}, {path: keys_before_hub, equals: true}]}
-          - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, lacks: [orbit-gateway, orbit@beast-base]}
+          - file_text: {on: app-prod, path: /home/orbit/.ssh/authorized_keys, lacks: [orbit-gateway]}
       - act:
           - dnsmasq_test_fault: {on: gateway, clear: true}
           - cli: {run: [node:remove, "${app-prod.id}", --force], expect: {exit: 1, code: node.unreachable, request: none}}
