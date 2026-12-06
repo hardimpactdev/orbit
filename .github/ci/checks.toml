@@ -332,8 +332,9 @@ inputs = [
 ]
 cost = 11
 ceiling = 240
+# The test lane needs headroom for the full crate suite plus the firewall kernel tests.
 # The Linux release job builds both optimized binaries on a cold cache.
-job_ceilings = { agent-release = 1800 }
+job_ceilings = { "agent/test" = 360, agent-release = 1800 }
 
 [check.rust-gateway]
 inputs = [
