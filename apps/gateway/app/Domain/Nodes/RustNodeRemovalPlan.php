@@ -95,10 +95,15 @@ final readonly class RustNodeRemovalPlan
         foreach (RouteExecutionProof::objects($intent['peers']) as $row) {
             $member = $this->nodeOf($row);
             $peer = Node::query()->findOrFail($member);
-            $plan = $this->worker->available(self::Kind, $member, RustPeerDnsAdmission::Actions, RustPeerDnsAdmission::Features, owned: true)
-                ? $this->peerDns->plan($member, ['public_key' => $peer->wireguard_public_key, 'server' => $row['server'],
-                    'domains' => $row['domains'], 'probe' => $row['probe']], self::Kind, owned: true)
-                : null;
+            try {
+                $plan = $this->worker->available(self::Kind, $member, RustPeerDnsAdmission::Actions, RustPeerDnsAdmission::Features, owned: true)
+                    ? $this->peerDns->plan($member, ['public_key' => $peer->wireguard_public_key, 'server' => $row['server'],
+                        'domains' => $row['domains'], 'probe' => $row['probe']], self::Kind, owned: true)
+                    : null;
+            } catch (ResourceOperationException) {
+                // The peer's live WireGuard state could not be verified for a refresh: it waits for `fleet:peer-dns`.
+                $plan = null;
+            }
             if ($plan === null) {
                 $pending[] = $member;
 
