@@ -1387,12 +1387,24 @@ def events_listen(run, args):
     command = (f'mkdir -p {CAPTURE} && chown orbit {CAPTURE} && cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/reverb-capture.php', capture, f'https://{peer}', peer, peer,
                              fleet_module.NODE_HOME + '/.orbit/ca/root.pem']))
-    run.background.append(run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready'))
+    listener = run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready {shlex.quote(capture)}.closed')
+    run.background.append(listener)
+    run.event_listener = listener
     ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {capture}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
     if ready.returncode:
         raise Infra('events_listen: the Reverb subscription did not hold')
     run.event_capture = capture
     return []
+
+
+def listener_alive(run, capture):
+    """Raise Infra when the Reverb listener of `events_listen` has ended: its process exited, or reverb-capture.php wrote why it stopped
+    to <capture>.closed. Its events after that point are missing, so the case cannot judge the product's events."""
+    listener = getattr(run, 'event_listener', None)
+    output = listener.ended() if listener is not None else None
+    closed = run.fleet.sh('gateway', f'cat {shlex.quote(capture)}.closed 2>/dev/null').stdout.strip()
+    if output is not None or closed:
+        raise Infra(f"events: the Reverb listener ended: {closed or output or 'no output'}"[:500])
 
 
 def event_matches(frame, wanted):
@@ -1432,6 +1444,7 @@ def events(run, args):
         raise Infra('events needs events_listen in the setup')
     seconds = int(args.get('seconds', EVENT_SECONDS))
     wanted = args['has']
+    listener_alive(run, capture)
     # Wait on the Node until every wanted entry matches (its name and its `where` values), not only its name: a name can arrive
     # before the matching event, such as a running update before the terminal one. The final check below decides.
     script = 'until python3 -I -c "$1" "$2" "$3"; do sleep 0.5; done'
@@ -1439,6 +1452,9 @@ def events(run, args):
                  + shlex.quote(json.dumps(wanted)), timeout=seconds + 10)
     text = run.fleet.sh('gateway', f'cat {capture}').stdout
     frames = [json_line(line) for line in text.splitlines() if line.strip()]
+    if any(not any(event_matches(frame, item) for frame in frames) for item in wanted):
+        # A listener that died during the wait kept nothing more: that is the fleet's failure, not a missing event.
+        listener_alive(run, capture)
     run.evidence_text(f'events-{run.calls}.jsonl', text)
     failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
     failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []
@@ -1628,6 +1644,127 @@ def restore_database_recipients(run):
     run.database_recipients.clear()
 
 
+ARTISAN_OPERATION = re.compile(r'Operation #([0-9]+)')
+
+
+def artisan(run, args):
+    """The product's Artisan command on the nested Gateway, as its managed user: the entry point of an operator-only command such
+    as orbit:node-agent-rekey. `expect` checks `exit`, text the output must hold (`output`), `request: none` (no new Operation) and,
+    with `operation`, the Operation the output names (`Operation #<id>`), followed to its end over the public API. `save` binds
+    `operation` to that id."""
+    expect = args.get('expect') or {}
+    unknown = set(expect) - {'exit', 'output', 'operation', 'request'}
+    if unknown:
+        raise Infra(f'artisan expect {sorted(unknown)} is unknown')
+    words = [str(word) for word in args['run']]
+    if not words or not re.fullmatch(r'orbit:[a-z][a-z0-9:-]*', words[0]):
+        raise Infra('artisan runs one orbit: command')
+    before = newest_operation(run) if 'request' in expect else None
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', 'artisan', '--no-ansi', '--no-interaction', *words]))
+    done = run.fleet.sh('gateway', command, timeout=120)
+    output = done.stdout + done.stderr
+    run.calls += 1
+    run.evidence_text(f'artisan-{run.calls}.txt', f'$ php artisan {shlex.join(words)}\nexit {done.returncode}\n{output}')
+    label = f'artisan {words[0]}'
+    failures = []
+    if 'exit' in expect and done.returncode != expect['exit']:
+        failures.append(f"{label}: exit {done.returncode}, expected {expect['exit']}")
+    for text in ([expect['output']] if isinstance(expect.get('output'), str) else expect.get('output') or []):
+        if text not in output:
+            failures.append(f'{label}: output lacks {text!r}')
+    found = ARTISAN_OPERATION.search(output)
+    operation = int(found[1]) if found else None
+    for name in (args.get('save') or {}).values():
+        if operation is None:
+            failures.append(f'{label}: no Operation to save')
+        else:
+            run.names[name] = operation
+    if 'operation' in expect:
+        if operation is None:
+            failures.append(f'{label}: names no Operation')
+        else:
+            failures += api(run, {'method': 'GET', 'path': f'operations/{operation}', 'expect': {'status': 200, 'operation': expect['operation']}})
+    if before is not None and newest_operation(run) > before:
+        failures.append(f'{label}: started an Operation, expected no request')
+    return failures
+
+
+# One read of the agent key on a Node, as root: its digest, owner and mode, the agent unit, the WireGuard public key, the digest of
+# the executor's pinned Gateway keys and how often the key itself appears in the agent's and the executor's journal. The key is a
+# pattern file for grep, never an argument.
+AGENT_KEY_READ = r"""
+f=/etc/orbit/agent/secret
+if [ -f "$f" ]; then sha256sum < "$f" | cut -d' ' -f1; stat -c '%U:%G %a' "$f"; else echo -; echo -; fi
+systemctl is-active orbit-agent.service || true
+wg show all public-key 2>/dev/null | awk 'NR==1 {print $2}' | grep . || echo -
+if [ -f /etc/orbit/executor/gateway.pub ]; then sha256sum < /etc/orbit/executor/gateway.pub | cut -d' ' -f1; else echo -; fi
+if [ -s "$f" ]; then journalctl -u orbit-agent.service -u orbit-executor.service --no-pager -o cat 2>/dev/null | grep -cF -f "$f" || true; else echo 0; fi
+"""
+
+
+def agent_key(run, args):
+    """The agent key of one Node against the Gateway's record (tools/swamp-proof-guest/agent-key-facts.php): `disk` is current, pending,
+    other or missing; `pending` and `transfer` whether a pending key and its sealed transfer are recorded; `mode` the file's owner and
+    mode; `agent` the unit's state; `wireguard_public_key` and `gateway_pub_sha256` the Node's other identities; `leaked` whether the
+    key appears in the Node's agent or executor journal, in an Operation of the Node or in the Gateway's logs. With `seconds`, the guest
+    program first waits up to that long for a pending key to settle. The digest and the key pass from the Node to the guest program
+    on stdin only; no verifier or key reaches the evidence."""
+    node = nodes_of(run, 'agent_key', args['on'])[0]
+    guest = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+             + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    settle = int(args.get('seconds', 0))
+    if settle:
+        run.fleet.sh('gateway', guest, timeout=settle + 60, stdin_text=json.dumps({'node': run.fleet.nodes[node]['node_id'], 'settle_seconds': settle}))
+    read = run.fleet.sh(node, AGENT_KEY_READ, timeout=60)
+    lines = read.stdout.strip().splitlines()
+    if read.returncode or len(lines) != 6:
+        raise Infra(f'agent_key {node}: could not read the agent key ({read.stderr.strip()[-200:]})')
+    digest, mode, unit, wireguard, gateway_pub, journal = lines
+    secret = run.fleet.sh(node, 'cat /etc/orbit/agent/secret 2>/dev/null || true').stdout.strip() if digest != '-' else ''
+    request = {'node': run.fleet.nodes[node]['node_id'], 'disk_sha256': None if digest == '-' else digest, 'secret': secret or None}
+    done = run.fleet.sh('gateway', guest, timeout=90, stdin_text=json.dumps(request))
+    secret = request = None
+    out = done.stdout.strip().splitlines()
+    recorded = json_line(out[-1]) if out else {}
+    if done.returncode or not recorded:
+        raise Infra(f'agent_key {node}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    facts = {'disk': recorded['disk'], 'pending': recorded['pending'], 'pending_tag': recorded['pending_tag'], 'transfer': recorded['transfer'],
+             'mode': None if mode == '-' else mode, 'agent': unit, 'wireguard_public_key': None if wireguard == '-' else wireguard,
+             'gateway_pub_sha256': None if gateway_pub == '-' else gateway_pub,
+             'leaked': bool(recorded['leaked_gateway']) or int(journal or 0) > 0}
+    run.calls += 1
+    run.evidence_text(f'agent-key-{run.calls}.json', json.dumps({'node': node, 'facts': facts}, indent=2))
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return check_json(facts, args.get('expect') or [])
+
+
+# Case inputs no product path makes, labelled in the cases file: an outside change to the agent unit, and someone else's key.
+AGENT_PLANTS = {
+    # Every start of the unit fails from the next start on: a failing ExecStartPre fails the start job itself. The running agent
+    # keeps running; a converge writes the unit again.
+    'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
+                   "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
+    # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
+    'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
+                   '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
+}
+
+
+def agent_plant(run, args):
+    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start) or
+    `foreign_key` (someone else's key in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
+    node = nodes_of(run, 'agent_plant', args['on'])[0]
+    script = AGENT_PLANTS.get(args['kind'])
+    if script is None:
+        raise Infra(f"agent_plant: unknown kind {args['kind']}")
+    done = run.fleet.sh(node, script)
+    if done.returncode:
+        raise Infra(f"agent_plant {args['kind']} {node}: {done.stderr.strip()[-200:]}")
+    return []
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -1635,7 +1772,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
