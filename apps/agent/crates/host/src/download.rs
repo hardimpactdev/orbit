@@ -16,7 +16,7 @@ use crate::{absolute, fs, invalid, parse, Failure, Ids, Owner, System, DIGEST};
 const FAILED: &str = "file.download_failed";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_URL: usize = 4096;
-const USER_AGENT: &str = "orbit-executor";
+const USER_AGENT: &str = "executor-download";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
