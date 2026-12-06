@@ -159,6 +159,18 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                     app.scope(async || laravel::task::spawn(crate::families::core_ops::vault_public::drain_copies()))
                         .await;
                 }
+                // The private Task cancel writer runs in the worker: the same account, database and ORBIT_HOME as PHP.
+                if !forward_peer
+                    && let Some(socket) = std::env::var_os("ORBIT_RUST_TASK_CANCEL_SOCKET").filter(|path| !path.is_empty())
+                {
+                    let main = std::path::PathBuf::from(std::env::var_os("DB_DATABASE").unwrap_or_else(|| "gateway.sqlite".into()));
+                    let home = std::path::PathBuf::from(std::env::var_os("ORBIT_HOME").unwrap_or_else(|| "/var/lib/orbit".into()));
+                    app.scope(async || laravel::task::spawn(async move {
+                        if let Err(error) = crate::task_cancel::listen(std::path::Path::new(&socket), &main, home.join("locks/task-execution")).await {
+                            tracing::error!(%error, "The private Task cancel writer stopped");
+                        }
+                    })).await;
+                }
                 if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
                     app.scope(async || laravel::task::spawn(async move {
                         let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {

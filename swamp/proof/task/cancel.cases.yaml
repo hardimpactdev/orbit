@@ -1,9 +1,176 @@
+# The cases of task:cancel. Format: docs/reference/verification-cases.
+# They assert outcomes and events: the HTTP and MCP reply, the Operation (its result, and who recorded it: `engine_owner` rust for the
+# Rust writer in the engine worker), the group row and the Reverb events.
+#
+# The tasks extension is turned on through the product only, in each case's setup: ai-router on, an inert Redis connection, ai-router:setup
+# with an inert CLIProxyAPI URL, the task guard, then tasks. Case inputs: the Redis connection (`cancel-proof-*`) is a registered
+# connection nothing listens on, because the nested fleet cannot pull a Valkey image; the CLIProxyAPI URL is one nothing answers.
+# Neither is ever connected to by setup or by the cancel. The record-only cases run one at a time on the `webtest` Project of the base.
 command: task:cancel
 chart: task/cancel
 target: app-dev
 sources: [gateway]
 baseline: [operations]
+parallel: 1
 cases:
+
+  - id: backlog-group-rust
+    batch: fresh-fleet
+    covers: [main, record-only, rust-writer]
+    summary: >-
+      A group without a task copy is cancelled through the API: 202, the Operation succeeds with no run, the Rust writer in the engine
+      worker recorded it on the Gateway Node (engine_owner rust), the group is cancelled, and task_group.updated and operation events go out.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-a, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-a, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-a-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body: {project_id: "${project}", title: "Cancel proof backlog", brief: Task cancel proof., status: backlog, orchestration: external}
+          save: {data.id: group}
+          expect: {status: 201}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: "tasks/${group}/cancel"
+          body: {}
+          key: cancel-backlog
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tasks.cancel}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: kind, equals: tasks.cancel}
+              - {path: error_code, equals: null}
+              - {path: result.released, equals: true}
+              - {path: result.instance_id, equals: null}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: tasks.cancel}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+      - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: cancelled}]}}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: task_group.updated, where: [{path: data.id, equals: "${group}"}]}
+
+  - id: replay-same-key
+    batch: fresh-fleet
+    covers: [replay]
+    summary: The same Idempotency-Key answers the Operation the first cancel recorded, and records no second one.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-b, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-b, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-b-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body: {project_id: "${project}", title: "Cancel proof replay", brief: Task cancel proof., status: backlog, orchestration: external}
+          save: {data.id: group}
+          expect: {status: 201}
+    act:
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: cancel-replay, save: {data.id: op}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: cancel-replay, expect: {status: 202, json: [{path: data.id, equals: "${op}"}]}}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+
+  - id: mcp-cancel
+    batch: fresh-fleet
+    covers: [main, mcp]
+    summary: The MCP tool task-cancel cancels a group without a copy through the same Rust writer and answers the Operation.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-c, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-c, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-c-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body: {project_id: "${project}", title: "Cancel proof MCP", brief: Task cancel proof., status: backlog, orchestration: external}
+          save: {data.id: group}
+          expect: {status: 201}
+    act:
+      - mcp:
+          tool: task-cancel
+          arguments: {task: "${group}", Idempotency-Key: cancel-mcp}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: tasks.cancel}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+      - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: cancelled}]}}
+
+  - id: refused-extension-disabled
+    batch: fresh-fleet
+    covers: [refusal]
+    summary: With the tasks extension off, task:cancel refuses 409 extension.disabled and records nothing.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-d, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-d, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-d-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body: {project_id: "${project}", title: "Cancel proof disabled", brief: Task cancel proof., status: backlog, orchestration: external}
+          save: {data.id: group}
+          expect: {status: 201}
+      - api: {method: POST, path: extensions/tasks/disable, body: {}, expect: {status: 200}}
+    act:
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: cancel-disabled, expect: {status: 409, code: extension.disabled, request: none}}
+    expect:
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200}}
+      - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: backlog}]}}
+
+  - id: refused-without-key
+    batch: fresh-fleet
+    covers: [refusal]
+    summary: A cancel of a group without an Idempotency-Key is refused before anything is recorded.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-e, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-e, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-e-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body: {project_id: "${project}", title: "Cancel proof no key", brief: Task cancel proof., status: backlog, orchestration: external}
+          save: {data.id: group}
+          expect: {status: 201}
+    act:
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, expect: {status: 428, request: none}}
+    expect:
+      - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: backlog}]}}
   - id: cancel-ends-with-copy-destroy
     batch: fresh-fleet
     covers: ["path:copy-destroy", "path:destroy-failed"]

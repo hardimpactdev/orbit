@@ -1595,12 +1595,21 @@ class SyncLane(CloneLane):
             images = self.image_volumes()
             self.new_images = [name for name in self.counts()['volumes'] if name not in self.start_counts['volumes'] and f'image:{name}' in images]
             self.record('new-images', self.new_images)
+        self.enable_tasks()
+
+    def enable_tasks(self):
         # task:start and task:sync need the tasks extension. Fixture only: the nested fleet has no AI router, so the helper sets the stored
         # state directly and cleanup restores exactly what it read; Conn is read and left alone.
         self.extensions = {name: self.helper('extension', name, 'read')['enabled'] for name in ('tasks', 'conn')}
         if not self.extensions['tasks']:
             require(self.helper('extension', 'tasks', 'on')['enabled'], 'the tasks extension did not turn on')
         self.record('extensions-before', self.extensions)
+
+    def restore_tasks(self):
+        after = {name: self.helper('extension', name, 'off' if name == 'tasks' and not self.extensions[name] else 'read')['enabled']
+                 for name in self.extensions}
+        require(after == self.extensions, 'the extension state was not restored')
+        self.record('extensions-after', after)
 
     def image_volumes(self):
         return {f'{row["type"]}:{row["name"]}' for row in parsed('incus volumes', self.incus('storage', 'volume', 'list', POOL, '--project', POOL, '--format=json'))
@@ -1635,10 +1644,7 @@ class SyncLane(CloneLane):
         finally:
             try:
                 if self.extensions is not None:
-                    after = {name: self.helper('extension', name, 'off' if name == 'tasks' and not self.extensions[name] else 'read')['enabled']
-                             for name in self.extensions}
-                    require(after == self.extensions, 'the extension state was not restored')
-                    self.record('extensions-after', after)
+                    self.restore_tasks()
                     self.extensions = None
             finally:
                 super().cleanup()
@@ -2088,6 +2094,36 @@ class CancelLane(SyncLane):
 
     def at(self):
         return round((time.monotonic() - self.started_at) * 1000)
+
+    # The tasks extension through the product only: ai-router on, an inert Redis connection (a labelled case input: the nested fleet
+    # cannot pull a Valkey image, and nothing listens on it), ai-router:setup with an inert CLIProxyAPI URL, the task guard, then tasks.
+    CACHE = 'cancel-proof-cache'
+
+    def enable_tasks(self):
+        code, before, error = self.api('GET', 'extensions')
+        require(code == 200 and isinstance(before, dict), f'GET extensions: HTTP {code} {error}')
+        self.extensions = {name: bool(before.get(name)) for name in ('tasks', 'ai-router')}
+        steps = [('POST', 'extensions/ai-router/enable', {}, 200),
+                 ('POST', 'database-connections', {'slug': self.CACHE, 'driver': 'redis', 'host': self.gateway_address, 'port': 6399, 'database': '0'}, 201),
+                 ('POST', 'ai-router', {'node_id': self.node_id, 'cache_connection': self.CACHE, 'cliproxy_url': 'http://' + self.gateway_address + ':8317',
+                                        'cliproxy_management_key': 'cancel-proof-inert-key'}, 201),
+                 ('POST', 'extensions/tasks/enable', {}, 200)]
+        for method, path, body, expected in steps[:3]:
+            code, _, error = self.api(method, path, body)
+            require(code == expected, f'{method} {path}: expected HTTP {expected}, got {code} {error}')
+        self.terminal(int(self.admitted('POST', 'ai-router/task-guard', {}, 'task-guard')['id']), seconds=200)
+        code, _, error = self.api(*steps[3][:3])
+        require(code == 200, f'POST extensions/tasks/enable: expected HTTP 200, got {code} {error}')
+        self.record('extensions-before', self.extensions)
+
+    def restore_tasks(self):
+        if not self.extensions['tasks']:
+            self.api('POST', 'extensions/tasks/disable', {})
+        if not self.extensions['ai-router']:
+            self.api('DELETE', 'ai-router')
+            self.api('DELETE', f'database-connections/{self.CACHE}')
+            self.api('POST', 'extensions/ai-router/disable', {})
+        self.record('extensions-after', self.extensions)
 
     def cli(self, *args, form='json'):
         result = self.run.fleet.cli(list(args), timeout=600, form=form)

@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\Tasks;
 
-use App\Domain\Nodes\SwampNode;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationVersions;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskCancelIntent;
 use App\Domain\Tasks\TaskExecutionLock;
 use App\Models\Operation;
 use App\Models\Task;
@@ -31,6 +31,10 @@ final readonly class RustTaskCancel
             || ! $this->execution instanceof NativeTaskExecutionLock || ! extension_loaded('sockets')) {
             return null;
         }
+        $node = TaskCancelIntent::gatewayNode();
+        if ($node === null) {
+            return null;
+        }
         $store = $this->store();
         $qualification = file_get_contents(resource_path('tasks/cancel-qualification.sql'));
         if ($store === null || $qualification === false
@@ -48,7 +52,7 @@ final readonly class RustTaskCancel
         }
 
         $answer = $this->exchange($socket, $this->execution, $group->id, [
-            'group_id' => $group->id, 'project_id' => $group->project_id, 'node_id' => SwampNode::id(), 'version' => $version,
+            'group_id' => $group->id, 'project_id' => $group->project_id, 'node_id' => $node, 'version' => $version,
             'caller' => $caller, 'request_id' => $requestId, 'peer' => $peer,
             'key' => $this->keys->key, 'fingerprint' => $this->keys->fingerprint, 'store' => $store,
         ]);
@@ -119,14 +123,21 @@ final readonly class RustTaskCancel
     /** @return array{device:string,inode:string}|null */
     private function store(): ?array
     {
-        $pin = explode(':', config()->string('task_cancel.rust_store'));
+        $configured = config()->string('task_cancel.rust_store');
         $db = DB::connection();
-        if (count($pin) !== 2 || $db->getDriverName() !== 'sqlite' || $db->transactionLevel() !== 0) {
+        if ($db->getDriverName() !== 'sqlite' || $db->transactionLevel() !== 0) {
             return null;
         }
         $pdo = $db->getPdo();
         $path = $db->getDatabaseName();
         if ($pdo->inTransaction() || ! str_starts_with($path, '/') || realpath($path) !== $path || ! is_file($path)) {
+            return null;
+        }
+        // Without a configured pin, the database file this process has open names it; every check below still holds.
+        clearstatcache(true, $path);
+        $current = @stat($path);
+        $pin = explode(':', $configured !== '' ? $configured : ($current === false ? '' : $current['dev'].':'.$current['ino']));
+        if (count($pin) !== 2) {
             return null;
         }
         $statement = $pdo->query('PRAGMA database_list');
