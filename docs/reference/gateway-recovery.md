@@ -377,7 +377,7 @@ It atomically switches `/home/orbit/orbit` and `web/current`, reloads PHP-FPM, a
 
 ### Apply an env change
 
-Back up `/home/orbit/shared/gateway.env` at mode `0600` before editing. Because releases cache Laravel configuration, apply edits explicitly:
+Back up `/home/orbit/shared/gateway.env` at mode `0600` before editing. The forge and registry origins are the exception to the steps below: the Gateway reads them live, so set them with [`gateway:forges`](/reference/gateway-environment#set-the-origins). Because releases cache Laravel configuration, apply other edits explicitly:
 
 - **Container Gateway:** Run `sudo /usr/local/libexec/orbit-gateway-environment configure` on the Node.
 - **Host PHP-FPM Gateway:** Run `php /home/orbit/orbit/apps/gateway/artisan gateway:release:configure` as `orbit` to atomically rewrite `bootstrap/cache/config.php` (`0600`).

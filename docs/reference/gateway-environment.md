@@ -6,9 +6,9 @@ covers:
   - apps/gateway/app/Domain/Nodes/GatewayRuntimeFiles.php
   - apps/gateway/app/Actions/*/*Swamp*Credential*Action.php
   - apps/gateway/app/Console/Commands/*Swamp*Credential*Command.php
-  - apps/gateway/app/Console/Commands/InstallNestedFleetClubKeyCommand.php
-  - apps/gateway/app/Domain/Tasks/SwampReader*.php
-  - apps/gateway/app/Infrastructure/Tasks/SwampReaderEnvironment.php
+  - apps/gateway/app/Console/Commands/{InstallNestedFleetClubKeyCommand,GatewayForgesCommand}.php
+  - apps/{gateway/app/Domain/Forges/*.php,gateway-rust/src/forge_urls.rs}
+  - apps/gateway/app/{Domain/Tasks/SwampReader*.php,Infrastructure/Tasks/SwampReaderEnvironment.php}
   - apps/gateway/app/Infrastructure/SwampCredentials/*.php
 ---
 
