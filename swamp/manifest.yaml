@@ -29,6 +29,7 @@ additionalFiles:
   - ansible/library/orbit_static_php.py
   - ansible/library/orbit_migrate_env.py
   - ansible/tasks/artifact-fetch.yml
+  - ansible/tasks/phase-clock.yml
   - ansible/transport-exit-codes.json
   - ansible/operation-node-role-add.yml
   - ansible/operation-node-role-add-local-dns.yml
