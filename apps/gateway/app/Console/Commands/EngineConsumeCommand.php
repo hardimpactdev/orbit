@@ -57,7 +57,9 @@ final class EngineConsumeCommand extends Command
         $relayNotices = $relayTasks || $rustEngine
             || RustGatewayRouting::socket('vault') !== ''
             || RustGatewayRouting::socket('node_roles') !== ''
-            || config()->string('orbit.rust_analytics_disable_socket') !== '';
+            || config()->string('orbit.rust_analytics_disable_socket') !== ''
+            // A router-unset pair is released to the notice relay, which must then run to send it.
+            || config()->string('orbit.rust_cluster_router_unset_socket') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(

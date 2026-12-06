@@ -34,6 +34,9 @@ final class RustFirewallNotices
     /** @var array<int, true> The notice rows whose `orbit` event this process already published to the machine bus. */
     private array $busPublished = [];
 
+    /** While Reverb rests: every notice row up to this id is already on the bus, or gone. */
+    private int $busThrough = 0;
+
     public function __construct(private readonly RecordEventBroadcaster $broadcaster) {}
 
     /**
@@ -70,11 +73,13 @@ final class RustFirewallNotices
                 ->whereColumn('created_notice_id', 'rust_firewall_notices.id')
                 ->orWhereColumn('updated_notice_id', 'rust_firewall_notices.id');
         });
-        if (! $reverbOpen && $this->busPublished !== []) {
-            // Reverb rests: only notices the bus does not have yet need work.
-            $query->whereNotIn('id', array_keys($this->busPublished));
+        if (! $reverbOpen) {
+            // Reverb rests: only notices after the bus cursor can need bus work. One bound value, however long the outage.
+            $query->where('id', '>', $this->busThrough);
         }
         $held = [];
+        // In a resting pass the cursor follows the rows the bus has, up to the first one held back.
+        $advance = ! $reverbOpen;
         foreach ($query->orderBy('id')->limit(16)->get() as $row) {
             $id = (int) $row->id;
             $record = self::record((string) $row->type, (string) $row->notice);
@@ -86,6 +91,8 @@ final class RustFirewallNotices
                 continue;
             }
             if (isset($held[$record])) {
+                $advance = false;
+
                 continue;
             }
             try {
@@ -99,6 +106,7 @@ final class RustFirewallNotices
                 }
                 report($exception);
                 $held[$record] = true;
+                $advance = false;
 
                 continue;
             }
@@ -107,6 +115,9 @@ final class RustFirewallNotices
                     $this->broadcaster->publishBus($broadcast);
                 }
                 $this->busPublished[$id] = true;
+            }
+            if ($advance) {
+                $this->busThrough = $id;
             }
             if (! $reverbOpen) {
                 continue;

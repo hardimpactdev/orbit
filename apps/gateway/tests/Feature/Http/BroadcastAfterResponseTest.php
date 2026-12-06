@@ -445,6 +445,27 @@ it('keeps publishing later notices to the machine bus once each while Reverb ref
         ->and(DB::table('rust_firewall_notices')->count())->toBe(0);
 });
 
+it('moves the machine bus past the first page during a long Reverb outage, once per notice and in order', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    $reverb = reverb_recorder(failing: true);
+    $bus = NatsTestClient::install();
+    foreach (range(1, 40) as $id) {
+        DB::table('rust_firewall_notices')->insert(['type' => 'activity.created', 'fleet' => true, 'notice' => json_encode([
+            'id' => 100 + $id, 'request_id' => sprintf('11111111-2222-4333-8444-%012d', $id), 'command' => 'firewall:allow',
+            'status' => 'running', 'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null, 'duration_ms' => null,
+            'occurred_at' => '2026-01-01T00:00:00+00:00',
+        ], JSON_THROW_ON_ERROR)]);
+    }
+    $relay = app(RustFirewallNotices::class);
+    foreach (range(1, 5) as $tick) {
+        $relay->relay();
+    }
+
+    expect($reverb->sent)->toBe([])
+        ->and($bus->published)->toHaveCount(40)
+        ->and(DB::table('rust_firewall_notices')->count())->toBe(40);
+});
+
 it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
     $reverb = reverb_recorder();
