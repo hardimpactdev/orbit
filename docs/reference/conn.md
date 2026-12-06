@@ -398,7 +398,7 @@ All Conn endpoints live under `/api/v1/conn` and are summarized below:
 | `GET/POST /environments/{env}/threads/{thread}/usage` | [Thread usage](#thread-usage) snapshots and family totals |
 | `POST /environments/{env}/attention`, `POST /managed/attention` | Native and managed Conn Server attention event ingestion (behind `ORBIT_CONN_PUSH`) |
 | `GET /projects`, `GET /projects/{project}/branches`, `GET /projects/{project}/instances/check`, `POST /projects/{project}/instances` | Project discovery, branch listing, and clone creation |
-| `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy,t3-restart}`, `POST /nodes/{node}/t3-restart` | Clone workspace inspection, completion, removal, and T3 restarts |
+| `GET /instances/{instance}/work`, `POST /instances/{instance}/{complete,destroy}` | Clone workspace inspection, completion, and removal |
 | `GET /operations/{operation}`, `POST /operations/{operation}/cancel` | Conn Operation reads and cancellation |
 | `GET/POST /launches`, `GET /launches/{launch}`, `POST /launches/{launch}/{cancel,retry}` | Durable launch lifecycle |
 | `GET /tasks`, `GET /tasks/{task}` | Tasks panel reads |

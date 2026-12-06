@@ -2,6 +2,4 @@
 swamp/proof/conn/environment-restart.cases.yaml            conn:environment-restart
 apps/gateway/extensions/conn/routes/api.php                conn:environment-restart
 apps/gateway/extensions/conn/src/Domain/ConnDirectOperations.php conn:environment-restart
-apps/gateway-rust/src/families/conn_tasks/environment_restart.rs conn:environment-restart
-swamp/workflows/workflow-operation-conn-environment-restart.yaml conn:environment-restart
 tools/swamp-proof-guest/conn_renew.py                       conn:environment-restart

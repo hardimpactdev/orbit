@@ -90,7 +90,7 @@ Route::middleware([
         Route::post('instances/{instance_id}/destroy', [ConnInstancesController::class, 'destroy'])->whereNumber('instance_id')->name('conn:instance:destroy');
         Route::post('instances/{instance_id}/complete', [ConnInstancesController::class, 'complete'])->whereNumber('instance_id')->name('conn:instance:complete');
         Route::get('environments', [ConnEnvironmentsController::class, 'index'])->name('conn:environment:list');
-        // Operator commands: restart idle container T3 servers for their machine name (/reference/conn#restart-for-the-machine-name).
+        // Renew the Gateway session for an Instance server (/reference/conn#renewal-of-an-instance-server).
         Route::post('environments/{environment}/renew', [ConnEnvironmentsController::class, 'renew'])->name('conn:environment:renew');
         Route::get('environments/{environment}/session', [ConnSessionsController::class, 'show'])->name('conn:environment:session');
         Route::post('environments/{environment}/sessions/cleanup', [ConnEnvironmentsController::class, 'cleanup'])->name('conn:environment:cleanup');
