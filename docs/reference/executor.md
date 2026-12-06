@@ -183,6 +183,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.rename` | One container, matched by its full ID, moved to another name, stopped before or started after | Built; [its contract](#process-container-replacement) | `analytics.update`'s move aside and restore |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.signal` | One reload signal to one running container, whose run must stay the same | Built ([contract](#the-docker-family)) | The Prometheus reload of the Metrics exporter changes |
 | `docker.container.sweep` | The stopped one-shot containers of other Operations, removed by ID | Built; [its contract](#process-container-replacement) | `analytics.update`'s leftovers |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
@@ -198,6 +199,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.executable.version` | One digest-pinned executable run under its non-root owner to confirm a version | Built ([contract](#conditional-files-and-apt-observations)) | Check a prepared Process release |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
+| `file.overwrite_in_place` | One existing regular file rewritten through its own inode, guarded by its current digest | Built ([contract](#the-host-family)) | The Prometheus configuration publish under a single-file bind mount |
 | `file.private.match` | One private file compared with an admitted digest | Built ([contract](#host-identity-and-network-checks)) | Independent file check of `node.agent_rekey` |
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `file.sealed.ensure` | One private file written from a signed sealed box | Built ([contract](#host-identity-and-network-checks)) | Private write of `node.agent_rekey` |
@@ -707,6 +709,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | --- | --- | --- |
 | `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
 | `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
+| `file.overwrite_in_place` | `path`, `from_sha256`, `content` (a blob) | Rewrites the existing regular file through its own inode, keeping its owner, mode and inode, so a single-file bind mount in a running container sees the new bytes. Answers 0 when the file already holds the content. Refuses a link, a missing file (`file.overwrite_missing`) and a file that holds neither `from_sha256` nor the new bytes (`file.overwrite_changed`). |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
@@ -3320,6 +3323,7 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 | `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
 | `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
 | `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
+| `docker.container.signal` | `name`, `signal` (`HUP`, `USR1` or `USR2`), `timeout_seconds`, optional `socket` | Sends the signal to the running container through the Docker Engine API and answers `{"id", "started_at", "signal"}`. A stopped container fails `docker.container_not_running`. A run after the signal that is not the same run fails `docker.signal_replaced_run`: a reload never restarts. |
 | `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
 | `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
 

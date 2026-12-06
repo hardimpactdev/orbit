@@ -1107,6 +1107,62 @@ pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("docker.input_invalid", detail)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    signal: String,
+    timeout_seconds: u64,
+}
+
+/// The signals a reload may send. A reload never stops a container: TERM, KILL and INT are not on the list.
+const SIGNALS: &[&str] = &["HUP", "USR1", "USR2"];
+
+/// Sends one reload signal to one running container and answers its run, which must be the same before and after: the
+/// signal reloads the process in place and never replaces the run. Repeating it sends the signal again, as a reload may.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape or a signal not on the reload list;
+/// `docker.container_missing` for a missing container; `docker.container_not_running` for a stopped one;
+/// `docker.api_failed` for a request Docker refuses or answers unexpectedly; `docker.signal_replaced_run` when the run
+/// after the signal is not the run it was sent to.
+pub fn container_signal(input: &Value) -> Result<Value, Failure> {
+    let input: SignalInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if !SIGNALS.contains(&input.signal.as_str()) {
+        return Err(invalid("signal"));
+    }
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let before = read(&docker, &input.name)?.ok_or_else(|| {
+        Failure::new("docker.container_missing", format!("{} is missing", input.name))
+    })?;
+    if before.status != "running" {
+        return Err(Failure::new(
+            "docker.container_not_running",
+            format!("{} is {}", input.name, before.status),
+        ));
+    }
+    let url = format!("/containers/{}/kill?signal={}", before.id, input.signal);
+    match docker.request("POST", &url)? {
+        Answer { status: 204, .. } => {}
+        other => return Err(unexpected(&url, &other)),
+    }
+    let after = read(&docker, &input.name)?;
+    match after {
+        Some(after) if after.id == before.id && after.started_at == before.started_at && after.status == "running" => {
+            Ok(json!({"id": after.id, "started_at": after.started_at, "signal": input.signal}))
+        }
+        other => Err(Failure::new(
+            "docker.signal_replaced_run",
+            format!("{}: the run after {} is {other:?}", input.name, input.signal),
+        )),
+    }
+}
+
 fn check(socket: Option<&str>, name: &str, timeout: u64, stop: Option<u64>) -> Result<(), Failure> {
     target(socket, name, timeout)?;
     if stop.unwrap_or(10) >= timeout {

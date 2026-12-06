@@ -33,7 +33,7 @@ mod tests;
 pub use api::NodeSystem;
 pub use configured::{container_configured_create, container_configured_health};
 pub use container::{
-    container_ensure, container_read, container_read_presence, container_restart, Attempt,
+    container_ensure, container_read, container_read_presence, container_restart, container_signal, Attempt,
     Container, Restart,
 };
 pub use image::image_ensure;

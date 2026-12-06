@@ -3230,3 +3230,33 @@ fn config_apply_guarded_link_restores_with_the_configuration_and_replays() {
     assert_eq!(selected(), std::path::Path::new("new-release"));
     assert_eq!(config_apply(&fake, &order), Ok(0));
 }
+
+#[test]
+fn file_overwrite_in_place_keeps_the_inode_and_repeats_as_no_change() {
+    let mut fake = Fake::new();
+    fake.write("/etc/orbit/metrics/prometheus.yml", b"old\n");
+    let content = fake.put(b"new config\n");
+    let before = fs::metadata(fake.path("/etc/orbit/metrics/prometheus.yml")).expect("meta").ino();
+    let order = json!({"path": "/etc/orbit/metrics/prometheus.yml", "from_sha256": sha256(b"old\n"), "content": content});
+    assert_eq!(file_overwrite_in_place(&fake, &order).expect("rewrite"), 1);
+    assert_eq!(fake.read("/etc/orbit/metrics/prometheus.yml"), b"new config\n");
+    assert_eq!(fs::metadata(fake.path("/etc/orbit/metrics/prometheus.yml")).expect("meta").ino(), before, "the same inode");
+    assert_eq!(file_overwrite_in_place(&fake, &order).expect("repeat"), 0, "a repeat changes nothing");
+}
+
+#[test]
+fn file_overwrite_in_place_refuses_a_changed_file_a_missing_file_and_a_link() {
+    let mut fake = Fake::new();
+    fake.write("/etc/orbit/metrics/prometheus.yml", b"someone else\n");
+    let content = fake.put(b"new\n");
+    let order = |path: &str, from: &[u8]| json!({"path": path, "from_sha256": sha256(from), "content": content.clone()});
+    let changed = file_overwrite_in_place(&fake, &order("/etc/orbit/metrics/prometheus.yml", b"old\n")).expect_err("changed");
+    assert_eq!(changed.code, "file.overwrite_changed");
+    assert_eq!(fake.read("/etc/orbit/metrics/prometheus.yml"), b"someone else\n");
+    let gone = file_overwrite_in_place(&fake, &order("/etc/orbit/metrics/absent.yml", b"old\n")).expect_err("missing");
+    assert_eq!(gone.code, "file.overwrite_missing");
+    std::os::unix::fs::symlink(fake.path("/etc/orbit/metrics/prometheus.yml"), fake.path("/etc/orbit/metrics/link.yml")).expect("link");
+    let link = file_overwrite_in_place(&fake, &order("/etc/orbit/metrics/link.yml", b"someone else\n")).expect_err("link");
+    assert_eq!(link.code, "file.overwrite_missing");
+    assert_eq!(fake.read("/etc/orbit/metrics/prometheus.yml"), b"someone else\n", "a link is never followed");
+}
