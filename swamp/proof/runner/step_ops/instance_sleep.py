@@ -2,7 +2,6 @@
 
 import json
 import shlex
-import time
 
 import registry
 from clone_lifecycle import anonymous_origin, require, wait_for
@@ -301,9 +300,12 @@ time.sleep(300)
 def sleep_idle_sweep(run, args):
     lane = lane_for(run)
     instance = lane.renewed
-    call = ('orbit:runtime-hibernator', f'--instance={instance}', '--idle-seconds=60')
+    idle_seconds = 60
+    call = ('orbit:runtime-hibernator', f'--instance={instance}', f'--idle-seconds={idle_seconds}')
     lane.gateway_php(*call)
-    time.sleep(61)
+    wait_for(lambda: lane.db(f"""SELECT id FROM instance_runtimes WHERE instance_id={instance}
+        AND unixepoch('now') - unixepoch(idle_watch_started_at) >= {idle_seconds}"""),
+             'the scoped sweep did not complete its idle watch', idle_seconds + 15, interval=1)
     lane.gateway_php(*call)
     row = lane.db(f"""SELECT id FROM operations WHERE kind='instance.sleep'
         AND target_id={instance} AND triggered_by='hibernation-sweep' ORDER BY id DESC LIMIT 1""")
