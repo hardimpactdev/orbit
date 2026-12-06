@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. `app-prod` adds `host` and `incus` for [`env:import`](/cli/env/import), which reads a production home's or serving release container's `.env` and checks that container's identity.
 
 | Path | Content |
 | --- | --- |
@@ -765,6 +765,7 @@ The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Bot
 | State | Guard | Result |
 | --- | --- | --- |
 | `file` | `expect_absent: true`, with blob `content` and `owner` | Publishes without replacing an existing entry and returns 1. An existing single-link regular file with the exact digest, owner and mode returns 0. |
+| `file` | `owner_line`, one plain line the content also holds, such as `X-Orbit-Process-ID=<id>` | Writes a missing file, or replaces a live file that holds that whole line. Any other file fails `file.owner_mismatch` unchanged. Excludes `expect_absent` and `from_sha256`. |
 | `absent` | `from_revision: {sha256, uid, gid, mode}`, with numeric UID and GID and an octal mode string | Unlinks only a single-link regular file matching the revision and returns 1. A path already absent returns 0. |
 
 Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combine neither form with another file guard. Guarded absence requires a nonrecursive unlink.
@@ -903,7 +904,9 @@ The sealed message binds the signed action, step, Node and complete input with `
 | --- | --- | --- |
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
 | `systemd.unit.active_list` | `patterns`, one to eight service globs of letters, digits, `:_.@-` and `*` ending in `.service`, and `timeout_seconds` from 1 to 10 | `{"units":[]}` with the matching active service names, sorted. It runs `systemctl list-units --state=active --type=service` with the patterns after `--`. The read fails with `systemd.unit_active_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
-| `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
+| `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, a failed bus read, malformed output, or a listing above 64 KiB or 128 units. |
+
+`systemd.unit.failed_list` reads systemd's `ListUnitsFiltered(["failed"])` over the system bus, not through `systemctl`. A failed bus read fails it like a command failure.
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
 
@@ -1422,7 +1425,7 @@ Each call runs the same fixed `systemctl` argv as on the Node, as root inside th
 
 `<limit>` is the call's own limit, in seconds and milliseconds: the read's `budget_ms`, or what is left of the restart's budget. The outer `incus` runs under the same limit. Driver decision, 2026-11-30: this is targeting under decision (a) of [Git inside an instance](#git-inside-an-instance). The argv is fixed, the unit name is checked, and no field of the order names a user. It runs as root, unlike Git's `at`, because the system manager needs root for a restart.
 
-Before the first `systemctl` call, `incus query /1.0/instances/<name>/state?project=<project>` reads the instance's state, with the project percent-encoded because `incus query` takes no `--project`. It never starts the instance. A state other than `Running`, an instance or project that is not there, or a state that does not read fails `unit.read_failed` for the read, `unit.restart_failed` for the restart and `unit.signal_failed` for the signal, before any call inside. The answers, codes, limits and order of calls are the same as on the Node.
+Before the first `systemctl` call, `GET /1.0/instances/<name>/state?project=<project>` on the Node's own Incus REST API reads the instance's state, with the project percent-encoded in the request. No `incus` CLI process starts. It never starts the instance. A state other than `Running`, an instance or project that is not there, or a state that does not read fails `unit.read_failed` for the read, `unit.restart_failed` for the restart and `unit.signal_failed` for the signal, before any call inside. The answers, codes, limits and order of calls are the same as on the Node.
 
 A restart or a signal with `at` is at most once per order, as on the Node, and a signal reaches the main process the instance's systemd names; its answer's `main_pid` is the instance's own. The parity restart runs on the Node only: `at` with `parity` fails `host.input_invalid`.
 
@@ -1438,10 +1441,10 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container. It reads Incus through the Node's own REST API over its unix socket (`GET`, the project percent-encoded in the request), so no `incus` CLI process starts:
 
-1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
-2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
+1. `/1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
+2. `/1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
 3. The state must read `Running`, with an init pid above 1.
 4. `/proc/<pid>` is opened once as a directory. Its cgroup v2 path must start with the instance's payload cgroup (below).
 5. Its `mnt` and `uts` namespaces must differ from the executor's own.
@@ -1456,6 +1459,8 @@ Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH |
 - Only a regular file is then opened for reading, through `/proc/self/fd/<n>`, and checked again. Nothing else is ever opened for reading.
 - A read stops at its cap plus one byte. A larger file is refused.
 - A write creates a fresh entry in the parent with `O_CREAT | O_EXCL | O_NOFOLLOW`. A name that is there fails, whether it is a link or another hard link of some file.
+
+**Owner of a sealed guest read.** `file.read` with `seal_to` and `at` answers the file's `uid` and `gid` as the instance sees them (through its `uid_map` and `gid_map`, as `account.read` with `at` answers an account) and its `mode`, from the descriptor whose bytes it read. [`env:import`](/cli/env/import) requires that owner to be the Instance user.
 
 **Path bounds.** The path of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
@@ -1491,7 +1496,7 @@ The kernel name is read and, where it differs, set through that descriptor by a 
 
 Both are read back. The file's bytes, uid, gid and mode must all be the ones written, and the kernel name the one asked. The read-back opens the entry again without following it. A read-back that differs fails `hostname.not_converged`; a pid that changed, a failed write, rename or `sethostname` fails `hostname.ensure_failed`. It answers the number of the two that changed.
 
-**`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. `incus query` first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
+**`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. The Incus REST API first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
 
 With `systemd.unit.ensure_activity_at`, a strict guest order can omit `enabled` and set `state` to `running` or `stopped`. The executor changes only the unit's activity and checks that its boot policy stayed the same.
 
@@ -1587,7 +1592,7 @@ For `file.ensure` with `state: link`, the optional `expected` guard accepts `{"s
 
 `file.download.ensure` takes `path`, an HTTPS `url`, `sha256`, `max_bytes` (1–268435456), `budget_ms` (1–90000), `owner` and `expected`. Use `"absent"` to require an absent destination or `{"sha256":"…"}` to replace an existing revision (feature `file.download.ensure_expected_digest`). For replacement, the caller holds its publication lease across the signed orders. The executor checks the old digest before the transfer and again before the atomic rename. The executor owns the file and its parent directory. Their modes disallow writes by other users, and the file mode disallows special bits.
 
-The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
+The fixed client follows up to three HTTPS redirects to the original host or an explicit host in `redirect_hosts`. It validates the digest before publishing the name atomically. The result reports `changes`, `sha256`, `uid`, `gid` and `mode`. The client runs with a cleared environment except for the service's proxy settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lower-case forms), so a Node whose executor unit sets a proxy downloads through it. An existing entry with unexpected content or metadata returns `owned_revision_conflict`.
 
 `file.executable.version` takes absolute `path` and `working_directory`, a SHA-256 digest, positive numeric `uid` and `gid`, a typed `probe`, a `version` string and `seconds` from 1 to 10. The probe is one of `long_version` (`--version`), `short_version` (`-V`), `version_subcommand` (`version`) or `help` (`--help`). Nodes advertise `file.executable.version_typed_probe` for this input contract.
 
@@ -1880,7 +1885,7 @@ A guarded guest restart can also take `expect_members`, a sorted list of 1 to 25
 
 #### Transient service observation
 
-`systemd.transient.exec.read` takes one plain service `unit`, expected `boot_id`, `launch_id`, optional `invocation_id`, and `budget_ms` from 1,000 to 300,000. IDs are 32 lowercase hexadecimal digits. The service must be transient and have the manager description `transient execution <launch_id>`. A supplied invocation ID must match exactly.
+`systemd.transient.exec.read` takes one plain service `unit`, expected `boot_id`, `launch_id`, optional `invocation_id`, and `budget_ms` from 1,000 to 300,000. It reads the manager over the system bus (`LoadUnit` and `GetAll`), not through `systemctl`. IDs are 32 lowercase hexadecimal digits. The service must be transient and have the manager description `transient execution <launch_id>`. A supplied invocation ID must match exactly.
 
 The read reports `pending`, `running`, `quiescent`, `exited`, `signalled`, or `timed_out` and includes the identity and manager active state. A quiescent service is still loaded but inactive with no job or invocation. Terminal evidence includes `exit_monotonic_us` and the exit code or signal where available. `boot_changed` means the previous boot ended. `absent` means the manager currently shows an unloaded, inactive service with no job. The caller needs its durable launch record to determine the outcome of an earlier request. A mismatch or incomplete observation fails the read.
 
@@ -1919,6 +1924,8 @@ On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.r
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
 `systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature. With `"replay": "first"` (feature `systemd.unit.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
+
+On the Node every read of this action (also `template`, `stability`, `effective` and `runtime`) goes through systemd's D-Bus API on the system bus (`/run/dbus/system_bus_socket`): `LoadUnit`, then `Properties.GetAll` of every interface, printed exactly as `systemctl show` prints the same properties, so no `systemctl` process starts. An unreachable bus fails the read like a failed `show`; there is no `systemctl` fallback. systemd's private socket is not used for these reads: zbus 5.19 refuses the sender field of its replies. Inside a guest (`at`) the same `systemctl show` runs there.
 
 A parity restart takes, besides `unit` and `budget_ms` (the limit of each read and of the boot policy's call):
 
@@ -2006,7 +2013,7 @@ An object with any other member is a request. curl keeps `--fail`, and adds `--m
 
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
-`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
+`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Node's own Incus REST API (`/1.0/instances/<name>/state`, no `incus` CLI process), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
 
 Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
 
@@ -2089,6 +2096,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file`, or a FIFO, socket or device `fstat`ed through its `O_PATH` entry |
 | `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.owner_line` | `file.ensure` | `owner_line` replaces a live plain file only when it holds the order's own marker line, and writes a missing one |
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |

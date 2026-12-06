@@ -391,3 +391,37 @@ fn directory_publish_refuses_ownership_symlinks_and_an_unwritten_note_before_eff
     assert!(system.path("/source").is_dir());
     assert!(!system.path("/published").exists());
 }
+
+#[test]
+fn file_ensure_owner_line_writes_a_missing_or_marked_file_and_refuses_any_other() {
+    let mut system = Fake::new();
+    let marker = "X-Orbit-Process-ID=7";
+    let unit = system.put(b"[Unit]\nX-Orbit-Process-ID=7\nDescription=new\n");
+    let order = json!({
+        "state": "file", "path": "/unit", "content": unit,
+        "owner": {"user": "self", "group": "self", "mode": "0644"}, "owner_line": marker
+    });
+    // A missing file is written, and a repeat changes nothing.
+    assert_eq!(file_ensure(&system, &order), Ok(1));
+    assert_eq!(file_ensure(&system, &order), Ok(0));
+    // An earlier render of the same Process (its marker, other bytes) is converged.
+    system.write("/unit", b"[Unit]\r\nX-Orbit-Process-ID=7\r\nDescription=old\r\n");
+    assert_eq!(file_ensure(&system, &order), Ok(1));
+    assert_eq!(system.read("/unit"), b"[Unit]\nX-Orbit-Process-ID=7\nDescription=new\n");
+    // Another Process's file, or one without the marker, is refused untouched; a marker inside a longer line is not the marker.
+    for foreign in [&b"[Unit]\nX-Orbit-Process-ID=8\n"[..], b"[Unit]\nDescription=hand made\n", b"# X-Orbit-Process-ID=7 copied\n"] {
+        system.write("/unit", foreign);
+        assert_eq!(file_ensure(&system, &order).expect_err("foreign").code, "file.owner_mismatch");
+        assert_eq!(system.read("/unit"), foreign);
+    }
+    // The line must be plain, alone as a guard, and held by the content itself.
+    for (field, value) in [("owner_line", json!("")), ("owner_line", json!("a\nb")), ("expect_absent", json!(true)), ("from_sha256", json!(sha256(b"x")))] {
+        let mut wrong = order.clone();
+        wrong[field] = value;
+        assert_eq!(file_ensure(&system, &wrong).expect_err(field).code, "host.input_invalid");
+    }
+    let mut unmarked = order;
+    unmarked["owner_line"] = json!("X-Orbit-Process-ID=9");
+    system.write("/unit", b"[Unit]\nX-Orbit-Process-ID=9\n");
+    assert_eq!(file_ensure(&system, &unmarked).expect_err("content without the line").code, "host.input_invalid");
+}

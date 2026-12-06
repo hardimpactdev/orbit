@@ -116,6 +116,14 @@ fn me() -> (u32, u32) {
 }
 
 impl System for Fake {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -1151,6 +1159,14 @@ struct Late {
 }
 
 impl System for Late {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.fake.root()
     }
@@ -2744,6 +2760,14 @@ impl Systemd {
 }
 
 impl System for Systemd {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunClean)
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
