@@ -16,8 +16,6 @@ it('enables proof on managed Linux Nodes and adds firewall from agent 0.16.0', f
         ->and($intent('0.16.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nproof\n"])
         ->and($intent('0.56.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nproof\n"]);
 })->with([
-    'production app' => [[RoleName::AppProd]],
-    'production app and router' => [[RoleName::AppProd, RoleName::Router]],
     'ingress' => [[RoleName::Ingress]],
     'router and ingress' => [[RoleName::Router, RoleName::Ingress]],
     'swamp' => [[RoleName::Swamp]],
@@ -105,10 +103,20 @@ it('enables the host primitives where Route steps run, app-dev and vpn, only onc
         ->toBe("firewall\nhost\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("dns\nfirewall\nproof\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("dns\nfirewall\nhost\nproof\n")
-        // The Gateway's own Node and app-prod run no Route step, so they get no host primitive.
-        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
-        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nproof\n");
+        // The Gateway's own Node runs no Route step, so it gets no host primitive.
+        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nproof\n");
 });
+
+it('enables the production clone families on app-prod, each once the pinned delivery knows it', function (array $roles) use ($artifacts): void {
+    $intent = fn (string $version): ?string => NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], $version)['enabled'] ?? null;
+
+    expect($intent('0.16.0'))->toBe("firewall\nproof\n")
+        ->and($intent('0.36.0'))->toBe("firewall\nhost\nproof\nroute\n")
+        ->and($intent('0.56.0'))->toBe("firewall\ngit\nhost\nproof\nroute\n");
+})->with([
+    'production app' => [[RoleName::AppProd]],
+    'production app and router' => [[RoleName::AppProd, RoleName::Router]],
+]);
 
 it('enables the Incus primitives on app-dev, the role that runs Incus instances, only once the pinned delivery knows the incus family', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.38.0')['enabled'] ?? null)

@@ -53,6 +53,13 @@ final readonly class NodeExecutorInput
             'dns',
             'host',
         ],
+        // A production clone runs on its app-prod Node: its account and files (`host`), its checkout (`git`) and its preview
+        // Route's key and request (`route`).
+        RoleName::AppProd->value => [
+            'git',
+            'host',
+            'route',
+        ],
     ];
 
     /**
