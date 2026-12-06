@@ -545,10 +545,10 @@ mod tests {
         };
         let (origin, proxied, direct) = attempt("localhost");
         assert!(proxied.starts_with(format!("CONNECT {origin} HTTP/1.1").as_bytes()), "{}", String::from_utf8_lossy(&proxied));
-        assert!(direct.is_empty());
+        assert_eq!(direct, b"");
         // Excluded: the client opens TLS to the origin itself (a handshake record, 0x16), and the proxy sees nothing.
         let (_, proxied, direct) = attempt("127.0.0.1");
-        assert!(proxied.is_empty());
+        assert_eq!(proxied, b"");
         assert_eq!(direct.first(), Some(&0x16));
     }
 
