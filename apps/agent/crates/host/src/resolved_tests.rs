@@ -133,12 +133,11 @@ impl Fake {
     }
 
     fn write(&self, argv: &[String]) -> Result<String, String> {
-        if let [program, verb, link] = argv
-            && program == "resolvectl"
-            && verb == "revert"
-        {
-            self.links.borrow_mut().remove(link.as_str());
-            return Ok(String::new());
+        if let [program, verb, link] = argv {
+            if program == "resolvectl" && verb == "revert" {
+                self.links.borrow_mut().remove(link.as_str());
+                return Ok(String::new());
+            }
         }
         let [program, verb, link, rest @ ..] = argv else {
             return Err(format!("not a resolvectl argv: {argv:?}"));
