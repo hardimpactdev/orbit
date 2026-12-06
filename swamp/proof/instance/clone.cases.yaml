@@ -75,6 +75,7 @@ cases:
 
   - id: failed-preview-is-withdrawn
     batch: prod-clone-preview
+    fails_today: a failed local step of the receipt plan is not recorded, so a clone whose preview probe fails stays at probe-0 (sent, no error) and is resent until its run budget (fix/receipt-plan-local-step-failure)
     covers: []
     summary: >-
       Fault: app-prod drops the Gateway's TLS connections, so the clone fails at its preview probe after the site is written. The
@@ -94,6 +95,7 @@ cases:
 
   - id: retry-adopts-its-own-account
     batch: prod-clone-retry
+    fails_today: a failed local step of the receipt plan is not recorded, so a clone whose preview probe fails stays at probe-0 (sent, no error) and is resent until its run budget (fix/receipt-plan-local-step-failure)
     covers: []
     summary: >-
       A clone fails at its preview probe (fault) after it created the account and wrote its marker. The identical request, repeated
