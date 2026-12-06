@@ -769,7 +769,8 @@ mod tests {
             },
         });
         let graph = build(&input).expect("clone graph");
-        let step = |name| graph.iter().find(|step| step.name == name).expect("step");
+        let step =
+            |name: &str| -> &Step { graph.iter().find(|step| step.name == name).expect("step") };
         assert_eq!(step(ACCOUNT_BEFORE).after, ["clone-ready"]);
         assert_eq!(step("clone-adopt-check").after, [MARKER]);
         assert_eq!(step("clone-state").after, ["clone-adopt-check"]);
