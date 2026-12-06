@@ -42,7 +42,10 @@ pub(crate) fn register(routing: &mut Routing) {
             "/v1/nodes/{node}/firewall-rules/remove",
             firewall_remove::remove,
         );
-        route.post("/v1/nodes/{node}/firewall/migrate", crate::firewall_migrate::migrate);
+        route.post(
+            "/v1/nodes/{node}/firewall/migrate",
+            crate::firewall_migrate::migrate,
+        );
         route.get("/v1/firewall-rules", firewall_list::list);
         route.post(
             "/v1/metrics/credentials/reset",
@@ -183,8 +186,10 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     },
     super::EngineHandler {
         supports: |kind| {
-            matches!(kind, "firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.migrate")
-                || crate::route_engine::for_kind(kind)
+            matches!(
+                kind,
+                "firewall.allow" | "firewall.deny" | "firewall.remove" | "firewall.migrate"
+            ) || crate::route_engine::for_kind(kind)
                 || host_control(kind)
         },
         advance: |id, deadline| Box::pin(crate::engine::advance_core(id, deadline)),

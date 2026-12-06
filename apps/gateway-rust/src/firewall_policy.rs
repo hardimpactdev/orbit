@@ -88,7 +88,9 @@ fn overlap(a_protocol: &str, a_port: &str, b_protocol: &str, b_port: &str) -> bo
 }
 
 fn network(source: &str) -> Option<(Vec<u8>, u32)> {
-    let (address, bits) = source.split_once('/').map_or((source, None), |(a, b)| (a, Some(b)));
+    let (address, bits) = source
+        .split_once('/')
+        .map_or((source, None), |(a, b)| (a, Some(b)));
     let ip: IpAddr = address.parse().ok()?;
     let bytes = match ip {
         IpAddr::V4(v4) => v4.octets().to_vec(),
@@ -110,7 +112,8 @@ pub(crate) fn contains(wide: &str, narrow: &str) -> bool {
     if narrow == "any" {
         return false;
     }
-    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (network(wide), network(narrow)) else {
+    let (Some((wide, wide_bits)), Some((narrow, narrow_bits))) = (network(wide), network(narrow))
+    else {
         return false;
     };
     if wide.len() != narrow.len() || narrow_bits < wide_bits {
@@ -125,7 +128,9 @@ pub(crate) fn contains(wide: &str, narrow: &str) -> bool {
         return true;
     }
     let mask = 0xFFu8 << (8 - rest);
-    wide.get(whole).zip(narrow.get(whole)).is_some_and(|(w, n)| w & mask == n & mask)
+    wide.get(whole)
+        .zip(narrow.get(whole))
+        .is_some_and(|(w, n)| w & mask == n & mask)
 }
 
 /// FirewallRuleOrder::sort: by id, each placed above the first earlier rule that overlaps it and is broader.
@@ -137,7 +142,8 @@ pub(crate) fn order(rows: &[OperatorRow]) -> Vec<OperatorRow> {
         let at = placed
             .iter()
             .position(|other| {
-                overlap(&rule.protocol, &rule.port, &other.protocol, &other.port) && contains(other.source(), rule.source())
+                overlap(&rule.protocol, &rule.port, &other.protocol, &other.port)
+                    && contains(other.source(), rule.source())
             })
             .unwrap_or(placed.len());
         placed.insert(at, rule);
@@ -235,7 +241,10 @@ fn managed(rule: &DesiredRule) -> Result<Vec<Value>, Unrenderable> {
             put("saddr", saddr.clone());
             put("daddr", daddr.clone());
             put("protocol", protocol.map(str::to_owned));
-            put("sport", (rule.source_port != "any").then(|| rule.source_port.clone()));
+            put(
+                "sport",
+                (rule.source_port != "any").then(|| rule.source_port.clone()),
+            );
             put("dport", (rule.port != "any").then(|| rule.port.clone()));
             out
         })
@@ -256,7 +265,10 @@ fn guards(allow: &DesiredRule, deny: &DesiredRule) -> bool {
 
 /// The catalog of one hook in the total order: managed pairs, then broad managed allows.
 fn managed_order<'a>(catalog: &'a [DesiredRule], direction: &str) -> Vec<&'a DesiredRule> {
-    let hook: Vec<&DesiredRule> = catalog.iter().filter(|r| r.direction == direction).collect();
+    let hook: Vec<&DesiredRule> = catalog
+        .iter()
+        .filter(|r| r.direction == direction)
+        .collect();
     let mut placed: Vec<&DesiredRule> = Vec::new();
     for deny in hook.iter().filter(|r| r.action == "deny") {
         for allow in hook.iter().filter(|a| guards(a, deny)) {
@@ -279,9 +291,18 @@ fn managed_order<'a>(catalog: &'a [DesiredRule], direction: &str) -> Vec<&'a Des
 /// # Errors
 ///
 /// A catalog rule the policy cannot express.
-pub(crate) fn rules(catalog: &[DesiredRule], rows: &[OperatorRow]) -> Result<(Vec<Value>, Vec<Value>), Unrenderable> {
-    if let Some(odd) = catalog.iter().find(|r| r.direction != "in" && r.direction != "fwd") {
-        return Err(Unrenderable(format!("{}: direction {}", odd.comment, odd.direction)));
+pub(crate) fn rules(
+    catalog: &[DesiredRule],
+    rows: &[OperatorRow],
+) -> Result<(Vec<Value>, Vec<Value>), Unrenderable> {
+    if let Some(odd) = catalog
+        .iter()
+        .find(|r| r.direction != "in" && r.direction != "fwd")
+    {
+        return Err(Unrenderable(format!(
+            "{}: direction {}",
+            odd.comment, odd.direction
+        )));
     }
     let ordered = order(rows);
     let mut input: Vec<Value> = ordered.iter().flat_map(operator_input).collect();
@@ -293,14 +314,24 @@ pub(crate) fn rules(catalog: &[DesiredRule], rows: &[OperatorRow]) -> Result<(Ve
         forward.extend(managed(rule)?);
     }
     for bridge in DOCKER_BRIDGES {
-        forward.push(json!({"comment": "orbit:docker-bridges", "action": "accept", "oifname": bridge}));
-        forward.push(json!({"comment": "orbit:docker-bridges", "action": "accept", "iifname": bridge}));
+        forward.push(
+            json!({"comment": "orbit:docker-bridges", "action": "accept", "oifname": bridge}),
+        );
+        forward.push(
+            json!({"comment": "orbit:docker-bridges", "action": "accept", "iifname": bridge}),
+        );
     }
     Ok((input, forward))
 }
 
 /// The policy without its generation, and the hash of that content.
-pub(crate) fn content(mode: Mode, confirm: Option<u32>, ports: &[u16], input: Vec<Value>, forward: Vec<Value>) -> (Value, String) {
+pub(crate) fn content(
+    mode: Mode,
+    confirm: Option<u32>,
+    ports: &[u16],
+    input: Vec<Value>,
+    forward: Vec<Value>,
+) -> (Value, String) {
     let mut body = json!({
         "table": TABLE, "mode": mode.name(), "wireguard_interface": WIREGUARD_INTERFACE, "wireguard_ports": ports,
         "input": input, "forward": forward,
@@ -326,7 +357,10 @@ pub(crate) enum Computed {
 }
 
 /// The Node's operator rules that the policy holds: `provisioning` and `active`.
-pub(crate) async fn operator_rows(tx: &mut AnyTransaction<'_>, node: i64) -> laravel::Result<Vec<OperatorRow>> {
+pub(crate) async fn operator_rows(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+) -> laravel::Result<Vec<OperatorRow>> {
     tx.query(
         "select id, action, port, protocol, source from firewall_rules where node_id = ? \
          and status in ('provisioning', 'active') order by id",
@@ -338,7 +372,12 @@ pub(crate) async fn operator_rows(tx: &mut AnyTransaction<'_>, node: i64) -> lar
 
 /// Computes the Node's policy in the admitting transaction and records its generation: the same generation as before
 /// when the content is the same, else the next one.
-pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, confirm: Option<u32>) -> laravel::Result<Computed> {
+pub(crate) async fn compute(
+    tx: &mut AnyTransaction<'_>,
+    node: i64,
+    mode: Mode,
+    confirm: Option<u32>,
+) -> laravel::Result<Computed> {
     let catalog = match firewall_desired::desired_rules(tx, node).await {
         Ok(catalog) => catalog,
         Err(DesiredError::Db(error)) => return Err(error),
@@ -349,7 +388,10 @@ pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, 
         Ok(rules) => rules,
         Err(odd) => return Ok(Computed::Unrenderable(odd)),
     };
-    let hub: u16 = crate::firewall::vpn_port(tx).await?.parse().unwrap_or(51820);
+    let hub: u16 = crate::firewall::vpn_port(tx)
+        .await?
+        .parse()
+        .unwrap_or(51820);
     let (mut body, hash) = content(mode, confirm, &[hub], input, forward);
     #[derive(laravel::db::FromRow)]
     struct Generation {
@@ -362,7 +404,9 @@ pub(crate) async fn compute(tx: &mut AnyTransaction<'_>, node: i64, mode: Mode, 
         .select_one_as::<Generation>()
         .await?
         .ok_or_else(|| laravel::abort_with(500, "firewall.node_missing"))?;
-    let generation = if current.firewall_policy_sha.as_deref() == Some(hash.as_str()) && current.firewall_generation > 0 {
+    let generation = if current.firewall_policy_sha.as_deref() == Some(hash.as_str())
+        && current.firewall_generation > 0
+    {
         current.firewall_generation
     } else {
         let next = current.firewall_generation + 1;
@@ -417,15 +461,25 @@ pub(crate) fn refusal(computed: Computed) -> Option<crate::activity_http::Answer
 /// Binds an admitted firewall change's run: on a ufw Node the one `ufw.ensure_rule` step, on an `nft` Node one
 /// `firewall.policy.apply` step with the Node's whole policy, computed here from the committed rows. A policy that cannot
 /// be computed refuses the change; the caller rolls the transaction back.
-pub(crate) async fn start(tx: &mut AnyTransaction<'_>, id: i64, node: i64) -> laravel::Result<Option<crate::activity_http::Answer>> {
+pub(crate) async fn start(
+    tx: &mut AnyTransaction<'_>,
+    id: i64,
+    node: i64,
+) -> laravel::Result<Option<crate::activity_http::Answer>> {
     if backend(tx, node).await? != "nft" {
         crate::engine::record_start(tx, id, node).await?;
         return Ok(None);
     }
     match compute(tx, node, Mode::Enforce, None).await? {
         Computed::Policy(policy) => {
-            crate::engine::record_start_with(tx, id, node, &[("ensure-0", crate::engine::POLICY_ACTION)], Some(json!({"ensure-0": policy})))
-                .await?;
+            crate::engine::record_start_with(
+                tx,
+                id,
+                node,
+                &[("ensure-0", crate::engine::POLICY_ACTION)],
+                Some(json!({"ensure-0": policy})),
+            )
+            .await?;
             Ok(None)
         }
         other => Ok(refusal(other)),

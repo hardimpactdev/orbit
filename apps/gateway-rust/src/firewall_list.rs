@@ -348,7 +348,9 @@ async fn for_node(node: &ListedNode, managed: bool, live: bool) -> Result<Value,
     let fact = if linux {
         // FirewallInspectionInput::expected() lists the operator rules by port, protocol and source.
         let mut fact = gateway_db()?
-            .query("select data, observed_at from node_facts where node_id = ? and kind = ? limit 1")
+            .query(
+                "select data, observed_at from node_facts where node_id = ? and kind = ? limit 1",
+            )
             .bind(node.id)
             .bind(if nft { "firewall" } else { "ufw" })
             .select_one_as::<FactRow>()
@@ -471,7 +473,10 @@ pub(crate) fn entry(
             .map(|r| {
                 (
                     r.id,
-                    data.map_or_else(|| "unverifiable".to_owned(), |d| rule_comparison(d, r, input.nft)),
+                    data.map_or_else(
+                        || "unverifiable".to_owned(),
+                        |d| rule_comparison(d, r, input.nft),
+                    ),
                 )
             })
             .collect()
@@ -485,7 +490,9 @@ pub(crate) fn entry(
             // Orbit's own rules show only with --managed; `orbit:rule-<id>` names an operator rule on nftables.
             let comment = row["comment"].as_str().unwrap_or_default();
             matches!(row["match"].as_str(), Some("unmanaged" | "drift"))
-                && (managed.is_some() || !comment.starts_with("orbit:") || comment.starts_with("orbit:rule-"))
+                && (managed.is_some()
+                    || !comment.starts_with("orbit:")
+                    || comment.starts_with("orbit:rule-"))
         })
         .cloned()
         .collect();
@@ -821,7 +828,11 @@ pub(crate) fn live_read(input: &LiveInput<'_>) -> LiveRead {
     }
     let mut expected: Vec<Intended> = input.desired.iter().map(Intended::from).collect();
     for rule in input.by_tuple {
-        expected.extend(if input.nft { rule_lines_named(rule) } else { rule_lines(rule) });
+        expected.extend(if input.nft {
+            rule_lines_named(rule)
+        } else {
+            rule_lines(rule)
+        });
     }
     let observed_at = input.fact.as_ref().map(|(_, at)| at.clone());
     if let Some((data, _)) = &input.fact
@@ -856,7 +867,11 @@ pub(crate) fn live_read(input: &LiveInput<'_>) -> LiveRead {
 
 /// ListLiveFirewallRulesAction::matchRules() for one rule against an active report.
 fn rule_comparison(data: &Value, rule: &RuleRow, nft: bool) -> String {
-    let lines = if nft { rule_lines_named(rule) } else { rule_lines(rule) };
+    let lines = if nft {
+        rule_lines_named(rule)
+    } else {
+        rule_lines(rule)
+    };
     comparison(data, &lines).unwrap_or_else(|_| "unverifiable".to_owned())
 }
 
@@ -1391,14 +1406,27 @@ mod tests {
             nft_fact(&json!({"backend": "nft", "state": "applied", "live_present": true, "rules": rules}).to_string())
         };
         let recorded = rule(7, "6100", "10.45.0.1", "tcp");
-        let exact = fact(vec![live("orbit:rule-7", "10.45.0.1", "6100"), live("proof:stray", "10.45.0.1", "6200")]);
+        let exact = fact(vec![
+            live("orbit:rule-7", "10.45.0.1", "6100"),
+            live("proof:stray", "10.45.0.1", "6200"),
+        ]);
         assert_eq!(rule_comparison(&exact, &recorded, true), "exact");
         let snapshot = inspect(&exact, &rule_lines_named(&recorded)).unwrap();
-        assert_eq!(snapshot.live.iter().map(|r| r["match"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["exact", "unmanaged"]);
+        assert_eq!(
+            snapshot
+                .live
+                .iter()
+                .map(|r| r["match"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            ["exact", "unmanaged"]
+        );
         let drifted = fact(vec![live("orbit:rule-7", "10.98.0.9", "6100")]);
         assert_eq!(rule_comparison(&drifted, &recorded, true), "drift");
         assert_eq!(rule_comparison(&fact(vec![]), &recorded, true), "missing");
-        let absent = nft_fact(&json!({"backend": "nft", "state": "absent", "live_present": false, "rules": []}).to_string());
+        let absent = nft_fact(
+            &json!({"backend": "nft", "state": "absent", "live_present": false, "rules": []})
+                .to_string(),
+        );
         assert_eq!(inspect(&absent, &[]).unwrap().backend, "inactive");
     }
 

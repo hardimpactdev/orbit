@@ -564,13 +564,28 @@ struct Dispatch {
 }
 
 /// Merges fields into an Operation's state in the admitting transaction.
-pub(crate) async fn merge_state(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, fields: Value) -> laravel::Result<()> {
-    let current: Option<String> = tx.query("select state from operations where id = ?").bind(id).scalar::<String>().await?;
-    let mut state = current.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+pub(crate) async fn merge_state(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    fields: Value,
+) -> laravel::Result<()> {
+    let current: Option<String> = tx
+        .query("select state from operations where id = ?")
+        .bind(id)
+        .scalar::<String>()
+        .await?;
+    let mut state = current
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     if let (Some(state), Value::Object(fields)) = (state.as_object_mut(), fields) {
         state.extend(fields);
     }
-    tx.query("update operations set state = ? where id = ?").bind(state.to_string()).bind(id).statement().await?;
+    tx.query("update operations set state = ? where id = ?")
+        .bind(state.to_string())
+        .bind(id)
+        .statement()
+        .await?;
     Ok(())
 }
 
@@ -631,7 +646,12 @@ async fn reserve_ready_steps(
             let after = spec
                 .after
                 .iter()
-                .filter_map(|dependency| previous.iter().find(|row| row.name == *dependency).and_then(|row| row.done_ms))
+                .filter_map(|dependency| {
+                    previous
+                        .iter()
+                        .find(|row| row.name == *dependency)
+                        .and_then(|row| row.done_ms)
+                })
                 .max()
                 .unwrap_or(now);
             let due = after.saturating_add(delay);
@@ -1015,8 +1035,13 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
                 }
                 Err(error) => Err(error),
             }
-        } else if let Some(order) = firewall_steps.get(&step.name).filter(|order| order.is_object()) {
-            match crate::firewall_migrate::order_input(id, step, order, &outputs_of(id).await?).await? {
+        } else if let Some(order) = firewall_steps
+            .get(&step.name)
+            .filter(|order| order.is_object())
+        {
+            match crate::firewall_migrate::order_input(id, step, order, &outputs_of(id).await?)
+                .await?
+            {
                 Ok(order) => sign(id, step, order).await,
                 Err(code) => {
                     tracing::warn!(operation = id, step = %step.name, code, "firewall step refused before its order");

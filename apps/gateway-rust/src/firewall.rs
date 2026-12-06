@@ -700,8 +700,14 @@ pub(crate) async fn executor_refusal(node: i64) -> Option<Answer> {
     let action = match crate::firewall_policy::backend_of(node).await {
         Ok(backend) if backend == "nft" => engine::POLICY_ACTION,
         Ok(_) => engine::ACTION,
-        Err(_) => return Some(error(StatusCode::CONFLICT, "firewall.executor_unavailable",
-            "The Node's executor cannot apply firewall rules.", json!({"reason": "no_report"}))),
+        Err(_) => {
+            return Some(error(
+                StatusCode::CONFLICT,
+                "firewall.executor_unavailable",
+                "The Node's executor cannot apply firewall rules.",
+                json!({"reason": "no_report"}),
+            ));
+        }
     };
     let reason = refusal_reason(&report, action)?;
     Some(error(
@@ -715,13 +721,7 @@ pub(crate) async fn executor_refusal(node: i64) -> Option<Answer> {
 /// The refusal reason for a capability report, or none when it lists the action the Node's backend needs.
 fn refusal_reason(report: &Value, needed: &str) -> Option<&'static str> {
     match report["actions"].as_array() {
-        Some(actions)
-            if actions
-                .iter()
-                .any(|action| action.as_str() == Some(needed)) =>
-        {
-            None
-        }
+        Some(actions) if actions.iter().any(|action| action.as_str() == Some(needed)) => None,
         Some(_) => Some("unsupported"),
         None => Some("no_report"),
     }
@@ -734,11 +734,20 @@ pub(crate) fn lock_key(node: i64) -> String {
 
 /// 409 `operation.target_busy`.
 pub(crate) fn busy() -> Answer {
-    error(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.", json!({}))
+    error(
+        StatusCode::CONFLICT,
+        "operation.target_busy",
+        "Another Operation owns this target.",
+        json!({}),
+    )
 }
 
 /// Ends an admitted Operation as succeeded at once, with this result and no run.
-pub(crate) async fn skip(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, result: Value) -> laravel::Result<()> {
+pub(crate) async fn skip(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    id: i64,
+    result: Value,
+) -> laravel::Result<()> {
     let at = now();
     tx.query("update operations set status = 'succeeded', result = ?, started_at = ?, finished_at = ?, lock_key = null,
               sequence = sequence + 1, updated_at = ? where id = ?")
@@ -1234,7 +1243,11 @@ mod fingerprint_tests {
             ),
             (serde_json::json!({"actions": [7, "ufw.ensure_rule"]}), None),
         ] {
-            assert_eq!(super::refusal_reason(&report, crate::engine::ACTION), reason, "{report}");
+            assert_eq!(
+                super::refusal_reason(&report, crate::engine::ACTION),
+                reason,
+                "{report}"
+            );
         }
     }
 }
