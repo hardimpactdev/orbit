@@ -24,6 +24,21 @@ class RegistryTest(unittest.TestCase):
             with self.subTest(file=path.relative_to(PROOF)):
                 spec.load(path, PROOF / 'batches.yaml')
 
+    def test_a_batch_setup_step_without_a_declaration_fails_the_load(self):
+        item = registry.STEPS.pop('metrics_fixture')
+        try:
+            with self.assertRaisesRegex(spec.SpecError, 'metrics_fixture'):
+                spec.load(PROOF / 'metrics/credentials.cases.yaml', PROOF / 'batches.yaml')
+            # A shared batch's setup (dual-stack's ipv6_addresses) is checked the same way.
+            shared = registry.STEPS.pop('ipv6_addresses')
+            try:
+                with self.assertRaisesRegex(spec.SpecError, 'ipv6_addresses'):
+                    spec.load(PROOF / 'firewall/allow.cases.yaml', PROOF / 'batches.yaml')
+            finally:
+                registry.STEPS['ipv6_addresses'] = shared
+        finally:
+            registry.STEPS['metrics_fixture'] = item
+
     def test_the_docs_steps_section_names_every_step(self):
         text = DOCS.read_text()
         section = text[text.index('\n## Steps\n'):text.index('\n## Batches and concurrency\n')]

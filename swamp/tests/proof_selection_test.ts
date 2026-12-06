@@ -62,6 +62,16 @@ function readSelection(root: string = ROOT): string {
     const lines = text.split("\n");
     const marks = lines.flatMap((line, index) => line.trim() === "# @include selection.d/*.txt" ? [index] : []);
     assertEquals(marks.length, 1, "selection.txt needs exactly one `# @include selection.d/*.txt` line");
+    // A glob lives in one place (bin/ci-build-plan, selection_with_fragments): a fragment line repeating another file's glob would
+    // win by sort order and drop that line's commands.
+    const globs = (body: string) => body.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#")).map((line) => line.split(/\s+/)[0]);
+    const owner = new Map(globs(text).map((glob) => [glob, "swamp/proof/selection.txt"]));
+    for (const name of names) {
+        for (const glob of globs(Deno.readTextFileSync(join(directory, name)))) {
+            assert(!owner.has(glob), `swamp/proof/selection.d/${name} repeats the glob ${glob} of ${owner.get(glob)}; edit that line where it lives`);
+            owner.set(glob, `swamp/proof/selection.d/${name}`);
+        }
+    }
     const body = names.flatMap((name) => {
         assert(/^[a-z0-9][a-z0-9_-]*\.txt$/.test(name), `swamp/proof/selection.d/${name} is not a lower-case <name>.txt file`);
         return [`# swamp/proof/selection.d/${name}`, ...Deno.readTextFileSync(join(directory, name)).replace(/\n$/, "").split("\n")];

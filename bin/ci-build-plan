@@ -57,6 +57,17 @@ def selection_with_fragments(text, fragments):
     for name, _ in fragments:
         if not SELECTION_FRAGMENT.fullmatch(name):
             raise ValueError(f'proof.selection_invalid: {SELECTION_FRAGMENTS}/{name} is not a lower-case `<name>.txt` file')
+    # A glob lives in one place: a fragment line with the glob of another fragment's or of a shared line would win by sort order
+    # and drop the other line's commands. A line naming several commands stays in SELECTION.
+    def globs(text):
+        return [line.split(None, 1)[0] for line in text.splitlines() if line.strip() and not line.strip().startswith('#')]
+    owner = {glob: SELECTION for glob in globs(text)}
+    for name, fragment in fragments:
+        for glob in globs(fragment):
+            if glob in owner:
+                raise ValueError(f'proof.selection_invalid: {SELECTION_FRAGMENTS}/{name} repeats the glob {glob} of {owner[glob]}; '
+                                 'edit that line where it lives')
+            owner[glob] = f'{SELECTION_FRAGMENTS}/{name}'
     body = ''.join(f'# {SELECTION_FRAGMENTS}/{name}\n' + fragment + ('' if fragment.endswith('\n') else '\n') for name, fragment in fragments)
     return ''.join(lines[:marks[0] + 1]) + body + ''.join(lines[marks[0] + 1:])
 

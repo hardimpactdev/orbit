@@ -477,6 +477,9 @@ def load(cases_file, batches_file):
         raise SpecError(f'{cases_file}: unknown keys {sorted(unknown)}')
     batches = file_batches(cases_file, data, batches)
     rust_families(data, cases_file)
+    # Every batch setup names declared steps with valid keys, so a step whose declaration went missing fails here, not mid-run.
+    for name, definition in batches.items():
+        expand_steps((definition or {}).get('setup') or [], 'setup', f'batch {name} setup', {}, {}, {})
     for key in ('command', 'chart', 'target', 'sources', 'cases'):
         if key not in data:
             raise SpecError(f'{cases_file}: missing {key}')
