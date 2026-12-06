@@ -21,6 +21,21 @@ uncovered:
   "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy, including a running exporter disable."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
 
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  metrics-exporters:
+    summary: >-
+      As metrics: Metrics on app-prod through POST /api/v1/metrics with its base converges, then base converges of app-dev and the
+      gateway Node through node:converge --base, so both members' executors run the host family.
+    setup:
+      - metrics_fixture: {on: app-prod, converge: [app-dev, gateway]}
+  metrics-exporters-gateway:
+    summary: >-
+      As fresh-fleet, with Metrics on the gateway Node through POST /api/v1/metrics and its base converges (Docker runs there since
+      #4680), then base converges of app-prod and app-dev, so both members' executors run the host family.
+    setup:
+      - metrics_fixture: {on: gateway, converge: [app-prod, app-dev]}
+
 cases:
 
   - id: reenable-swamp-enabled

@@ -53,6 +53,30 @@ describe('analytics credentials requests', function (): void {
             ->and(print_r($request, true))->not->toContain($secret);
     });
 
+    it('sends only the supplied credentials and keeps them out of debug output', function (): void {
+        $email = 'fixture-owner@example.invalid';
+        $password = 'fixture-password';
+        $token = 'fixture-plugins-token';
+        $request = new SetAnalyticsCredentialsRequest(
+            managementEmail: $email,
+            managementPassword: $password,
+            pluginsDomain: 'shop.example.test',
+            pluginsToken: $token,
+        );
+        $mockClient = new MockClient([
+            SetAnalyticsCredentialsRequest::class => MockResponse::make(analytics_credentials_payload(false)),
+        ]);
+
+        node_role_gateway_connector($mockClient)->send($request);
+
+        expect($mockClient->getLastPendingRequest()?->body()->all())->toBe([
+            'management_email' => $email,
+            'management_password' => $password,
+            'plugins_domain' => 'shop.example.test',
+            'plugins_token' => $token,
+        ])->and(print_r($request, true))->not->toContain($email, $password, $token);
+    });
+
     it('clears the stored key', function (): void {
         $mockClient = new MockClient([
             UnsetAnalyticsCredentialsRequest::class => MockResponse::make(analytics_credentials_payload(false)),

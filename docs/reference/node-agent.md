@@ -157,6 +157,14 @@ When the Gateway repairs DNS on a WireGuard peer, it takes the peer fence before
 
 macOS Nodes have no observer service, agent secret, or LaunchAgent; macOS releases ship command-mode binaries only (`macos-aarch64`, `macos-x86_64`).
 
+### Requirements
+
+A managed Linux Node needs a running system bus at `/run/dbus/system_bus_socket`. The observer, supervised commands and the executor's `systemd.unit.*` actions reach systemd only through it. There is no `systemctl` fallback. Ubuntu server images ship the bus, but a minimal image may not.
+
+`node:add` and `node:converge` install the `dbus` package when neither `dbus` nor `dbus-broker` is installed. They then enable and start `dbus.socket` before the agent starts. A Node that has the package and an active socket sees no change.
+
+Without the bus, the agent stops at startup with `systemd bus unreachable`. The converge fails at its system bus check with the same words. An executor systemd read logs that detail with its failure code, and Doctor reports the silent agent.
+
 ## What it observes
 
 The observer watches systemd over D-Bus (`orbit-process-*.service`) and `/run/docker.sock` (`orbit-process-*` containers), reporting `runtime_state` values matching the Process API (`active`, `inactive`, `failed`, `running`, `exited`, `restarting`). On a container Gateway, the host watch list omits the Horizon and scheduler units inside the live container.
@@ -340,7 +348,7 @@ From admission until it settles, the new secret is pending. The Gateway accepts 
 
 A failed rekey keeps the secret pending, because the write may have landed. The next attempt sends the same pending secret again instead of a new one. A file that holds it already is left as it is. A file that holds the current secret is replaced. Any other file fails the write and stays unchanged.
 
-While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. The converge's Rust fast path stands aside while a secret is pending.
+While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`: an agent that systemd kept restarting may have used up its start limit (5 starts in 10 s), and without the reset the converge's own start or restart would fail with `start-limit-hit`. The converge's Rust fast path stands aside while a secret is pending.
 
 The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 
