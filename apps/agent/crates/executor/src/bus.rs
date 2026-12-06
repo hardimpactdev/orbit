@@ -804,6 +804,7 @@ mod tests {
             "account.ensure_assigned",
             "account.ensure_guest_member",
             "account.read_group",
+            "laravel.config.cache_node",
             "archive.pack.checkout",
             "archive.pack.source_identity",
             "archive.unpack.new.at",
