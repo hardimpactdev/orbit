@@ -231,7 +231,7 @@ The steps ensure the group, write `.env` and a planned `.env.testing` from the N
 
 **The serving release.** PHP admission binds a dynamic plan with what the planner needs and no value: the Process units that restart on deploy, the keys Orbit may replace, and the SQL proxy devices the release must hold. The planner reads the release selection and the container's identity and devices, then the release record for its application folders. Before the first write it checks every folder, each `.env`'s key names (`file.read` `dotenv_keys`) and, for a planned `.env.testing`, whether Git tracks it.
 
-The planner then writes each file as `orbit`, re-caches config, restarts the web unit and each running Process unit, and reads the selection again. Nothing is rolled back: a failed run's result names the files written and not.
+The planner then writes each file as `orbit` through the guarded stage-then-rename path, requiring the file it checked (`from_revision`) or none (`expect_absent`), re-caches config, restarts the web unit and each running Process unit, and reads the selection again. Nothing is rolled back: a failed run's result names the files written and not.
 
 ## Managed database removal
 

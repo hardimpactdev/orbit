@@ -131,7 +131,7 @@ Production synchronization refreshes the runtime on every request, even when `.e
 
 If any refresh step fails, the Operation fails with `env.runtime_refresh_failed` and the written `.env` files remain in place.
 
-In the serving release container, a sync checks the release, every target file and every key before its first write, so the common refusals write nothing. A later failure rolls nothing back, unlike the release control helper before phase 1, which restored the old files. The Operation result then names each `.env` the sync wrote (`written`) and each it did not (`unwritten`). A rerun converges.
+In the serving release container, a sync checks the release, every target file and every key before its first write, so the common refusals write nothing. Each write stages the new file and renames it into place, so an interrupted write leaves the old file, and a file changed since the check is refused. A later failure rolls nothing back, unlike the release control helper before phase 1, which restored the old files. The Operation result then names each `.env` the sync wrote (`written`) and each it did not (`unwritten`). A rerun converges.
 
 ### Database and Node service endpoints
 

@@ -761,7 +761,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
 
-`file.read` with `dotenv_keys: true` and `at` (feature `file.read.guest_dotenv_keys`) reads one plain guest file through the verified parent, as a sealed guest read does. It answers the file's `uid` and `gid` as the instance sees them, its `mode`, and the names its dotenv assignments set, sorted. No value leaves the Node. A link, folder or other entry fails `file.read_failed`.
+`file.read` with `dotenv_keys: true` and `at` (feature `file.read.guest_dotenv_keys`) reads one plain guest file through the verified parent, as a sealed guest read does. It answers the file's `uid` and `gid` as the instance sees them, its `mode`, its SHA-256, and the names its dotenv assignments set, sorted. No value leaves the Node; the digest lets a later guarded write require that exact file. A link, folder or other entry fails `file.read_failed`.
 
 `git.worktree.read` with `tracked` (feature `git.worktree.tracked`) takes 1 to 16 paths relative to the work tree and no other read option. It answers `{"state": "present", "tracked": {path: bool}}` from `git ls-files` with literal pathspecs, inside an instance with `at` too.
 
