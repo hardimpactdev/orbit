@@ -123,6 +123,31 @@ Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and the `orbit-node-
 
 PHP authenticates the request and hands a duplicate of the held Cluster lock to the writer. Rust reserves the SQLite writer before PHP captures and validates the input. Rust records the terminal Operation, assignment deletion and notice snapshots together. The Gateway's existing subscriber releases a committed notice pair to the durable notice relay on its idle tick, including after the writer stops or the setting is removed. The relay deletes each notice only after the serving Reverb took it.
 
+## Node role removal
+
+The worker advertises `node.role_remove.r1`, and `node:role:remove` always runs on it ([remove a role](/reference/node-provisioning#remove-a-role)). PHP admission reads the Nodes the removal names with signed executor reads. It then records the ordered steps, and the generic receipt plan sends them one at a time.
+
+The order is:
+
+1. Keep public SSH, when the last role leaves.
+2. Publish the Caddyfile, PHP pools and DNS records without the role on each publishing Node.
+3. Retire a CI runner's seed listener.
+4. Stop and remove the role's units, containers, files and folders.
+5. Reload systemd, then withdraw the role's firewall rules.
+6. Purge data with `--purge-data`, and revert a Gateway Node's DNS link.
+
+A publication step is planned unless the live file's SHA-256 already equals the bytes the step would write. Admission compares with the Node, not with the recorded prior publication. After a failed removal, the record already leaves the role out while the Node may still serve it, so a retry still withdraws the site. Each write carries the live digest as its `from_sha256` guard.
+
+A step whose target is already gone is left out. A presence read such as `docker.container.read` with `presence` answers JSON `null` for a missing target, and `RustReceiptPlan::read` counts that as absent only for the request keys named in `absent`. A failed step leaves the finished steps in place, with no rollback, and the role `failed`. The next run plans only what is left.
+
+Admission refuses before anything is recorded:
+
+| Code | When |
+|---|---|
+| `node.executor_unavailable` | A Node can't answer a read, or its executor lacks an action or feature of its steps. |
+| `route.publication_held` | A Route write holds a publishing Node. |
+| `node_role.ci_busy` | An instance still runs in the CI runner's `orbit-ci` project. |
+
 ## Receipt-bound Instance plans in the development spike
 
 Create and Migrate place the network wait mask through a guest link order while the guest is stopped. The start order follows that preparation. [Instance guest networking](/reference/development-containers#network)
@@ -173,6 +198,20 @@ The `database_import` entry in `ORBIT_RUST_FAMILIES` routes `POST /api/v1/databa
 The worker holds the server fence. It inspects the exact Docker run, then sends `database.dump.load.start` with the owner's password sealed to the Node. The start opens the dump, logs in and checks the database, and answers at once. The load runs on its own, so a long load never holds the executor's target lock.
 
 The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
+
+## Instance environment import
+
+`POST /api/v1/instances/{instance}/environment/import` (`env:import`) runs on the engine as plan `instance.env_import.host`, with no Swamp path. PHP admission records the plan and binds the Gateway's seal recipient. A Node whose executor does not report the reads answers `409 env.executor_unavailable` before it records anything. A development container Instance answers `503 operation.kind_unavailable`.
+
+The engine reads one of three placements:
+
+- a host checkout on app-dev, as the Node user;
+- a production home on app-prod with no serving release, as the production account;
+- the serving release container, in `/srv/workspace/current` as `orbit`.
+
+**Sealed range reads.** `account.read` gives the owner's uid. `file.read` then reads the `.env` in 32 KiB ranges, each sealed to the Gateway. On the Node, a `guard` requires a plain file of that uid of at most 1 MiB. Inside the container, the first range's answer must show the same. A wrong owner, a link, a folder or a larger file fails `env.import_source_missing`. Every range must name the first range's size and SHA-256, or the import fails `env.import_unconfirmed`. The PHP projection opens the ranges, parses and stores the values.
+
+**The serving release.** The engine reads the release selection before and after the `.env` read. That selection is the `live` link's target digest, plus the whole `inventory.json` and operation record. The release must be served both times: `live` names its container, `inventory.live` is its commit, and the operation record is settled. It must also be unchanged. `incus.instance.read` checks that the container is present and running and carries the release's target and commit. Each folder down to the application must be a real folder. Any mismatch fails `env.import_unconfirmed`. [Read inside an instance](/reference/executor#inside-an-instance)
 
 ## Managed database removal
 
@@ -956,7 +995,7 @@ Add a family to `ORBIT_RUST_FAMILIES` to select the Rust HTTP listener for suppo
 
 For `firewall`, only the public allow, deny and remove POST routes pass through the Unix socket. PHP forwards the request with the original caller's WireGuard address in `X-Orbit-Ingress-Peer`, replacing any client copy. Rust uses the header only on the private listener and performs peer and directed Node access checks, validation, keyed replay and Activity recording.
 
-With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for the firewall writes, `database:create`, `database:destroy`, `database:import`, `websocket:app:create`, `websocket:app:destroy` and `websocket:app:rotate` (`activity_hooks` in `firewall_notices.rs`). PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
+With direct broadcasting off, PHP’s engine subscriber relays the committed `activity.created` and `activity.updated` notices on `private-orbit`. Rust stages those notices for the firewall writes, `database:create`, `database:destroy`, `database:import`, `websocket:app:create`, `websocket:app:destroy`, `websocket:app:rotate` and `websocket:sync` (`activity_hooks` in `firewall_notices.rs`). PHP serves firewall lists and public Operation reads. PHP also adds `X-Orbit-Cli-Version` to eligible firewall write responses using its cached desired fleet state. A capability lookup that times out or disconnects selects the same Swamp plan as a missing capability report.
 
 The subscriber publishes each notice's `orbit` event to the machine bus (NATS `EVENTS`) once, in id order, whatever Reverb does. It deletes a notice only after the serving Reverb also took it. A refused broadcast stays and is sent again, after the notices before it, so an Operation's events keep their order on Reverb. After a refusal only Reverb rests, for 10 seconds; the bus keeps receiving later notices.
 
@@ -982,7 +1021,7 @@ An authorized keyed create or rotate retry returns HTTP 202 with the original Op
 
 Before a fresh create reaches the worker, Rust checks that a Reverb process serves the registry: the `websocket` role exists and a required runtime reported in the last 15 seconds. Otherwise it returns HTTP 409 `websocket.runtime_unavailable` with `error.details.reason` `no_runtime` and stores nothing. A create's Operation starts with `state.engine.owner = rust`; no engine loop claims it, and the Reverb reports close it as before. With the family off, PHP's own `WebSocketAppsController::store` serves the create; it has no Swamp path.
 
-A destroy or a rotation runs the same check inside its writer transaction, after the replay and its guards (404, `websocket.app_reserved`, `websocket.app_in_use`, and for a rotation each attached Instance's environment owner). A refusal rolls the transaction back, a rotation's Instance environment writes included. Both start their Operations with `state.engine.owner = rust` too.
+A destroy, a rotation or a sync runs the same check inside its writer transaction, after the replay and its guards (404, `websocket.app_reserved`, `websocket.app_in_use`, and for a rotation each attached Instance's environment owner). A refusal rolls the transaction back, a rotation's Instance environment writes included. All of them start their Operations with `state.engine.owner = rust` too.
 
 The Rust private DNS renderer reads Node, role and Route facts through the publication transaction and accepts the current or prospective fleet sites from admission. It renders the dnsmasq records and requester catalog together. The private worker supplies extension hostnames from the Gateway registry before admission opens its writer transaction.
 

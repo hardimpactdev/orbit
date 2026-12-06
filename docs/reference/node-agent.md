@@ -54,10 +54,10 @@ Recent agent versions changed the executor as follows.
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
 - **Route withdrawal read-back:** Agent `0.35.0` makes `route.withdraw_site` read Caddy's admin API for up to about 5 s after the reload, until the Route is gone ([action primitives](/reference/executor#action-primitives)).
-- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev and vpn Nodes.
+- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev, vpn and app-prod Nodes.
 - **Account read:** Agent `0.37.0` adds `account.read`, which reads one account's uid, primary group and home through the host's NSS ([the host family](/reference/executor#the-host-family)).
 - **ACL tree scope:** Agent `0.38.0` adds `scope: tree` to `posix.acl.ensure`, one entry over one folder tree, and reports the `posix.acl.tree` feature ([the host family](/reference/executor#the-host-family)).
-- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset. Every managed Linux Node runs the host family, so a converge of a Metrics Node lets it run the reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)).
+- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)). Every managed Linux Node has the host family from agent `0.36.0`, whatever its roles.
 - **ACL read-back:** Agent `0.38.0` makes `posix.acl.ensure` read and write each list through the path's own descriptor and take a `user` or a `group`. It answers its changes and skipped paths as output.
 
 The Incus and Git families follow, each on app-dev Nodes only.

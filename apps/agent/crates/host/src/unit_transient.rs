@@ -66,9 +66,11 @@ fn read(system: &impl System, input: &Read, budget: Duration) -> Result<Value, F
     }
     let properties = format!("--property={PROPERTIES}");
     let command = strings(&[SYSTEMCTL, "show", "--all", &properties, "--", &input.unit]);
-    let result = system
-        .run_clean(budget, &command)
-        .map_err(|_| failed())?;
+    let shown = system.unit_bus().systemctl(&command, budget).map_err(|_| failed())?;
+    if shown.code != Some(0) {
+        return Err(failed());
+    }
+    let result = String::from_utf8(shown.stdout).map_err(|_| failed())?;
     if result.len() > 8192 {
         return Err(failed());
     }

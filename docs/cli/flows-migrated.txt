@@ -19,7 +19,6 @@ gateway.release
 instance.clone
 instance.deploy
 instance.destroy
-instance.env_import
 instance.register
 instance.restore
 instance.rollback

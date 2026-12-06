@@ -172,6 +172,7 @@ impl Run for Families {
             Action::IncusInstanceLaunch => incus(order, orbit_executor_incus::instance_launch),
             Action::IncusInstancePush => incus(order, orbit_executor_incus::instance_push),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusListenerEnsure => incus(order, orbit_executor_incus::listener_ensure),
             Action::IncusListenerRead => incus_read(order, orbit_executor_incus::listener_read),
             Action::IncusNetworkEnsure => incus(order, orbit_executor_incus::network_ensure),
             Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),

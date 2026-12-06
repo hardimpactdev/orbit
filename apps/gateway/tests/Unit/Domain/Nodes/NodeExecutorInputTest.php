@@ -17,15 +17,17 @@ it('enables proof on managed Linux Nodes, adds firewall from agent 0.16.0 and ho
         ->and($intent('0.36.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nhost\nproof\n"])
         ->and($intent('0.56.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nhost\nproof\n"]);
 })->with([
-    'production app' => [[RoleName::AppProd]],
-    'production app and router' => [[RoleName::AppProd, RoleName::Router]],
     'ingress' => [[RoleName::Ingress]],
     'router and ingress' => [[RoleName::Router, RoleName::Ingress]],
     'swamp' => [[RoleName::Swamp]],
     'agent' => [[RoleName::Agent]],
-    'CI runner' => [[RoleName::CiRunner]],
     'no role' => [[]],
 ]);
+
+it('enables incus on a CI runner, whose removal reads and purges its Incus project, once the pinned delivery knows it', function () use ($artifacts): void {
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::CiRunner], $artifacts, ['k'], '0.38.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::CiRunner], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nhost\nincus\nproof\n");
+});
 
 it('relies on the base packages of node:add for ufw on every Node, whatever its roles', function (): void {
     expect((new NodeBootstrapPackageCatalog)->forNode(new Node))->toContain('ufw');
@@ -97,7 +99,7 @@ it('installs the executor on the Gateway\'s own Node, so it joins the bus and re
 it('enables docker on a Metrics Node, for Prometheus, Grafana and promtool, once the pinned delivery knows it', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.41.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
         ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("docker\nfirewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("docker\nfirewall\nhost\nproof\n");
+        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("docker\nfirewall\nhost\nincus\nproof\n");
 });
 
 it('installs the executor on a VPN Node for the private DNS records once the pinned delivery knows the dns family', function () use ($artifacts): void {
@@ -112,8 +114,8 @@ it('enables the host primitives where Route steps run, app-dev and vpn, only onc
         ->toBe("firewall\nhost\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("dns\nfirewall\nproof\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("dns\nfirewall\nhost\nproof\n")
-        // Every managed Linux Node gets the host primitives as a possible Metrics exporter member; the Gateway's own Node and
-        // app-prod get no other family from their roles.
+        // Every managed Linux Node gets the host primitives as a possible Metrics exporter member; the Gateway's own Node gets no
+        // other family from its role, and app-prod's incus waits for agent 0.39.0.
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n");
 });
@@ -360,4 +362,10 @@ it('keeps the enabled families at agent 0.56.0, which adds git.at_safe_directory
         expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.56.0')['enabled'] ?? null)
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.55.0')['enabled'] ?? null);
     }
+});
+
+it('enables the host and Incus reads on app-prod for env:import of a production home or release, each once the pinned delivery knows it', function () use ($artifacts): void {
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nhost\nincus\nproof\n");
 });

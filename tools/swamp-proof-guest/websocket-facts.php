@@ -67,6 +67,7 @@ function factsRegistry(): array
         'create_operations' => DB::table('operations')->where('kind', 'websocket.app_create')->count(),
         'destroy_operations' => DB::table('operations')->where('kind', 'websocket.app_destroy')->count(),
         'rotate_operations' => DB::table('operations')->where('kind', 'websocket.app_rotate')->count(),
+        'sync_operations' => DB::table('operations')->where('kind', 'websocket.sync')->count(),
         'registry_receipts' => DB::table('websocket_registry_operations')->count(),
     ];
 }

@@ -58,6 +58,10 @@ impl Host {
 }
 
 impl System for Host {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::ExecBounded(64 * 1024))
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

@@ -20,12 +20,15 @@ Operations execute on one of these backends depending on kind and configuration:
 
 - **Swamp workflows:** The default backend for most fleet, Instance, Route, and task Operations ([Swamp execution](#swamp-execution)).
 - **Gateway engine:** Runs firewall allow, deny and remove over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
+- **Node role removal:** The Rust Gateway runs `node.role_remove` as a receipt plan of typed executor orders on each Node it names ([Gateway engine](/reference/gateway-engine#node-role-removal)).
 - **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
 - **Metrics exporter enable:** The Rust Gateway runs `metrics.exporter_enable` as one receipt plan across the member and the Metrics Node. Without a Metrics Node, it records only the preference.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 
 Analytics enable takes an exclusive [Route publication hold](/reference/routes#coordinate-publication) for all Nodes whose Caddyfiles it will render. Admission rolls back if any Node is busy. Terminal settlement releases the hold under the same rules as other Route publishers.
+
+Role removal (`node.role_remove`) takes the same hold for each Node whose Caddyfile, PHP pools or DNS records it rewrites. A busy Node refuses the removal with `route.publication_held` before anything is recorded. Terminal settlement releases the hold.
 
 A whole-Node Caddy publication (`route.caddy_converge`) holds its one Node the same way and records it in `write_nodes`. A Node Caddy build admits one and waits for it. App-dev and app-prod Caddy, websocket publication, ai-router setup and `orbit:caddy-build` all build this way. When another write holds the Node, the publication waits as `waiting` and the build returns at once:
 

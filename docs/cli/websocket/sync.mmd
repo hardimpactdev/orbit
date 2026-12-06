@@ -22,6 +22,7 @@ sequenceDiagram
   Note over GW: Pin current registry<br/>revision 18 · R1, no run
   %%> Requirements:
   %%> - a Node has the `websocket` role
+  %%> - a Reverb process serves the registry: a required runtime reported in the last 15 s; otherwise 409 `websocket.runtime_unavailable` (`no_runtime`) and no Operation is recorded
   %%> What it does:
   %%> - records task #5125 for the current registry revision 18
   %%> - a pending app change does not block it, and separate syncs do not replace each other
