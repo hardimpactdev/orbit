@@ -1042,7 +1042,9 @@ A kind that implements `EngineWait` names the time before which a Gateway step m
 
 A kind that implements `EngineRepeat` polls a Node read. After each receipt that settles the step, the flow names the time at which the step is sent again, or none. With a time, the engine puts the step back to sent, keeps the time as its `resend_at_ms` and schedules its deadline. The deadline, or the reconciler's nudge, sends the next order. No process waits between two polls, and each poll is one order. Without a time, the receipt settles the step as recorded.
 
-The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. A cancel or a receipt-bound run repeats nothing. Only a read repeats: a read-only primitive runs outside the executor's journal, so a resend of the same step reads again. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
+The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. Polling stops on cancellation. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
+
+In a Rust receipt plan, a missing reply from an action the executor catalogue runs outside the journal triggers a fresh signed read at the receipt deadline. Each attempt keeps the step identity and gets a new nonce. The first send starts the step budget. The earlier of the step and Operation deadlines ends retrying with `engine.step_budget_exceeded`, or the flow's own typed timeout. A cleanup read can use its own step budget after the Operation deadline. Published writes and reads that journal their first answer use the plan's existing journal recovery rules.
 
 ### Unneeded steps
 
