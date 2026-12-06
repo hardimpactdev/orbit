@@ -62,8 +62,10 @@ final readonly class StartInstanceEnvironmentSyncAction
                 $input['production_control'] = $target;
                 $input['force'] = $force;
             }
-            if (($rust = app(RustInstanceEnvironmentSync::class)->admit($context, $input, $caller, $requestId)) !== null) {
-                return $rust;
+            // A host checkout or production home runs on the Rust engine, or is refused with nothing recorded. The serving
+            // release keeps its locked control helper until its engine planner lands.
+            if ($target === null) {
+                return app(RustInstanceEnvironmentSync::class)->admit($context, $input, $caller, $requestId);
             }
 
             return $this->operations->execute('instance.sync_environment', 'instance', $instance->id, $instance->node_id,

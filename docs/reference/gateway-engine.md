@@ -164,7 +164,15 @@ Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore
 
 PHP hands each engine event and receipt to the private worker and waits up to 25 s for its answer (105 to 125 s for the SSH plans, 55 s for role relocation). The worker runs the transition inside that request, Gateway-local steps included, so the limit outlasts the slowest local step (a preview probe fails after three 5 s attempts) and stays below the 30 s ack wait of the `gateway-engine` consumer. A request PHP stops waiting for is dropped mid-run, and its step would be sent again without a result.
 
-A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
+A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. It qualifies from a development or production host checkout, on the candidate's branch or another one, with or without a preview Route, and with a Composer profile. A container candidate, a SQLite snapshot, Process or Schedule members, or a checkout with Node.js or Vite+ manifests still runs on Swamp.
+
+Before anything is written, the run reads the production account and this target's root-owned release-layout marker. An absent account gets the marker, then is created. A present account is adopted only with this target's marker; otherwise the run fails with `instance.clone_account_conflict`.
+
+On another branch than the candidate's, the clone is pinned to the commit its fetch found, and its result names no `candidate_commit`. After the checkout, the run reads the target's `composer.json` (in 32 KiB ranges, up to 1 MiB) and framework entry point. The Gateway classifies them with the Composer rules of every other source, so `php_version` and `laravel` come from the cloned commit.
+
+A preview site written before a failure stays recorded as published on the pending Route, so destroying that Route withdraws the site; a production Instance itself is not removable. A retry clears that record at admission so that it publishes and probes the site again, and a retry that ends without success, or is cancelled before its run, records it again.
+
+A Node that lacks an action or input of the plan, or a candidate that does not answer the profile read, refuses the clone with `409 instance.executor_unavailable`, and admission records nothing. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
 
 Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. The worker seals to the Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
 
@@ -186,6 +194,8 @@ The `instance.create` receipt plan covers a new non-web, same-Node development c
 Include `database` in `ORBIT_RUST_FAMILIES` to route managed Valkey index updates and guarded PostgreSQL connection removal to Rust. Table inspection uses PHP. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
 
 Add `database_server` to route Valkey default-user closure and Database Server removal through the public Rust listener. The listener authorizes the caller and records Activity. A private worker reads or seals credentials and writes the Operation and native Swamp start together. For a server without a Process, removal deletes the record and settles in the same transaction. The Node retains the data volume.
+
+The Rust worker projects the result of a successful executor receipt at the end of the run. On a projection error, it rolls back the projection's writes and fails the step and Operation with `engine.projection_failed`. The worker clears the resend deadline and logs one error with the Operation ID, step name and sanitized cause.
 
 ## Fresh Valkey provisioning in the development spike
 
@@ -222,6 +232,12 @@ The engine reads one of three placements:
 **Sealed range reads.** `account.read` gives the owner's uid. `file.read` then reads the `.env` in 32 KiB ranges, each sealed to the Gateway. On the Node, a `guard` requires a plain file of that uid of at most 1 MiB. Inside the container, the first range's answer must show the same. A wrong owner, a link, a folder or a larger file fails `env.import_source_missing`. Every range must name the first range's size and SHA-256, or the import fails `env.import_unconfirmed`. The PHP projection opens the ranges, parses and stores the values.
 
 **The serving release.** The engine reads the release selection before and after the `.env` read. That selection is the `live` link's target digest, plus the whole `inventory.json` and operation record. The release must be served both times: `live` names its container, `inventory.live` is its commit, and the operation record is settled. It must also be unchanged. `incus.instance.read` checks that the container is present and running and carries the release's target and commit. Each folder down to the application must be a real folder. Any mismatch fails `env.import_unconfirmed`. [Read inside an instance](/reference/executor#inside-an-instance)
+
+## Instance environment sync
+
+`POST /api/v1/instances/{instance}/environment/sync` (`env:sync`) for a host checkout or a production home runs on the engine as plan `instance.sync_environment.r1`, with no Swamp path. The serving release container keeps its control helper for now. PHP admission renders the files, reads the account, the `orbit-env` group and each target file, and binds the steps. A Node whose executor lacks an action answers `409 env.executor_unavailable`. An unreadable account, or a target that is neither absent, a link nor a plain file of the account, answers `409 env.file_unsafe`. Both refusals record nothing.
+
+The steps ensure the group, write `.env` and a planned `.env.testing` from the Node's content store as the account, set group and mode 0640, and read each file back against its SHA-256. A root account writes as root. A production home then refreshes its runtime in order: `laravel.config.cache` on the Node, `systemd.unit.signal` `SIGUSR2` to PHP-FPM, and a restart of each running Process. A failed refresh step fails `env.runtime_refresh_failed`.
 
 ## Managed database removal
 
@@ -338,7 +354,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `route.update` | `current`, `site-<node>-<check>`, `lasting-<node>-<check>`, `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `probe-<i>`, `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `cutover`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply`, `systemd.unit.ensure`, `http.probe` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
-| `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
+| `process.start`, `process.stop` | `converge` on the Process's Node, preceded by `read` for a Node Docker Process | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
 | `process.restart` | `read`, then `restart`, on the Process's Node | `systemd.unit.read` (`replay: first`, with `systemd.unit.read_replay`), then `systemd.unit.restart` (parity, with `systemd.unit.restart_parity`) for a unit; `docker.container.read` (`replay: first`, with `docker.container.read_replay`), then `docker.container.restart` (parity, with `docker.container.restart_parity`) for a container |
 | `schedule.enable` | `timer` on the Schedule's Node | `systemd.unit.ensure` (strict, `report`, with `systemd.unit.strict` and `systemd.unit.strict_parity`) |
 | `instance.fleet` (engine-only; follows `instance.create`) | `ready-<guest>`, `start-<guest>`, `link`, `unit`, `tunnel`, `restart`, `doctor`, `nodes`, `fleet` | `incus.instance.read`, `incus.instance.ensure`, `file.read`, `systemd.unit.read`, `systemd.unit.restart`, `http.probe` |
@@ -656,11 +672,15 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 ### process.start and process.stop
 
-The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, carries the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand.
+PHP binds a Rust receipt plan for a plain Node-owned unit or Docker container on a development Node with the `app-dev` role. The start or stop sends `converge`. Docker also reads the existing container and binds its ID before the change. A running systemd unit is enabled at boot. A stopped one is disabled and receives the final stop.
+
+A plain Node Process without the required executor plan, action or feature returns `409 process.executor_unavailable` before recording an Operation. The PHP engine still handles supported app-dev Instance Processes.
+
+For a Node Docker Process, the signed read verifies the Process ownership label and journals the first container ID. Start and stop send that full ID as `expected_id`. Restart uses that ID and the observed start time. The executor refuses a replacement at the name.
 
 A unit's step composes the catalogue primitive `systemd.unit.ensure` in its strict form: the Gateway sends the unit name, `enabled`, the state, a 20 s `budget_ms`, which parity strict mode applies to each `systemctl` call as the base's `timeout 20` did, and `strict: true`, and a stop also `final_stop: true`, Swamp's plain `Stop the unit`. Strict keeps the process family's unit rules: a loaded unit, exact states and a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch).
 
-A container's step composes `docker.container.ensure` in its [parity form](/reference/executor#the-docker-family): the Gateway sends `parity: true`, the container name, the state, the image from the Process record and `timeout_seconds: 20`, the limit of each Docker request as the base's `timeout 20` on each `docker` command. Parity keeps the process family's container rules: one read, the change only when the status differs, and a read-back of the status and the image, with a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::ContainerFeatures` (`docker.container.parity`; an executor with the docker family alone, such as agent 0.43.0, takes the Swamp branch).
+For an Instance container, the PHP engine composes `docker.container.ensure` in its [parity form](/reference/executor#the-docker-family): the Gateway sends `parity: true`, the container name, the state, the image from the Process record and `timeout_seconds: 20`, the limit of each Docker request as the base's `timeout 20` on each `docker` command. Parity keeps the process family's container rules: one read, the change only when the status differs, and a read-back of the status and the image, with a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::ContainerFeatures` (`docker.container.parity`; an executor with the docker family alone, such as agent 0.43.0, takes the Swamp branch).
 
 The primitive's code stays on the engine step. The public failure reads as a base run's: its detail names `process.ensure_state` and the process family's code for the phase, such as `process.ensure_state process.apply_failed` for `unit.apply_failed` or `docker.api_failed`. `ProcessControlEngineFlow::BaseCodes` holds the map:
 
@@ -685,9 +705,9 @@ Eligibility comes from the Process and its placement, for both verbs, so one Pro
 - a Node Process whose intent names another Node;
 - any intent with `production_control`, a production release.
 
-The production limit reads only the Gateway's records, never the agent version or the Node's capability report. A Process runs on the engine only on a Node that the Gateway's own roles place in development (`Node::placementEnvironment`, the rule Instance placement reads). So an app-prod Node, a Node with both app roles or neither, and a Node with no row keep the Swamp workflow, even when the Node reports the process actions.
+The production limit uses the Gateway’s recorded placement independently of the executor’s report. The PHP engine continues to require development placement for its Instance controls.
 
-A Node's own Process also needs its Node to have the app-dev role. A CI place puts only proof copies in development, so a CI-only Node keeps its own Processes on Swamp. Admitting app-prod is a separate change.
+PHP admits a plain Node Process when its Linux Node is active, has the `app-dev` role and is placed in development. The executor must report the required capabilities.
 
 [`process.restart`](#processrestart) takes the same admission. All three kinds are receipt-bound, as `instance.destroy` and `tasks.sync` are (`EngineDefinition::ReceiptBound`, which each receipt-bound flow sets). The run, its steps and its lock (`process:<id>`, `Engine::fenceKey`) commit in one transaction before the start event. Binding also refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process (`EngineTargetFence`). While the lock is held, Process admission refuses `operation.target_busy`, and so does every synchronous Process writer under the runtime lease (a direct start or restart, a bootstrap or reconverge, a direct removal), before it changes the row or the runtime.
 
@@ -699,16 +719,22 @@ The end goes through `ProcessControlProjection`, so the success rows and result 
 
 ### process.restart
 
-The engine restarts the shapes it starts and stops, with the same eligibility, lock, fence and production limit; everything else runs `operation-process-control`. Two steps run on the Process's Node part (`<node>:process-<id>`), on catalogue primitives only. A unit needs `systemd.unit.read`, `systemd.unit.restart` and the features `systemd.unit.read_replay` and `systemd.unit.restart_parity`; a container needs `docker.container.read`, `docker.container.restart`, `docker.container.read_replay` and `docker.container.restart_parity`. A Node that lacks any of them takes the whole Swamp path; no restart is admitted on the process family's own actions.
+Restart takes the same admission and Process lock as start and stop. A plain Node systemd or Docker Process uses the Rust receipt plan. The read and restart steps below run on the Process’s own Node.
+
+A unit needs `systemd.unit.read`, `systemd.unit.restart`, `systemd.unit.read_replay` and `systemd.unit.restart_parity`. A container needs `docker.container.read`, `docker.container.restart`, `docker.container.read_replay` and `docker.container.restart_parity`. A Node container also needs `docker.container.read_membership` and `docker.container.restart_by_id`.
+
+A Node Service attachment or custom proxy keeps serving through its existing endpoint after the restart. The plain Process plan writes no route files and takes only the Process lock.
 
 | Step | Unit | Container |
 | --- | --- | --- |
-| `read` | `systemd.unit.read` with the unit, `budget_ms` 20000 (the base's `timeout 20` per call) and `replay: first` | `docker.container.read` with the container name, `timeout_seconds` 20 and `replay: first` |
-| `restart` | `systemd.unit.restart` with `parity`, the boot policy as `enabled` (as for a start, disabled on demand), `expect_invocation` the read's `invocation_id`, `budget_ms` 20000, `call_ms` 60000, `polls` 30 and `poll_ms` 1000 | `docker.container.restart` with `parity`, the admitted `image`, `expect` the read's `id` and `started_at`, `timeout_seconds` 20 and `restart_seconds` 60 |
+| `read` | `systemd.unit.read` with the unit, `budget_ms` 20000 (the base's `timeout 20` per call) and `replay: first` | `docker.container.read` with the container name, `timeout_seconds` 20 and `replay: first`. Node controls also check the Process label. |
+| `restart` | `systemd.unit.restart` with `parity`, the boot policy as `enabled` (as for a start, disabled on demand), `expect_invocation` the read's `invocation_id`, `budget_ms` 20000, `call_ms` 60000, `polls` 30 and `poll_ms` 1000 | `docker.container.restart` with `parity`, `expect` the read's `id` and `started_at`, `timeout_seconds` 20 and `restart_seconds` 60. The PHP engine also sends `image`. |
 
 Every send of `restart` rebuilds the same input from the recorded `read` output, so a resend pins the same run. With `replay: first` the executor journals a read's first answer, success or failure, and answers it to every send of the same step. So a lost read receipt never pins a run that started after the first read: the restart then finds another run and answers `already`, as the journaled `process.read_instance` did.
 
-Each step settles only on an `output` receipt that is the evidence of the action it was bound with (`ProcessControlEngineFlow::evidence`), in any member order. That is a unit read's `load_state`, `active_state`, `unit_file_state` and `invocation_id`; a container read's `id`, `started_at`, `status` and `image`; a restart's `restarted` (`now`, `already` or `recovered`) with its new run, never an empty one. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the restart's journaled note keep it to one restart ([systemd](/reference/executor#systemdunitread-and-restart-parity), [Docker](/reference/executor#restart-parity)). A new Operation reads a new run and restarts once more.
+The Rust plan sends the journaled read through the signed orders subject and saves its receipt output. A unit restart uses the recorded `invocation_id`. Docker binds `id` and `started_at` from the same output through two `input_from` references. A pending source waits. A completed source with missing or invalid evidence fails the dependent step.
+
+The PHP engine uses `ProcessControlEngineFlow::evidence` to validate the output from its Instance controls. Both paths resend with the same step identity. The executor journal and the restart note keep each Operation to one restart.
 
 The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`.
 
@@ -1102,6 +1128,8 @@ The manual development host checkout deploy plan can bind a Rust owner with no d
 The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
 
 #### Process lifecycle receipt plans
+
+`process.start`, `process.stop`, and `process.restart` use the Rust receipt plan for a Node’s own plain unit or container. The executor runs the signed systemd or Docker orders. PHP projects the existing Operation result and Process events.
 
 `process.create` of a plain Node-owned systemd or Docker Process always runs its plan on any active Linux Node, with no flag. A plain Process has no container placement, Vite plan, preset, Project definition, on-demand start or earlier runtime. A Database Server's container is made by `database.server_create`, never here. A Node whose executor cannot run it refuses with `process.executor_unavailable` (409), and nothing is recorded ([process:create](/cli/process/create)).
 

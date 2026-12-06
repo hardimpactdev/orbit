@@ -163,7 +163,11 @@ final readonly class NativeInstanceEnvironmentSync
      */
     private function runtime(Instance $instance): array
     {
-        $identity = $instance->selected_php_version === null ? null : ProductionPhpRuntimeIdentity::from($instance);
+        // A host PHP runtime exists only once a host release recorded its service, pool and socket. An Instance with none
+        // of them (a production clone before its first deploy, or one that deploys release containers) has no host
+        // runtime to refresh; a partly recorded one is invalid.
+        $unconfigured = $instance->production_php_service === null && $instance->production_php_pool === null && $instance->production_php_socket === null;
+        $identity = $instance->selected_php_version === null || $unconfigured ? null : ProductionPhpRuntimeIdentity::from($instance);
         $processes = [];
         $records = Process::query()->whereIn('owner_type', Instance::morphTypes())->where('owner_id', $instance->id)
             ->where('status', 'active')->where('desired_state', 'running')->where('restart_on_deploy', true)->orderBy('id')->get();
