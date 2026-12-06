@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-use crate::systemd_bus::{format_property, list, show, timestamp, SystemdBus, Request};
+use crate::systemd_bus::{format_property, list, show, timestamp, Print, Request, SystemdBus};
 use crate::{strings, UnitBus as _};
 
 fn owned(value: Value<'_>) -> OwnedValue {
@@ -251,8 +251,8 @@ fn each_value_prints_as_systemctl_prints_it() {
 fn show_keeps_the_asked_order_leaves_out_missing_properties_and_prints_values_alone() {
     let all = &units()["web.service"];
     let asked = strings(&["ActiveState", "Listen", "LoadState", "InvocationID"]);
-    assert_eq!(show(all, &asked, false).expect("show"), "ActiveState=active\nLoadState=loaded\nInvocationID=0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
-    assert_eq!(show(all, &strings(&["InvocationID"]), true).expect("value"), "0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
+    assert_eq!(show(all, &asked, Print::Lines).expect("show"), "ActiveState=active\nLoadState=loaded\nInvocationID=0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
+    assert_eq!(show(all, &strings(&["InvocationID"]), Print::Values).expect("value"), "0f1e2d3c4b5a69788796a5b4c3d2e1f0\n");
     assert_eq!(list([["a.service", "loaded", "failed", "failed", "A thing"]].into_iter()), "a.service loaded failed failed A thing\n");
 }
 

@@ -14,6 +14,7 @@
 //! name), as `systemctl show` does.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -163,7 +164,7 @@ async fn read(connection: &zbus::Connection, request: &Request) -> Result<String
                 .await?
                 .body()
                 .deserialize()?;
-            show(&all, properties, *value).map_err(Read::Format)
+            show(&all, properties, if *value { Print::Values } else { Print::Lines }).map_err(Read::Format)
         }
         Request::ListUnits { state } => {
             type Listed = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
@@ -177,14 +178,23 @@ async fn read(connection: &zbus::Connection, request: &Request) -> Result<String
     }
 }
 
-/// `systemctl show` of `properties` from one unit's `GetAll`: `Name=value` lines, or the values alone with `--value`. A
-/// property the unit does not have is left out, as `systemctl` leaves it out.
-pub(crate) fn show(all: &HashMap<String, OwnedValue>, properties: &[String], value_only: bool) -> Result<String, String> {
+/// How `systemctl show` prints each property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Print {
+    /// `Name=value` lines.
+    Lines,
+    /// The values alone (`--value`).
+    Values,
+}
+
+/// `systemctl show` of `properties` from one unit's `GetAll`. A property the unit does not have is left out, as `systemctl`
+/// leaves it out.
+pub(crate) fn show(all: &HashMap<String, OwnedValue>, properties: &[String], print: Print) -> Result<String, String> {
     let mut out = String::new();
     for name in properties {
         let Some(value) = all.get(name) else { continue };
         for text in format_property(name, value)? {
-            if !value_only {
+            if print == Print::Lines {
                 out.push_str(name);
                 out.push('=');
             }
@@ -197,7 +207,12 @@ pub(crate) fn show(all: &HashMap<String, OwnedValue>, properties: &[String], val
 
 /// `systemctl list-units --plain --full --no-legend` lines: unit, load, active, sub and description, one space apart.
 pub(crate) fn list<'a>(units: impl Iterator<Item = [&'a str; 5]>) -> String {
-    units.map(|fields| fields.join(" ") + "\n").collect()
+    let mut out = String::new();
+    for fields in units {
+        out.push_str(&fields.join(" "));
+        out.push('\n');
+    }
+    out
 }
 
 /// One property as `systemctl show` prints it; `Listen` may give several lines, and every other property one.
@@ -226,7 +241,7 @@ pub(crate) fn format_property(name: &str, value: &Value<'_>) -> Result<Vec<Strin
                 let mut text = String::with_capacity(32);
                 for byte in bytes.iter() {
                     let Value::U8(byte) = byte else { return Err(wrong()) };
-                    text.push_str(&format!("{byte:02x}"));
+                    let _ = write!(text, "{byte:02x}");
                 }
                 one(text)
             }
@@ -291,15 +306,15 @@ pub(crate) fn timestamp(usec: u64) -> String {
         return String::new();
     }
     let Ok(seconds) = libc::time_t::try_from(usec / 1_000_000) else { return String::new() };
-    // SAFETY: `localtime_r` writes only the `tm` it is given, and `strftime` at most `buffer.len()` bytes into `buffer` from a
-    // NUL-terminated format; both outlive the calls.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&seconds, &mut tm).is_null() {
-            return String::new();
-        }
-        let mut buffer = [0_u8; 64];
-        let written = libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), c"%a %Y-%m-%d %H:%M:%S %Z".as_ptr(), &tm);
-        String::from_utf8_lossy(&buffer[..written]).into_owned()
+    // SAFETY: `libc::tm` is plain integers and a pointer, so all zero bytes are a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` reads `seconds` and writes only `tm`; both live on this frame for the call.
+    if unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) }.is_null() {
+        return String::new();
     }
+    let mut buffer = [0_u8; 64];
+    // SAFETY: `strftime` writes at most `buffer.len()` bytes into `buffer` from a NUL-terminated format and the `tm` above, all
+    // of which outlive the call.
+    let written = unsafe { libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), c"%a %Y-%m-%d %H:%M:%S %Z".as_ptr(), &raw const tm) };
+    String::from_utf8_lossy(&buffer[..written]).into_owned()
 }
