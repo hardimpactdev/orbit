@@ -11,6 +11,7 @@ use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -38,6 +39,7 @@ final readonly class RustRetainedRollback
             'file.read_at', 'file.read_guest_entries', 'file.ensure.guest_path_guard',
             'http.probe.expect', 'incus.instance.read_devices', 'incus.instance.read_ipv4',
             'systemd.manager.ensure_force_at', 'systemd.unit.ensure_at', 'systemd.unit.read_at', 'systemd.unit.read_guest_runtime',
+            UnitStability::GuestFeature,
         ]);
     }
 
@@ -100,6 +102,8 @@ final readonly class RustRetainedRollback
                     'routes' => $material['routes'], 'health_path' => $material['health_path'],
                     'environment' => $this->bus->putContent($node, $files['content']),
                     'units' => $units,
+                    // The planner reads the retained units twice, 10 s apart, before the switch; older rollbacks lack the marker.
+                    'stability' => true,
                 ]];
                 $engine['receipt_plan'] = $plan;
             } catch (ResourceOperationException $exception) {

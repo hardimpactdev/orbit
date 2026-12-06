@@ -11,6 +11,7 @@ use App\Domain\WebSocket\WebSocketCredentialManager;
 use App\Domain\WebSocket\WebSocketPublicationManager;
 use App\Domain\WebSocket\WebSocketRegistry;
 use App\Domain\WebSocket\WebSocketRuntimeLifecycle;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Models\Node;
 use App\Models\NodeRole;
 use Throwable;
@@ -38,7 +39,8 @@ final readonly class WebSocketRoleBaseline implements RoleBaseline
         } catch (Throwable $exception) {
             try {
                 // Existing assignments may serve every app, also while retrying a failed publication.
-                if ($runtimeConverged && $assignment->wasRecentlyCreated) {
+                // A queued publication renders this Reverb's site when it starts, so it keeps the runtime it proxies to.
+                if ($runtimeConverged && $assignment->wasRecentlyCreated && ! self::publicationPending($exception)) {
                     $this->runtime->remove($node, $assignment, false);
                     $this->publication->retire($node);
                     $this->credentials->purge($node, runtimeStopped: true);
@@ -88,5 +90,16 @@ final readonly class WebSocketRoleBaseline implements RoleBaseline
         $this->publication->removeUnreachable($node);
         $this->credentials->purge($node);
         $this->registry->abandonNode($node->id);
+    }
+
+    private static function publicationPending(Throwable $exception): bool
+    {
+        for ($current = $exception; $current !== null; $current = $current->getPrevious()) {
+            if ($current instanceof NodeCaddyBuildPending) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

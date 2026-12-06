@@ -824,6 +824,7 @@ mod tests {
             "systemd.unit.read_guest_processes",
             "systemd.unit.read_template",
             "systemd.unit.read_stability",
+            "systemd.unit.read_stability_at",
             "file.download.ensure_expected_digest",
             "systemd.unit.read_guest_diagnostics",
             "systemd.unit.read_effective",
@@ -942,6 +943,7 @@ mod tests {
             "docker.container.expected_id",
             "docker.container.read_presence",
             "docker.container.read_membership",
+            "docker.container.read_runtime",
         ]),
         ("git", &[
             "git.history.ref",

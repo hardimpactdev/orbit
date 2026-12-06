@@ -63,7 +63,8 @@ final readonly class OperationStore
                 $beside = app(NodeWorkAdmission::class)->check($kind, $nodeId, $input, $parent?->id);
                 $direct = app(DirectOperation::class);
                 $version = $parent === null ? OperationVersions::admit($kind) : $this->childVersion($parent, $kind, $input);
-                $definition = $gatewayJob ? [] : ($direct->definition($kind, $version) ?? throw new ResourceOperationException('operation.version_unavailable', 'This Gateway does not have the pinned Operation handler.', 503));
+                // A Gateway job and a receipt-only kind have no Swamp declaration, so no native start is prepared for them.
+                $definition = $gatewayJob || $direct->receiptOnly($kind) ? [] : ($direct->definition($kind, $version) ?? throw new ResourceOperationException('operation.version_unavailable', 'This Gateway does not have the pinned Operation handler.', 503));
                 $fields = array_values(array_unique([...array_keys($definition['private_material'] ?? []), ...array_keys($definition['secret_outputs'] ?? [])]));
                 app(DirectOperationPrivateBindings::class)->assertAdmission($input, $fields, $nodeId);
                 $children = $direct->childVersions($kind, $version);

@@ -228,7 +228,7 @@ Deno.test("an IPv6 source origin is written as apt matches it, without brackets,
 Deno.test("a removal's check after its package step reads whether the package survived, whatever version an install would target", async () => {
     const { behavior: write } = await import("./write.ts");
     const input = { ...fixture().input, desired_version: "3.0" };
-    const after = { status: "compliant", packages: [{ name: "hello", installed: true, version: "1.0" }] };
+    const after = { exitCode: 0, stdout: "hello\thold ok installed\t1.0\n" };
     const context = { extensionFile: (p: string) => p, writeResource: () => Promise.resolve(null) };
     const survived = await write.methods.observe.execute({ input, after, removal: true }, context);
     assertEquals([survived.present, survived.absent, survived.installed_version], [true, false, "1.0"]);

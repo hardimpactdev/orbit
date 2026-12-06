@@ -507,10 +507,15 @@ fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
             "--",
             &input.url,
         ]));
-        // Main's reading of the answer: a success is exit 0, its body the lossy text.
-        let read = match system.status_input(outer, &argv, None) {
-            Ok((Some(0), out)) => Ok(String::from_utf8_lossy(&out).into_owned()),
-            _ => Err(()),
+        // Main's reading of the answer: a success is exit 0, its body the lossy text. A native read is the same answer
+        // without curl: a status below 400 is curl `--fail`'s exit 0, and no redirect is followed.
+        let read = match system.http_get(&input.url, limit) {
+            Some(Ok((status, out))) if status < 400 => Ok(String::from_utf8_lossy(&out).into_owned()),
+            Some(_) => Err(()),
+            None => match system.status_input(outer, &argv, None) {
+                Ok((Some(0), out)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+                _ => Err(()),
+            },
         };
         let last = match read {
             // An answer that arrives after the budget meets nothing: the wait is bounded by the budget, not by curl's last read.
@@ -528,6 +533,38 @@ fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
             return Err(last);
         }
     }
+}
+
+/// The largest body a native read keeps: what a curl read of main's shape would hand to the expectation at most.
+const NATIVE_MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// One plain-HTTP `GET` within `limit`, through reqwest on a runtime of its own: no proxy, no redirect, no cookie and
+/// no shell. Answers the final status and the body; a transport failure, a timeout or a body past
+/// [`NATIVE_MAX_BODY`] is an error, as curl's non-zero exit is.
+pub(crate) fn native_get(url: &str, limit: Duration) -> Result<(u16, Vec<u8>), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(limit)
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut response = client.get(url).send().await.map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if body.len() + chunk.len() > NATIVE_MAX_BODY {
+                return Err("the body is too large".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, body))
+    })
 }
 
 /// Waits before the next read; `true` when the budget has ended.

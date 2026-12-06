@@ -375,10 +375,25 @@ def operation_failures(failures, document):
     return [f'{message} ({fields})' for message in failures] if fields else failures
 
 
+def path_parts(path):
+    """The segments of a dotted path. A segment in double quotes is one literal key, dots and slashes included:
+    result.files."/etc/orbit/agent/config.toml".digest."""
+    parts = re.findall(r'"([^"]*)"|([^.]+)', path)
+    if '.'.join(f'"{quoted}"' if quoted or (not plain) else plain for quoted, plain in parts) != path:
+        raise Infra(f'JSON path {path}: malformed')
+    return [(quoted, True) if quoted or not plain else (plain, False) for quoted, plain in parts]
+
+
 def json_value(document, path):
-    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles. Missing is not null."""
+    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles; a quoted segment is one literal
+    key. Missing is not null."""
     value = document
-    for part in path.split('.'):
+    for part, literal in path_parts(path):
+        if literal:
+            if not isinstance(value, dict) or part not in value:
+                raise Infra(f'JSON path {path}: missing {part}')
+            value = value[part]
+            continue
         match = re.fullmatch(r'([^\[\]]+)(?:\[(?:([a-z_][a-z0-9_]*)=)?([a-zA-Z0-9_-]+)\])?', part)
         if not match or not isinstance(value, dict) or match[1] not in value:
             raise Infra(f'JSON path {path}: missing {part}')
@@ -1213,6 +1228,34 @@ def route_fixture(run, args):
     return []
 
 
+def renew_fixture(run, args):
+    """conn:environment:renew's fixture (tools/swamp-proof-guest/conn_renew.py): a clone whose create registered its container server
+    with the Gateway, and the names `env` (its environment id) and `instance`."""
+    import conn_renew
+
+    return conn_renew.setup(run, fleet_module, args)
+
+
+def renew_facts(run, args):
+    """What a renewal changes, with no session in it: the Gateway's row of the fixture's server, whether its stored session works at
+    the server, the sessions the server lists, and the exec output files the Node's Incus keeps for the container. `after` adds
+    `ends_later`; `cleanup_seconds` first waits for the cleanup a renewal admits; `save` keeps fact paths as names."""
+    from clone_lifecycle import ProofFailure, ProofInfrastructure
+
+    lane = getattr(run, 'clone_lane', None)
+    if not hasattr(lane, 'facts'):
+        raise Infra('renew_facts needs renew_fixture first')
+    try:
+        facts = lane.facts(after=args.get('after'), cleanup_seconds=args.get('cleanup_seconds', 0))
+    except ProofInfrastructure as error:
+        raise Infra(str(error)) from None
+    except ProofFailure as error:
+        raise Failed(str(error)) from None
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return [f'renew_facts: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
 def clone_step(method):
     def step(run, args):
         from clone_lifecycle import ProofFailure, ProofInfrastructure
@@ -1234,6 +1277,8 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restore_agent_verifiers(run)
+    restart_grafana(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1476,7 +1521,7 @@ def capabilities_wait(run, node, has, action=None):
 
 ACTION = 'ufw.ensure_rule'
 # The action whose report a family's removal must take away, so the Gateway refuses before it records anything.
-FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read'}
+FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
 
 
 def executor_families(run, args):
@@ -1823,6 +1868,268 @@ def restore_database_recipients(run):
     run.database_recipients.clear()
 
 
+def metrics_fixture(run, args):
+    """Batch setup only: the Metrics fixture through Orbit's own paths (fleet.metrics_fixture). `enabled: false` stops after the family
+    selection and the recipient enrollment, for the cases of a Gateway without a Metrics role."""
+    node = nodes_of(run, 'metrics_fixture', args['on'])[0]
+    enabled = args.get('enabled', True)
+    if type(enabled) is not bool:
+        raise Infra('metrics_fixture enabled is true or false')
+    try:
+        fleet_module.metrics_fixture(run.fleet, node, enabled)
+    except fleet_module.FleetError as error:
+        raise Infra(f'metrics_fixture {node}: {error}') from None
+    return []
+
+
+def grafana_password(run):
+    """The active Grafana password the Gateway stores, read through GET /api/v1/metrics/credentials. Never written to the evidence."""
+    done = run.fleet.api({'method': 'GET', 'path': '/api/v1/metrics/credentials', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    data = (done.get('body') or {}).get('data') if done.get('status') == 200 else None
+    password = data.get('password') if isinstance(data, dict) else None
+    if not isinstance(password, str) or not password:
+        raise Infra(f"cannot read the stored Grafana credential: HTTP {done.get('status')}")
+    return password
+
+
+def grafana_credential(run, args):
+    """Setup: keep the active Grafana password under a name, for a later grafana_login. It stays in memory, never in the evidence."""
+    name = args['save']
+    if not isinstance(name, str) or not name.isidentifier() or name == 'current':
+        raise Infra('grafana_credential save is a name other than current')
+    run.__dict__.setdefault('grafana_passwords', {})[name] = grafana_password(run)
+    return []
+
+
+def grafana_login(run, args):
+    """Log in to the Metrics Node's Grafana from the Gateway Node (the only source its firewall admits) with a kept password or the
+    `current` stored one: `admin` expects HTTP 200 for the administrator, `refused` expects HTTP 401. The password reaches curl on
+    stdin, never its argv, and no password is in the evidence."""
+    node = nodes_of(run, 'grafana_login', args['on'])[0]
+    if args['expect'] not in ('admin', 'refused'):
+        raise Infra('grafana_login expect is admin or refused')
+    name = args['password']
+    password = grafana_password(run) if name == 'current' else run.__dict__.get('grafana_passwords', {}).get(name)
+    if password is None:
+        raise Infra(f'grafana_login: no kept password {name}; save it with grafana_credential first')
+    listed = run.fleet.api({'method': 'GET', 'path': f"/api/v1/nodes/{run.fleet.nodes[node]['node_id']}", 'body': None, 'headers': {},
+                            'follow': None, 'seconds': 30})
+    address = ((listed.get('body') or {}).get('data') or {}).get('wireguard_ip') if listed.get('status') == 200 else None
+    if not isinstance(address, str) or not re.fullmatch(r'[0-9.]+', address):
+        raise Infra(f"grafana_login: cannot read {node}'s WireGuard address: HTTP {listed.get('status')}")
+    if any(character in password for character in '"\\\n'):
+        raise Infra('grafana_login: the stored password holds a character the curl configuration cannot carry')
+    marker = '--proof-status--'
+    command = shlex.join(['curl', '--silent', '--noproxy', '*', '--max-time', '10', '--config', '-', '--write-out', '\n' + marker + '%{http_code}',
+                          '--url', f'http://{address}:3000/api/user'])
+    done = run.fleet.sh('gateway', command, timeout=20, stdin_text=f'user = "admin:{password}"\n')
+    body, _, status = done.stdout.rpartition('\n' + marker)
+    observed = 'unreachable'
+    if status == '401':
+        observed = 'refused'
+    elif status == '200':
+        try:
+            user = json.loads(body)
+        except ValueError:
+            user = None
+        observed = 'admin' if isinstance(user, dict) and user.get('login') == 'admin' and user.get('isGrafanaAdmin') is True else 'not-admin'
+    elif status:
+        observed = f'HTTP {status}'
+    run.evidence_text(f'grafana-login-{name}.txt', f'{name}: {observed}\n')
+    return [] if observed == args['expect'] else [f"grafana_login {name}: {observed}, expected {args['expect']}"]
+
+
+GRAFANA_CONTAINER = 'orbit-metrics-grafana'
+
+
+def grafana_down(run, args):
+    """Case input, an outside fault: stop the Metrics Node's Grafana container, as an outage would. The case's cleanup starts it again."""
+    node = nodes_of(run, 'grafana_down', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['docker', 'stop', '--time', '5', GRAFANA_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'grafana_down {node}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.setdefault('grafana_stopped', set()).add(node)
+    return []
+
+
+def grafana_up(run, args):
+    """Start the Metrics Node's Grafana container again after grafana_down, and wait until it answers its health check."""
+    node = nodes_of(run, 'grafana_up', args['on'])[0]
+    start_grafana(run, node)
+    return []
+
+
+def start_grafana(run, node):
+    done = run.fleet.sh(node, shlex.join(['docker', 'start', GRAFANA_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'cannot start Grafana on {node} again: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.get('grafana_stopped', set()).discard(node)
+    # Grafana answers once its port listens and its health check, when it has one, says healthy.
+    wait = ('until [ "$(docker inspect --format \'{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}\' "$1")" = healthy ] '
+            '&& ss -ltn | grep -q ":3000 "; do sleep 2; done')
+    ready = run.fleet.sh(node, f'timeout 120 sh -c {shlex.quote(wait)} sh {GRAFANA_CONTAINER}', timeout=130)
+    if ready.returncode:
+        raise Infra(f'Grafana on {node} did not come back after grafana_up')
+
+
+def restart_grafana(run):
+    for node in sorted(run.__dict__.get('grafana_stopped', set())):
+        start_grafana(run, node)
+
+
+ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'
+
+
+def analytics_api(run, method, path, body=None, follow=None, seconds=60):
+    answer = run.fleet.api({'method': method, 'path': '/api/v1/' + path, 'body': body, 'headers': {}, 'follow': follow, 'seconds': seconds},
+                           timeout=seconds + 60)
+    return answer.get('status'), answer.get('body') or {}, answer.get('operation') or {}
+
+
+def analytics_roles(run, node_id):
+    status, body, _ = analytics_api(run, 'GET', f'nodes/{node_id}/roles')
+    if status != 200:
+        raise Infra(f'analytics_fixture: GET roles answered {status}')
+    return {row.get('role'): row.get('status') for row in body.get('data') or [] if isinstance(row, dict)}
+
+
+def analytics_processes(run, node_name):
+    status, body, _ = analytics_api(run, 'GET', f'processes?node={node_name}')
+    if status != 200:
+        raise Infra(f'analytics_fixture: GET processes answered {status}')
+    return {row.get('name'): row for row in body.get('data') or [] if isinstance(row, dict)}
+
+
+def analytics_role_call(run, node_id, body, label):
+    """One POST of the analytics role, followed to its Operation's end; whether the role is active after it."""
+    status, answer, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', body, 'data.id', 1500)
+    run.evidence_text(f'analytics-fixture-{label}.json', json.dumps({'status': status, 'body': answer, 'operation': operation}, indent=2)[:20000])
+    return analytics_roles(run, node_id).get('analytics') == 'active'
+
+
+def analytics_fixture(run, args):
+    """Setup only, through product APIs: the analytics role on a Node, as an operator assigns it (docs/reference/analytics.md). The
+    Node gets the `database` role, a canonical `plausible-db` owner connection on the managed fixture server proof-pgsql (database.create
+    on the executor), a ClickHouse Docker Process on its WireGuard address and then the analytics role, which runs Plausible at the
+    pinned default version. A role whose first convergence fails (a slow first start of Plausible on a loaded host) is converged
+    again, at most twice. Saves `plausible` (the Process ID), `analytics_node` (the Node ID) and `analytics_health`. A repeat finds the
+    role active and only saves the names."""
+    name = nodes_of(run, 'analytics_fixture', args['on'])[0]
+    node_id = run.fleet.nodes[name]['node_id']
+    roles = analytics_roles(run, node_id)
+    if roles.get('analytics') != 'active':
+        if roles.get('database') != 'active':
+            status, body, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', {'role': 'database'}, 'data.id', 1200)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: database role {status} {operation.get("status")} {operation.get("failed_step")}')
+        status, _, _ = analytics_api(run, 'GET', 'database-connections/plausible-db')
+        if status == 404:
+            status, body, operation = analytics_api(run, 'POST', 'database-connections', {'slug': 'plausible-db', 'server': 'proof-pgsql'},
+                                                    'data.id', 300)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: plausible-db {status} {operation.get("status")} {operation.get("error_code")}')
+        _, shown, _ = analytics_api(run, 'GET', f'nodes/{node_id}')
+        address = (shown.get('data') or {}).get('wireguard_ip')
+        processes = analytics_processes(run, name)
+        if 'plausible-clickhouse' not in processes:
+            status, body, operation = analytics_api(run, 'POST', 'processes', {
+                'target_type': 'node', 'target_id': node_id, 'name': 'plausible-clickhouse', 'runtime': 'docker',
+                'image': 'clickhouse/clickhouse-server:24.12-alpine', 'command': ['/entrypoint.sh'],
+                'environment': {'CLICKHOUSE_USER': 'plausible', 'CLICKHOUSE_PASSWORD': ANALYTICS_STORAGE_PASSWORD,
+                                'CLICKHOUSE_DB': 'plausible_events_db'},
+                'ports': [f'{address}:8123:8123/tcp'], 'restart_policy': 'unless-stopped', 'start': True}, 'data.id', 900)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: ClickHouse Process {status} {operation.get("status")} {operation.get("failed_step")}')
+            processes = analytics_processes(run, name)
+        _, servers, _ = analytics_api(run, 'GET', 'database-servers')
+        postgres = next((row.get('process_id') for row in (servers.get('data') or []) if row.get('slug') == 'proof-pgsql'), None)
+        storage = {'postgres_process_id': postgres, 'clickhouse_process_id': processes['plausible-clickhouse']['id']}
+        # One assignment; a first convergence that ends failed (Plausible's first start can outlast its 60 s wait on a loaded
+        # host) is converged once more, as an operator would, through the same endpoint.
+        assigned = analytics_role_call(run, node_id, {'role': 'analytics', **storage,
+                                                      **({'converge_existing': True} if roles.get('analytics') else {})}, 'assign')
+        if not assigned:
+            assigned = analytics_role_call(run, node_id, {'role': 'analytics', 'converge_existing': True, **storage}, 'converge')
+        if not assigned:
+            raise Infra('analytics_fixture: the analytics role did not converge')
+    plausible = analytics_processes(run, name).get('plausible')
+    _, shown, _ = analytics_api(run, 'GET', f'nodes/{node_id}')
+    address = (shown.get('data') or {}).get('wireguard_ip')
+    if not plausible or not address:
+        raise Infra('analytics_fixture: no plausible Process or WireGuard address after the role')
+    run.names['plausible'] = plausible['id']
+    run.names['analytics_node'] = node_id
+    run.names['analytics_health'] = f'http://{address}:8000/api/health'
+    return []
+
+
+PLAUSIBLE_FACTS = r"""
+import json, subprocess, sys, urllib.request
+process, health = sys.argv[1], sys.argv[2]
+def inspect(name):
+    done = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True)
+    if done.returncode:
+        return None
+    found = json.loads(done.stdout)[0]
+    labels = found['Config'].get('Labels') or {}
+    return {'id': found['Id'], 'image': found['Config']['Image'], 'status': found['State']['Status'],
+            'started_at': found['State']['StartedAt'], 'spec': labels.get('orbit.process.spec'), 'managed': labels.get('orbit.managed')}
+main = f'orbit-process-{process}-plausible'
+oneshots = subprocess.run(['docker', 'ps', '-a', '--filter', 'label=orbit.analytics.operation', '--format', '{{.Names}}'],
+                          capture_output=True, text=True).stdout.split()
+try:
+    # Direct, as Orbit's own health checks read it: never through the Node's egress proxy.
+    code = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(health, timeout=10).status
+except Exception as error:
+    code = getattr(error, 'code', 0)
+print(json.dumps({'main': inspect(main), 'previous': inspect(main + '-previous'), 'oneshots': sorted(oneshots), 'health': code}))
+"""
+
+
+def plausible_facts(run, args):
+    """What the analytics Node really runs (read with `docker inspect` there, and one GET of the health URL): the Process's
+    `plausible` container (`main`: id, image, status, spec label), the `-previous` container an update parks, the one-shot
+    containers any update left, and the health status. `save` binds paths of those facts; `expect` checks them. No environment value
+    is read."""
+    name = nodes_of(run, 'plausible_facts', args['on'])[0]
+    command = shlex.join(['python3', '-c', PLAUSIBLE_FACTS, str(run.names['plausible']), str(run.names['analytics_health'])])
+    done = run.fleet.sh(name, command, timeout=60)
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    run.calls += 1
+    run.evidence_text(f'plausible-facts-{run.calls}.json', json.dumps(facts, indent=2))
+    if done.returncode or not facts:
+        raise Infra(f'plausible_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    for path, saved in (args.get('save') or {}).items():
+        run.names[saved] = json_value(facts, path)
+    return check_json(facts, args.get('expect') or [])
+
+
+def plausible_fault(run, args):
+    """Case inputs on the analytics Node, labelled as such in the cases file, never product setup: `park_main` leaves the state an
+    interrupted earlier update left (its stop-aside done, its create never run: the `plausible` container stopped and renamed
+    `-previous`); `stop_clickhouse` makes Plausible's health fail while its container keeps running; `start_clickhouse` undoes that;
+    `plant_migrate` leaves a `migrate` one-shot of another Operation still running (historical: Operation 999999's migrate past its
+    budget), and `remove_planted` removes it."""
+    name = nodes_of(run, 'plausible_fault', args['on'])[0]
+    main = f"orbit-process-{run.names['plausible']}-plausible"
+    commands = {
+        'park_main': f'docker stop -t 30 {main} >/dev/null && docker rename {main} {main}-previous',
+        'stop_clickhouse': 'docker stop -t 30 $(docker ps -q --filter name=plausible-clickhouse) >/dev/null',
+        'start_clickhouse': ('docker start $(docker ps -aq --filter name=plausible-clickhouse) >/dev/null && '
+                             'curl -fs -m 180 --retry 80 --retry-all-errors --retry-delay 2 -o /dev/null '
+                             + shlex.quote(str(run.names['analytics_health']))),
+        'plant_migrate': ('docker run -d --name orbit-analytics-999999-migrate --label orbit.analytics.operation=999999 '
+                          '--entrypoint sleep ghcr.io/plausible/community-edition:v3.2.1 900 >/dev/null'),
+        'remove_planted': 'docker rm -f orbit-analytics-999999-migrate >/dev/null',
+    }
+    if args['do'] not in commands:
+        raise Infra(f"plausible_fault: unknown {args['do']}")
+    done = run.fleet.sh(name, commands[args['do']], timeout=300)
+    if done.returncode:
+        raise Infra(f"plausible_fault {args['do']}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}")
+
+
 ARTISAN_OPERATION = re.compile(r'Operation #([0-9]+)')
 
 
@@ -1952,6 +2259,38 @@ def agent_plant(run, args):
     return []
 
 
+def agent_verifier_plant(run, args):
+    """Setup only, a case input: the Gateway's record as a rekey leaves it before its key settles. The digest of the key on
+    the Node becomes the pending verifier and a planted random verifier the current one (tools/swamp-proof-guest/
+    agent-key-facts.php). Stop the agent first, or its next login promotes the pending key. The case's cleanup puts the
+    record back. The digest passes on stdin only."""
+    node = nodes_of(run, 'agent_verifier_plant', args['on'])[0]
+    read = run.fleet.sh(node, 'sha256sum < /etc/orbit/agent/secret | cut -d" " -f1')
+    digest = read.stdout.strip()
+    if read.returncode or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise Infra(f'agent_verifier_plant {node}: cannot read the agent key digest')
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    node_id = run.fleet.nodes[node]['node_id']
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'plant_pending': digest}))
+    lines = done.stdout.strip().splitlines()
+    answer = json_line(lines[-1]) if lines else {}
+    if done.returncode or not answer.get('planted'):
+        raise Infra(f'agent_verifier_plant {node}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.setdefault(node_id, answer['held'])
+    return []
+
+
+def restore_agent_verifiers(run):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    for node_id, held in sorted(run.agent_verifiers.items()):
+        done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'restore': held}))
+        if done.returncode:
+            raise Infra(f'agent_verifier_plant cleanup {node_id}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -1961,7 +2300,8 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts,
                   'vault_items': vault_items, 'vault_plant': vault_plant})
-FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
@@ -1971,6 +2311,7 @@ FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent
                   'clone_fixture': lambda run, args: clone_fixture(run, args, anonymous=True), 'clone_create': clone_step('create'), 'clone_create_failed': clone_step('create_failed'), 'clone_destroy': clone_step('destroy'), 'clone_work': clone_step('work'), 'clone_work_compose': clone_step('work_compose'),
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
+                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),

@@ -53,7 +53,7 @@ Orbit then renders the destination `.env` from stored configuration (mode `0640`
 
 ## Placement and publication
 
-Orbit stops source Processes and removes Schedule triggers before archiving. On the destination, it starts desired-running Processes, checks Vite listeners, and publishes the primary Route and active web-root Routes (public web-root Routes cannot move across Clusters). See the [`instance:transfer` chart](/cli/instance/transfer).
+Orbit stops source Processes and removes Schedule triggers before archiving. On the destination, it starts desired-running Processes. It reads each unit's systemd restart count twice, 10 s apart, so a Process that crash-loops fails the transfer before cutover. It then checks Vite listeners, and publishes the primary Route and active web-root Routes (public web-root Routes cannot move across Clusters). See the [`instance:transfer` chart](/cli/instance/transfer).
 
 After a TLS probe confirms the destination serves the Route, Orbit updates the Instance placement, Process paths, Schedules, and Routes atomically. It then retires unused source certificates and LAN rules, deletes the source checkout (or prunes only the worktree entry for a linked worktree), and retires any replaced primary Route. External database bindings stay attached with their network preference reset to WireGuard.
 

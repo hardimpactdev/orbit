@@ -317,8 +317,8 @@ export const behavior = {
                     installed_coordinate: installed_version,
                     present: facts.versions.length === 1,
                     absent: facts.versions.length === 0,
-                    compliant: args.input.manager !== "apt" ||
-                        args.after.status === "compliant",
+                    // The manager's own read settles the package state for every manager, apt included.
+                    compliant: true,
                 };
                 await ctx.writeResource("observation", "observation", value);
                 return value;

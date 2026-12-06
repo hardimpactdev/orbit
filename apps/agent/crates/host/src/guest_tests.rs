@@ -38,6 +38,33 @@ struct Box {
     hook: std::cell::Cell<Option<(usize, Hook)>>,
     command: Option<CommandAnswer>,
     invocation: std::cell::Cell<u8>,
+    /// The `incus query` calls that went through the CLI (`run_clean` with `local:`), not the REST API.
+    cli_queries: std::cell::Cell<usize>,
+}
+
+/// The Node's own Incus as the native path reaches it: a query answers as `incus query` would, and an exec reaches the
+/// test's command as `incus exec` with the account's flags and `--native` in place of `--disable-stdin`, so the fakes
+/// read both alike.
+struct Native<'a>(&'a Box);
+
+impl crate::LocalIncus for Native<'_> {
+    fn query(&self, path: &str, _limit: Duration) -> Result<String, String> {
+        self.0.run(0, &strings(&["/usr/bin/incus", "query", path]))
+    }
+
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, _limit: Duration) -> Result<Exit, String> {
+        if command.argv.get(..2) != Some(strings(&["/usr/bin/env", "-i"]).as_slice()) {
+            return Err("a guest call without an empty environment".to_owned());
+        }
+        let mut argv = strings(&["/usr/bin/incus", "--project", project, "exec", "--user", &command.uid.to_string(),
+            "--group", &command.gid.to_string(), "--cwd", command.cwd, "--native", &format!("local:{name}"), "--"]);
+        argv.extend(command.argv.iter().cloned());
+        let answer = self.0.exec(0, &argv, command.stdin)?;
+        if answer.stdout.len() > command.max_output {
+            return Err("output over the bound".to_owned());
+        }
+        Ok(answer)
+    }
 }
 
 impl Box {
@@ -58,6 +85,7 @@ impl Box {
             hook: std::cell::Cell::new(None),
             command: None,
             invocation: std::cell::Cell::new(1),
+            cli_queries: std::cell::Cell::new(0),
         };
         made.write("/proc/sys/kernel/random/boot_id", b"9d77ff10-6606-44f4-b5c3-927934dc8301\n");
         for process in ["self", "4242", "5151"] {
@@ -140,6 +168,7 @@ impl System for Box {
     fn run_clean(&self, _limit: Duration, argv: &[String]) -> Result<String, String> {
         if let [program, query, path] = argv {
             if let Some(path) = path.strip_prefix("local:") {
+                self.cli_queries.set(self.cli_queries.get() + 1);
                 return self.run(0, &[program.clone(), query.clone(), path.to_owned()]);
             }
         }
@@ -165,6 +194,10 @@ impl System for Box {
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        std::boxed::Box::new(Native(self))
     }
 }
 
@@ -330,6 +363,30 @@ fn file_read_sealed_at_never_opens_a_fifo_for_reading() {
     let read = file_read(&made, &json!({"path": "/srv/.env", "at": at(), "content": {"offset": 0, "length": 8}, "seal_to": key}));
     assert_eq!(read.map_err(|failure| failure.code).err(), Some("file.read_failed"));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn file_read_at_answers_a_socket_and_a_fifo_from_their_path_descriptor_without_opening_them() {
+    let made = Box::new();
+    let _listener = std::os::unix::net::UnixListener::bind(made.guest("/run/x.sock")).expect("a socket");
+    std::fs::set_permissions(made.guest("/run/x.sock"), std::fs::Permissions::from_mode(0o660)).expect("mode");
+    fifo(&made.guest("/run/pipe"));
+    let meta = std::fs::symlink_metadata(made.guest("/run/x.sock")).expect("meta");
+    made.write("/proc/4242/uid_map", format!("0 {} 1\n", meta.uid()).as_bytes());
+    made.write("/proc/4242/gid_map", format!("0 {} 1\n", meta.gid()).as_bytes());
+    let read = |input: Value| file_read(&made, &input).map(|read| serde_json::to_value(read).expect("JSON")).map_err(|failure| failure.code);
+    let started = std::time::Instant::now();
+    assert_eq!(read(json!({"path": "/run/x.sock", "at": at()})), Ok(json!({"state": "present", "type": "socket", "uid": 0, "gid": 0, "mode": "0660"})));
+    // A FIFO with no writer would block an open for reading.
+    assert_eq!(read(json!({"path": "/run/pipe", "at": at()})), Ok(json!({"state": "present", "type": "fifo", "uid": 0, "gid": 0, "mode": "0600"})));
+    for path in ["/run/x.sock", "/run/pipe"] {
+        assert_eq!(read(json!({"path": path, "at": at(), "content": {"offset": 0, "length": 1}})), Err("file.read_failed"), "{path}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "nothing is opened for reading");
+    // A host id with no mapping reads as the overflow id, as `stat` inside the instance shows it.
+    made.write("/proc/4242/uid_map", b"0 1000000 65536\n");
+    made.write("/proc/4242/gid_map", b"0 1000000 65536\n");
+    assert_eq!(read(json!({"path": "/run/x.sock", "at": at()})), Ok(json!({"state": "present", "type": "socket", "uid": 65534, "gid": 65534, "mode": "0660"})));
 }
 
 #[test]
@@ -818,6 +875,9 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
     assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
     assert!(!wrong_subject.detail.contains(TOKEN));
+    assert_eq!(guest.cli_queries.get(), 0, "the guest lookup goes through the REST API only");
+    assert!(guest.calls.borrow().iter().filter(|argv| argv.get(3).map(String::as_str) == Some("exec"))
+        .all(|argv| argv.contains(&"--native".to_owned())), "every guest call goes through the exec API");
 }
 
 #[test]

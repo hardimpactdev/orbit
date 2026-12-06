@@ -1075,6 +1075,7 @@ describe('the end of a move', function (): void {
         ])->save();
         $receipts = [
             'verify-migrated-guest-process' => 'systemd.unit.read',
+            'verify-migrated-guest-process-stable' => 'systemd.unit.read',
             'read-first-seed' => 'incus.instance.read',
             'probe-migrated-route' => 'http.probe',
             'prepare-retained-checkout' => 'directory.create.private',

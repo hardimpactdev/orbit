@@ -46,6 +46,7 @@ class Run:
         self.shimmed, self.background = set(), []
         self.role_firewall_faults = set()
         self.executor_families = {}   # Node -> the executor families file executor_families changed, put back at cleanup
+        self.agent_verifiers = {}   # Node ID -> the raw verifier columns agent_verifier_plant replaced, put back at cleanup
         self.database_recipients = {}   # Node -> the database recipient database_recipient_clear took off its record, put back at cleanup
         self.event_capture = None   # the file events_listen keeps the case's Reverb events in, on the nested Gateway
         self.failed_calls = []   # steps.failed_call of each CLI call whose expectation failed

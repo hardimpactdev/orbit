@@ -219,3 +219,35 @@ fn send_descriptor(socket: RawFd, fd: RawFd) {
         assert_eq!(libc::sendmsg(socket, &raw const message, 0), 1);
     }
 }
+
+#[tokio::test]
+async fn reopens_its_connection_after_a_failed_write_instead_of_failing_every_later_cancel() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gateway.sqlite");
+    let mut observer = SqliteConnection::connect_with(&connect_options(&path))
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE operations (id INTEGER PRIMARY KEY, kind TEXT, idempotency_key TEXT, idempotency_fingerprint TEXT)",
+        "CREATE TABLE operation_idempotency_aliases (operation_id INTEGER, kind TEXT, key TEXT, fingerprint TEXT)",
+        "INSERT INTO operations VALUES (9, 'tasks.cancel', 'test-cancel', '0000000000000000000000000000000000000000000000000000000000000000')",
+    ] {
+        sqlx::query(statement).execute(&mut observer).await.unwrap();
+    }
+    let app = configuration(path.clone(), false);
+    let writer = app.scope(async || Writer::open(&path).await).await.unwrap();
+    // A failed transaction closes the writer's only connection (`record` takes it out of the slot).
+    if let Some(connection) = writer.connection.lock().await.take() {
+        connection.close().await.unwrap();
+    }
+
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer.record(&request(writer.identity)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(answer, Answer::Replay { id: 9 });
+    assert!(writer.connection.lock().await.is_some());
+}

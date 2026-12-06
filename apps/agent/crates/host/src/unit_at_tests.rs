@@ -164,6 +164,9 @@ impl Guest {
             .collect();
         let invocation = format!("{:032x}", *self.invocation.borrow());
         match verbs.as_slice() {
+            ["show", "--property=LoadState,ActiveState,NRestarts"] => done(format!(
+                "LoadState=loaded\nActiveState={}\nNRestarts={}\n", self.active.borrow(), self.invocation.borrow()
+            )),
             ["show", "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts"] => done(
                 "ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=42\nNRestarts=3\n".to_owned()
             ),
@@ -240,6 +243,35 @@ fn unit_diagnostics_reads_the_five_properties_only_in_the_guest() {
     input.as_object_mut().unwrap().remove("at");
     assert_eq!(unit_read(&system, &input).unwrap_err().code, "host.input_invalid");
     assert_eq!(system.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn unit_stability_reads_one_service_inside_a_running_guest_only() {
+    let system = Guest::new();
+    let input = json!({"unit": UNIT, "budget_ms": 5000, "stability": true,
+        "at": {"instance": {"project": "copies", "name": "copy-1"}}});
+    let answer: Value = serde_json::from_str(&unit_read(&system, &input).unwrap()).unwrap();
+    assert_eq!(answer, json!({"active_state": *system.active.borrow(), "n_restarts": *system.invocation.borrow()}));
+    let argvs = system.argvs();
+    assert_eq!(argvs.len(), 2);
+    assert_eq!(argvs[0], strings(&["/usr/bin/incus", "query", QUERY]));
+    assert!(argvs[1].starts_with(&strings(&["/usr/bin/incus", "--project", "copies", "exec"])));
+    assert!(argvs[1].ends_with(&strings(&[SYSTEMCTL, "show", "--property=LoadState,ActiveState,NRestarts", "--", UNIT])));
+
+    // A guest that is not running fails the read, and nothing runs inside it.
+    system.calls.borrow_mut().clear();
+    *system.status.borrow_mut() = Some("Stopped");
+    assert_eq!(unit_read(&system, &input).unwrap_err().code, "unit.read_failed");
+    assert_eq!(system.argvs().len(), 1);
+
+    for refused in [
+        json!({"unit": "tunnel.timer", "budget_ms": 5000, "stability": true, "at": {"instance": {"project": "copies", "name": "copy-1"}}}),
+        json!({"unit": UNIT, "budget_ms": 5000, "stability": true, "runtime": true, "at": {"instance": {"project": "copies", "name": "copy-1"}}}),
+    ] {
+        system.calls.borrow_mut().clear();
+        assert_eq!(unit_read(&system, &refused).unwrap_err().code, "host.input_invalid");
+        assert_eq!(system.argvs(), Vec::<Vec<String>>::new());
+    }
 }
 
 impl System for Guest {

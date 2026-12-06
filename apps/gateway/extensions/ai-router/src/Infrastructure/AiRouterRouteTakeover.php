@@ -7,6 +7,7 @@ namespace Orbit\Extensions\AiRouter\Infrastructure;
 use App\Actions\Routes\DestroyRouteAction;
 use App\Domain\AppDev\DevelopmentProjectionOperationLock;
 use App\Domain\Routes\RouteStatus;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Models\Node;
 use App\Models\Route;
 use Closure;
@@ -49,7 +50,11 @@ final readonly class AiRouterRouteTakeover
             try {
                 $publish();
             } catch (Throwable $exception) {
-                $this->restore($route, $previous);
+                // A pending publication may still serve the name from the collector site: restoring the Route then would
+                // render the same hostname twice in the next build.
+                if (! self::pending($exception)) {
+                    $this->restore($route, $previous);
+                }
 
                 throw $exception;
             }
@@ -86,5 +91,16 @@ final readonly class AiRouterRouteTakeover
         DB::transaction(static function () use ($route, $previous): void {
             Route::query()->lockForUpdate()->findOrFail($route->id)->update($previous);
         });
+    }
+
+    private static function pending(?Throwable $exception): bool
+    {
+        for (; $exception instanceof Throwable; $exception = $exception->getPrevious()) {
+            if ($exception instanceof NodeCaddyBuildPending) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
