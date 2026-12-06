@@ -137,7 +137,7 @@ cases:
     summary: A Node service and its private custom proxy still serve after one restart, with the Caddy and DNS files untouched.
     setup:
       # Historical case input. Orbit accepts new attachments only before a checkout Instance migrates.
-      - env_host_fixture: {name: attached-service, save: instance}
+      - env_host_fixture: {name: attachedservice, save: instance}
       - api:
           method: POST
           path: processes

@@ -31,8 +31,8 @@ const ProcessControlActions = [
     ProcessControlEngineFlow::UnitRestartAction, ProcessControlEngineFlow::ContainerReadAction, ProcessControlEngineFlow::ContainerRestartAction,
 ];
 const ProcessControlFeatures = [
-    ...ProcessControlEngineFlow::UnitFeatures, ...ProcessControlEngineFlow::ContainerFeatures, ...ProcessControlEngineFlow::UnitReadFeatures,
-    ...ProcessControlEngineFlow::UnitRestartFeatures, ...ProcessControlEngineFlow::ContainerReadFeatures, ...ProcessControlEngineFlow::ContainerRestartFeatures,
+    ...ProcessControlEngineFlow::UnitFeatures, ...ProcessControlEngineFlow::UnitReadFeatures, ...ProcessControlEngineFlow::UnitRestartFeatures,
+    ...RustProcessLifecycle::ContainerControlReadFeatures, ...RustProcessLifecycle::ContainerConvergeFeatures, ...RustProcessLifecycle::ContainerRestartFeatures,
 ];
 
 beforeEach(function (): void {
@@ -121,48 +121,42 @@ it('admits a Node unit control as one Rust receipt plan with the engine\'s steps
     Queue::assertNothingPushed();
 })->with(['start' => ['start', ['converge']], 'stop' => ['stop', ['converge']], 'restart' => ['restart', ['read', 'restart']]]);
 
-it('admits a Node container control with parity on the admitted image, and a restart bound to the read run', function (): void {
-    $process = processControlProcess($this->node, 'docker');
-    $stop = processControlSteps(processControlAdmit('stop', $process))['converge'];
-    $process->refresh()->forceFill(['status' => LifecycleStatus::Active])->save();
-    Operation::query()->update(['status' => OperationStatus::Succeeded, 'lock_key' => null]);
-    $restart = processControlSteps(processControlAdmit('restart', $process->refresh()));
+it('pins the owned container after create settlement without sending an image', function (string $verb): void {
+    $desired = $verb === 'start' ? 'stopped' : 'running';
+    $process = processControlProcess($this->node, 'docker', $desired);
+    $create = Operation::query()->create([
+        'kind' => 'process.create', 'target_type' => 'process', 'target_id' => $process->id, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Queued, 'lock_key' => 'process:'.$process->id,
+        'input' => ['process_id' => $process->id, 'runtime' => 'docker', 'desired' => $desired],
+        'state' => ['engine' => ['owner' => 'rust', 'receipt_plan' => [
+            'kind' => 'process.create', 'fence' => 'process:'.$process->id,
+            'steps' => ['pull-image' => ['input' => ['image' => 'redis:7']]],
+        ]]],
+    ]);
+    $settled = processControlSettle($create, 'succeeded');
+    expect($settled->status)->toBe(OperationStatus::Succeeded)
+        ->and(data_get($settled->state, 'engine.receipt_plan.steps'))->toBeNull();
 
-    expect($stop)->toMatchArray(['action' => 'docker.container.ensure'])
-        ->and($stop['input'])->toBe(['parity' => true, 'name' => 'orbit-process-'.$process->id.'-cache', 'state' => 'stopped', 'image' => 'redis:7', 'timeout_seconds' => 20])
-        ->and($restart['read'])->toMatchArray(['action' => 'docker.container.read', 'receipt_expect' => []])
-        ->not->toHaveKey('observe')
-        ->and($restart['read']['input']['replay'])->toBe('first')
-        ->and($restart['restart']['input_from'])->toBe([['step' => 'read', 'field' => 'id', 'target' => 'expect.id'],
-            ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']])
-        ->and($restart['restart']['input'])->toMatchArray(['parity' => true, 'image' => 'redis:7', 'restart_seconds' => 60]);
-});
+    $operation = processControlAdmit($verb, $process->refresh());
+    $steps = processControlSteps($operation);
+    $name = 'orbit-process-'.$process->id.'-cache';
 
-it('uses the pinned image of the last successful Rust container create', function (string $verb, bool $updated): void {
-    $process = processControlProcess($this->node, 'docker', $verb === 'start' ? 'stopped' : 'running');
-    $reference = 'redis@sha256:'.str_repeat('a', 64);
-    $install = ['target_type' => 'process', 'target_id' => $process->id, 'node_id' => $this->node->id,
-        'status' => OperationStatus::Succeeded, 'input' => []];
-    $create = Operation::query()->create([...$install, 'kind' => 'process.create', 'state' => [
-        'engine' => ['owner' => 'rust', 'receipt_plan' => ['steps' => ['pull-image' => ['input' => ['image' => 'redis:7']]]]],
-    ]]);
-    OperationEngineStep::query()->create(['operation_id' => $create->id, 'name' => 'pull-image', 'node_id' => $this->node->id,
-        'action' => 'docker.image.pull', 'target' => (string) $this->node->id, 'after' => [], 'status' => 'done',
-        'budget_ms' => 300_000, 'resend_ms' => 15_000, 'output' => json_encode(['reference' => $reference], JSON_THROW_ON_ERROR)]);
-    if ($updated) {
-        Operation::query()->create([...$install, 'kind' => 'process.update']);
+    expect($operation->state['engine']['owner'])->toBe('rust')
+        ->and($steps['read'])->toMatchArray([
+            'action' => 'docker.container.read',
+            'input' => ['name' => $name, 'timeout_seconds' => 20, 'replay' => 'first', 'labels' => ['orbit.process.id']],
+            'receipt_expect' => ['labels' => ['orbit.process.id' => (string) $process->id]],
+        ])->not->toHaveKey('observe');
+    if ($verb === 'restart') {
+        expect($steps['restart']['input'])->toBe(['parity' => true, 'name' => $name, 'timeout_seconds' => 20, 'restart_seconds' => 60])
+            ->and($steps['restart']['input_from'])->toBe([['step' => 'read', 'field' => 'id', 'target' => 'expect.id'],
+                ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']]);
+    } else {
+        expect($steps['converge']['input'])->toBe(['parity' => true, 'name' => $name, 'timeout_seconds' => 20,
+            'state' => $verb === 'start' ? 'running' : 'stopped'])
+            ->and($steps['converge']['input_from'])->toBe(['step' => 'read', 'field' => 'id', 'target' => 'expected_id']);
     }
-
-    $steps = processControlSteps(processControlAdmit($verb, $process));
-    $step = $verb === 'restart' ? 'restart' : 'converge';
-
-    expect($steps[$step]['input']['image'])->toBe($updated ? 'redis:7' : $reference);
-})->with([
-    'start of the pinned create' => ['start', false],
-    'stop of the pinned create' => ['stop', false],
-    'restart of the pinned create' => ['restart', false],
-    'restart after an update' => ['restart', true],
-]);
+})->with(['start', 'stop', 'restart']);
 
 it('refuses with process.executor_unavailable and records nothing when the executor cannot run the control', function (string $gap): void {
     $process = processControlProcess($this->node);

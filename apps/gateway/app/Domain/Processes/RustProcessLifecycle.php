@@ -6,7 +6,6 @@ namespace App\Domain\Processes;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Metrics\RustMetricsEnableAdmission;
-use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -33,6 +32,12 @@ final readonly class RustProcessLifecycle
 
     /** The controls that run as receipt plans for a Node's own Process (docs/cli/process/engine/start.mmd). */
     public const array ControlKinds = ['process.start', 'process.stop', 'process.restart'];
+
+    public const array ContainerControlReadFeatures = [...ProcessControlEngineFlow::ContainerReadFeatures, 'docker.container.read_membership'];
+
+    public const array ContainerConvergeFeatures = [...ProcessControlEngineFlow::ContainerFeatures, 'docker.container.parity_expected_id'];
+
+    public const array ContainerRestartFeatures = [...ProcessControlEngineFlow::ContainerRestartFeatures, 'docker.container.restart_by_id'];
 
     private const int Budget = 20_000;
 
@@ -209,87 +214,68 @@ final readonly class RustProcessLifecycle
             $restart && $unit => [[ProcessControlEngineFlow::UnitReadAction, ProcessControlEngineFlow::UnitRestartAction],
                 [...ProcessControlEngineFlow::UnitReadFeatures, ...ProcessControlEngineFlow::UnitRestartFeatures]],
             $restart => [[ProcessControlEngineFlow::ContainerReadAction, ProcessControlEngineFlow::ContainerRestartAction],
-                [...ProcessControlEngineFlow::ContainerReadFeatures, ...ProcessControlEngineFlow::ContainerRestartFeatures]],
+                [...self::ContainerControlReadFeatures, ...self::ContainerRestartFeatures]],
             $unit => [[ProcessControlEngineFlow::UnitAction], ProcessControlEngineFlow::UnitFeatures],
-            default => [[ProcessControlEngineFlow::ContainerAction], ProcessControlEngineFlow::ContainerFeatures],
+            default => [[ProcessControlEngineFlow::ContainerReadAction, ProcessControlEngineFlow::ContainerAction],
+                [...self::ContainerControlReadFeatures, ...self::ContainerConvergeFeatures]],
         };
         if ($node->platform !== 'linux' || $node->status !== LifecycleStatus::Active
             || ! $this->receipts->available($kind, $node->id, $actions, $features, owned: true)) {
             throw new ResourceOperationException('process.executor_unavailable', "Node [{$node->name}] cannot run the Process control on its executor.", 409);
         }
 
-        $image = $unit ? null : self::controlImage($process, ValidatedData::string($input['image']));
+        $name = ValidatedData::string($input['name']);
 
-        return self::control($kind, ValidatedData::string($input['name']), $image);
+        return $unit ? self::unitControl($kind, $name) : self::containerControl($kind, $name, $process->id);
     }
 
-    /**
-     * A Rust create installs the digest from its pull receipt. An older create or a later Docker update installs the
-     * configured image reference. Keep checking that exact installed reference even after the configured tag moves.
-     */
-    private static function controlImage(Process $process, string $image): string
+    /** @return array<string,array<string,mixed>> */
+    private static function unitControl(string $kind, string $unit): array
     {
-        $installation = Operation::query()->where('target_type', 'process')->where('target_id', $process->id)
-            ->where('node_id', $process->owner_id)->whereIn('kind', ['process.create', 'process.update'])
-            ->where('status', OperationStatus::Succeeded)->latest('id')->first(['id', 'kind', 'state']);
-        if ($installation?->kind !== 'process.create'
-            || data_get($installation->state, 'engine.receipt_plan.steps.pull-image.input.image') !== $image) {
-            return $image;
-        }
-
-        $output = OperationEngineStep::query()->where('operation_id', $installation->id)
-            ->where('name', 'pull-image')->where('action', 'docker.image.pull')->where('status', 'done')->value('output');
-        $reference = data_get(json_decode((string) $output, true), 'reference');
-        if (! is_string($reference) || preg_match('/\A[A-Za-z0-9][A-Za-z0-9._\/:\-]*@sha256:[0-9a-f]{64}\z/D', $reference) !== 1) {
-            throw new ResourceOperationException('process.executor_unavailable', "Process [{$process->name}] has no verified installed image.", 409);
-        }
-
-        return $reference;
-    }
-
-    /**
-     * The plan of one start, stop or restart of a Node's own unit or container; `$image` is a container's admitted image. The
-     * steps keep the Gateway engine's names (`converge`, `read`, `restart`), so a failure reads as it did there.
-     *
-     * - start or stop: one change, `systemd.unit.ensure` strict (enabled at boot only while running; a stop ends with the
-     *   final stop) or `docker.container.ensure` parity with the admitted image;
-     * - restart: a read of the run in place, its first answer journaled, then the parity restart bound to that run (a unit's
-     *   invocation, a container's ID and start time), so a resend never restarts twice.
-     *
-     * The journaled read goes through the receipt-bound orders subject. An empty `receipt_expect` binds each restart step
-     * to its JSON output.
-     *
-     * @return array<string,array<string,mixed>>
-     */
-    public static function control(string $kind, string $name, ?string $image): array
-    {
-        $running = $kind !== 'process.stop';
         if ($kind !== 'process.restart') {
-            $input = $image === null
-                ? ['unit' => $name, 'enabled' => $running, 'state' => $running ? 'running' : 'stopped', 'budget_ms' => self::Budget,
-                    'strict' => true, ...($running ? [] : ['final_stop' => true])]
-                : ['parity' => true, 'name' => $name, 'state' => $running ? 'running' : 'stopped', 'image' => $image, 'timeout_seconds' => 20];
+            $running = $kind === 'process.start';
 
-            return ['converge' => ['action' => $image === null ? ProcessControlEngineFlow::UnitAction : ProcessControlEngineFlow::ContainerAction, 'input' => $input]];
-        }
-        if ($image === null) {
-            return [
-                'read' => ['action' => ProcessControlEngineFlow::UnitReadAction, 'input' => ['unit' => $name, 'budget_ms' => self::Budget, 'replay' => 'first'],
-                    'receipt_expect' => (object) []],
-                'restart' => ['action' => ProcessControlEngineFlow::UnitRestartAction, 'input' => [
-                    'unit' => $name, 'budget_ms' => self::Budget, 'parity' => true, 'enabled' => true, 'call_ms' => 60_000, 'polls' => 30, 'poll_ms' => 1_000,
-                ], 'input_from' => ['step' => 'read', 'field' => 'invocation_id', 'target' => 'expect_invocation'], 'receipt_expect' => (object) []],
-            ];
+            return ['converge' => ['action' => ProcessControlEngineFlow::UnitAction, 'input' => [
+                'unit' => $unit, 'enabled' => $running, 'state' => $running ? 'running' : 'stopped', 'budget_ms' => self::Budget,
+                'strict' => true, ...($running ? [] : ['final_stop' => true]),
+            ]]];
         }
 
         return [
-            'read' => ['action' => ProcessControlEngineFlow::ContainerReadAction, 'input' => ['name' => $name, 'timeout_seconds' => 20, 'replay' => 'first'],
-                'receipt_expect' => (object) []],
-            'restart' => ['action' => ProcessControlEngineFlow::ContainerRestartAction, 'input' => [
-                'parity' => true, 'name' => $name, 'image' => $image, 'timeout_seconds' => 20, 'restart_seconds' => 60,
-            ], 'input_from' => [['step' => 'read', 'field' => 'id', 'target' => 'expect.id'], ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']],
-                'receipt_expect' => (object) []],
+            'read' => ['action' => ProcessControlEngineFlow::UnitReadAction, 'input' => [
+                'unit' => $unit, 'budget_ms' => self::Budget, 'replay' => 'first',
+            ], 'receipt_expect' => (object) []],
+            'restart' => ['action' => ProcessControlEngineFlow::UnitRestartAction, 'input' => [
+                'unit' => $unit, 'budget_ms' => self::Budget, 'parity' => true, 'enabled' => true, 'call_ms' => 60_000, 'polls' => 30, 'poll_ms' => 1_000,
+            ], 'input_from' => ['step' => 'read', 'field' => 'invocation_id', 'target' => 'expect_invocation'], 'receipt_expect' => (object) []],
         ];
+    }
+
+    /**
+     * Read the named container's ownership label and pin its ID. Journal that first receipt so a resend cannot pick up
+     * a replacement. Start, stop and restart act on the checked container, whose configured image may be a tag or digest.
+     *
+     * @return array<string,array<string,mixed>>
+     */
+    private static function containerControl(string $kind, string $name, int $processId): array
+    {
+        $owner = ['orbit.process.id' => (string) $processId];
+        $order = ['parity' => true, 'name' => $name, 'timeout_seconds' => 20];
+        $steps = ['read' => ['action' => ProcessControlEngineFlow::ContainerReadAction, 'input' => [
+            'name' => $name, 'timeout_seconds' => 20, 'replay' => 'first', 'labels' => array_keys($owner),
+        ], 'receipt_expect' => ['labels' => $owner]]];
+        if ($kind === 'process.restart') {
+            $steps['restart'] = ['action' => ProcessControlEngineFlow::ContainerRestartAction, 'input' => [
+                ...$order, 'restart_seconds' => 60,
+            ], 'input_from' => [['step' => 'read', 'field' => 'id', 'target' => 'expect.id'],
+                ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']], 'receipt_expect' => (object) []];
+        } else {
+            $steps['converge'] = ['action' => ProcessControlEngineFlow::ContainerAction, 'input' => [
+                ...$order, 'state' => $kind === 'process.start' ? 'running' : 'stopped',
+            ], 'input_from' => ['step' => 'read', 'field' => 'id', 'target' => 'expected_id']];
+        }
+
+        return $steps;
     }
 
     /**

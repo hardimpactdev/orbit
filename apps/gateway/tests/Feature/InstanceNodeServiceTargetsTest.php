@@ -18,6 +18,7 @@ use App\Domain\Processes\ProcessRemovalGuard;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessRuntimeManager;
 use App\Domain\Processes\ProcessTargetType;
+use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Http\Mcp\ApiDispatcher;
@@ -803,7 +804,7 @@ it('refuses to stop an attached service before recording any Operation for local
 it('refuses changing an attached publication but permits unrelated intent and restart', function (bool $remoteTarget): void {
     RustExecutorFixture::install(['process.restart.r1'],
         [ProcessControlEngineFlow::ContainerReadAction, ProcessControlEngineFlow::ContainerRestartAction],
-        [...ProcessControlEngineFlow::ContainerReadFeatures, ...ProcessControlEngineFlow::ContainerRestartFeatures],
+        [...RustProcessLifecycle::ContainerControlReadFeatures, ...RustProcessLifecycle::ContainerRestartFeatures],
         $this->beforeApplicationDestroyed(...));
     [$instance, $caller, $remote, $process, $input] = remoteNodeServiceFixture();
     $bind = $remoteTarget ? '10.44.0.11' : '0.0.0.0';

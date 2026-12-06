@@ -103,7 +103,8 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         'docker.input_invalid' => 'process.input_invalid', 'docker.container_missing' => 'process.container_missing',
         'docker.api_failed' => 'process.apply_failed', 'docker.record_failed' => 'process.apply_failed',
         'docker.readback_failed' => 'process.read_failed', 'docker.readback_mismatch' => 'process.state_mismatch',
-        'docker.image_mismatch' => 'process.state_mismatch', 'docker.restart_unverified' => 'process.restart_unverified',
+        'docker.image_mismatch' => 'process.state_mismatch', 'docker.container_id_mismatch' => 'process.state_mismatch',
+        'docker.restart_unverified' => 'process.restart_unverified',
         'docker.restart_unresolved' => 'process.restart_unresolved'];
 
     /**

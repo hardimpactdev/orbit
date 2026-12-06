@@ -107,7 +107,8 @@ cases:
             - {path: kind, equals: process.start}
             - {path: engine_owner, equals: rust}
             - {path: swamp_run, equals: false}
-            - {path: "actions[0]", equals: docker.container.ensure}
+            - {path: "actions[0]", equals: docker.container.read}
+            - {path: "actions[1]", equals: docker.container.ensure}
       - container_facts:
           on: app-dev
           name: "orbit-process-${pid}-proof-start-box"
