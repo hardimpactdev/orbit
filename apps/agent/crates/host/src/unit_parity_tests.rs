@@ -740,6 +740,14 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
     // A small main process: the test binary itself can outgrow the 256 MiB `max_bytes` cap in a debug build.
     let mut main = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
     let pid = main.id();
+    // spawn returns after the fork, before the exec: until then /proc/<pid>/exe is still this binary, and the read would
+    // rightly see the executable change under it. Wait for the exec.
+    let sleep = std::fs::canonicalize("/bin/sleep").unwrap();
+    let started = std::time::Instant::now();
+    while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() != Some(&sleep) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "sleep never ran");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let observation = |id| Answer::Out(format!("ActiveState=active\nInvocationID={id}\nMainPID={pid}\n"));
     let input = json!({
         "unit": UNIT, "budget_ms": 10_000, "max_bytes": 268_435_456, "expect_invocation": A
