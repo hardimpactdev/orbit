@@ -282,11 +282,10 @@ pub(crate) fn public_input(row: &OperationRow) -> Value {
     let mut input = decoded(Some(&row.input));
     if matches!(row.kind.as_str(), "process.create" | "process.update")
         && let Some(input) = input.as_object_mut()
+        && input.remove("keyed_runtime_digest") != Some(Value::Bool(true))
     {
-        if input.remove("keyed_runtime_digest") != Some(Value::Bool(true)) {
-            input.remove("spec");
-            input.remove("content_hash");
-        }
+        input.remove("spec");
+        input.remove("content_hash");
     }
     input
 }
