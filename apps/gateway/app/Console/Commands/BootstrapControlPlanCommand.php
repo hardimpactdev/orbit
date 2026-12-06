@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Domain\Certificates\GatewayCertificateIssuer;
 use App\Domain\Gateway\GatewayControlPlan;
+use App\Domain\Nodes\NodeAgentPendingKey;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Shared\LifecycleStatus;
@@ -68,7 +69,9 @@ final class BootstrapControlPlanCommand extends Command
                 return self::FAILURE;
             }
             // The key stays on the machine; only its verifier is recorded, as a rekey does.
-            Node::withoutEvents(static fn (): bool => SwampNode::node()->forceFill(['agent_secret_hash' => $verifier])->save());
+            $node = SwampNode::node();
+            Node::withoutEvents(static fn (): bool => $node->forceFill(NodeAgentPendingKey::recorded($verifier))->save());
+            NodeAgentPendingKey::forget($node->id);
             $this->line('Agent verifier recorded.');
 
             return self::SUCCESS;

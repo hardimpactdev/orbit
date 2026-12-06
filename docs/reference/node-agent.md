@@ -8,8 +8,8 @@ covers:
   - apps/gateway/{app/Infrastructure/AgentCommands/**,database/migrations/2027_01_02_000000_add_agent_failed_pin_to_nodes.php}
   - apps/gateway/app/{Http/Controllers/Api/AgentRealtimeController,Actions/Gateway/BootstrapGatewayAction}.php
   - {apps/gateway/app/Http/Middleware/RequireNodeAgentSecret.php,swamp/workflows/workflow-operation-node-agent-rekey.yaml}
-  - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeConverge*,RustNodeAgentRekey,RustNodeBaseConverge},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
-  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table,2027_04_03_000003_create_node_agent_rekey_transfers}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
+  - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeAgentPendingKey,NodeConverge*,RustNodeAgentRekey,RustNodeBaseConverge},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
+  - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table,2027_04_03_000003_create_node_agent_rekey_transfers,2027_04_06_000001_add_agent_rekey_pending_key}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
 ---
 
 # Node agent
@@ -307,9 +307,39 @@ Standalone `node:converge` verifies the secret against the stored hash and never
 php artisan orbit:node-agent-rekey <node-id> [--attempt=N]
 ```
 
-This starts `node.agent_rekey`, which writes the new secret, restarts `orbit-agent.service`, verifies the SHA-256 on disk, and only then updates the stored verifier. `--attempt` defaults to `1` and forms the Operation idempotency key (`node-agent-rekey-<node-id>-<attempt>`): reusing a Node ID and attempt number returns the existing Operation without generating a new secret, so increment `--attempt` for every new rotation or retry after a failed attempt.
+This starts `node.agent_rekey`. The Rust engine runs it through the Node's executor over NATS, not through the agent:
 
-The Rust receipt plan for rekey is opt-in. The Gateway needs the public key for the Node's independent executor recipient in `ORBIT_NODE_AGENT_REKEY_RECIPIENTS`, keyed by Node ID. Install the recipient’s private key at `/etc/orbit/executor/agent-rekey.key` on the Node with owner `root:root` and mode `0600`. Verify independent recovery before selecting the plan. A failure after the file write keeps the Gateway's previous verifier. Restore the matching Node credential over the independent recovery channel before retrying.
+1. `file.sealed.ensure` writes the new secret, replacing only the recorded one.
+2. `systemd.unit.restart` restarts `orbit-agent.service`.
+3. `systemd.unit.read` checks that the agent is active.
+4. `file.private.match` checks the SHA-256 of the file on disk.
+
+The Gateway makes the secret, seals it to the Node's [executor database recipient](/reference/executor#the-database-recipient-key) and records only its SHA-256 verifier. The Node's converge makes and enrolls that recipient, so no other setup is needed. The secret never appears in an argument, a log, the Operation or its result. The sealed box waits in `node_agent_rekey_transfers`, one per Node, until the new secret settles.
+
+A rekey changes only this secret. It leaves the Node's WireGuard key and peers, the executor's pinned Gateway keys and the executor's NATS connection alone. NATS admits the executor by its WireGuard address, so the steps still reach the Node while the agent restarts.
+
+`--attempt` defaults to `1` and forms the Operation idempotency key (`node-agent-rekey-<node-id>-<attempt>`). The same Node ID and attempt number return the existing Operation without a new secret. Increment `--attempt` for every new rotation or retry.
+
+The command fails with exit code 1 and records nothing in these cases:
+
+| Code | When |
+| --- | --- |
+| `node.executor_unavailable` | The Node has no enrolled recipient, or its executor lacks one of the four actions or the `file.sealed.ensure_recipient_base64` feature. Run `orbit node:converge <node> --base`. |
+| `node.agent_rekey_ineligible` | The Node is not an active, managed Linux Node with a recorded verifier. |
+| `node.agent_rekey_transfer_unavailable` | A pending secret has no sealed transfer. Run `orbit node:converge <node>` to settle it. |
+| `operation.target_busy` | Another Node operation holds the Node's lock. |
+
+### The pending secret
+
+From admission until it settles, the new secret is pending. The Gateway accepts the current and the pending secret, so the agent stays trusted whichever one is on the Node, including after a failure. The pending secret settles in one of these ways:
+
+- **The agent logs in with it.** The pending secret becomes the only accepted secret, whatever the Operation's state.
+- **The rekey succeeds.** The end check proved the secret on the Node, so the Gateway records it.
+- **Another writer records a secret.** Enrollment, the agent converge and `orbit:bootstrap-control-plan` replace the record and drop the pending secret.
+
+A failed rekey keeps the secret pending, because the write may have landed. The next attempt sends the same pending secret again instead of a new one. A file that holds it already is left as it is. A file that holds the current secret is replaced. Any other file fails the write and stays unchanged.
+
+While a secret is pending, the base converge accepts either secret on the Node. Its agent phase writes the unit again and restarts the agent, whose first login settles the secret. So `orbit node:converge <node> --base --full` repairs a Node whose rekey failed at the agent restart. The converge's Rust fast path stands aside while a secret is pending.
 
 The manual base Converge receipt plan is also opt-in. The Gateway compares all five saved mutation-phase digests using the configured stock Swamp bundle (`ORBIT_NODE_CONVERGE_BUNDLE`). The plan requires a pinned CLI and agent and independently reads the platform, agent binary, agent unit, CLI link and CLI target. A failed end check fails the Operation even when the mutation phases were unchanged.
 

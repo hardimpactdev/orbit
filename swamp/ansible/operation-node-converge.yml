@@ -56,7 +56,7 @@
           - ansible_facts.architecture == 'x86_64'
           - intent.agent.url is string
           - intent.agent.sha256 is match('^[0-9a-f]{64}$')
-          - secrets.agent_verifier is match('^[0-9a-f]{64}$')
+          - secrets.agent_verifier is match('^[0-9a-f]{64}(,[0-9a-f]{64})?$')
         quiet: true
       tags: [input]
     - name: Refuse host-wide inputs in an automatic role converge
