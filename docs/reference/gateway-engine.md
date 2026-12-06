@@ -164,7 +164,15 @@ Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore
 
 PHP hands each engine event and receipt to the private worker and waits up to 25 s for its answer (105 to 125 s for the SSH plans, 55 s for role relocation). The worker runs the transition inside that request, Gateway-local steps included, so the limit outlasts the slowest local step (a preview probe fails after three 5 s attempts) and stays below the 30 s ack wait of the `gateway-engine` consumer. A request PHP stops waiting for is dropped mid-run, and its step would be sent again without a result.
 
-A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
+A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. It qualifies from a development or production host checkout, on the candidate's branch or another one, with or without a preview Route, and with a Composer profile. A container candidate, a SQLite snapshot, Process or Schedule members, or a checkout with Node.js or Vite+ manifests still runs on Swamp.
+
+Before anything is written, the run reads the production account and this target's root-owned release-layout marker. An absent account gets the marker, then is created. A present account is adopted only with this target's marker; otherwise the run fails with `instance.clone_account_conflict`.
+
+On another branch than the candidate's, the clone is pinned to the commit its fetch found, and its result names no `candidate_commit`. After the checkout, the run reads the target's `composer.json` (in 32 KiB ranges, up to 1 MiB) and framework entry point. The Gateway classifies them with the Composer rules of every other source, so `php_version` and `laravel` come from the cloned commit.
+
+A preview site written before a failure stays recorded as published on the pending Route, so destroying that Route withdraws the site; a production Instance itself is not removable. A retry clears that record at admission so that it publishes and probes the site again, and a retry that ends without success, or is cancelled before its run, records it again.
+
+A Node that lacks an action or input of the plan, or a candidate that does not answer the profile read, refuses the clone with `409 instance.executor_unavailable`, and admission records nothing. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
 
 Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. The worker seals to the Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
 
@@ -186,6 +194,8 @@ The `instance.create` receipt plan covers a new non-web, same-Node development c
 Include `database` in `ORBIT_RUST_FAMILIES` to route managed Valkey index updates and guarded PostgreSQL connection removal to Rust. Table inspection uses PHP. The private Rust listener and worker share the Gateway SQLite store. Each admitted Operation records its Rust owner, its resource fence and its ordered steps before the Gateway publishes the start to NATS.
 
 Add `database_server` to route Valkey default-user closure and Database Server removal through the public Rust listener. The listener authorizes the caller and records Activity. A private worker reads or seals credentials and writes the Operation and native Swamp start together. For a server without a Process, removal deletes the record and settles in the same transaction. The Node retains the data volume.
+
+The Rust worker projects the result of a successful executor receipt at the end of the run. On a projection error, it rolls back the projection's writes and fails the step and Operation with `engine.projection_failed`. The worker clears the resend deadline and logs one error with the Operation ID, step name and sanitized cause.
 
 ## Fresh Valkey provisioning in the development spike
 

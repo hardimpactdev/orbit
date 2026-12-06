@@ -26,7 +26,7 @@ Roles add their own families, one row a role (`NodeExecutorInput::RoleFamilies`)
 | --- | --- | --- |
 | `analytics` | `docker`, `host` | The [base inventory](/reference/rollout-base-inventory)'s services reads. |
 | `app-dev` | `docker`, `git`, `host`, `incus`, `instance`, `power`, `process`, `route` | Processes, Instance checkouts and task sync, Route steps, Incus instances, sleep and wake. |
-| `app-prod` | `git`, `host`, `incus` | [`env:import`](/cli/env/import) reads a production home's or serving release container's `.env` and checks that container's identity; [`env:sync`](/cli/env/sync) asks Git whether the serving release tracks `.env.testing`. |
+| `app-prod` | `git`, `host`, `incus`, `route` | [`env:import`](/cli/env/import) reads a production `.env` (`host`, `incus`). A production clone's signed plan writes, checks out and makes its preview request (`git`, `host`, `route`). [`env:sync`](/cli/env/sync) asks Git whether the serving release tracks `.env.testing` (`git`). |
 | `ci-runner` | `incus` | Its removal uses the `orbit-ci` project. |
 | `database` | `docker`, `host` | The base inventory's services reads. |
 | `metrics` | `docker` | Prometheus and Grafana; its Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)) uses the baseline's `host`. |
