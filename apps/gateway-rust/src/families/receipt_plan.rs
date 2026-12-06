@@ -534,8 +534,8 @@ async fn advance_with_transport(
     id: i64,
     deadline: bool,
     planner: Option<Planner>,
-    read: impl AsyncFn(i64, &StepRow, &Value, ReadContext) -> laravel::Result<bool>,
-    schedule_deadline: impl AsyncFn(i64, &str, i64, i64) -> laravel::Result<()>,
+    mut read: impl AsyncFnMut(i64, &StepRow, &Value, ReadContext) -> laravel::Result<bool>,
+    mut schedule_deadline: impl AsyncFnMut(i64, &str, i64, i64) -> laravel::Result<()>,
 ) -> laravel::Result<()> {
     loop {
         let work = {
@@ -1307,10 +1307,8 @@ async fn advance_with_transport(
                     return Ok(());
                 }
             }
-        } else {
-            if !read(id, &step, &spec, read_context).await? {
-                return Ok(());
-            }
+        } else if !read(id, &step, &spec, read_context).await? {
+            return Ok(());
         }
     }
 }
