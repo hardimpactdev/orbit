@@ -23,13 +23,6 @@ const MAX_ANSWER: usize = 1024 * 1024;
 /// What gives the server an empty environment inside the guest.
 const ENV: &str = "/usr/bin/env";
 
-/// `incus query <path>` through the REST API: `argv` is the `[incus, "query", path]` the guest lookup names.
-fn native_query(incus: &dyn crate::LocalIncus, argv: &[String]) -> Result<String, String> {
-    match argv {
-        [_, query, path] if query == "query" => incus.query(path, Duration::from_secs(u64::from(SECONDS))),
-        _ => Err("invalid Incus query".to_owned()),
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +170,7 @@ impl<'a, S: System> Server<'a, S> {
         }
         let incus = system.local_incus();
         let guest = at
-            .guest_with(system, |argv| native_query(&*incus, argv))
+            .guest_with(system, |argv| At::query_local(system, Duration::from_secs(u64::from(SECONDS)), argv))
             .map_err(|_| Failure::new(CODE, "the local guest could not be verified"))?;
         Ok(Self {
             system,
@@ -356,7 +349,7 @@ impl<'a, S: System> Server<'a, S> {
 
     pub(crate) fn still(&self) -> Result<(), Failure> {
         self.at
-            .still_with(&self.guest, |argv| native_query(&*self.incus, argv))
+            .still_with(&self.guest, |argv| At::query_local(self.system, Duration::from_secs(u64::from(SECONDS)), argv))
             .map_err(|_| Failure::new(CODE, "the guest changed during the session call"))
     }
 

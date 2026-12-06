@@ -1243,10 +1243,22 @@ it('projects the Rust upgrade verdict and preserves the Process across safe fail
 
 it('preserves the create and update activation boundaries in the Rust plans', function (): void {
     $unit = 'orbit-process-1-web.service';
-    $create = RustProcessLifecycle::install('process.create', $unit, 1, 'unit fixture');
-    expect($create['publish-unit']['input']['expect_absent'])->toBeTrue()
+    $create = RustProcessLifecycle::create($unit, 1, "[Unit]\nX-Orbit-Process-ID=1\n", running: false, mounts: [], user: 'orbit');
+    expect($create['publish-unit']['input']['owner_line'])->toBe('X-Orbit-Process-ID=1')
+        ->and($create['publish-unit']['input'])->not->toHaveKey('expect_absent')
+        ->and($create['check-account']['input'])->toBe(['user' => 'orbit'])
+        ->and($create)->not->toHaveKey('check-mount')
         ->and($create['activate-unit-file']['input']['force'])->toBeTrue()
+        ->and($create['final-stop']['input'])->toMatchArray(['state' => 'stopped', 'enabled' => false, 'final_stop' => true])
         ->and($create['verify-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'inactive', 'unit_file_state' => 'disabled']);
+    $started = RustProcessLifecycle::create($unit, 1, "[Unit]\nX-Orbit-Process-ID=1\n", running: true, mounts: ['/srv/a', '/srv/b'], user: 'deploy');
+    expect($started['check-mount']['input']['path'])->toBe('/srv/a')
+        ->and($started['check-mount-1']['input']['path'])->toBe('/srv/b')
+        ->and($started['apply-unit']['input'])->toMatchArray(['state' => 'running', 'enabled' => true])
+        ->and($started)->not->toHaveKey('final-stop')
+        ->and($started['second-stability-read']['expect_from'])->toBe(['step' => 'first-stability-read', 'field' => 'n_restarts'])
+        ->and($started['verify-unit']['expect'])->toBe(['load_state' => 'loaded', 'active_state' => 'active', 'unit_file_state' => 'enabled']);
+    expect(RustProcessLifecycle::create($unit, 1, "x\n", running: true, mounts: [], user: 'orbit')['check-mount']['input']['path'])->toBe('/');
     $update = RustProcessLifecycle::install('process.update', $unit, 1, 'unit fixture');
     expect($update['check-mount']['input']['path'])->toBe('/')
         ->and($update['activate-unit-file']['input']['force'])->toBeTrue()

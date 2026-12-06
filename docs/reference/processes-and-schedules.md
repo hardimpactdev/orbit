@@ -161,7 +161,9 @@ A Gateway release container runs the Gateway's scheduler as a systemd timer that
 
 The process family's own actions (`process.ensure_state`, `process.read_instance`, `process.restart`) are deleted. A step an Operation bound to one before that release fails without an order, and the Operation records the failure a base run recorded for that phase.
 
-The development Gateway can select signed executor steps for a new stopped Node-owned systemd Process, an argv-only edit of an active and running Node-owned unit with no required mounts, or removal of an active and running Node-owned unit. The create and update scopes use ordinary units without managed private environment. Requests outside these scopes use the native workflows. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
+A plain Node-owned systemd Process, stopped or started, is always created by signed executor steps on any active Linux Node. Its unit file carries `X-Orbit-Process-ID=<id>`, and the create refuses a unit file without that line (`process.unit_foreign`). A Node whose executor cannot run the steps refuses the create with `process.executor_unavailable` (409). Docker, Instance-owned and managed-environment creates keep the native workflow ([process:create](/cli/process/create)).
+
+The development Gateway can select signed executor steps for an argv-only edit of an active and running Node-owned unit with no required mounts, or removal of an active and running Node-owned unit. The update scope uses ordinary units without managed private environment. Requests outside these scopes use the native workflows. [Process lifecycle receipt plans](/reference/gateway-engine#process-lifecycle-receipt-plans)
 
 ### Update in place
 

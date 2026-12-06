@@ -82,6 +82,10 @@ swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
 swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 swamp/proof/websocket/app-rotate.cases.yaml                websocket:app:rotate
+# process:create of a Node-owned systemd Process on the executor (slice A1): its admission, plan and settlement.
+swamp/proof/process/create.cases.yaml                      process:create
+apps/gateway/app/Domain/Processes/RustProcessLifecycle.php  process:create
+apps/agent/crates/host/src/file.rs                         process:create
 # conn:environment:renew on the signed executor (docs/cli/conn/environment-renew.mmd): its admission, plan, settlement and the guest
 # session primitive with the native Incus calls it uses.
 swamp/proof/conn/environment-renew.cases.yaml              conn:environment:renew
@@ -122,6 +126,9 @@ apps/agent/crates/instance/src/work.rs                              instance:des
 # instance:migrate, until the last checkout Instance has moved. Its cases are the refusals of the CLI and of the admission; its
 # Swamp code stays uncovered until a proof Node has the Instance pool.
 swamp/proof/instance/migrate.cases.yaml                             instance:migrate
+
+# instance:deploy of a production Instance that the production_release fixture clones, gives its deploy steps and deploys.
+swamp/proof/instance/deploy.cases.yaml                              instance:deploy
 
 # route:destroy on the signed executor, and the Route withdrawal of a clone's destroy. The Swamp withdrawal keeps its own lines below.
 swamp/proof/route/destroy.cases.yaml                                route:destroy

@@ -1,0 +1,31 @@
+command: instance:deploy
+chart: instance/deploy
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+uncovered:
+  first-release-refusals: "A first deploy without deploy steps fails at `Check the Instance candidate` with deployment.not_ready, because a clone copies no dependencies; Gateway and release-phase tests cover the refusals and the retained rollback."
+  serving-commit-redeploy: "A deploy of the commit that is already live or old is refused with deployment.selection_invalid (a deploy never overwrites a retained release, instance-release-phase.py); no fleet case or test covers it yet."
+cases:
+  - id: production-release-serves
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      Clone the fleet's default Instance to app-prod, record composer install as its deploy step and deploy it, all through the
+      public CLI (the production_release fixture). The deploy serves a release, the Instance shows its production home and preview
+      Route, and the Route answers 200 on /up from app-prod and app-dev.
+    exclusive: true
+    timeout: 1200
+    act:
+      - production_release: {as: prod}
+      - cli:
+          run: [instance:show, "${prod.instance}"]
+          expect:
+            exit: 0
+            request: none
+            json:
+              - {path: domain, equals: preview.nested-prod}
+              - {path: production_home, present: true}
+              - {path: status, equals: active}
+    expect:
+      - production_route: {release: prod}

@@ -320,16 +320,13 @@ fn runtime_property<'a>(shown: &'a str, unit: &str, name: &str) -> Result<&'a st
     }
 }
 
-/// `incus query` reads the guest's state within the read's budget; a guest that is not running fails the read and is never
-/// started.
+/// The Node's own Incus REST API reads the guest's state within the read's budget; a guest that is not running fails the read
+/// and is never started.
 fn guest_running(system: &impl System, at: &At, input: &ReadInput) -> Result<(), Failure> {
     let limit = Duration::from_millis(input.budget_ms);
     let failed = |detail: String| Failure::new("unit.read_failed", format!("{}: {detail}", input.unit));
-    let exit = system.run_for(limit, &at.state()).map_err(failed)?;
-    if exit.code != Some(0) {
-        return Err(failed(String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
-    }
-    at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(failed)
+    let state = At::query_local(system, limit, &at.state()).map_err(failed)?;
+    at.running(&state).map_err(failed)
 }
 
 fn stability_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {

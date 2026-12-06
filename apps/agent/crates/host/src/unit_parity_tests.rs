@@ -78,6 +78,10 @@ impl System for Script {
         crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
     }
 
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

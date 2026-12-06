@@ -175,6 +175,10 @@ mod test_units;
 #[cfg(test)]
 mod systemd_bus_tests;
 #[cfg(test)]
+mod test_incus;
+#[cfg(test)]
+mod at_native_tests;
+#[cfg(test)]
 mod snapshot_tests;
 
 use std::path::{Path, PathBuf};
@@ -1032,6 +1036,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
+        // `file.ensure` takes `owner_line`: a live file must hold that line (the order's own marker), a missing one is written.
+        (5, "file.ensure", &["file.ensure.owner_line"]),
         (5, "file.sealed.ensure", &["file.sealed.ensure_numeric_owner"]),
         // `file.sealed.ensure` opens a recipient file in base64 text, as converge writes it, beside the raw 32 bytes.
         (5, "file.sealed.ensure", &["file.sealed.ensure_recipient_base64"]),
