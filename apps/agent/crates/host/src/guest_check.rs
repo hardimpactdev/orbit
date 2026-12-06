@@ -207,7 +207,7 @@ struct Clear {
 }
 
 /// `task.check.path.clear`: nothing at `path` anymore, and with `then: "directory"` a new private folder (0700) there. Both
-/// run inside the guest as the check account itself (`incus exec --user`), never as root: `rm -rf` removes a link it meets,
+/// run inside the guest as the check account itself (the Incus exec API's `user` and `group`), never as root: `rm -rf` removes a link it meets,
 /// never what it names, and the account can remove only what it could remove anyway. Answers `{"cleared": true}`.
 ///
 /// # Errors
@@ -220,9 +220,16 @@ pub fn check_path_clear(system: &impl System, input: &Value) -> Result<Value, Fa
         return Err(invalid("task check clear input"));
     }
     let limit = std::time::Duration::from_secs(60);
+    let incus = system.local_incus();
+    // Through the Node's Incus exec API with websockets, as the check account, its output kept in memory.
     let run = |argv: &[&str]| {
-        let call = clear.at.exec_account(limit, clear.uid, clear.gid, &crate::strings(argv));
-        system.run_clean(limit, &call).map_err(|error| failed(format!("{}: {error}", checked.path)))
+        let argv = crate::strings(argv);
+        let command = orbit_executor_incus::LocalCommand { argv: &argv, uid: clear.uid, gid: clear.gid, cwd: "/", stdin: None, max_output: 4096 };
+        match incus.exec(clear.at.project(), clear.at.name(), &command, limit) {
+            Ok(exit) if exit.code == Some(0) => Ok(()),
+            Ok(exit) => Err(failed(format!("{}: exit {:?}: {}", checked.path, exit.code, String::from_utf8_lossy(&exit.stderr).trim()))),
+            Err(error) => Err(failed(format!("{}: {error}", checked.path))),
+        }
     };
     run(&["/usr/bin/rm", "-rf", "--one-file-system", "--", &checked.path])?;
     if clear.then.is_some() {
