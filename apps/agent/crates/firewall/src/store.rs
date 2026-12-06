@@ -49,7 +49,7 @@ pub struct Live {
     pub identity: Option<(u64, String, String)>,
     /// The rule comments of each chain, in order.
     pub rules: Vec<(String, String)>,
-    /// The Gateway's rules as the table holds them, read back from their expressions (policy::describe).
+    /// The Gateway's rules as the table holds them, read back from their expressions (`policy::describe`).
     pub described: Vec<policy::LiveRule>,
     /// Packets counted by each chain's would-drop counter.
     pub would_drop_packets: u64,

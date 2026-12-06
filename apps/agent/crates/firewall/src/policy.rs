@@ -846,6 +846,16 @@ fn port_text(value: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes(value.try_into().ok()?))
 }
 
+/// What [`describe`] last loaded into the register: a meta key, an address or a port (`true` for the source), or a
+/// conntrack key.
+enum Loaded {
+    None,
+    Meta(MetaKey),
+    Address(bool),
+    Port(bool),
+    Ct,
+}
+
 /// Reads one rule back from its expressions as [`LiveRule`]: the inverse of the matches this crate writes. None for the
 /// executor's own rules, a rule on another hook, the forward twin of an operator rule (its pre-DNAT tuple), and a rule
 /// without an accept or drop verdict.
@@ -867,14 +877,6 @@ pub fn describe(chain: &str, comment: &str, exprs: &[Expr]) -> Option<LiveRule> 
         family: None,
         comment: comment.to_owned(),
     };
-    // What the register holds, and a mask applied to it.
-    enum Loaded {
-        None,
-        Meta(MetaKey),
-        Address(bool),
-        Port(bool),
-        Ct,
-    }
     let mut loaded = Loaded::None;
     let mut mask: Option<Vec<u8>> = None;
     let mut low: Option<u16> = None;
