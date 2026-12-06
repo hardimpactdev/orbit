@@ -618,26 +618,49 @@ class ProductionLane(ProcessLane):
                   'process.start': (('systemd.unit.ensure',), ('systemd.unit.strict', 'systemd.unit.strict_parity')),
                   'process.restart': (('systemd.unit.read', 'systemd.unit.restart'), ('systemd.unit.read_replay', 'systemd.unit.restart_parity'))}
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
+    # What the fleet's own enrollment (the converge's tasks/node-executor.yml) leaves on a Node: an executor with all of it is adopted,
+    # one with only part of it is refused. The state directory is not part of it, but a lone one still counts as part of an executor.
+    PROD_ENROLLED = ('user:orbit-executor-relay', 'path:' + EXECUTOR, 'path:/etc/systemd/system/' + EXECUTOR_UNIT, 'path:/etc/orbit/executor',
+                     'path:/etc/orbit/executor/gateway.pub', 'path:/etc/orbit/executor/node', 'path:/etc/orbit/executor/enabled')
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
         self.prod_installed = False
         self.prod_firewall = False
+        # True when app-prod already ran the fleet's own executor and the fixture took it (adopt): cleanup gives back its settings
+        # through `give_back_executor` and never removes the executor, its relay user or its bus guard.
+        self.prod_adopted = False
+
+    def prod_state(self):
+        """`(found, missing)`: what app-prod holds of an executor (any of PROD_PATHS, the relay user and the PROD_ENROLLED files), and
+        the parts of the fleet's enrollment (PROD_ENROLLED) it lacks."""
+        paths = dict.fromkeys((*self.PROD_PATHS, *(item[len('path:'):] for item in self.PROD_ENROLLED if item.startswith('path:'))))
+        found = set(self.guest(self.PROD, 'sh', '-c', '''
+            if getent passwd orbit-executor-relay >/dev/null; then echo user:orbit-executor-relay; fi
+            for path; do if test -e "$path"; then echo "path:$path"; fi; done
+        ''', 'sh', *paths).split())
+        return found, set(self.PROD_ENROLLED) - found
 
     def prod_executor(self):
-        """The executor this checkout builds, installed on app-prod as on app-dev, with the process family enabled. The Gateway's
-        record of app-prod keeps its app-prod role; only the Node's own report changes."""
+        """The executor this checkout builds, running on app-prod as on app-dev, with the process family enabled. The Gateway's
+        record of app-prod keeps its app-prod role; only the Node's own report changes. When the fleet's converge already enrolled an
+        executor on app-prod (every managed Linux Node runs the host family), the fixture adopts it as `CloneLane` adopts a bus;
+        on a Node without one it installs the same delivery's. A foreign or partial executor is refused."""
         node = self.PROD
         prod_id = int(self.run.fleet.nodes[node]['node_id'])
         roles = [row['role'] for row in self.db(f'SELECT role FROM node_roles WHERE node_id={prod_id} ORDER BY role')]
         require(roles == ['app-prod'], f'{node}: the proof needs the app-prod role alone, found {roles}')
-        self.guest(node, 'sh', '-eu', '-c', 'if getent passwd orbit-executor-relay >/dev/null; then exit 1; fi; for path; do test ! -e "$path"; done',
-                   'sh', *self.PROD_PATHS)
+        found, missing = self.prod_state()
+        if found:
+            require(not missing, f'{node} holds only part of an executor, so the fixture can neither adopt it nor install its own: '
+                    f'it has {", ".join(sorted(found))} but lacks {", ".join(sorted(missing))}')
+            self.prod_adopt(prod_id, roles)
+            return
         self.guest(node, 'sh', '-c', 'if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi')
         settings = self.helper('configuration')
         self.prod_installed = True
         self.guest(node, 'useradd', '--system', '--home-dir=/nonexistent', '--shell=/usr/sbin/nologin', 'orbit-executor-relay')
-        # app-prod's roles enable no family, so the batch setup installed no executor there: the fixture installs the same delivery's.
+        # The batch setup installed no executor on app-prod (its roles enabled no family): the fixture installs the same delivery's.
         self.push(node, Path(self.run.fleet.executor['file']), EXECUTOR)
         self.guest(node, 'install', '-d', '/etc/orbit/executor')
         self.put(node, '/etc/systemd/system/' + EXECUTOR_UNIT, settings['executor_unit'])
@@ -651,14 +674,45 @@ class ProductionLane(ProcessLane):
         self.systemctl(node, 'daemon-reload')
         self.systemctl(node, 'start', EXECUTOR_UNIT)
         self.executor_digests(node)
+        self.prod_advertised(prod_id, roles, adopted=False)
 
+    def prod_adopt(self, prod_id, roles):
+        """Take the executor the fleet's own enrollment runs on app-prod. It must name app-prod and run the batch setup's delivery. On a
+        fleet whose bus the fixture adopted, it must already be on that bus and trust the Gateway's keys; on a fleet the fixture gave its
+        bus, it must not be on a bus yet and joins the fixture's as app-dev's executor does. Its settings are kept aside, and cleanup
+        puts them back; the executor, its relay user and the fleet's bus guard stay."""
+        node = self.PROD
+        held = self.guest(node, 'cat', '/etc/orbit/executor/node').strip()
+        require(held == str(prod_id), f'{node}: the executor names Node {held or "none"}, not {prod_id}, so it is not the fleet\'s own')
+        self.take_executor(node)
+        self.prod_adopted = True
+        settings = self.helper('configuration')
+        files = {}
+        if self.adopted:
+            self.check_executor(node, prod_id, settings)
+        else:
+            files = {'gateway.pub': settings['executor_keys'], 'nats.json': settings['executor_bus'], 'bus-guard.nft': settings['executor_guard']}
+            firewall = self.guest('gateway', 'ufw', 'allow', 'in', 'on', 'orbit', 'from', self.PROD_IP, 'to', self.gateway_address,
+                                  'port', 4222, 'proto', 'tcp', 'comment', self.prefix + '-prod')
+            self.prod_firewall = 'Rule added' in firewall
+            require(self.prod_firewall, 'the proof Gateway NATS rule for app-prod was already present')
+        files['enabled'] = self.FAMILY + '\n' + self.FAMILIES
+        for name, content in files.items():
+            self.put(node, '/etc/orbit/executor/' + name, content)
+        self.guest(node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(node, 'restart', EXECUTOR_UNIT)
+        self.executor_digests(node)
+        self.prod_advertised(prod_id, roles, adopted=True)
+
+    def prod_advertised(self, prod_id, roles, adopted):
+        """Wait for app-prod to report the unit primitives without the deleted process actions, and record the advertisement."""
         def advertised():
             found = self.helper('capabilities', prod_id)
             actions = found['actions']
             return found if all(action in actions for action in (self.PRESENT, *self.ALSO)) and not any(action in actions for action in self.DELETED) else None
 
-        report = wait_for(advertised, f'{node}: the executor did not report the unit primitives without the deleted process actions', 30)
-        self.record('prod-executor', {'node': prod_id, 'roles': roles, 'advertisement': report})
+        report = wait_for(advertised, f'{self.PROD}: the executor did not report the unit primitives without the deleted process actions', 30)
+        self.record('prod-executor', {'node': prod_id, 'roles': roles, 'adopted': adopted, 'advertisement': report})
 
     def prod_refused(self, name):
         """process:stop, process:start and process:restart of an app-prod Process while app-prod reports every process action: each
@@ -687,6 +741,13 @@ class ProductionLane(ProcessLane):
         self.record(f'prod-refused-{name}', found)
 
     def cleanup(self):
+        if self.prod_adopted:
+            # The fleet's own executor stays: `uninstall` gives back its settings (app-prod is in `taken`); only the fixture's NATS rule goes.
+            if self.prod_firewall:
+                self.guest('gateway', 'ufw', '--force', 'delete', 'allow', 'in', 'on', 'orbit', 'from', self.PROD_IP,
+                           'to', self.gateway_address, 'port', 4222, 'proto', 'tcp')
+                self.prod_firewall = False
+            self.prod_adopted = False
         if self.prod_installed:
             self.guest(self.PROD, 'sh', '-c', '''
                 systemctl stop orbit-executor.service 2>/dev/null || :
