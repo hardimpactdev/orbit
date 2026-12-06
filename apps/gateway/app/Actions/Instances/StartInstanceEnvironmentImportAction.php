@@ -12,7 +12,6 @@ use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
-use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
@@ -65,7 +64,8 @@ final readonly class StartInstanceEnvironmentImportAction
      */
     private function canRead(int $node, bool $release): bool
     {
-        if (RustGatewayRouting::socket('instance') === '' || config()->string('orbit.rust_engine_socket') === '') {
+        // The read runs on the Rust engine worker, not behind the instance family's HTTP routing: the engine is what it needs.
+        if (config()->string('orbit.rust_engine_socket') === '') {
             return false;
         }
         $bus = app(MachineBus::class);

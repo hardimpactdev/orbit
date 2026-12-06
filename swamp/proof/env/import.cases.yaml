@@ -1,0 +1,217 @@
+# The cases of env:import. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result and who ran it (the Rust engine, no Swamp run), the
+# values the Gateway stores (read back as keys and SHA-256 digests, never the values), and the Reverb events.
+#
+# Placements:
+# - Production home: product path. `env_prod_fixture` runs instance:clone of app-dev's container default onto app-prod, which makes the
+#   production account, its home and that home's `.env` and ends with no release; the import reads the home on the Node.
+# - Host checkout: case input, historical, labelled "host checkout not yet migrated by instance:migrate". Orbit makes no new host
+#   (non-container) Instance, so `env_host_fixture` plants one row (tools/swamp-proof-guest/env-import-facts.php) with its own Project
+#   from the API and its own folder and `.env` on app-dev.
+# - Development containers: refused with 503 operation.kind_unavailable, unchanged by phase 1 (not a regression; supporting them is a
+#   feature).
+command: env:import
+chart: env/import
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:release-container": "The serving production release container: the nested fleet's production deploy fails its production Route health check (deployment.not_ready, a separate fix item), so no release serves there. The release read (the before and after selection, the container identity, the folder walk and the guarded guest read) is covered by the Rust unit tests in instance_fleet/env_import.rs and its admission by ProductionContainerReleaseTest."
+  "case:rewritten-mid-read": "Needs a .env rewritten between two 32 KiB range reads. Every range must name the first range's size and digest (instance_fleet/env_import.rs `File::matches`), or the import fails env.import_unconfirmed."
+  "case:root-placement": "A placement whose execution user is root needs a Node whose SSH user is root. The Rust read guards uid 0 as any other owner; host_placement's unit test covers the admitted root placement."
+
+cases:
+
+  - id: host-checkout-imports
+    batch: env-import
+    covers: [main, succeeded]
+    timeout: 600
+    summary: "A host checkout's .env is read on the executor through owner-guarded sealed ranges and its values are stored; Rust ran the Operation without Swamp."
+    setup:
+      - env_host_fixture: {name: plain, save: plain, env: "PROOF_ONE=one\nPROOF_TWO=two\n"}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: "instances/${plain}/environment/import"
+          body: {}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: instance.env_import}
+              - {path: data.input.replace, equals: false}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.key_count, equals: 2}
+    expect:
+      - env_values:
+          instance: "${plain}"
+          expect:
+            - {path: keys, equals: [PROOF_ONE, PROOF_TWO]}
+            - {path: sha256.PROOF_ONE, equals: 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed}
+            - {path: sha256.PROOF_TWO, equals: 3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3}
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: instance.env_import}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: conflict-then-replace
+    batch: env-import
+    covers: [refused, succeeded]
+    timeout: 600
+    summary: "A second import of keys already stored fails env.import_conflict without replace; with replace it succeeds and the stored values stay."
+    setup:
+      - env_host_fixture: {name: replace, save: instance, env: "PROOF_ONE=one\n"}
+      - api: {method: POST, path: "instances/${instance}/environment/import", body: {}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    act:
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: env.import_conflict}
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {replace: true}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.key_count, equals: 1}
+              - {path: result.changed, equals: false}
+    expect:
+      - env_values:
+          instance: "${instance}"
+          expect:
+            - {path: keys, equals: [PROOF_ONE]}
+            - {path: sha256.PROOF_ONE, equals: 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed}
+
+  - id: source-missing
+    batch: env-import
+    covers: [failed]
+    summary: "A checkout without a .env fails env.import_source_missing and stores nothing."
+    setup:
+      - env_host_fixture: {name: missing, save: instance}
+    act:
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: env.import_source_missing}
+    expect:
+      - env_values: {instance: "${instance}", expect: [{path: keys, equals: []}]}
+
+  - id: another-owners-file
+    batch: env-import
+    covers: [failed]
+    summary: "A .env owned by another account (root) than the Node user fails env.import_source_missing, as the owner guard refuses it, and stores nothing."
+    setup:
+      - env_host_fixture: {name: owner, save: instance, owner: root, env: "PROOF_ONE=one\n"}
+    act:
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: env.import_source_missing}
+    expect:
+      - env_values: {instance: "${instance}", expect: [{path: keys, equals: []}]}
+
+  - id: laravel-checkout
+    batch: env-import
+    covers: [main, succeeded]
+    timeout: 600
+    summary: "A Laravel host checkout's import also stores APP_URL as the Instance's domain template and generates the missing APP_KEY."
+    setup:
+      - env_host_fixture: {name: laravel, save: instance, laravel: true, env: "APP_KEY=\nPROOF_ONE=one\n"}
+    act:
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - env_values:
+          instance: "${instance}"
+          expect:
+            - {path: keys, equals: [APP_KEY, APP_URL, PROOF_ONE]}
+            - {path: sha256.APP_URL, equals: 02f41ce1aa16305d4efcf99793e441600482d135554200aff0cdebdf0e47fe2a}
+            - {path: sha256.PROOF_ONE, equals: 7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed}
+
+  - id: production-home
+    batch: env-import
+    covers: [main, succeeded]
+    timeout: 1500
+    summary: "A production Instance without a release (product instance:clone onto app-prod) imports its home's .env through the executor, with replace."
+    setup:
+      - env_prod_fixture: {save: prod}
+    act:
+      - api:
+          method: POST
+          path: "instances/${prod}/environment/import"
+          body: {replace: true}
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+
+  - id: executor-unavailable-refused
+    batch: env-import
+    covers: [refused]
+    summary: "A Node whose executor reports no host reads answers 409 env.executor_unavailable; nothing is recorded."
+    setup:
+      - env_host_fixture: {name: noexec, save: instance, env: "PROOF_ONE=one\n"}
+      - executor_families: {on: app-dev, without: [host]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${instance}/environment/import"
+          body: {}
+          expect: {status: 409, code: env.executor_unavailable, request: none}
+    expect:
+      - env_values: {instance: "${instance}", expect: [{path: keys, equals: []}]}
+
+  - id: container-refused
+    batch: env-import
+    covers: [refused]
+    summary: "A development container Instance (app-dev's default) is refused with 503 operation.kind_unavailable before anything is recorded, as before phase 1."
+    act:
+      - api:
+          method: POST
+          path: "instances/2/environment/import"
+          body: {}
+          expect: {status: 503, code: operation.kind_unavailable, request: none}
+    expect:
+      - api: {method: GET, path: "instances/2", expect: {status: 200}}

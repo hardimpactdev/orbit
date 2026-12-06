@@ -47,6 +47,12 @@ batches:
       no other case may share it.
   agent-rekey-foreign:
     summary: As agent-rekey. A case puts someone else's key in app-dev's agent key file, so no other case may share it.
+  env-import:
+    summary: >-
+      As fresh-fleet. The cases' own setup plants labelled host checkouts on app-dev and clones app-dev's default onto app-prod through
+      instance:clone, so the cases run one after another.
+    # The production clone took 71 s in a migration clone; x 1.5 plus the reset and setup bounds, rounded up.
+    budget_seconds: 3000
   database-foreign-owner:
     summary: >-
       As database, apart so that no case of the same run records an owner for the Instance on proof-pgsql first: a case plants

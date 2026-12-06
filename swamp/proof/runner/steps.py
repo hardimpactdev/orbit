@@ -3,6 +3,7 @@
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
 import json
+import os
 import math
 import random
 import re
@@ -1909,6 +1910,79 @@ def agent_plant(run, args):
     return []
 
 
+ENV_GUEST = 'tools/swamp-proof-guest/env-import-facts.php'
+
+
+def env_guest(run, request, what):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/' + ENV_GUEST]))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return json_line(lines[-1])
+
+
+def env_host_fixture(run, args):
+    """Setup only. Case input, historical: a host checkout not yet migrated by instance:migrate. Orbit makes no new host
+    (non-container) Instance, so the row stands for one an older Orbit made (tools/swamp-proof-guest/env-import-facts.php); its
+    Project comes from the public API and its folder is made on app-dev as the Node user. `env` is the `.env` it holds (none
+    without it), owned by `owner` (default the Node user; `root` for someone else's file). Saves the Instance ID as `save`."""
+    node = 'app-dev'
+    node_id = run.fleet.nodes[node]['node_id']
+    if getattr(run, 'env_project', None) is None:
+        slug = 'proof-env-' + os.urandom(4).hex()
+        answer = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'headers': {}, 'follow': None, 'seconds': 60,
+                                'body': {'slug': slug, 'type': 'laravel-package', 'repository_url': 'https://github.com/laravel/prompts.git',
+                                         'default_branch': 'main', 'root': '.'}})
+        if answer.get('status') != 201:
+            raise Infra(f"env_host_fixture: project admission answered {answer.get('status')}")
+        run.env_project = int(answer['body']['data']['id'])
+    name = 'proof-env-' + os.urandom(4).hex() + '-' + str(args['name'])
+    path = '/home/orbit/' + name
+    owner = args.get('owner', 'orbit')
+    script = 'install -d -o orbit -g orbit -m 755 "$1"'
+    if 'env' in args:
+        script += ' && install -o "$2" -g "$2" -m 600 /dev/stdin "$1/.env"'
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, owner]), stdin_text=str(args.get('env', '')))
+    if done.returncode:
+        raise Infra(f'env_host_fixture: {done.stderr.strip()[-200:]}')
+    planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
+                        'env_host_fixture')
+    run.names[args['save']] = int(planted['instance'])
+    run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
+    return []
+
+
+def env_prod_fixture(run, args):
+    """Setup only, product path: the production clone of app-dev's container default onto app-prod (instance:clone). The clone
+    makes the production account, its home and that home's `.env` from the candidate's stored values; it ends with no release,
+    so an import reads the production home on the Node. Saves the new Instance ID as `save`."""
+    listed = run.fleet.api({'method': 'GET', 'path': '/api/v1/instances', 'body': None, 'headers': {}, 'follow': None, 'seconds': 60})
+    rows = (listed.get('body') or {}).get('data') or []
+    dev = run.fleet.nodes['app-dev']['node_id']
+    candidate = next((row['id'] for row in rows if row.get('name') == 'default' and row.get('node_id') == dev), None)
+    if candidate is None:
+        raise Infra('env_prod_fixture: no container default on app-dev')
+    name = 'proof-env-' + os.urandom(3).hex()
+    answer = run.fleet.api({'method': 'POST', 'path': f'/api/v1/instances/{candidate}/clone', 'headers': {}, 'follow': 'data.id',
+                            'seconds': 1200, 'body': {'node_id': run.fleet.nodes['app-prod']['node_id'], 'name': name,
+                                                      'preview_name': name + '-preview'}}, timeout=1300)
+    operation = answer.get('operation') or {}
+    if answer.get('status') != 202 or operation.get('status') != 'succeeded':
+        raise Infra(f"env_prod_fixture: instance:clone {answer.get('status')} {operation.get('status')} {operation.get('error_code')}")
+    run.names[args['save']] = int(operation['target_id'])
+    return []
+
+
+def env_values(run, args):
+    """What the Gateway stores for an Instance after an import: its keys, and each value's SHA-256 (never the value)."""
+    facts = env_guest(run, {'values': int(args['instance'])}, 'env_values')
+    run.calls += 1
+    run.evidence_text(f'env-values-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -1917,7 +1991,7 @@ def unbuilt(name):
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
-FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
