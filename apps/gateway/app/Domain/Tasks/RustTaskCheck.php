@@ -8,6 +8,7 @@ use App\Domain\Engine\EngineRun;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 use RuntimeException;
 
 /**
@@ -31,6 +32,15 @@ final readonly class RustTaskCheck
     ];
 
     private const array Features = ['systemd.guest_service.environment'];
+
+    /** What a handoff check adds: the base merge, the candidate commit and its pin. */
+    private const array HandoffActions = ['git.merge', 'git.commit', 'git.ref.ensure'];
+
+    /** The refs that record each check's candidate commit, as Swamp's commit-ref phase names them. */
+    public const string CandidateRefs = 'refs/orbit/check-operations/';
+
+    /** Orbit's author and committer of a candidate commit. */
+    private const array Identity = ['name' => 'Orbit', 'email' => 'orbit@users.noreply.github.com'];
 
     public function __construct(private RustReceiptPlan $plans) {}
 
@@ -124,6 +134,117 @@ final readonly class RustTaskCheck
         return $steps;
     }
 
+    /**
+     * Whether a handoff check of a copy runs on the executor (`tasks.check.r2`): its base comes from a child `tasks.sync`, and the
+     * planner merges it, runs the Project command and each command deliverable, decides, and commits and pins only a passed check.
+     * Setup steps, hosted CI, `fails_on_base` and commands over 1,024 bytes or with a line break still run through Swamp.
+     *
+     * @param  array<string,mixed>  $intent
+     */
+    public function handoffSupported(array $intent): bool
+    {
+        if ($intent['phase'] !== TaskCheckKind::Handoff->value || $intent['setup'] !== [] || $intent['check_name'] !== null
+            || ! is_int($intent['check_id']) || ! is_array($intent['copy_base'] ?? null) || ! self::line($intent['command'], true)) {
+            return false;
+        }
+        if (! is_array($intent['deliverables'])) {
+            return false;
+        }
+        foreach ($intent['deliverables'] as $item) {
+            if (! is_array($item) || (($item['type'] ?? null) === 'command'
+                && (($item['fails_on_base'] ?? false) === true || ! self::line($item['command'] ?? null, false)))) {
+                return false;
+            }
+        }
+        $node = $intent['node_id'];
+
+        return is_int($node) && $this->plans->available('tasks.check', $node, [...self::Actions, ...self::HandoffActions],
+            [...self::Features, ...TaskSyncEngineFlow::GuestFeatures], owned: true, revision: 2);
+    }
+
+    /**
+     * The handoff planner's input, once the check's base sync ended: the copy's identity and account, one unit per command, the
+     * check environment, the identity and messages of the commits, and whether the base merges (`base: merged`).
+     *
+     * @param  array<string,mixed>  $intent
+     * @return array<string,mixed>|null
+     */
+    public function handoff(array $intent, int $operation): ?array
+    {
+        if (! $this->handoffSupported($intent)) {
+            return null;
+        }
+        $runtime = ValidatedData::object(ValidatedData::object($intent['workspace'])['runtime'] ?? null);
+        if (($facts = $this->facts($intent['node_id'], $runtime)) === null) {
+            return null;
+        }
+        [$generation, $uid, $gid] = $facts;
+        $check = ValidatedData::integer($intent['check_id']);
+        $deliverables = is_array($intent['deliverables']) ? array_values($intent['deliverables']) : [];
+        $units = ['project' => self::unit($check, 'p')];
+        foreach ($deliverables as $index => $item) {
+            if (is_array($item) && ($item['type'] ?? null) === 'command') {
+                $units['d'.$index] = self::unit($check, 'd'.$index);
+            }
+        }
+        $branch = ValidatedData::string(ValidatedData::object($intent['copy_base'])['default_branch'] ?? null);
+
+        return [
+            'at' => ['instance' => $runtime], 'git_at' => ['instance' => $runtime, 'user' => 'agent'], 'uid' => $uid, 'gid' => $gid,
+            'root' => TaskInstanceWorkspace::Root, 'scratch' => self::scratch(self::token($check)), 'receipt' => self::receipt(),
+            'service' => [...$runtime, 'generation' => $generation], 'units' => $units,
+            'environment' => self::environment($intent['ssr_port'] ?? null), 'seconds' => self::ProjectSeconds,
+            'command' => $intent['command'], 'deliverables' => $deliverables,
+            'identity' => self::Identity, 'message' => $intent['message'],
+            'merge_message' => 'Merge '.$branch.' %(default_commit) before the check',
+            'default_ref' => 'refs/remotes/origin/'.$branch, 'start' => is_string($intent['base']) ? $intent['base'] : '',
+            'recorded_prefix' => self::CandidateRefs, 'pin_ref' => self::CandidateRefs.$operation,
+            'handoff_gate' => $intent['handoff_gate'] === true, 'merge' => ($intent['base_state'] ?? null) === 'merged',
+        ];
+    }
+
+    /** @return array{token: string, unit: string} */
+    private static function unit(int $check, string $suffix): array
+    {
+        $token = substr(hash('sha256', 'tasks.check:'.$check.':'.$suffix), 0, 32);
+
+        return ['token' => $token, 'unit' => 'tc-'.$suffix.'-'.$token.'.service'];
+    }
+
+    private static function line(mixed $command, bool $nullable): bool
+    {
+        return ($nullable && $command === null)
+            || (is_string($command) && $command !== '' && strlen($command) <= 1024 && preg_match('/[\r\n\0]/', $command) !== 1);
+    }
+
+    /**
+     * The copy's generation and `agent` account, read from the Node; null when the copy does not run or the account is not one.
+     *
+     * @param  array<array-key,mixed>  $runtime
+     * @return array{0: string, 1: int, 2: int}|null
+     */
+    private function facts(mixed $node, array $runtime): ?array
+    {
+        if (! is_int($node)) {
+            return null;
+        }
+        $facts = $this->plans->read($node, [
+            'runtime' => ['incus.instance.read', [...$runtime, 'timeout_seconds' => 2]],
+            'account' => ['account.read', ['user' => 'agent', 'at' => ['instance' => $runtime]]],
+        ]);
+        $config = $facts['runtime']['config'] ?? null;
+        $generation = is_array($config) ? ($config['volatile.uuid'] ?? null) : null;
+        $uid = $facts['account']['uid'] ?? null;
+        $gid = $facts['account']['gid'] ?? null;
+        if ($facts === null || ($facts['runtime']['status'] ?? null) !== 'Running' || ! is_string($generation)
+            || preg_match('/\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z/D', $generation) !== 1
+            || ! is_int($uid) || $uid < 1000 || ! is_int($gid) || $gid < 1000) {
+            return null;
+        }
+
+        return [$generation, $uid, $gid];
+    }
+
     /** The 32 hex characters that name this check's unit and scratch, from its check row. */
     public static function token(int $check): string
     {
@@ -182,6 +303,13 @@ final readonly class RustTaskCheck
             'group_id' => $operation->target_id, 'subtask' => $operation->input['subtask'],
             'check_id' => $operation->input['check_id'], 'phase' => TaskCheckKind::Baseline->value,
         ];
+        if (is_array($operation->input['plan'] ?? null)) {
+            $base['phase'] = TaskCheckKind::Handoff->value;
+
+            return $status === 'cancelled'
+                ? [...$times, 'status' => 'cancelled', 'result' => [...$base, ...self::baseFields($operation)]]
+                : self::handoffOutcome($operation, $times, $base, $status, $state, $receipt);
+        }
         if ($status === 'cancelled') {
             return [...$times, 'status' => 'cancelled', 'result' => $base];
         }
@@ -228,6 +356,128 @@ final readonly class RustTaskCheck
             'subtask_start_commit' => $operation->input['base'] ?: $handed['head'], 'parts' => $parts,
             'handed_off_head' => $handed['head'], 'handed_off_tree' => $handed['tree'],
         ]];
+    }
+
+    /**
+     * The handoff check's result, projected from the decision its planner recorded (`engine.receipt_result`): PHP never decides
+     * pass again. It adds the stored output, the command tails, the part table and the base fields.
+     *
+     * @param  array<string,mixed>  $times
+     * @param  array<string,mixed>  $base
+     * @param  array<array-key,mixed>  $state
+     * @param  callable(string): (array<array-key,mixed>|null)  $receipt
+     * @return array<string,mixed>
+     */
+    private static function handoffOutcome(Operation $operation, array $times, array $base, string $status, array $state, callable $receipt): array
+    {
+        $decision = data_get($operation->state, 'engine.receipt_result');
+        $decision = is_array($decision) ? $decision : [];
+        $parts = $receipt('receipt')['parts'] ?? null;
+        $fields = [...$base, ...self::baseFields($operation), 'parts' => $parts];
+        if ($status !== 'succeeded' || is_string($decision['error_code'] ?? null)) {
+            $code = is_string($decision['error_code'] ?? null) ? $decision['error_code']
+                : (data_get($state, 'timed_out') === true ? 'operation.timed_out' : 'tasks.repository_execution_unknown');
+            $known = array_intersect_key($decision, array_flip(['conflicting_paths', 'conflicting_more', 'default_commit', 'handed_off_head', 'handed_off_tree']));
+
+            return [...$times, 'status' => 'failed', 'result' => [...$fields, ...$known, 'error_code' => $code]];
+        }
+        $tail = static fn (string $unit): string => is_string($output = $receipt('output-'.$unit)['output'] ?? null) ? $output : '';
+        $evidence = is_array($decision['evidence'] ?? null) ? $decision['evidence'] : null;
+        $commands = [];
+        foreach (is_array($evidence['commands'] ?? null) ? $evidence['commands'] : [] as $id => $run) {
+            if (is_array($run) && is_int($run['exit_code'] ?? null) && is_string($run['unit'] ?? null)) {
+                $commands[(string) $id] = ['exit_code' => $run['exit_code'], 'output' => $tail($run['unit'])];
+            }
+        }
+        $deliverables = [];
+        foreach (is_array($decision['deliverables'] ?? null) ? $decision['deliverables'] : [] as $item) {
+            if (is_array($item) && is_string($item['id'] ?? null) && is_string($item['outcome'] ?? null)) {
+                $deliverables[] = ['id' => $item['id'], 'outcome' => $item['outcome'],
+                    'failures' => array_values(array_filter(is_array($item['failures'] ?? null) ? $item['failures'] : [], 'is_string'))];
+            }
+        }
+        $failed = array_values(array_filter(is_array($decision['failed_deliverables'] ?? null) ? $decision['failed_deliverables'] : [], 'is_string'));
+        $outcome = is_string($decision['outcome'] ?? null) ? $decision['outcome'] : 'failed';
+        $cause = $failed === [] ? '' : 'deliverable'.(count($failed) > 1 ? 's ' : ' ').implode(', ', $failed).' did not pass';
+        $evidence = $evidence === null ? null : [...$evidence, 'commands' => $commands];
+
+        return [...$times, 'status' => 'succeeded', 'result' => [...$fields,
+            'outcome' => $outcome, 'exit_code' => $decision['exit_code'] ?? null,
+            'output' => self::checkOutput($operation->input['command'] !== null ? $tail('project') : '', $deliverables, $commands, self::outcomeLine($outcome, $cause)),
+            'head_before' => $decision['head_before'] ?? null, 'tree_before' => $decision['tree_before'] ?? null,
+            'head' => $decision['head'] ?? null, 'tree' => $decision['tree'] ?? null, 'changed_paths' => $decision['changed_paths'] ?? [],
+            'failed_step' => null, 'evidence' => $evidence, 'deliverables' => $deliverables,
+            'commit' => $decision['commit'] ?? null, 'merge' => $decision['merge'] ?? null, 'ci' => null,
+            'subtask_start_commit' => $operation->input['base'] ?: ($decision['handed_off_head'] ?? null),
+            'handed_off_head' => $decision['handed_off_head'] ?? null, 'handed_off_tree' => $decision['handed_off_tree'] ?? null,
+        ]];
+    }
+
+    /** @return array<string,mixed> */
+    private static function baseFields(Operation $operation): array
+    {
+        return array_filter(['base' => $operation->input['base_state'] ?? null, 'base_reason' => $operation->input['base_reason'] ?? null,
+            'base_operation_id' => $operation->result['base_operation_id'] ?? null], static fn ($value): bool => $value !== null);
+    }
+
+    /** The line that ends every check output; it states the outcome (`check.ts` `outcomeLine`). */
+    public static function outcomeLine(string $outcome, string $cause = ''): string
+    {
+        return match ($outcome) {
+            'passed' => 'Task check PASSED',
+            'changed' => 'Task check CHANGED',
+            default => 'Task check FAILED'.($cause === '' ? '' : ': '.$cause),
+        };
+    }
+
+    /**
+     * The stored output (`check.ts` `checkOutput`): the Project tail, a `Deliverables` block with each deliverable's outcome, its
+     * exit code, its failures and, for a failed command, its last lines (1 KiB), then the outcome line, within 16 KiB. A block too
+     * large drops the tails, then its oldest lines.
+     *
+     * @param  list<array{id:string,outcome:string,failures:list<string>}>  $deliverables
+     * @param  array<string,array{exit_code:int,output:string}>  $commands
+     */
+    public static function checkOutput(string $project, array $deliverables, array $commands, string $line, bool $tails = true): string
+    {
+        $block = $deliverables === [] ? [] : ['Deliverables'];
+        foreach ($deliverables as $item) {
+            $id = $item['id'];
+            $run = $commands[$id] ?? null;
+            $block[] = '  '.$id.': '.$item['outcome'].($run === null ? '' : ', exit '.$run['exit_code']);
+            foreach ($item['failures'] as $failure) {
+                $block[] = '    '.$failure;
+            }
+            $rows = array_values(array_filter(explode("\n", self::tailBytes(rtrim($run['output'] ?? ''), 1024)),
+                static fn (string $row, int $index): bool => $index > 0 || $row !== '', ARRAY_FILTER_USE_BOTH));
+            if ($tails && $item['outcome'] === 'failed' && ($run['exit_code'] ?? 0) !== 0 && $rows !== []) {
+                $block[] = '    Last lines of '.$id.':';
+                foreach ($rows as $row) {
+                    $block[] = '      '.$row;
+                }
+            }
+        }
+        $end = implode("\n", [...$block, $line]);
+        $head = $project !== '' && ! str_ends_with($project, "\n") ? $project."\n" : $project;
+        if (strlen($end) >= self::OutputBytes) {
+            return $tails ? self::checkOutput($project, $deliverables, $commands, $line, false) : self::tailBytes($end, self::OutputBytes);
+        }
+
+        return self::tailBytes($head, self::OutputBytes - strlen($end)).$end;
+    }
+
+    /** The last `limit` bytes of `text`, cut at a character boundary. */
+    private static function tailBytes(string $text, int $limit): string
+    {
+        if (strlen($text) <= $limit) {
+            return $text;
+        }
+        $text = substr($text, -max($limit, 0));
+        while ($text !== '' && (ord($text[0]) & 0xC0) === 0x80) {
+            $text = substr($text, 1);
+        }
+
+        return $text;
     }
 
     /** The stored output: the redacted Project tail, its older lines giving way, then the outcome line, within 16 KiB. */

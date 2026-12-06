@@ -101,6 +101,40 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.outcome, equals: passed}
               - {path: result.output, equals: Task check PASSED}
+      # The handoff check: a child task:sync brings the default branch in first; the planner runs the Project command and the
+      # command deliverable, decides, and commits and pins only a passed check.
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo handoff-ran"}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {phase: handoff}
+          key: check-handoff
+          save: {data.id: handoff}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.phase, equals: handoff}
+              - {path: result.outcome, equals: passed}
+              - {path: result.output, equals: "handoff-ran\nDeliverables\n  check: passed, exit 0\nTask check PASSED"}
+              - {path: result.commit, present: true}
+              - {path: result.base_operation_id, present: true}
+              - {path: result.base, present: true}
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo will-fail; exit 3"}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {phase: handoff}
+          key: check-handoff-fail
+          save: {data.id: handoff_failed}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: failed}
+              - {path: result.exit_code, equals: 3}
+              - {path: result.commit, equals: null}
+              - {path: "result.deliverables[0].outcome", equals: not_run}
       # A check whose command runs for minutes, cancelled while it runs; the next check on the copy runs, so the unit and the
       # scratch went.
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "sleep 300"}, expect: {status: 200}}
@@ -121,6 +155,8 @@ cases:
       - database_facts: {operation: "${failed}"}
       - database_facts: {operation: "${none}"}
       - database_facts: {operation: "${long}"}
+      - database_facts: {operation: "${handoff}"}
+      - database_facts: {operation: "${handoff_failed}"}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${passed}"}, {path: data.data.status, equals: succeeded}]}
@@ -154,6 +190,9 @@ cases:
 uncovered:
   "path:changed": "A check is `changed` when the work moves between the two snapshots after the commands. Every command runs in its own unit, which is stopped with its whole control group before the snapshots, so no product path moves the work between them; RustTaskCheckTest covers the outcome."
   "path:timeout": "A command that runs past 3600 s is killed by its unit's RuntimeMaxSec and ends without an exit code: tasks.workspace_phase_failed with the part table so far. An hour-long proof is not run; RustTaskCheckTest covers the outcome and the guest process tests the bound."
-  "path:handoff": "Handoff checks (the base merge, the commit, the merge facts and the pin), setup steps, command deliverables and fails_on_base still run through Swamp; they move to the executor in the next two parts of this operation (B and C), with their cases."
+  "path:handoff-conflict": "A handoff check whose base merge conflicts ends tasks.check_conflict with the conflicting paths, before any command, and the copy unchanged. Making the default branch conflict with the copy needs a commit on the Project's remote, which no proof path makes; the planner tests and TaskInstanceCheckTest cover it."
+  "path:handoff-gated-merge": "A gated handoff whose copy is behind main merges the default head and then gates on the work after the merge, so a clean merge that passes is committed. Putting the copy behind main needs a commit on the Project's remote, which no proof path makes; the planner tests cover it (a_gated_handoff_whose_clean_merge_passes_is_committed, a_gated_handoff_whose_work_moved_after_the_merge_is_changed)."
+  "path:handoff-cancel": "A cancel while the check waits for its base sync cancels the sync, and a cancel while a command runs stops its unit and clears the scratch (the planner's cleanup). The sync of the nested fleet ends in seconds, so the wait is not caught; TaskInstanceCheckTest and the planner tests cover both."
+  "path:fails-on-base": "Command deliverables with fails_on_base, setup steps and hosted CI still run through Swamp; fails_on_base moves to the executor in part C, with its cases."
   "path:long-command": "A Project check command over 1,024 bytes or with a line break still runs through Swamp until its script file is on this path (part B)."
   "refusal:executor-unavailable": "409 tasks.executor_unavailable replaces the Swamp path when the Swamp dispatch goes (part C). Until then a Node without the actions runs the check through Swamp."
