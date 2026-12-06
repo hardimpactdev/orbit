@@ -410,7 +410,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
-| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
+| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain, in-process (rcgen); folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
 
@@ -715,11 +715,11 @@ The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative 
 
 The WireGuard link read returns zero for a disabled mark and null for `public_key` on a live interface without an installed key. Unavailable or malformed state fails with `wireguard.command_failed`.
 
-The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update.
+The authorized keys file must belong to the named non-root account and allow writes only by that account. The parent must exist. Other writers share the caller's hold across the update. The executor locks the parent directory for the update and releases the lock before it returns.
 
 The Gateway seals private input to an independently provisioned executor recipient, a root-owned mode-0600 file with an X25519 private key. The file holds either the 32 raw bytes or those bytes in padded standard base64 (44 characters) with at most one trailing newline, the format converge writes to the [database recipient key](#the-database-recipient-key). The executor refuses any other content with `file.sealed_failed` and never logs or returns the key. An executor that accepts the base64 format advertises `file.sealed.ensure_recipient_base64`; an older one opens only the raw bytes.
 
-The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential.
+The signature binds the ciphertext and digest to the Node and operation reference. When the order names a user and group, the destination requires root ownership and mode `0600`. Both parents must be root-owned and allow writes only by their owner. A guarded replacement locks the existing file, so a service can hold a lock on the containing directory while the executor rotates its credential. The executor releases its file or directory lock before it returns, even when a process forked at the same time still holds the descriptor. A repeated order then finds the lock free.
 
 Both private file actions accept `owner: {uid, gid, mode: "0400"}` for one non-root numeric reader. The executor advertises this input as `file.sealed.ensure_numeric_owner` and `file.private.match_numeric_owner`, respectively. The match returns a boolean for the digest, owner and mode together.
 
@@ -731,7 +731,7 @@ Private DNS queries accept private, loopback and shared-address IPv4 servers and
 
 `directory.publish_if_absent` takes absolute `source` and `path` names and the source directory's numeric `uid` and `gid`. Both parents must exist without symlink components. The caller validates the prepared contents and reserves the two names against other writers.
 
-The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`.
+The executor journals the original directory identity before issuing a no-replace rename. A successful move returns 1. Recovery confirms the recorded directory at the destination and an absent source before returning 0. An occupied name or changed directory returns `owned_revision_conflict`. An unavailable parent, failed journal write or unverifiable rename returns `directory.publish_failed`. The executor locks both parents for the move and releases the locks before it returns.
 
 These actions take object inputs on the Node. Signed reads run outside the journal. Writes are fenced and answer a change count.
 
@@ -1971,9 +1971,9 @@ A validation failure leaves the live entry in place. A reload failure leaves the
 
 An executor with the `route` family reports the `tls.csr_input` feature. With it, `tls.ensure_csr` takes `directory`, `key`, `user`, `group`, `directory_mode`, `key_mode` and `subject`; the Gateway sends `<directory>/key.pem`, root, `caddy`, `0750`, `0640` and `/CN=Orbit`.
 
-It keeps a key that `openssl pkey` reads as PEM or DER, and puts its owner and mode right. A file that is decisively not a key (empty, or holding no PEM block of any kind and failing DER) is replaced once, as on main, and the request goes on.
+The action runs in-process and starts no program: the folder through the file system, the key and the request through rcgen on aws-lc-rs. It makes the version folder (its parents as `install -d` did) and sets its owner and mode through a descriptor that never follows a link. A missing key is a new RSA 2048 key in PKCS #8 PEM, written through a file the action creates exclusively, never through a link, then moved in place. The request is PKCS #10, signed with SHA-256 (`sha256WithRSAEncryption`), with the input's subject (`CN`, `O`, `OU`, `C`, `ST` and `L`; any other attribute refuses the input with `route.input_invalid`) and exactly one subject name, `DNS:<domain>`.
 
-Deviation from main, for safety: a file with a PEM block openssl cannot read (encrypted, a certificate only, other), or an inspection that times out or cannot start, fails the request with `app-dev.certificate_request_failed` and keeps the file. Main replaced these; Orbit never writes such keys. A missing key is made new through a file the action creates exclusively, never through a link. A Route whose leaf Node lacks the feature runs on Swamp.
+An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS #1 PEM (a certificate before it is skipped), or DER. A file that holds no RSA key the action can read (empty, broken, encrypted, a certificate only, or another key type) fails the request with `app-dev.certificate_request_failed` and is never replaced: replacing it could destroy a key that a signed certificate matches. Orbit never writes such files. A Route whose leaf Node lacks the feature runs on Swamp.
 
 #### `http.probe`'s options
 

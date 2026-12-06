@@ -368,7 +368,7 @@ impl Drop for Entry {
 }
 
 impl Entry {
-    fn lock_folder(&mut self) -> Result<(), std::fs::TryLockError> {
+    pub(crate) fn lock_folder(&mut self) -> Result<(), std::fs::TryLockError> {
         self.folder.try_lock()?;
         self.folder_locked = true;
         Ok(())

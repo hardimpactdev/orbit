@@ -52,6 +52,10 @@ apps/gateway-rust/src/families/database/create/**  database:create
 apps/gateway-rust/src/families/database/public_destroy.rs  database:destroy
 apps/gateway-rust/src/families/database/destroy.rs  database:destroy
 apps/gateway-rust/src/families/database/destroy/**  database:destroy
+apps/gateway-rust/src/families/core_ops/vault_public.rs  vault:setup
+apps/gateway-rust/src/families/core_ops/vault_worker.rs  vault:setup
+apps/gateway-rust/src/families/core_ops/vault_session.rs  vault:setup
+apps/gateway-rust/src/families/core_ops/vault_result.rs  vault:setup
 apps/gateway-rust/swamp/service-packaging/**       gateway:release:deploy
 apps/gateway-rust/swamp/release/**                 skip
 
@@ -67,6 +71,11 @@ swamp/proof/firewall/list.cases.yaml                       firewall:list
 swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 swamp/proof/database/create.cases.yaml                     database:create
 swamp/proof/database/destroy.cases.yaml                    database:destroy
+swamp/proof/vault/setup.cases.yaml                         vault:setup
+tools/swamp-proof-guest/vault-facts.php                    vault:setup
+tools/swamp-proof-guest/vault-seed.mjs                     vault:setup
+swamp/ansible/files/gateway-web/orbit-bw-install           vault:setup
+swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
 swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 swamp/proof/websocket/app-rotate.cases.yaml                websocket:app:rotate

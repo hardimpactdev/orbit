@@ -1,0 +1,47 @@
+#!/bin/bash
+# The Vault worker's pinned Bitwarden CLI (docs/reference/vaultwarden.md): Node.js checked against its published SHA-256 and
+# @bitwarden/cli from the committed lockfile (npm ci checks every package's integrity), under /opt/orbit-bw, run through
+# /usr/local/libexec/orbit-bw, which the engine worker unit names in ORBIT_RUST_VAULT_CLI. No native Rust Bitwarden client is
+# maintained, so the worker keeps the stock CLI. Called by orbit-gateway-rust-install; a current install is left as it is.
+set -euo pipefail
+
+assets=$1
+node_version=v24.22.3
+case $(uname -m) in
+    x86_64) arch=x64 node_sha256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb ;;
+    aarch64) arch=arm64 node_sha256=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c ;;
+    *) echo "orbit-bw: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+root=/opt/orbit-bw
+cli=/usr/local/libexec/orbit-bw
+lock=$(sha256sum "$assets/orbit-bw/package-lock.json")
+stamp="node $node_version-$arch lock ${lock%% *}"
+if [[ -x $cli && -r $root/stamp && $(<"$root/stamp") == "$stamp" ]]; then
+    exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$work/node.tar.xz" \
+    "https://nodejs.org/dist/$node_version/node-$node_version-linux-$arch.tar.xz"
+printf '%s  %s\n' "$node_sha256" "$work/node.tar.xz" | sha256sum --check --quiet
+mkdir "$work/next" "$work/next/node"
+tar -xJf "$work/node.tar.xz" -C "$work/next/node" --strip-components=1 --no-same-owner
+install -m 0644 "$assets/orbit-bw/package.json" "$assets/orbit-bw/package-lock.json" "$work/next/"
+(cd "$work/next" && HOME=$work npm_config_cache=$work/npm-cache PATH=$work/next/node/bin:/usr/bin:/bin \
+    npm ci --ignore-scripts --omit=dev --no-audit --no-fund --update-notifier=false --loglevel=error >/dev/null)
+printf '%s\n' "$stamp" >"$work/next/stamp"
+chown -R root:root "$work/next"
+chmod -R u=rwX,go=rX "$work/next"
+[[ $(HOME=$work BITWARDENCLI_APPDATA_DIR=$work/bw BW_NOINTERACTION=true \
+    "$work/next/node/bin/node" "$work/next/node_modules/@bitwarden/cli/build/bw.js" --version 2>/dev/null) == 2026.6.0 ]]
+
+rm -rf -- "$root.next" "$root.old"
+cp -a "$work/next" "$root.next"
+if [[ -e $root ]]; then
+    mv "$root" "$root.old"
+fi
+mv "$root.next" "$root"
+rm -rf -- "$root.old"
+printf '#!/bin/sh\nexec %s/node/bin/node %s/node_modules/@bitwarden/cli/build/bw.js "$@"\n' "$root" "$root" >"$work/orbit-bw"
+install -o root -g root -m 0755 "$work/orbit-bw" "$cli"
