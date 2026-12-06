@@ -48,7 +48,7 @@ final readonly class NodeAgentRekeyProjection implements DirectOperationProjecti
                     'failed_step' => match ($outcome['failed_step']) {
                         'write-agent-key' => 'Write the new agent key',
                         'restart-agent' => 'Restart the Node agent',
-                        'verify-agent' => 'Check the Node agent',
+                        'verify-agent', 'verify-agent-stable' => 'Check the Node agent',
                         'verify-key' => 'Check the new key',
                         default => 'Prove the new key',
                     },
