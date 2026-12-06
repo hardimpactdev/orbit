@@ -633,7 +633,9 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 ### process.start and process.stop
 
-The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, carries the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand.
+PHP binds a Rust receipt plan for a plain Node-owned unit or Docker container on a Node outside production placement. The start or stop sends one `converge` step. A running systemd unit is enabled at boot. A stopped one is disabled and receives the final stop.
+
+A plain Node Process without the required executor plan, action or feature returns `409 process.executor_unavailable` before recording an Operation. The PHP engine still handles supported app-dev Instance Processes.
 
 A unit's step composes the catalogue primitive `systemd.unit.ensure` in its strict form: the Gateway sends the unit name, `enabled`, the state, a 20 s `budget_ms`, which parity strict mode applies to each `systemctl` call as the base's `timeout 20` did, and `strict: true`, and a stop also `final_stop: true`, Swamp's plain `Stop the unit`. Strict keeps the process family's unit rules: a loaded unit, exact states and a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch).
 
@@ -662,9 +664,9 @@ Eligibility comes from the Process and its placement, for both verbs, so one Pro
 - a Node Process whose intent names another Node;
 - any intent with `production_control`, a production release.
 
-The production limit reads only the Gateway's records, never the agent version or the Node's capability report. A Process runs on the engine only on a Node that the Gateway's own roles place in development (`Node::placementEnvironment`, the rule Instance placement reads). So an app-prod Node, a Node with both app roles or neither, and a Node with no row keep the Swamp workflow, even when the Node reports the process actions.
+The production limit uses the Gateway’s recorded placement independently of the executor’s report. The PHP engine continues to require development placement for its Instance controls.
 
-A Node's own Process also needs its Node to have the app-dev role. A CI place puts only proof copies in development, so a CI-only Node keeps its own Processes on Swamp. Admitting app-prod is a separate change.
+The app-dev role check belongs to the PHP engine. The Rust receipt plan for a plain Node Process checks the active Linux Node and the exact executor capabilities.
 
 [`process.restart`](#processrestart) takes the same admission. All three kinds are receipt-bound, as `instance.destroy` and `tasks.sync` are (`EngineDefinition::ReceiptBound`, which each receipt-bound flow sets). The run, its steps and its lock (`process:<id>`, `Engine::fenceKey`) commit in one transaction before the start event. Binding also refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process (`EngineTargetFence`). While the lock is held, Process admission refuses `operation.target_busy`, and so does every synchronous Process writer under the runtime lease (a direct start or restart, a bootstrap or reconverge, a direct removal), before it changes the row or the runtime.
 
@@ -676,7 +678,11 @@ The end goes through `ProcessControlProjection`, so the success rows and result 
 
 ### process.restart
 
-The engine restarts the shapes it starts and stops, with the same eligibility, lock, fence and production limit; everything else runs `operation-process-control`. Two steps run on the Process's Node part (`<node>:process-<id>`), on catalogue primitives only. A unit needs `systemd.unit.read`, `systemd.unit.restart` and the features `systemd.unit.read_replay` and `systemd.unit.restart_parity`; a container needs `docker.container.read`, `docker.container.restart`, `docker.container.read_replay` and `docker.container.restart_parity`. A Node that lacks any of them takes the whole Swamp path; no restart is admitted on the process family's own actions.
+Restart takes the same admission and Process lock as start and stop. A plain Node systemd or Docker Process uses the Rust receipt plan. The read and restart steps below run on the Process’s own Node.
+
+A unit needs `systemd.unit.read`, `systemd.unit.restart`, `systemd.unit.read_replay` and `systemd.unit.restart_parity`. A container needs `docker.container.read`, `docker.container.restart`, `docker.container.read_replay` and `docker.container.restart_parity`.
+
+A Node Service attachment or custom proxy keeps serving through its existing endpoint after the restart. The plain Process plan writes no route files and takes only the Process lock.
 
 | Step | Unit | Container |
 | --- | --- | --- |
@@ -685,7 +691,9 @@ The engine restarts the shapes it starts and stops, with the same eligibility, l
 
 Every send of `restart` rebuilds the same input from the recorded `read` output, so a resend pins the same run. With `replay: first` the executor journals a read's first answer, success or failure, and answers it to every send of the same step. So a lost read receipt never pins a run that started after the first read: the restart then finds another run and answers `already`, as the journaled `process.read_instance` did.
 
-Each step settles only on an `output` receipt that is the evidence of the action it was bound with (`ProcessControlEngineFlow::evidence`), in any member order. That is a unit read's `load_state`, `active_state`, `unit_file_state` and `invocation_id`; a container read's `id`, `started_at`, `status` and `image`; a restart's `restarted` (`now`, `already` or `recovered`) with its new run, never an empty one. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the restart's journaled note keep it to one restart ([systemd](/reference/executor#systemdunitread-and-restart-parity), [Docker](/reference/executor#restart-parity)). A new Operation reads a new run and restarts once more.
+The Rust plan saves the signed read output. A unit restart uses the recorded `invocation_id`. Docker binds `id` and `started_at` from the same output through two `input_from` references. A pending source waits. A completed source with missing or invalid evidence fails the dependent step.
+
+The PHP engine uses `ProcessControlEngineFlow::evidence` to validate the output from its Instance controls. Both paths resend with the same step identity. The executor journal and the restart note keep each Operation to one restart.
 
 The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`.
 
@@ -1079,6 +1087,8 @@ The manual development host checkout deploy plan can bind a Rust owner with no d
 The optional task copy publication uses the native read provider for the stock copy and dotenv checks. The provider reports the exact start, head, tree and checked object-set digest after scratch cleanup. The Gateway keeps the task-group fence and provider deadline when binding the signed plan. The Node stages a bundle in private scratch and imports the verified candidate. The worker verifies the scope through the branch lease and base observation, then removes the scratch. The Gateway re-reads the open draft and retires the scoped push grant before terminal settlement.
 
 #### Process lifecycle receipt plans
+
+`process.start`, `process.stop`, and `process.restart` use the Rust receipt plan for a Node’s own plain unit or container. The plan uses systemd’s host D-Bus API or the Docker Engine API. PHP projects the existing Operation result and Process events.
 
 `process.create` of a plain Node-owned systemd or Docker Process always runs its plan on any active Linux Node, with no flag. A plain Process has no container placement, Vite plan, preset, Project definition, on-demand start or earlier runtime. A Database Server's container is made by `database.server_create`, never here. A Node whose executor cannot run it refuses with `process.executor_unavailable` (409), and nothing is recorded ([process:create](/cli/process/create)).
 

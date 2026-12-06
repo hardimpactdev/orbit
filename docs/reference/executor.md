@@ -3703,6 +3703,8 @@ An executor with the `instance` family reports these features (`orbit_executor_i
 
 ### The process family
 
+The Node-owned Process receipt plan uses one signed ensure order for start or stop. A restart binds the unit invocation or both Docker run fields from its recorded read. The worker reuses the same step identity for a resend. [Gateway engine](/reference/gateway-engine#process-lifecycle-receipt-plans)
+
 The `process` family holds no action. Its four actions, `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`, predated the catalogue and are deleted (ADR 0271 row 5). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure`, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A step an Operation bound to a deleted action fails at `Engine::retire` with a code that action gave, so its public failure reads as before.
 
 App-dev still enables the family (`NodeExecutorInput::RoleFamilies`), as vpn enables `dns`, so every executor keeps the name: one that did not would refuse to start on an enabled file that names it. The Gateway release that stops sending the four actions goes first; the agent pin that deletes them follows it.

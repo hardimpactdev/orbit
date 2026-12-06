@@ -376,7 +376,7 @@ def bound_names(steps, extra):
     for step in steps:
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
-        if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key'):
+        if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key', 'path_facts'):
             names.update((step.args.get('save') or {}).values())
         if step.name in ('env_host_fixture', 'env_prod_fixture'):
             names.add(step.args['save'])
