@@ -53,7 +53,10 @@ final readonly class RustInstanceUnregister
     /** @param array<string,mixed> $input */
     public function admit(Instance $instance, array $input, ?string $caller, ?string $requestId): ?Operation
     {
-        if (! self::routeFree($input) || ! RustInstanceAdmission::selected('instance:unregister') && ! isset($input['rust_unregister'])) {
+        $rustAdmitted = isset($input['rust_unregister']);
+        // Only a removal with a saved Rust manifest can resume on the Rust worker.
+        if (! self::routeFree($input)
+            || (! $rustAdmitted && ($instance->status === InstanceState::Removing || ! RustInstanceAdmission::selected('instance:unregister')))) {
             return null;
         }
         if (! $this->worker->supportsLocalPlan(self::Plan)) {

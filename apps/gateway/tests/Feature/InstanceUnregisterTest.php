@@ -534,6 +534,52 @@ describe('refusals before any change', function (): void {
 });
 
 describe('a removal keeps its kind', function (): void {
+    it('retries a failed route-free Swamp unregister after the Rust family is selected', function (): void {
+        config()->set('orbit.rust_families', '');
+        $this->route->targets()->delete();
+        $this->route->delete();
+        $this->node->accessibleNodes()->attach($this->node);
+        $call = fn (string $key) => $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+            ->postJson("/api/v1/instances/{$this->instance->id}/unregister", [], ['Idempotency-Key' => $key]);
+
+        $first = Operation::query()->findOrFail($call('swamp-first')->assertStatus(202)->json('data.id'));
+        ($this->terminal)($first, 'failed', ['summary' => ['failed_steps' => ['Stop, remove Processes-0']], 'steps' => []]);
+        $removal = InstanceRemoval::query()->findOrFail($first->input['removal_id']);
+        expect($removal->status)->toBe(InstanceRemovalStatus::Failed)
+            ->and(data_get($removal->native_intent, 'rust_unregister'))->toBeNull()
+            ->and($this->instance->fresh()->status)->toBe(InstanceState::Removing);
+
+        // A Rust worker could take a fresh request while this retry belongs to Swamp.
+        $db = DB::connection();
+        $original = $db->getDatabaseName();
+        $storePath = $this->root.'/worker.sqlite';
+        touch($storePath);
+        $store = stat($storePath);
+        config()->set(['orbit.rust_families' => 'instance', 'orbit.rust_engine_socket' => '/test/engine.sock']);
+        Http::fake(['*/engine/local-plans' => Http::response([
+            'plans' => ['instance.unregister.r1'],
+            'store' => ['device' => $store['dev'], 'inode' => $store['ino']],
+        ])]);
+        $db->setDatabaseName($storePath);
+        try {
+            $response = $call('swamp-retry');
+        } finally {
+            $db->setDatabaseName($original);
+        }
+
+        $retry = Operation::query()->findOrFail($response->assertStatus(202)->json('data.id'));
+        expect($retry->id)->not->toBe($first->id)
+            ->and($retry->input['removal_id'])->toBe($removal->id)
+            ->and(data_get($retry->state, 'swamp_start.workflow'))->toBeString()->toBe(data_get($first->state, 'swamp_start.workflow'))
+            ->and(data_get($retry->state, 'engine.owner'))->toBeNull();
+        Http::assertNothingSent();
+
+        ($this->terminal)($retry, 'succeeded');
+        expect($removal->fresh()->status)->toBe(InstanceRemovalStatus::Completed)
+            ->and($this->instance->fresh())->toBeNull()
+            ->and(is_file($this->checkout.'/README.md'))->toBeTrue();
+    });
+
     it('refuses destroy and restore of a failed unregister, and a rerun of unregister finishes it', function (): void {
         $operation = ($this->unregister)();
         ($this->terminal)($operation, 'failed', ['summary' => ['failed_steps' => ['Stop, remove Processes-0']], 'steps' => []]);

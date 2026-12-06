@@ -108,7 +108,7 @@ Instance cron Schedules release their trigger, workflow and command reference in
 
 The Gateway deletes admitted records after all cleanup is confirmed. The checkout, account, sibling Instances and fire history stay. If a cleanup step fails, the Instance stays `removing`, and the saved removal keeps its original ID and immutable inventory. A separate progress field records completed groups and cron removals. Retry with a new idempotency key. The Gateway reads uncertain artifacts again and skips confirmed cleanup. Reusing an earlier key returns that key's Operation, including after deletion.
 
-A checkout with any admitted Route, including a pending or failed Route, still uses the Swamp withdrawal workflow.
+A checkout with any admitted Route, including a pending or failed Route, still uses the Swamp withdrawal workflow. A removal saved by Swamp retries on Swamp after the Instance Rust worker is enabled.
 
 ## Removal states and retained history
 
