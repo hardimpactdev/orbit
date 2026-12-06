@@ -5,7 +5,8 @@
 # The tasks extension is turned on through the product only, in each case's setup: ai-router on, an inert Redis connection, ai-router:setup
 # with an inert CLIProxyAPI URL, the task guard, then tasks. Case inputs: the Redis connection (`cancel-proof-*`) is a registered
 # connection nothing listens on, because the nested fleet cannot pull a Valkey image; the CLIProxyAPI URL is one nothing answers.
-# Neither is ever connected to by setup or by the cancel. The record-only cases run one at a time on the `webtest` Project of the base.
+# Neither is ever connected to by setup or by the cancel. The cases run one at a time on the `webtest` Project of the base; the copy comes
+# from task:start, the destroy from the cancel.
 command: task:cancel
 chart: task/cancel
 target: app-dev
@@ -168,25 +169,67 @@ cases:
           save: {data.id: group}
           expect: {status: 201}
     act:
-      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, expect: {status: 428, request: none}}
+      - api:
+          method: POST
+          path: "tasks/${group}/cancel"
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none, json: [{path: "error.details.Idempotency-Key[0]", equals: Idempotency-Key is required.}]}
     expect:
       - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: backlog}]}}
-  - id: cancel-ends-with-copy-destroy
+
+  - id: copy-cancel-destroys-copy
     batch: fresh-fleet
-    covers: ["path:copy-destroy", "path:destroy-failed"]
-    summary: Cancel two task groups that each own a copy through the CLI. The first cancel stays running, without a lock, while its copy's signed destroy has no receipt; operation:cancel on it and a repeat task:cancel both name the destroy in human and JSON output; it succeeds only after the destroy succeeded and the copy is gone, and the CLI exits after it. The second copy's destroy fails on a held volume, so the cancel fails with instance.removal_incomplete, the group stays as it was and bound, and a second cancel succeeds.
-    exclusive: true
-    fails_on_base: true
-    timeout: 2400
+    covers: [main, copy-destroy]
+    summary: >-
+      A group started through task:start owns a task copy. Its cancel reads the clean workspace, admits the copy's instance.destroy, and
+      succeeds with it: the copy is gone, the group is cancelled and unbound, and task_group.updated goes out.
     setup:
-      - cancel_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: cancel-proof-f, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: cancel-proof-f, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: cancel-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: cancel-proof-f-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${project}"
+            title: Cancel proof copy
+            status: todo
+            orchestration: external
+            brief: "**Problem:**\n- The cancel proof needs a group with its own task copy.\n\n**Expected outcome:**\n- The group owns a task copy that a cancel destroys.\n\n**Guardrails:**\n- Decided: proof only; no change lands."
+            deliverables: [{id: cancel, type: command, description: Proof check., command: "true"}]
+          save: {data.id: group}
+          expect: {status: 201}
+      - api: {method: POST, path: "tasks/${group}/start", body: {}, key: cancel-copy-start, expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: kind, equals: instance.create}]}}
+      - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy}, expect: {status: 200}}
+      - events_listen: {}
     act:
-      - cancel_copy: {name: waits}
-      - task_cancel: {name: waits, fault: held-receipt}
-      - cancel_copy: {name: fails}
-      - task_cancel: {name: fails, fault: removal}
+      - api:
+          method: POST
+          path: "tasks/${group}/cancel"
+          body: {}
+          key: cancel-copy
+          save: {data.id: op}
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: tasks.cancel}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.instance_id, equals: "${copy}"}
+              - {path: result.workspace.state, equals: clean}
+              - {path: result.destroy_operation_id, present: true}
     expect:
-      - clone_cleanup: {}
+      - api: {method: GET, path: "instances/${copy}", expect: {status: 404}}
+      - api: {method: GET, path: "tasks/${group}", expect: {status: 200, json: [{path: data.status, equals: cancelled}, {path: data.taskable_id, equals: null}]}}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: task_group.updated, where: [{path: data.id, equals: "${group}"}]}
+
 uncovered:
-  "path:copy-destroy": "The copy comes from task:start of a new external group on a disposable Project, with its create and destroy on the signed executor (the clone_fixture install). The hold stops the Gateway engine's receipt consumer (orbit-gateway-engine) from before the cancel until the refusals are checked, so the destroy cannot end while they run; the cancel's signed workspace read and the destroy's order still go out. Fixture only: the nested fleet has no AI router, so the fixture sets the tasks extension's stored state directly and restores what it read. A destroy through Swamp, a budget that runs out (operation.timed_out), a group admission beside the waiting cancel and the reconciler's sweep are covered only by Gateway tests."
-  "path:destroy-failed": "The failure holds the copy's owned inner volume (a fixture volume, as clone_destroy's held-volume fault) in an Incus profile, so the signed destroy deletes the container and then fails; the profile goes before the second cancel, which passes --discard because the half-removed copy reads unknown. A lost destroy receipt that a later receipt corrects is covered only by Gateway tests."
+  "copy-destroy:engine": "The copy's instance.destroy is instance.destroy's own phase 1 operation (decided 2026-12-06, D1): which engine runs it, its Swamp fallbacks and its faults (a lost receipt, a held volume, operation:cancel while it runs) are proven there. This case proves the cancel's outcome around it."
+  "copy:unpublished-work": "A copy that holds work origin lacks refuses with 409 tasks.copy_unpublished_work unless the caller discards it. Making that work needs a write inside the copy, which no product path makes; Gateway tests cover the refusal (TaskEnd::assertDiscardable)."
+  "record:php-fallback": "A group the Rust writer does not qualify (open Operations, a PR, maintenance, an open question, reviewed or approved work) is recorded by PHP with the same settle; Gateway tests cover those refusals and the fallback."
+  "refusal:gateway-node-missing": "409 tasks.gateway_node_missing needs a Gateway with no serving Node, which no running fleet has; Gateway tests cover it."
