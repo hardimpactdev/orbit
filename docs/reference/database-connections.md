@@ -2,7 +2,7 @@
 title: "Database connections"
 description: "The Gateway-owned registry of mysql, pgsql, sqlite, and redis connections, the databases that Instances own, their test databases, and how an operator attaches a connection to an Instance."
 covers:
-  - {swamp/workflows/workflow-operation-database-{read,write}.yaml,apps/gateway-rust/{swamp/database/**,src/families/database/**}}
+  - "{swamp/workflows/workflow-operation-database-{read,write}.yaml,apps/gateway-rust/{swamp/database/**,src/families/database/**}}"
   - apps/gateway/app/Actions/DatabaseConnections/**
   - apps/gateway/app/Domain/DatabaseConnections/**
   - apps/gateway/app/Infrastructure/DatabaseConnections/**
