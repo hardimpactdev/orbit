@@ -112,11 +112,17 @@ final class RecordEventBroadcaster
     public function deliver(RecordBroadcast $event, array $context): bool
     {
         $served = $this->deliverReverb($event, $context);
+        $this->publishBus($event);
+
+        return $served;
+    }
+
+    /** Publishes an `orbit` record event to the machine bus (NATS `EVENTS`); other channels have no bus copy. */
+    public function publishBus(RecordBroadcast $event): void
+    {
         if ($event->channel === 'orbit') {
             app(EngineBus::class)->publishEvent($event->type, $event->id, $event->at, $event->data);
         }
-
-        return $served;
     }
 
     /** @param array<string, mixed> $context */
@@ -125,7 +131,7 @@ final class RecordEventBroadcaster
      *
      * @param  array<string, mixed>  $context
      */
-    private function deliverReverb(RecordBroadcast $event, array $context): bool
+    public function deliverReverb(RecordBroadcast $event, array $context): bool
     {
         try {
             $connections = $this->realtime->all();
