@@ -130,9 +130,13 @@ pub enum Read {
         /// Always `file`.
         #[serde(rename = "type")]
         kind: &'static str,
+        /// Numeric owner in the guest.
         uid: u32,
+        /// Numeric group in the guest.
         gid: u32,
+        /// Octal permission bits.
         mode: String,
+        /// The names the file's dotenv assignments set, sorted, without repeats.
         keys: Vec<String>,
     },
     /// One verified guest text file was inspected without exposing its contents.
@@ -424,15 +428,17 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     seal(read, &key).map_err(sealed_failure("the seal"))
 }
 
+/// `bytes` from its first byte that is neither a space nor a tab.
+fn skip(bytes: &[u8]) -> &[u8] {
+    bytes.iter().position(|byte| *byte != b' ' && *byte != b'\t').map_or(&[][..], |start| &bytes[start..])
+}
+
 /// The names a dotenv file assigns, as the production environment sync reads them: a line of optional blanks, an optional
 /// `export` and blanks, then a name and `=`. Sorted, without repeats.
 pub(crate) fn dotenv_names(bytes: &[u8]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for line in bytes.split(|byte| *byte == b'\n') {
         let blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
-        fn skip(bytes: &[u8]) -> &[u8] {
-            bytes.iter().position(|byte| *byte != b' ' && *byte != b'\t').map_or(&[][..], |start| &bytes[start..])
-        }
         let mut rest = skip(line);
         if let Some(after) = rest.strip_prefix(b"export").filter(|after| after.first().is_some_and(blank)) {
             rest = skip(after);
