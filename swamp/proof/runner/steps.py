@@ -1554,10 +1554,11 @@ def websocket_hold(run, args):
     name = str(args['as'])
     file = f'{HOLDS}/{run.evidence.name}-{name}-{int(time.time() * 1000)}.jsonl'
     request = json.dumps({'hold': args['app'], 'file': file, **reverb_endpoint()})
+    # The stop removes the files first: its own shell carries the path too, so pkill -f ends that shell as well.
     # The file path also rides as an argument the program ignores, so the cleanup's pkill finds the PHP process itself.
     command = (f'mkdir -p {HOLDS} && chown orbit {HOLDS} && printf %s {shlex.quote(request)} | ('
                + websocket_facts_command().replace('exec ', '', 1) + f' {shlex.quote(file)})')
-    run.background.append(run.fleet.background('gateway', command, f'pkill -f {shlex.quote(file)}; rm -f {shlex.quote(file)} {shlex.quote(file)}.ready'))
+    run.background.append(run.fleet.background('gateway', command, f'rm -f {shlex.quote(file)} {shlex.quote(file)}.ready; pkill -f {shlex.quote(file)}'))
     ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {file}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
     if ready.returncode:
         raise Infra(f'websocket_hold {name}: the socket did not subscribe')
