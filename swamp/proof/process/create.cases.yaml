@@ -75,12 +75,12 @@ cases:
             - {path: unit_file_state, equals: disabled}
       - api:
           method: GET
-          path: "processes/${pid}"
+          path: "processes?target_type=node&target_id=${app-dev.id}"
           expect:
             status: 200
             json:
-              - {path: data.status, equals: active}
-              - {path: data.desired_state, equals: stopped}
+              - {path: "data[id=${pid}].status", equals: active}
+              - {path: "data[id=${pid}].desired_state", equals: stopped}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
@@ -122,8 +122,8 @@ cases:
             - {path: unit_file_state, equals: enabled}
       - api:
           method: GET
-          path: "processes/${pid}"
-          expect: {status: 200, json: [{path: data.status, equals: active}, {path: data.desired_state, equals: running}]}
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          expect: {status: 200, json: [{path: "data[id=${pid}].status", equals: active}, {path: "data[id=${pid}].desired_state", equals: running}]}
 
   - id: create-mcp
     batch: process-create
@@ -194,8 +194,8 @@ cases:
             - {path: marker, equals: false}
       - api:
           method: GET
-          path: "processes/${pid}"
-          expect: {status: 200, json: [{path: data.status, equals: failed}, {path: data.error_code, equals: process.unit_foreign}]}
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          expect: {status: 200, json: [{path: "data[id=${pid}].status", equals: failed}, {path: "data[id=${pid}].error_code", equals: process.unit_foreign}]}
 
   - id: create-executor-unavailable
     batch: process-create
