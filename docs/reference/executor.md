@@ -1545,8 +1545,8 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 
 - The `uid` and `gid` are at least 1000 and never the overflow id.
 - The path has no `..` part.
-- The action reaches the path from the guest root with no link on the way.
-- The action touches only an entry that the check account owns. It never runs on the Node itself or as guest root.
+- A read reaches the path from the guest root with no link on the way, and reads only an entry the check account owns.
+- A clear runs inside the guest as the check account itself. No action runs on the Node itself or as guest root.
 
 `task.check.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
 
@@ -1557,7 +1557,7 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 
 `task.check.receipt.read` reads a delivery receipt of at most 64 KiB. It answers `{"parts": [...]}`, each part with its redacted `name`, its `result` and its `seconds`. A missing, oversized or malformed receipt answers `{"parts": null}`.
 
-`task.check.path.clear` removes what is at the path. A folder goes with its tree. Links are removed and never followed. With `then: "directory"`, a new 0700 folder that the check account owns stands there afterwards. It answers `{"removed": n}`.
+`task.check.path.clear` runs `rm -rf` on the path inside the guest as the check account. A link is removed, never followed. With `then: "directory"`, it then makes a new 0700 folder as that account. It answers `{"cleared": true}`.
 
 `git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
 

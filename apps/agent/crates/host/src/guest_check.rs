@@ -206,81 +206,29 @@ struct Clear {
     then: Option<String>,
 }
 
-/// `task.check.path.clear`: nothing of the check's at `path` anymore, and with `then: "directory"` a new private folder
-/// there. The parent is reached from the guest root with no link on the way; an entry at the path must be the check
-/// account's own, and a folder goes with its tree, whose links are removed, never followed. Answers how many entries went.
+/// `task.check.path.clear`: nothing at `path` anymore, and with `then: "directory"` a new private folder (0700) there. Both
+/// run inside the guest as the check account itself (`incus exec --user`), never as root: `rm -rf` removes a link it meets,
+/// never what it names, and the account can remove only what it could remove anyway. Answers `{"cleared": true}`.
 ///
 /// # Errors
 ///
-/// The input or guest is not what the check admitted, a link is on the way, or the entry belongs to another account.
+/// The input or guest is not what the check admitted, or the removal or the new folder failed.
 pub fn check_path_clear(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let clear: Clear = serde_json::from_value(input.clone()).map_err(|_| invalid("task check clear input"))?;
     let checked = parse(&json!({"at": input["at"], "uid": clear.uid, "gid": clear.gid, "path": clear.path}))?;
-    if !matches!(clear.then.as_deref(), None | Some("directory")) {
-        return Err(invalid("then"));
+    if !matches!(clear.then.as_deref(), None | Some("directory")) || checked.path.matches('/').count() < 2 {
+        return Err(invalid("task check clear input"));
     }
-    let (parent, leaf) = split(&checked.path).ok_or_else(|| invalid("path"))?;
-    let guest = clear.at.guest(system).map_err(failed)?;
-    let Some(folder) = guest.folder_across_mounts(parent).map_err(failed)? else {
-        // Nothing can be at the path: it is clear. A new folder needs its parent.
-        if clear.then.is_some() {
-            return Err(failed(format!("{parent} is not there")));
-        }
-        return Ok(json!({"removed": 0}));
+    let limit = std::time::Duration::from_secs(60);
+    let run = |argv: &[&str]| {
+        let call = clear.at.exec_account(limit, clear.uid, clear.gid, &crate::strings(argv));
+        system.run_clean(limit, &call).map_err(|error| failed(format!("{}: {error}", checked.path)))
     };
-    let removed = match rustix::fs::statat(&folder, leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => 0,
-        Err(error) => return Err(failed(format!("{leaf}: {error}"))),
-        Ok(stat) => {
-            let (owner, _) = guest.guest_ids(stat.st_uid, stat.st_gid).map_err(failed)?;
-            if owner != clear.uid {
-                return Err(failed(format!("{} is not the check account's", checked.path)));
-            }
-            remove(&folder, leaf, FileType::from_raw_mode(stat.st_mode) == FileType::Directory).map_err(failed)?
-        }
-    };
+    run(&["/usr/bin/rm", "-rf", "--one-file-system", "--", &checked.path])?;
     if clear.then.is_some() {
-        let ids = guest.host_ids(crate::Ids { uid: clear.uid, gid: clear.gid, mode: 0o700 }).map_err(failed)?;
-        rustix::fs::mkdirat(&folder, leaf, Mode::from_raw_mode(0o700)).map_err(|error| failed(format!("{leaf}: {error}")))?;
-        let created = rustix::fs::openat(&folder, leaf, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|error| failed(format!("{leaf}: {error}")))?;
-        rustix::fs::fchown(&created, Some(rustix::fs::Uid::from_raw(ids.uid)), Some(rustix::fs::Gid::from_raw(ids.gid)))
-            .map_err(|error| failed(format!("{leaf}: {error}")))?;
-        rustix::fs::fchmod(&created, Mode::from_raw_mode(0o700)).map_err(|error| failed(format!("{leaf}: {error}")))?;
+        run(&["/usr/bin/mkdir", "-m", "0700", "--", &checked.path])?;
     }
-    clear.at.still(system, &guest).map_err(failed)?;
-    Ok(json!({"removed": removed}))
-}
-
-/// Removes `leaf` in `folder`: a folder with its whole tree, entry by entry, never following a link.
-fn remove(folder: &OwnedFd, leaf: &str, directory: bool) -> Result<u64, String> {
-    if !directory {
-        rustix::fs::unlinkat(folder, leaf, rustix::fs::AtFlags::empty()).map_err(|error| format!("{leaf}: {error}"))?;
-        return Ok(1);
-    }
-    let inner = rustix::fs::openat(folder, leaf, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|error| format!("{leaf}: {error}"))?;
-    let mut removed = 0;
-    let names: Vec<(String, bool)> = {
-        let mut entries = rustix::fs::Dir::read_from(&inner).map_err(|error| format!("{leaf}: {error}"))?;
-        let mut names = Vec::new();
-        while let Some(entry) = entries.next() {
-            let entry = entry.map_err(|error| format!("{leaf}: {error}"))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let stat = rustix::fs::statat(&inner, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| format!("{name}: {error}"))?;
-            names.push((name, FileType::from_raw_mode(stat.st_mode) == FileType::Directory));
-        }
-        names
-    };
-    for (name, directory) in names {
-        removed += remove(&inner, &name, directory)?;
-    }
-    rustix::fs::unlinkat(folder, leaf, rustix::fs::AtFlags::REMOVEDIR).map_err(|error| format!("{leaf}: {error}"))?;
-    Ok(removed + 1)
+    Ok(json!({"cleared": true}))
 }
 
 #[cfg(test)]
@@ -327,22 +275,6 @@ mod tests {
         ] {
             assert_eq!(parts(bad), Value::Null, "{}", String::from_utf8_lossy(bad));
         }
-    }
-
-    #[test]
-    fn removes_a_tree_without_following_its_links() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = root.path().join("outside");
-        std::fs::create_dir(&outside).unwrap();
-        std::fs::write(outside.join("keep"), b"keep").unwrap();
-        let scratch = root.path().join("scratch");
-        std::fs::create_dir_all(scratch.join("output/deep")).unwrap();
-        std::fs::write(scratch.join("output/project.out"), b"x").unwrap();
-        std::os::unix::fs::symlink(&outside, scratch.join("output/link")).unwrap();
-        let folder = rustix::fs::open(root.path(), OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
-        assert_eq!(remove(&folder, "scratch", true).unwrap(), 5);
-        assert!(!scratch.exists());
-        assert!(outside.join("keep").exists());
     }
 
     #[test]
