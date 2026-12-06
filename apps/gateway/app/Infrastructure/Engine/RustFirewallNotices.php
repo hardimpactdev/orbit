@@ -78,8 +78,10 @@ final class RustFirewallNotices
             $query->where('id', '>', $this->busThrough);
         }
         $held = [];
-        // In a resting pass the cursor follows the rows the bus has, up to the first one held back.
+        // In a resting pass the cursor follows the rows the bus has, up to the first one held back, and stays below every notice a
+        // cancel or router-unset batch still hides, so that notice is not left behind the cursor once the batch releases it.
         $advance = ! $reverbOpen;
+        $hidden = $advance ? self::lowestHidden() : null;
         foreach ($query->orderBy('id')->limit(16)->get() as $row) {
             $id = (int) $row->id;
             $record = self::record((string) $row->type, (string) $row->notice);
@@ -117,7 +119,7 @@ final class RustFirewallNotices
                 $this->busPublished[$id] = true;
             }
             if ($advance) {
-                $this->busThrough = $id;
+                $this->busThrough = $hidden === null ? $id : min($id, $hidden - 1);
             }
             if (! $reverbOpen) {
                 continue;
@@ -132,6 +134,22 @@ final class RustFirewallNotices
             }
             $this->forget($id);
         }
+    }
+
+    /** The lowest notice id a task-cancel or router-unset batch still holds back from the relay, or null when none does. */
+    private static function lowestHidden(): ?int
+    {
+        $lowest = null;
+        foreach (['rust_task_cancel_effects', 'rust_cluster_router_unset_notices'] as $table) {
+            foreach (['created_notice_id', 'updated_notice_id'] as $column) {
+                $value = DB::table($table)->min($column);
+                if (is_numeric($value)) {
+                    $lowest = min($lowest ?? (int) $value, (int) $value);
+                }
+            }
+        }
+
+        return $lowest;
     }
 
     private function forget(int $id): void

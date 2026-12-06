@@ -6,7 +6,6 @@ namespace App\Console\Commands;
 
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
-use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Schedules\RustScheduleDue;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
@@ -54,12 +53,6 @@ final class EngineConsumeCommand extends Command
         $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
         $cron = $rustEngine && config()->string('orbit.schedule_material_key_file') !== '' ? app(RustScheduleDue::class) : null;
         $relayTasks = config()->string('task_cancel.rust_socket') !== '';
-        $relayNotices = $relayTasks || $rustEngine
-            || RustGatewayRouting::socket('vault') !== ''
-            || RustGatewayRouting::socket('node_roles') !== ''
-            || config()->string('orbit.rust_analytics_disable_socket') !== ''
-            // A router-unset pair is released to the notice relay, which must then run to send it.
-            || config()->string('orbit.rust_cluster_router_unset_socket') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');
         $bus->consume(
@@ -72,7 +65,7 @@ final class EngineConsumeCommand extends Command
                     Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
                 }
             },
-            static function () use ($maintainClientConsumers, $notices, $starts, $cron, $rustEngine, $relayNotices, $relayTasks, &$nextRustTick): void {
+            static function () use ($maintainClientConsumers, $notices, $starts, $cron, $rustEngine, $relayTasks, &$nextRustTick): void {
                 $maintainClientConsumers();
                 if (hrtime(true) < $nextRustTick) {
                     return;
@@ -80,9 +73,9 @@ final class EngineConsumeCommand extends Command
                 $nextRustTick = hrtime(true) + 250_000_000;
                 try {
                     app(RustRouterUnsetNotices::class)->relay();
-                    if ($relayNotices) {
-                        $notices->relay();
-                    }
+                    // Always: a notice released by a writer whose setting was removed since must still go out. On an empty
+                    // table this is one query.
+                    $notices->relay();
                     if ($relayTasks) {
                         app(RustTaskCancelEffects::class)->relay();
                     }

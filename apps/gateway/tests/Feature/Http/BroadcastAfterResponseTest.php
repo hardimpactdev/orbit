@@ -466,6 +466,36 @@ it('moves the machine bus past the first page during a long Reverb outage, once 
         ->and(DB::table('rust_firewall_notices')->count())->toBe(40);
 });
 
+it('keeps the bus cursor below a notice a batch still hides, so it reaches the bus once released during a Reverb outage', function (): void {
+    config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
+    reverb_recorder(failing: true);
+    $bus = NatsTestClient::install();
+    $operation = Operation::query()->create([
+        'kind' => 'cluster.router_unset', 'target_type' => 'cluster', 'target_id' => 3, 'status' => OperationStatus::Succeeded, 'input' => [],
+    ]);
+    $notice = static fn (int $id): array => ['type' => 'activity.created', 'fleet' => true, 'notice' => json_encode([
+        'id' => $id, 'request_id' => sprintf('11111111-2222-4333-8444-%012d', $id), 'command' => 'firewall:allow', 'status' => 'running',
+        'caller_node_id' => 1, 'target_node_id' => null, 'error_code' => null, 'duration_ms' => null, 'occurred_at' => '2026-01-01T00:00:00+00:00',
+    ], JSON_THROW_ON_ERROR)];
+    $hidden = DB::table('rust_firewall_notices')->insertGetId($notice(301));
+    DB::table('rust_cluster_router_unset_notices')->insert([
+        'operation_id' => $operation->id, 'cluster_id' => 3, 'created_notice_id' => $hidden, 'updated_notice_id' => $hidden,
+    ]);
+    foreach ([302, 303, 304] as $id) {
+        DB::table('rust_firewall_notices')->insert($notice($id));
+    }
+    $relay = app(RustFirewallNotices::class);
+    $relay->relay();
+    $relay->relay();
+    expect($bus->published)->toHaveCount(3);
+
+    app(RustRouterUnsetNotices::class)->relay();
+    $relay->relay();
+
+    expect($bus->published)->toHaveCount(4)
+        ->and(json_decode($bus->requests['orbit.events.activity.created']->body, true)['id'])->toBe(301);
+});
+
 it('relays both committed firewall Activity snapshots to Reverb with direct broadcast off', function (): void {
     config(['orbit.rust_families' => 'firewall', 'orbit.rust_direct_broadcast' => false]);
     $reverb = reverb_recorder();
