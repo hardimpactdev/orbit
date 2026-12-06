@@ -182,7 +182,8 @@ Reverb app endpoints and Operations return these error codes:
 | `websocket.app_in_use` | 409 | An Instance still holds the app. |
 | `websocket.attachment_missing` | 404 | The Instance does not hold the named app. |
 | `websocket.attachments_changed` | 409 | Instance attachments changed concurrently; retry. |
-| `websocket.idempotency_conflict` | 409 | The idempotency key was reused with different parameters. |
+| `operation.idempotency_conflict` | 409 | The `Idempotency-Key` was reused for the same command with a different target or body. A retry with the same key and body answers the first Operation. |
+| `websocket.idempotency_conflict` | 409 | The caller's key already belongs to another registry change (another kind or app), such as a create's key reused for a rotate. |
 | `websocket.gateway_missing` | 409 | The Gateway Node record is missing. |
 | `websocket.runtime_unavailable` | 409 | No Reverb process serves the registry (`error.details.reason` `no_runtime`). Nothing was stored; repeat when Reverb runs. |
 | `websocket.route_inspection_failed` | 409 | Laravel route collision inspection failed or timed out after 60 seconds. |
