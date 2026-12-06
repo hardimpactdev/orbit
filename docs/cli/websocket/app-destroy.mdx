@@ -17,6 +17,8 @@ Decline, Ctrl-C, and EOF cancel with `input.cancelled`. The CLI sends no destroy
 
 The Gateway refuses with `websocket.app_in_use` while an Instance uses the app, and with `websocket.app_reserved` for `gateway`. Remove the app from each Instance with [`instance:websocket:remove`](/cli/instance/websocket-remove) first.
 
+Without a serving Reverb process (no required runtime reported in the last 15 seconds), the Gateway refuses with `websocket.runtime_unavailable` and keeps the app. Repeat the destroy when Reverb runs.
+
 ## How it works
 
 <div className="flow-at" data-chart="websocket/app-destroy"></div>

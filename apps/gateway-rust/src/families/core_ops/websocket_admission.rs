@@ -400,6 +400,9 @@ async fn public_admit(
     } else {
         rotation
     };
+    if matches!(action, PublicChange::Create) && !runtime_serves().await? {
+        return Ok(runtime_unavailable());
+    }
     if let Some(operation) = credentials {
         let request = credential_admission::Request {
             request_id: request_id.to_owned(),
@@ -427,6 +430,47 @@ async fn public_admit(
     Ok(admission_answer(
         admit(change, &request, fingerprint.as_deref()).await,
     ))
+}
+
+/// Seconds within which a required Reverb runtime must have reported to count as serving the registry. The apply status
+/// (ReadWebSocketApplyStatusAction) uses the same window for a fresh report.
+const RUNTIME_FRESH_SECONDS: i64 = 15;
+
+/// Whether a Reverb process serves the registry: the websocket role exists and at least one required runtime reported
+/// within `RUNTIME_FRESH_SECONDS`. A runtime that has not reported in that window counts as none.
+async fn runtime_serves() -> laravel::Result<bool> {
+    let serving = gateway_db()?
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
+        .scalar::<i64>()
+        .await?;
+    Ok(serving == Some(1))
+}
+
+/// `runtime_serves` inside an admission transaction, where a destroy's guards run first.
+async fn runtime_serves_in(tx: &mut AnyTransaction<'_>) -> laravel::Result<bool> {
+    let serving = tx
+        .query(RUNTIME_SERVES)
+        .bind(runtime_window())
+        .scalar::<i64>()
+        .await?;
+    Ok(serving == Some(1))
+}
+
+const RUNTIME_SERVES: &str = "select exists (select 1 from node_roles where role = 'websocket')
+    and exists (select 1 from websocket_runtimes where required = 1 and reported_at >= datetime('now', ?))";
+
+fn runtime_window() -> String {
+    format!("-{RUNTIME_FRESH_SECONDS} seconds")
+}
+
+fn runtime_unavailable() -> Answer {
+    error(
+        StatusCode::CONFLICT,
+        "websocket.runtime_unavailable",
+        "No Reverb process serves the registry. Nothing was stored; repeat when Reverb runs.",
+        json!({"reason": "no_runtime"}),
+    )
 }
 
 fn validated_create(content: &[u8]) -> Result<String, Answer> {
@@ -768,6 +812,11 @@ async fn record(
         Ok(pending) => pending,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // A destroy's guards (404, the reserved app, an attached app) and replays answer first; only a real removal needs a
+    // Reverb process to apply it.
+    if matches!(pending, RegistryIntent::Remove(_)) && !runtime_serves_in(tx).await? {
+        return Ok(Err(runtime_unavailable()));
+    }
     let gateway = tx.query("select n.id from nodes n where n.status = 'active' and exists
                             (select 1 from node_roles r where r.node_id = n.id and r.role = 'gateway' and r.status = 'active')
                             order by n.id limit 1")
@@ -791,10 +840,11 @@ async fn record(
     let id = tx.query("insert into operations
                        (operation_version, kind, target_type, target_id, node_id, input, state, child_versions,
                         status, sequence, attempts, triggered_by, idempotency_key, idempotency_fingerprint, created_at, updated_at)
-                       values (1, ?, ?, ?, ?, ?, '[]', '[]',
+                       values (1, ?, ?, ?, ?, ?, ?, '[]',
                                'queued', 1, 0, 'operator', ?, ?, datetime('now'), datetime('now')) returning id")
         .bind(kind).bind(change.target_type()).bind(receipt.revision).bind(gateway)
-        .bind(input.to_string()).bind(fingerprint.map(|_| key)).bind(fingerprint).insert_returning_id().await?
+        .bind(input.to_string()).bind(admitted_state(change).to_string())
+        .bind(fingerprint.map(|_| key)).bind(fingerprint).insert_returning_id().await?
         .ok_or_else(inconsistent)?;
     let data = firewall::operation_data(tx, id, false).await?;
     if let Some(name) = change.name() {
@@ -802,6 +852,16 @@ async fn record(
     }
     firewall_notices::operation(tx, id, true, true).await?;
     Ok(Ok((data, false)))
+}
+
+/// The state a new Operation starts with. A create or destroy records that the Rust Gateway admitted it (`engine.owner`);
+/// no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it. The other changes
+/// keep the empty state until their own phase 1 move.
+fn admitted_state(change: Change<'_>) -> Value {
+    match change {
+        Change::Create(_) | Change::Destroy(_) => json!({"engine": {"owner": "rust"}}),
+        Change::Sync | Change::Rotate(_) => json!([]),
+    }
 }
 
 async fn write_registry(
@@ -930,5 +990,80 @@ mod tests {
             assert!(error["error"]["details"][field].is_array());
             assert!(!error.to_string().contains("private-material"));
         }
+    }
+
+    #[test]
+    fn refuses_without_a_runtime_with_the_no_runtime_reason() {
+        let (status, body, _) = runtime_unavailable();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "websocket.runtime_unavailable");
+        assert_eq!(body["error"]["details"], json!({"reason": "no_runtime"}));
+    }
+
+    #[test]
+    fn creates_and_destroys_start_owned_by_rust() {
+        for change in [Change::Create("app"), Change::Destroy("app")] {
+            assert_eq!(admitted_state(change)["engine"]["owner"], "rust");
+        }
+        for change in [Change::Sync, Change::Rotate("app")] {
+            assert_eq!(admitted_state(change), json!([]));
+        }
+    }
+
+    #[tokio::test]
+    async fn serves_only_with_the_role_and_a_fresh_required_report() -> laravel::Result<()> {
+        use laravel::db::sqlx::{self, Connection, sqlite::SqliteConnection};
+
+        let file = tempfile::NamedTempFile::new()?;
+        let url = format!("sqlite://{}", file.path().display());
+        let mut db = SqliteConnection::connect(&url).await?;
+        sqlx::query("create table node_roles (role text)")
+            .execute(&mut db)
+            .await?;
+        sqlx::query("create table websocket_runtimes (required integer, reported_at text)")
+            .execute(&mut db)
+            .await?;
+        let app = laravel::Application::configure()
+            .replace_env(laravel::config::Env::default())
+            .with_config(move |config, _| {
+                config.database.add_connection(
+                    "gateway",
+                    laravel::config::database::ConnectionConfig::new(url),
+                );
+            })
+            .create();
+        let cases = [
+            // (statement before the read, serves)
+            ("select 1", false),
+            ("insert into node_roles values ('websocket')", false),
+            (
+                "insert into websocket_runtimes values (1, datetime('now', '-16 seconds'))",
+                false,
+            ),
+            (
+                "insert into websocket_runtimes values (0, datetime('now'))",
+                false,
+            ),
+            (
+                "insert into websocket_runtimes values (1, datetime('now', '-5 seconds'))",
+                true,
+            ),
+            ("delete from node_roles", false),
+        ];
+        for (statement, serves) in cases {
+            sqlx::query(statement).execute(&mut db).await?;
+            let found = app.scope(async || runtime_serves().await).await?;
+            assert_eq!(found, serves, "after {statement}");
+            let in_tx = app
+                .scope(async || {
+                    let mut tx = gateway_db()?.begin().await?;
+                    let found = runtime_serves_in(&mut tx).await?;
+                    tx.rollback().await?;
+                    Ok::<_, laravel::Error>(found)
+                })
+                .await?;
+            assert_eq!(in_tx, serves, "in a transaction after {statement}");
+        }
+        Ok(())
     }
 }

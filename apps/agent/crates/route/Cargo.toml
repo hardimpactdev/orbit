@@ -6,6 +6,10 @@ rust-version = "1.89"
 description = "Route certificates for the Orbit executor (ADR 0271)"
 
 [dependencies]
+# tls.ensure_csr: the leaf key and its request in-process (aws-lc-rs: the only rcgen backend that generates RSA keys).
+libc = "0.2"
+rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls-pki-types = { version = "1.12", features = ["std"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

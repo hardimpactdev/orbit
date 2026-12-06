@@ -9,12 +9,15 @@ use App\Actions\Processes\DestroyProcessAction;
 use App\Actions\Processes\UpdateProcessAction;
 use App\Data\Processes\UpdateProcessData;
 use App\Domain\Engine\EngineTargetFence;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Processes\ProcessOwnershipClaim;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Node;
+use App\Models\Operation;
 use App\Models\Process;
+use Illuminate\Support\Sleep;
 use Orbit\Extensions\AiRouter\Domain\AiRouterProcess;
 use Orbit\Extensions\AiRouter\Domain\AiRouterRuntimeLifecycle;
 use Orbit\Extensions\AiRouter\Models\AiRouterProcessSource;
@@ -22,6 +25,11 @@ use SensitiveParameter;
 
 final readonly class NativeAiRouterRuntimeLifecycle implements AiRouterRuntimeLifecycle
 {
+    /** How long setup waits for the collector's Process Operation; the lifecycle lock (600 s) covers it and the Caddy wait. */
+    public const int WaitSeconds = 240;
+
+    private const int PollMilliseconds = 500;
+
     public function __construct(
         private CreateProcessAction $add,
         private DestroyProcessAction $remove,
@@ -57,28 +65,51 @@ final readonly class NativeAiRouterRuntimeLifecycle implements AiRouterRuntimeLi
         }
         $data = AiRouterProcess::data($node, $environment);
 
-        try {
-            $result = $this->add->bootstrapCollector($data);
-            $process = $result['process'];
-        } catch (ResourceOperationException $exception) {
-            if ($exception->errorCode !== 'process.name_taken') {
-                throw $exception;
-            }
-
-            $process = Process::query()->where('owner_type', Node::class)
-                ->where('owner_id', $node->id)->where('name', AiRouterProcess::NAME)->sole();
-            $this->update->recordIntent($process, new UpdateProcessData($data, [
+        // The normal Process create or update writes the unit's root-only environment file from its operation secret; the
+        // collector's environment holds the management key, tokens and cache password, so it never goes into the unit.
+        $process = Process::query()->where('owner_type', Node::class)
+            ->where('owner_id', $node->id)->where('name', AiRouterProcess::NAME)->first();
+        $operation = $process === null
+            ? $this->add->admit($data)
+            : $this->update->admit($process, new UpdateProcessData($data, [
                 'runtime', 'command', 'image', 'working_directory', 'environment', 'ports', 'volumes',
                 'restart_policy', 'keep_alive', 'restart_on_deploy', 'user',
             ]));
-            $process = $this->add->bootstrapCollector($data)['process'];
-        }
+        $this->await($operation);
+        $process = Process::query()->where('owner_type', Node::class)
+            ->where('owner_id', $node->id)->where('name', AiRouterProcess::NAME)->sole();
 
         $source ??= AiRouterProcessSource::query()->firstOrNew(['process_id' => $process->id]);
 
         $source->source_revision = $revision;
         $source->activation_pending = false;
         $source->save();
+    }
+
+    /**
+     * Waits for the collector's Process Operation. It holds no Process lease or fence while it waits: the admission took and
+     * released them, and the lifecycle lock it runs under is one no Process Operation takes.
+     */
+    private function await(Operation $admitted): void
+    {
+        $deadline = now()->addSeconds(self::WaitSeconds);
+        while (true) {
+            $operation = Operation::query()->find($admitted->id);
+            if ($operation instanceof Operation && $operation->status->terminal()) {
+                if ($operation->status !== OperationStatus::Succeeded) {
+                    throw new ResourceOperationException('ai_router.collector_failed',
+                        "The collector Process Operation [{$operation->id}] {$operation->status->value}.", 502,
+                        details: ['operation_id' => $operation->id, 'error_code' => $operation->error_code ?? 'operation.'.$operation->status->value]);
+                }
+
+                return;
+            }
+            if (now()->greaterThanOrEqualTo($deadline)) {
+                throw new ResourceOperationException('ai_router.collector_pending',
+                    "The collector Process Operation [{$admitted->id}] is still running.", 409, details: ['operation_id' => $admitted->id]);
+            }
+            Sleep::for(self::PollMilliseconds)->milliseconds();
+        }
     }
 
     public function remove(Node $node): void

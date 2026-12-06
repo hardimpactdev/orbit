@@ -36,7 +36,9 @@ orbit extension:enable ai-router
 orbit ai-router:setup --node=<collector-node> --cache-connection=ai-router-cache --cliproxy-url=http://127.0.0.1:8317 --cliproxy-management-key-file=./management.key
 ```
 
-Setup deploys `/usr/local/bin/orbit-agent service ai-router-collector` as systemd Process `ai-router-collector` listening on `127.0.0.1:8787`, stores the management key and generated read/control tokens as Gateway secrets, publishes the Orbit CA leaf and Caddy site for reserved hostname `collector.ai-router.orbit` (`route.domain_conflict` on manual Route creation), and publishes its private DNS record. Re-running setup on the same Node updates the Process in place while keeping its ID and tokens. Setup also takes `cliproxy_client_key`, an entry of CLIProxyAPI's `api-keys`: the direct-client key that agent Nodes' [routed clients](#routed-agent-clients) carry. It is kept as a Gateway secret, kept by a setup without it, and removed with the router.
+Setup deploys `/usr/local/bin/orbit-agent service ai-router-collector` as systemd Process `ai-router-collector` listening on `127.0.0.1:8787`, stores the management key and generated read/control tokens as Gateway secrets, publishes the Orbit CA leaf and Caddy site for reserved hostname `collector.ai-router.orbit` (`route.domain_conflict` on manual Route creation), and publishes its private DNS record. Re-running setup on the same Node updates the Process in place while keeping its ID and tokens.
+
+Setup creates or updates the collector through the ordinary Process create or update Operation and waits for it. That Operation writes the unit's root-only environment file, so the unit never holds the management key, tokens or cache password. A failed collector Operation answers `ai_router.collector_failed` (502). One still running after the wait answers `ai_router.collector_pending` (409). Both name the Operation in `error.details.operation_id`. Setup also takes `cliproxy_client_key`, an entry of CLIProxyAPI's `api-keys`: the direct-client key that agent Nodes' [routed clients](#routed-agent-clients) carry. It is kept as a Gateway secret, kept by a setup without it, and removed with the router.
 
 While setup is active, `process:destroy` refuses (`process.required_by_ai_router`) and `database:destroy` refuses (`database_connection.required_by_ai_router`, HTTP 409) even when the extension switch is off.
 
@@ -216,5 +218,7 @@ AI router commands and endpoints return these error codes:
 | `ai_router.forwarder_refused` | 409 | Node is the router Node or holds `swamp` or `vpn` |
 | `ai_router.gateway_unaddressed` | 409 | Active Gateway has no WireGuard IPv4 address for copy routes |
 | `ai_router.upstream_failed` | 502 | Collector refused or could not be reached for an account toggle |
+| `ai_router.collector_failed` | 502 | The collector Process Operation failed or was cancelled; `details.operation_id`, `details.error_code` |
+| `ai_router.collector_pending` | 409 | The collector Process Operation is still running after the wait; `details.operation_id` |
 | `extension.required` | 409 | Teardown attempted while `tasks` extension is enabled |
 | `operation.target_busy` | 409 | Another guard or forwarder Operation holds the guard lock |
