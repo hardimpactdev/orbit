@@ -200,7 +200,6 @@ Update and the admission of import or synchronization return these codes with th
 | `env.executor_unavailable` | 409 | The Instance Node's executor cannot run the import or sync. Nothing is recorded. Converge the Node and try again. |
 | `env.file_unsafe` | 409 | The Instance account cannot be read, or `.env` or `.env.testing` is not a plain file of the account. Nothing is recorded. |
 | `env.sync_would_drop_keys` | 409 | The live file has unmanaged keys (`details.keys` names them). Import them or pass `--force`. |
-| `env.executor_unavailable` | 409 | The Instance's Node executor cannot do the sealed file reads `env:import` needs. Nothing is recorded. |
 | `env.keys_not_observed` | 409 | The Node agent has not observed the file's key names. Run `env:import` then `env:sync --force` (or `--force` alone for a missing file). |
 | `operation.target_busy` | 409 | Another operation holds the Instance. |
 | `operation.kind_unavailable` | 409 | The operation is not supported for this Instance (such as `env:import` on a container Instance). |
