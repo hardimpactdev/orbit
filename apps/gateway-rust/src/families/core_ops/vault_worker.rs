@@ -774,6 +774,12 @@ fn in_collection(item: &Value, collection: &str) -> bool {
         .is_some_and(|ids| ids.iter().any(|id| id == collection))
 }
 
+/// In Orbit's collection and also in another one: a purge would delete it there too. An item moved out of Orbit's collection
+/// entirely is not shared; teardown lists it and leaves it alone.
+fn shared_elsewhere(item: &Value, collection: &str) -> bool {
+    in_collection(item, collection) && !only_in_collection(item, collection)
+}
+
 fn only_in_collection(item: &Value, collection: &str) -> bool {
     item["collectionIds"] == json!([collection])
 }
@@ -1481,8 +1487,10 @@ async fn sync(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
     })
 }
 
-/// A deleting teardown: every ledger item that is still Orbit's goes to the trash, never a purge (Recall: delete means trash). An item
-/// that also sits in another collection stops the whole teardown before anything is removed (`vault.item_shared`). An item at a
+/// A deleting teardown: every ledger item that is still Orbit's is deleted permanently, including one already in the trash
+/// (Vaultwarden keeps its trash until someone empties it). An item in Orbit's collection that also sits in another collection stops
+/// the whole teardown before anything is removed (`vault.item_shared`); one moved out of Orbit's collection entirely is listed and
+/// left alone. An item at a
 /// recorded ID that is not Orbit's (another source, or another installation's mark) is left alone and listed. Writes follow the
 /// sync's rules: a claim per source before the write, never sent twice, settled from the inventory.
 async fn teardown(run: &mut Run, session: &Session) -> laravel::Result<Outcome> {
@@ -1549,7 +1557,7 @@ async fn teardown(run: &mut Run, session: &Session) -> laravel::Result<Outcome> 
     // Before the first removal: an item Orbit shares with another collection, live or trashed, stops the whole teardown.
     if run.effects().as_object().is_none_or(|effects| effects.is_empty())
         && ledger.iter().any(|(source, id)| {
-            matches!(inventory.by_id(id), Some((item, _)) if ours(item, source) && !only_in_collection(item, &collection))
+            matches!(inventory.by_id(id), Some((item, _)) if ours(item, source) && shared_elsewhere(item, &collection))
         })
     {
         return Ok(Outcome::Refused("vault.item_shared"));
@@ -1590,7 +1598,7 @@ async fn teardown(run: &mut Run, session: &Session) -> laravel::Result<Outcome> 
                     put_effect(run, source, confirmed, true).await?;
                 }
             }
-            // Not Orbit's item: left alone.
+            // Not Orbit's item, or moved out of Orbit's collection: listed and left alone.
             Some(_) => {
                 skipped.push(json!({"source": source, "error_code": "vault.effect_ambiguous"}))
             }
@@ -1968,6 +1976,17 @@ mod tests {
             resolve(&trash, source, HERE, COL, &trashed)["phase"],
             "confirmed"
         );
+    }
+
+    #[test]
+    fn only_an_item_in_orbits_collection_and_another_blocks_teardown() {
+        let source = "database-connection:6";
+        let at = |collections: Value| item(A, source, "p", collections, HERE);
+        assert!(shared_elsewhere(&at(json!([COL, "other"])), COL));
+        assert!(!shared_elsewhere(&at(json!([COL])), COL));
+        // Moved to another collection entirely: listed and left alone, not a refusal of the whole teardown.
+        assert!(!shared_elsewhere(&at(json!(["other"])), COL));
+        assert!(!shared_elsewhere(&at(json!([])), COL));
     }
 
     /// A teardown purge whose reply was lost: gone from the live list and the trash is confirmed; still there at the claimed
