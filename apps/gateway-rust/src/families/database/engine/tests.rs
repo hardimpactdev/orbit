@@ -479,6 +479,7 @@ fn only_the_imports_poll_is_an_order_outside_the_journal() {
     assert!(
         fleet_broadcast(import.kind)
             && fleet_broadcast(super::super::create::worker::KIND)
+            && fleet_broadcast(super::super::read::KIND)
             && !fleet_broadcast("database.test")
     );
 }

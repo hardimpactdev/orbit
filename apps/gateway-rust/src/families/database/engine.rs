@@ -352,10 +352,12 @@ fn mutates(kind: &str, action: Action) -> bool {
 }
 
 /// Whether the Operation's status also broadcasts on private-orbit, as PHP does for these endpoints.
+/// Kinds whose updates PHP also broadcast on `private-orbit`, not only on their own channel.
 fn fleet_broadcast(kind: &str) -> bool {
     kind == super::create::worker::KIND
         || kind == super::destroy::KIND
         || kind == super::import::KIND
+        || kind == super::read::KIND
 }
 
 fn is_recovery(run: &Run) -> bool {
