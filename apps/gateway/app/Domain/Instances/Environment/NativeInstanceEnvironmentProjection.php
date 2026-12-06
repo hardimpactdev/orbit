@@ -96,6 +96,7 @@ final readonly class NativeInstanceEnvironmentProjection implements DirectOperat
             'failed_step' => $failed === '' ? null : $failed]];
     }
 
+    /** @param array<string,mixed> $data */
     public function apply(Operation $operation, array $data): Operation
     {
         return DB::transaction(function () use ($operation, $data): Operation {
