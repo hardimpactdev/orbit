@@ -7,11 +7,10 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use laravel::{axum::http::StatusCode, crypt::Encrypter};
+use orbit_gateway::forge_urls::ForgeUrls;
 use serde_json::{Value, json};
 
 use crate::activity_http::{Answer, error, gateway_db};
-
-const API: &str = "https://api.github.com";
 
 #[derive(laravel::db::FromRow)]
 struct Project {
@@ -131,6 +130,9 @@ pub(super) async fn evidence(
     let Some(jwt) = value("github.app.private_key").and_then(|pem| app_jwt(app_id, &pem)) else {
         return Ok(unreadable());
     };
+    let Ok(forges) = ForgeUrls::read() else {
+        return Ok(unreadable());
+    };
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -139,7 +141,7 @@ pub(super) async fn evidence(
         .build()?;
     Ok(observe(
         &client,
-        API,
+        &forges.github_api,
         &jwt,
         &repository,
         number,

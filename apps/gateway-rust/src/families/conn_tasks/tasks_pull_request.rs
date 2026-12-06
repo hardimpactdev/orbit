@@ -4,6 +4,7 @@ use laravel::{
     http::client::{self, PendingRequest, reqwest::Method},
     time::ToSpan as _,
 };
+use orbit_gateway::forge_urls::ForgeUrls;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -161,6 +162,7 @@ impl Pull {
 }
 
 struct GitHub<'a> {
+    api: String,
     path: String,
     token: &'a str,
     ca: Option<client::reqwest::Certificate>,
@@ -175,7 +177,11 @@ impl<'a> GitHub<'a> {
                     .map_err(|_| fail("tasks_pr.tls_unavailable"))
             })
             .transpose()?;
+        let api = ForgeUrls::read()
+            .map_err(|_| fail("tasks_pr.forge_unavailable"))?
+            .github_api;
         Ok(Self {
+            api,
             path: format!("/repos/{}/pulls/{}", intent.repository, intent.pr_number),
             token,
             ca,
@@ -184,7 +190,7 @@ impl<'a> GitHub<'a> {
 
     fn request(&self, method: Method, path: &str) -> PendingRequest {
         let ca = self.ca.clone();
-        client::request(method, format!("https://api.github.com{path}"))
+        client::request(method, format!("{}{path}", self.api))
             .header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")

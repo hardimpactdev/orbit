@@ -28,6 +28,8 @@ final readonly class GatewayStatusResponse
         public ?array $doctor = null,
         /** @var array{finished_at: ?string, last_pass_ms: int|float|null, unsettled_count: int}|null */
         public ?array $reconcile = null,
+        /** @var array<string, string>|null Forge origins that differ from the public services, by env setting; null where `reconcile` is null. */
+        public ?array $forgeOverrides = null,
     ) {}
 
     /** @return array<string, mixed> */
@@ -45,6 +47,7 @@ final readonly class GatewayStatusResponse
             'auto_release' => $this->autoRelease,
             'doctor' => $this->doctor,
             'reconcile' => $this->reconcile,
+            'forge_overrides' => $this->forgeOverrides,
             'request_id' => $this->requestId,
         ];
     }

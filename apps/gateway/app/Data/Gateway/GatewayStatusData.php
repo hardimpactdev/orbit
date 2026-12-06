@@ -27,5 +27,7 @@ final class GatewayStatusData extends Data
         public ?array $doctor = null,
         /** @var array{finished_at: ?string, last_pass_ms: int|float|null, unsettled_count: int}|null */
         public ?array $reconcile = null,
+        /** @var array<string, string>|null Each forge origin that differs from its public default, by env setting; null where `reconcile` is null, or when the env file's origins are invalid. */
+        public ?array $forgeOverrides = null,
     ) {}
 }

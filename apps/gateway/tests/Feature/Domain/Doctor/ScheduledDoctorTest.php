@@ -384,6 +384,7 @@ it('shows three open groups with both first-seen bounds, a single resource and n
     $response = $this->withServerVariables(['REMOTE_ADDR' => $beast->wireguard_ip])->getJson('/api/v1/gateway/status')->assertOk()->assertJsonPath('data.doctor', $doctor);
     $reconcile = ['finished_at' => '2026-11-12T12:00:00.000000Z', 'last_pass_ms' => 6.125, 'unsettled_count' => 0];
     $response->assertJsonPath('data.reconcile', $reconcile);
+    $response->assertJsonPath('data.forge_overrides', []);
     $body = $response->json();
     $body['meta']['request_id'] = '0198e15c-bf97-7c23-8f1f-61b8fe67a844';
     $fixture = ['schema' => 1, 'request' => ShowGatewayStatusRequest::class, 'route' => 'GET /api/v1/gateway/status', 'status' => 200, 'body' => $body];
@@ -394,7 +395,7 @@ it('shows three open groups with both first-seen bounds, a single resource and n
     expect(is_file($path))->toBeTrue();
     expect(json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR)['body']['data']['doctor'])->toBe($doctor);
     expect(json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR)['body']['data']['reconcile'])->toBe($reconcile);
-    $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.10'])->getJson('/api/v1/gateway/status')->assertOk()->assertJsonPath('data.doctor', null)->assertJsonPath('data.reconcile', null);
+    $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.10'])->getJson('/api/v1/gateway/status')->assertOk()->assertJsonPath('data.doctor', null)->assertJsonPath('data.reconcile', null)->assertJsonPath('data.forge_overrides', null);
 });
 
 it('shows only what the latest full collection saw and keeps older open rows as history', function (): void {

@@ -37,6 +37,26 @@
   # The file holds credentials: a diff or a failure must not print it.
   no_log: true
   diff: false
+# Settings with a public default (the forge and registry origins, docs/reference/gateway-environment.md#forge-and-registry-origins)
+# are added when the environment names none. A present line is never changed: it is an operator's choice.
+- name: Read the Gateway environment
+  ansible.builtin.stat: { path: "{{ rt.gateway.environment }}" }
+  register: gateway_environment
+- name: Find the defaulted settings the Gateway environment names
+  when: gateway_environment.stat.exists
+  ansible.builtin.command:
+    argv: [grep, -c, -E, "^[[:space:]]*(export[[:space:]]+)?{{ item.name }}[[:space:]]*=", "{{ rt.gateway.environment }}"]
+  loop: "{{ rt.gateway.default_settings | default([]) }}"
+  register: defaulted_settings
+  changed_when: false
+  failed_when: defaulted_settings.rc > 1
+- name: Add the public defaults the Gateway environment lacks
+  when: gateway_environment.stat.exists and item.rc == 1
+  ansible.builtin.lineinfile: { path: "{{ rt.gateway.environment }}", line: "{{ item.item.name }}={{ item.item.default }}", insertafter: EOF }
+  loop: "{{ defaulted_settings.results | default([]) }}"
+  # The file holds credentials: a diff or a failure must not print it.
+  no_log: true
+  diff: false
 # Hourly log rotation, unless an operator masked logrotate.
 - name: Read the logrotate mask
   ansible.builtin.command: { argv: [systemctl, is-enabled, logrotate.service, logrotate.timer] }

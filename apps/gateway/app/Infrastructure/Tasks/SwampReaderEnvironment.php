@@ -15,14 +15,16 @@ final readonly class SwampReaderEnvironment
 {
     private const array Keys = ['ORBIT_SWAMP_READ_TOKEN', 'ORBIT_SWAMP_READ_TOKEN_NAME', 'ORBIT_SWAMP_READ_TOKEN_EXPIRES_AT'];
 
+    /** `$path` names another env file than the layout's shared one: a plain checkout's own `.env` (ForgeSettings). */
     public function __construct(
         private GatewayReleaseLayout $layout,
         private string $guestProjection = '/opt/orbit-gateway-environment',
+        private ?string $path = null,
     ) {}
 
     public function contents(): string
     {
-        $path = $this->layout->environmentPath();
+        $path = $this->path ?? $this->layout->environmentPath();
         clearstatcache(true, $path);
         if (is_link($path) && readlink($path) === $this->guestProjection.'/gateway.env') {
             $this->privateDirectory($this->guestProjection);
@@ -101,7 +103,7 @@ final readonly class SwampReaderEnvironment
                 throw new RuntimeException('The edit would change another Gateway setting.');
             }
         }
-        $path = $this->layout->environmentPath();
+        $path = $this->path ?? $this->layout->environmentPath();
         if (is_link($path)) {
             throw new RuntimeException('Install Gateway credentials on the host.');
         }
