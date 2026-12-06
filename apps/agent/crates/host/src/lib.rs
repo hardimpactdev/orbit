@@ -574,6 +574,17 @@ pub trait System {
         Box::new(orbit_executor_incus::Local::default())
     }
 
+    /// One account database line as `getent -- <database> <key>` prints it (`passwd` or `group`, by name or numeric id), or
+    /// `None` when NSS holds no such entry. The default runs `getent`; the Node asks NSS in-process
+    /// ([`NodeSystem`]'s `getpwnam_r` family).
+    ///
+    /// # Errors
+    ///
+    /// Why the lookup failed.
+    fn nss(&self, database: &str, key: &str) -> Result<Option<String>, String> {
+        account::getent_command(self, database, key)
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -662,6 +673,10 @@ thread_local! {
 }
 
 impl System for NodeSystem {
+    fn nss(&self, database: &str, key: &str) -> Result<Option<String>, String> {
+        account::nss_line(database, key)
+    }
+
     fn root(&self) -> &Path {
         Path::new("/")
     }
@@ -1019,6 +1034,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
+        // `file.ensure` takes `owner_line`: a live file must hold that line (the order's own marker), a missing one is written.
+        (5, "file.ensure", &["file.ensure.owner_line"]),
         (5, "file.sealed.ensure", &["file.sealed.ensure_numeric_owner"]),
         // `file.sealed.ensure` opens a recipient file in base64 text, as converge writes it, beside the raw 32 bytes.
         (5, "file.sealed.ensure", &["file.sealed.ensure_recipient_base64"]),
