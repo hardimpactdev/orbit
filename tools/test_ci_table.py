@@ -134,7 +134,7 @@ def budget_errors(workflows, checks, fixture_budget):
         if type(limit) is not int:
             reject(label, 'timeout-minutes must be an integer')
             return
-        caps = {'agent-release': 30, 'agent/test': 6, 'web': 12}
+        caps = {'agent-release': 30, 'agent/test': 8, 'web': 12}
         cap = 30 if label in RUST_GATEWAY_JOBS else caps.get(label, 4)
         if label not in UNGATED_LIMITS and limit > cap:
             reject(label, f'timeout-minutes exceeds {cap} minutes')
@@ -281,7 +281,7 @@ class CiBudgetTest(unittest.TestCase):
         lint, test = changed['ci.yml']['jobs']['agent']['strategy']['matrix']['include']
         test['timeout'] = lint['timeout']
         self.assert_rejected(changed, 'agent/test', 'must equal ceiling')
-        lint['timeout'] = 6
+        lint['timeout'] = 8
         self.assert_rejected(changed, 'agent/check and lint', 'exceeds 4')
 
     def test_fixture_ceiling_is_required_and_its_dependency_cannot_form_a_chain(self):

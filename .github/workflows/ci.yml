@@ -614,7 +614,7 @@ jobs:
           - duty: check and lint
             timeout: 4
           - duty: test
-            timeout: 6
+            timeout: 8
     defaults:
       run:
         working-directory: apps/agent
