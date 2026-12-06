@@ -1567,6 +1567,14 @@ def step_timings(steps):
     return {step['name']: step['done_ms'] - step['first_sent_ms'] for step in steps if step['done_ms'] is not None and step['first_sent_ms'] is not None}
 
 
+def proof_brief(summary):
+    """A group brief that meets the Gateway's todo contract (docs/reference/tasks.md#todo-brief-contract): Problem, Expected outcome and
+    Guardrails with list items, and a Proof section in place of a command deliverable, since the proof groups carry only a file deliverable."""
+    return (f'**Problem:**\n- {summary}\n\n**Expected outcome:**\n- The proof run reads the result back.\n\n'
+            '**Guardrails:**\n- Must hold: the group lives only for this proof run.\n\n'
+            '**Proof:**\n- The proof runner checks the result; no command deliverable.')
+
+
 class SyncLane(CloneLane):
     """Task-copy syncs of one ready clone through the signed executor and through Swamp, read back inside the copy."""
     KINDS = ('instance.create', 'instance.destroy', 'tasks.sync')
@@ -1652,7 +1660,7 @@ class SyncLane(CloneLane):
     def copy(self, name, sibling):
         self.create(sibling, 'engine')
         self.set_capability(True)
-        code, group, error = self.api('POST', 'tasks', {'project_id': self.project, 'title': 'Sync proof ' + name, 'brief': 'Task-copy sync proof.',
+        code, group, error = self.api('POST', 'tasks', {'project_id': self.project, 'title': 'Sync proof ' + name, 'brief': proof_brief('Task-copy sync proof.'),
                                                         'status': 'todo', 'orchestration': 'external',
                                                         'deliverables': [{'id': 'sync', 'type': 'file', 'description': 'Sync proof.', 'path': 'proof-sync.txt', 'change': 'created'}]})
         require(code == 201, f'task group admission: HTTP {code} {error}')
@@ -2114,7 +2122,7 @@ class CancelLane(SyncLane):
 
     def start_copy(self, name):
         self.set_capability(True)
-        code, group, error = self.api('POST', 'tasks', {'project_id': self.project, 'title': 'Cancel proof ' + name, 'brief': 'Task cancel proof.',
+        code, group, error = self.api('POST', 'tasks', {'project_id': self.project, 'title': 'Cancel proof ' + name, 'brief': proof_brief('Task cancel proof.'),
                                                         'status': 'todo', 'orchestration': 'external',
                                                         'deliverables': [{'id': 'cancel', 'type': 'file', 'description': 'Cancel proof.', 'path': 'proof-cancel.txt', 'change': 'created'}]})
         require(code == 201, f'task group admission: HTTP {code} {error}')
