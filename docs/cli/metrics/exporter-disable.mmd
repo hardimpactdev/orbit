@@ -1,32 +1,59 @@
 sequenceDiagram
+  %% Sources: Metrics reference and Gateway receipt plan
+  %% status: draft
   %% command: metrics:exporter:disable
   %% kind: metrics.exporter_disable
   autonumber
-  participant C as HTTP / MCP
-  participant G as Gateway
-  participant M as Metrics Node executor
-  participant N as Member Node executor
-  C->>G: DELETE /api/v1/metrics/exporters/12
-  Note over G: Authorize, check replay and take Metrics fence
-  alt No Metrics owner or role transition
-    G-->>C: 202 · queued preference-only Operation
-    Note over G: Rust settles the disabled preference
-  else Active Metrics owner
-    G->>N: Read package, live units, files and firewall
-    G->>M: Read live Prometheus configuration
-    alt Executor unavailable or managed path is foreign
-      G-->>C: 409 · preference and Operations unchanged
-    else Admitted
-      G-->>C: 202 · queued Operation
-      G->>M: Validate and overwrite config in place
-      G->>M: Send SIGHUP and verify all member targets are absent
-      G->>N: Stop owned units and delete guarded files
-      G->>N: Restore PHP and Caddy, withdraw tagged allows
-      G->>N: Remove the package if Orbit installed it
-      Note over G: Record the outcome and any preserved resources
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=executes tone=blue
+  %% lane M icon=server pill=target tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant C as CLI / MCP<br/>orbit · MCP tools
+  participant G as Gateway<br/>Rust engine
+  participant M as Metrics Node<br/>agent executor
+  participant N as Member Node<br/>agent executor
+  C->>G: metrics:exporter:disable<br/>NODE
+  %%> Command:
+  %%> - orbit metrics:exporter:disable NODE
+  %%> - syntax: <node>
+  Note over G: Check access and fence
+  %%> Requirements:
+  %%> - The member is an active, managed Linux Node. Another Metrics write holds the fence until it settles.
+  alt no Metrics owner
+    G-->>C: 202 Accepted<br/>preference-only Operation
+    %%> Result:
+    %%> - Rust settles the disabled preference without executor orders.
+  else active Metrics owner
+    G->>N: Read member ownership
+    %%> Reads:
+    %%> - Orbit checks live unit fragments, file digests, package state, firewall rules and publication.
+    G->>M: Read scraper state
+    %%> Reads:
+    %%> - Live configuration and, on a retry, active targets.
+    alt missing executor support or foreign path
+      G--xC: 409 Refused
+      %%> Result:
+      %%> - Orbit records neither an Operation nor a preference change.
+    else admitted
+      G-->>C: 202 Accepted<br/>queued Operation
+      %%> Result:
+      %%> - Orbit records the disabled preference and returns the Operation.
+      G->>M: Withdraw scrape targets
+      %%> What it does:
+      %%> - Validate changed bytes, overwrite the mounted config in place, send SIGHUP, and verify target absence.
+      G->>N: Remove owned exporters
+      %%> What it does:
+      %%> - Stop owned units, remove files with matching digests, restore PHP and Caddy, withdraw tagged allows, and remove an Orbit-installed package.
+      Note over G: Record result and residue
+      %%> Result:
+      %%> - The Operation lists preserved resources. A new request after failure plans from live state.
     end
   end
-  loop Until terminal
-    C->>G: GET /api/v1/operations/{id}
-    G-->>C: Operation status and result
+  loop until terminal
+    C->>G: operation:show<br/>OPERATION
+    %%> What it does:
+    %%> - Follow the Operation until it ends.
+    G-->>C: Status and result
+    %%> Returns:
+    %%> - The current status and the terminal result.
   end

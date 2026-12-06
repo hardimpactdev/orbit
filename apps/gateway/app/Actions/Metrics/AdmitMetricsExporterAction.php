@@ -130,9 +130,6 @@ final readonly class AdmitMetricsExporterAction
                     RustLocalOperation::MetricsExporter, ['observed_preference' => $observed->value]);
             }
 
-            if (! $metrics instanceof Node) {
-                throw new LogicException('An exporter receipt plan requires a Metrics Node.');
-            }
             $operation = $this->operations->execute($kind, 'metrics', $metrics->id, $node->id, $input, 'operator', $requestId,
                 lockKey: MetricsMutationFence::LockKey, start: false);
             if ($operation->wasRecentlyCreated) {

@@ -56,7 +56,10 @@ final readonly class RustMetricsExporterRemoval
             RustMetricsExporterAdmission::unavailable($stale);
         }
 
-        $paths = array_values(array_unique(array_column(RouteExecutionProof::objects($service['files']), 'path')));
+        $paths = array_values(array_unique(array_map(
+            static fn (array $file): string => ValidatedData::string($file['path']),
+            RouteExecutionProof::objects($service['files']),
+        )));
         $units = MetricsFootprint::ExporterUnits;
         $reads = [
             'package' => ['package.read', ['package' => MetricsFootprint::ExporterPackage]],
@@ -195,8 +198,11 @@ final readonly class RustMetricsExporterRemoval
             $read = $this->worker->read($metrics->id, ['targets' => ['http.probe', ['url' => self::Targets, 'budget_ms' => 1000, 'answer' => 'body']]]);
             $active = json_decode(is_string($read['targets']['body'] ?? null) ? $read['targets']['body'] : '', true);
             $seen = data_get($active, 'data.activeTargets');
-            if (($active['status'] ?? null) !== 'success' || ! is_array($seen) || array_any($seen, static fn (mixed $target): bool =>
-                in_array('"'.data_get($target, 'discoveredLabels.__address__').'"', $targets, true))) {
+            if (! is_array($active) || ($active['status'] ?? null) !== 'success' || ! is_array($seen) || array_any($seen, static function (mixed $target) use ($targets): bool {
+                $endpoint = data_get($target, 'discoveredLabels.__address__');
+
+                return ! is_string($endpoint) || in_array('"'.$endpoint.'"', $targets, true);
+            })) {
                 $steps['reload-prometheus'] = RustMetricsExporterAdmission::signal($metrics);
             }
         }
@@ -207,7 +213,12 @@ final readonly class RustMetricsExporterRemoval
         return $steps;
     }
 
-    /** @return array<string,array<string,mixed>> */
+    /**
+     * @param  list<array<string,mixed>>  $pools
+     * @param  array<string,mixed>  $enabled
+     * @param  array<string,array<string,mixed>>  $live
+     * @return array<string,array<string,mixed>>
+     */
     private function restorePublication(Node $member, int $operationId, array $pools, mixed $caddy, array $enabled, array $live): array
     {
         $steps = [];
@@ -222,7 +233,7 @@ final readonly class RustMetricsExporterRemoval
             $generated = $root.'/generated';
             $path = $generated.'/pool.conf';
             $key = ($live['pool-current-'.$index]['state'] ?? null) === 'present' ? 'pool' : 'initial_pool';
-            $content = ValidatedData::string($php['configuration'][$key]);
+            $content = ValidatedData::string(ValidatedData::object($php['configuration'])[$key]);
             $digest = RustMetricsExporterAdmission::digest($live['pool-file-'.$index], $path);
             if ($digest === hash('sha256', $content)) {
                 continue;
@@ -265,7 +276,12 @@ final readonly class RustMetricsExporterRemoval
         return $steps;
     }
 
-    /** @return array<string,array<string,mixed>> */
+    /**
+     * @param  array<string,array<string,mixed>>  $live
+     * @param  list<array<string,mixed>>  $residue
+     * @param-out list<array<string,mixed>> $residue
+     * @return array<string,array<string,mixed>>
+     */
     private function withdrawRules(Node $member, Node $metrics, array $live, array &$residue): array
     {
         $rules = [
@@ -283,7 +299,7 @@ final readonly class RustMetricsExporterRemoval
                 if (($row['comment'] ?? null) !== $shape->comment) {
                     continue;
                 }
-                if (array_diff_assoc($tuple, $row) === [] && ! isset($row['interface_out'])) {
+                if (count($row) === count($tuple) && array_all($tuple, static fn (mixed $value, string $key): bool => ($row[$key] ?? null) === $value)) {
                     $steps['withdraw-allow-'.$index] = self::step('ufw.ensure_rule', [...$tuple, 'ensure' => 'absent']);
                 } else {
                     $residue[] = ['rule' => $shape->comment, 'reason' => 'rule_tuple_differs'];
@@ -322,7 +338,11 @@ final readonly class RustMetricsExporterRemoval
         return ['unit' => $unit, 'effective' => true, 'budget_ms' => 2000];
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * @param  array<string,mixed>  $input
+     * @param  array<string,mixed>|null  $expect
+     * @return array<string,mixed>
+     */
     private static function step(string $action, array $input, ?array $expect = null): array
     {
         return ['action' => $action, 'input' => $input, ...($expect === null ? [] : ['receipt_expect' => $expect])];
