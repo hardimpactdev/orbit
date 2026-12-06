@@ -2,6 +2,7 @@
 
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
+import base64
 import importlib
 import json
 import math
@@ -1458,6 +1459,10 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     for node in sorted(getattr(run, 'caddy_faults', ())):
         restore_caddy(run, node)
+    for node in sorted(getattr(run, 'dnsmasq_faults', ())):
+        restore_dnsmasq(run, node)
+    for node in sorted(getattr(run, 'dns_listener_faults', ())):
+        restore_dns_listener(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
     restore_detect(run)
@@ -2978,10 +2983,10 @@ def restore_caddy(run, node):
     run.__dict__.setdefault('caddy_faults', set()).discard(node)
 
 
-@registry.step('file_text', ('setup', 'expect'), {'on', 'path'}, {'has', 'lacks'}, lock='read', names_node=True)
+@registry.step('file_text', ('setup', 'expect'), {'on', 'path'}, {'has', 'lacks', 'absent'}, lock='read', names_node=True)
 def file_text(run, args):
     """Text a file on the Node `on` holds (`has`) or does not hold (`lacks`), as plain substrings. A missing file fails `has`
-    and passes `lacks`."""
+    and passes `lacks`. `absent: true` checks that nothing is at the path."""
     node = nodes_of(run, 'file_text', args['on'])[0]
     path = str(args['path'])
     if not path.startswith('/'):
@@ -2989,9 +2994,103 @@ def file_text(run, args):
     done = run.fleet.sh(node, shlex.join(['cat', '--', path]))
     run.evidence_text('file-' + path.strip('/').replace('/', '_') + '.txt', done.stdout)
     text = done.stdout if done.returncode == 0 else ''
+    if args.get('absent') is True:
+        exists = run.fleet.sh(node, shlex.join(['test', '-e', path]))
+        return [f'file_text {node} {path}: present'] if exists.returncode == 0 else []
     failures = [f'file_text {node} {path}: lacks {needle!r}' for needle in args.get('has') or [] if needle not in text]
     failures += [f'file_text {node} {path}: holds {needle!r}' for needle in args.get('lacks') or [] if needle in text]
     return failures
+
+
+DNSMASQ_FAULT = """#!/bin/sh
+# proof: dnsmasq_test_fault. The configuration test fails; every other command runs the real dnsmasq.
+for argument in "$@"; do
+  if [ "$argument" = --test ]; then
+    echo 'proof: dnsmasq --test refused by dnsmasq_test_fault' >&2
+    exit 1
+  fi
+done
+exec /usr/sbin/dnsmasq.proof-real "$@"
+"""
+
+
+@registry.step('dnsmasq_test_fault', ('setup', 'act'), {'on'}, {'clear'}, names_node=True)
+def dnsmasq_test_fault(run, args):
+    """Make `dnsmasq --test` fail on the Node `on`, so a `config.apply` of the private DNS records fails at its validator and
+    puts the old files back; the running dnsmasq keeps serving them. `clear: true` puts the real binary back; so does the
+    case's cleanup."""
+    node = nodes_of(run, 'dnsmasq_test_fault', args['on'])[0]
+    if args.get('clear'):
+        restore_dnsmasq(run, node)
+        return []
+    done = run.fleet.sh(node, '[ -e /usr/sbin/dnsmasq.proof-real ] || mv /usr/sbin/dnsmasq /usr/sbin/dnsmasq.proof-real; '
+                              'cat > /usr/sbin/dnsmasq && chmod 755 /usr/sbin/dnsmasq', stdin_text=DNSMASQ_FAULT)
+    if done.returncode:
+        raise Infra(f'dnsmasq_test_fault {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dnsmasq_faults', set()).add(node)
+    return []
+
+
+def restore_dnsmasq(run, node):
+    done = run.fleet.sh(node, '[ ! -e /usr/sbin/dnsmasq.proof-real ] || mv -f /usr/sbin/dnsmasq.proof-real /usr/sbin/dnsmasq')
+    if done.returncode:
+        raise Infra(f'dnsmasq_test_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dnsmasq_faults', set()).discard(node)
+
+
+DNS_SOCKET = 'orbit-private-dns.socket'
+SOCKETS_WANTS = '/etc/systemd/system/sockets.target.wants'
+
+
+@registry.step('dns_listener_enable_fault', ('setup', 'act'), {'on'}, {'clear'}, names_node=True)
+def dns_listener_enable_fault(run, args):
+    """Make enabling the private DNS socket fail on the Node `on`, while it keeps serving: the socket is disabled but stays
+    active, and a regular file takes the place of `sockets.target.wants`, so `systemctl enable` cannot link it. A private DNS
+    publication still lands; the step that enables the listener after it fails. `clear: true` puts the folder back and
+    enables the socket; so does the case's cleanup."""
+    node = nodes_of(run, 'dns_listener_enable_fault', args['on'])[0]
+    if args.get('clear'):
+        restore_dns_listener(run, node)
+        return []
+    wants, aside = shlex.quote(SOCKETS_WANTS), shlex.quote(SOCKETS_WANTS + '.proof-real')
+    done = run.fleet.sh(node, f'set -e; systemctl is-active --quiet {DNS_SOCKET}; systemctl disable --quiet {DNS_SOCKET}; '
+                              f'if [ -d {wants} ] && [ ! -e {aside} ]; then mv {wants} {aside}; fi; '
+                              f'[ -f {wants} ] || {{ rm -rf {wants}; echo proof > {wants}; }}; systemctl is-active --quiet {DNS_SOCKET}')
+    if done.returncode:
+        raise Infra(f'dns_listener_enable_fault {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dns_listener_faults', set()).add(node)
+    return []
+
+
+def restore_dns_listener(run, node):
+    wants, aside = shlex.quote(SOCKETS_WANTS), shlex.quote(SOCKETS_WANTS + '.proof-real')
+    done = run.fleet.sh(node, f'set -e; if [ -f {wants} ]; then rm -f {wants}; fi; '
+                              f'if [ -d {aside} ]; then mv {aside} {wants}; fi; systemctl enable --quiet {DNS_SOCKET}')
+    if done.returncode:
+        raise Infra(f'dns_listener_enable_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dns_listener_faults', set()).discard(node)
+
+
+AUTHORIZED_KEYS = '/home/orbit/.ssh/authorized_keys'
+
+
+@registry.step('authorized_keys_plant', ('setup',), {'on'}, names_node=True)
+def authorized_keys_plant(run, args):
+    """Setup, a case input: two more lines in the orbit user's `authorized_keys` on the Node `on`. One is a copy of the
+    Gateway's key (comment `orbit-gateway`) behind an options prefix, comment `orbit-gateway-copy`; the other an unrelated
+    Ed25519 key, comment `proof-unrelated`. A removal must take the copy and keep the unrelated line byte for byte."""
+    node = nodes_of(run, 'authorized_keys_plant', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['cat', '--', AUTHORIZED_KEYS]))
+    gateway = next((line.split() for line in done.stdout.splitlines() if line.endswith(' orbit-gateway')), None)
+    if done.returncode or gateway is None or len(gateway) < 2:
+        raise Infra(f'authorized_keys_plant {node}: no orbit-gateway key to copy')
+    blob = b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + os.urandom(32)
+    lines = f'from="10.0.0.0/8",no-pty {gateway[0]} {gateway[1]} orbit-gateway-copy\n' \
+            f'ssh-ed25519 {base64.b64encode(blob).decode()} proof-unrelated\n'
+    appended = run.fleet.sh(node, shlex.join(['tee', '-a', AUTHORIZED_KEYS]), stdin_text=lines)
+    if appended.returncode:
+        raise Infra(f'authorized_keys_plant {node}: {appended.stderr.strip()[-200:]}')
+    return []
 
 
 def unbuilt(name):

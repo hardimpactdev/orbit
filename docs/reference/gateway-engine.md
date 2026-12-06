@@ -70,8 +70,6 @@ Set `ORBIT_RUST_RECEIPT_PLANS=fleet.cli_converge` and list the qualified Linux C
 
 The scoped Node plans bind the `node:<id>` lock during PHP admission. Rekey sends the private file write and agent restart, then checks the agent and credential independently. Converge binds five reads after every saved mutation-phase digest matches. Both use the stock terminal projection. [Node agent and Converge](/reference/node-agent#agent-secret)
 
-Set `ORBIT_RUST_RECEIPT_PLANS=node.remove` to qualify forced offline removal of a roleless, unpinned peer with a single active VPN Hub that publishes private DNS. PHP checks the removal scope and binds the Hub and DNS holds before dispatch. The worker verifies the admitted WireGuard state before deleting the peer, then verifies the remaining peers and authoritative DNS before PHP projects the stock removal result.
-
 The private worker advertises Metrics role receipt plans as `metrics.enable.r1` and `metrics.disable.r1`. Enable requires a pinned Prometheus image and an enrolled recipient for protected Grafana file delivery. Retain-data removal checks the admitted container identities and observes the retained volumes after removal. The publication hold stays with the Operation through terminal projection. [Docker executor actions](/reference/executor#the-docker-family)
 
 The `analytics.enable.r1` plan covers one private tracking host on a stable Router with an existing Plausible site. The worker verifies the site and Stats access, signs the admitted certificate request, and applies the Route publication before checking private TLS. PHP projects the published tracking host while the Operation still owns the Route publication hold.
@@ -155,6 +153,19 @@ Admission refuses before anything is recorded:
 | `node.executor_unavailable` | A Node can't answer a read, or its executor lacks an action or feature of its steps. |
 | `route.publication_held` | A Route write holds a publishing Node. |
 | `node_role.ci_busy` | An instance still runs in the CI runner's `orbit-ci` project. |
+
+## Node removal
+
+`node:remove` always runs on the worker's `node.remove.r1` plan ([remove a Node](/reference/node-provisioning#remove-a-node)). PHP admission reads every Node the removal touches and binds one ordered plan:
+
+1. the Metrics membership and each role's removal plan;
+2. the departing Node's own steps, the management keys last;
+3. the Hub cut;
+4. other-Node work: Router rules, peer DNS and the private DNS records.
+
+The Hub cut is the point of no return: the worker reaches the departing executor over the bus through the Hub. The Hub steps are planned from a live read. The worker builds the guarded Hub writes from the reads it recorded before them (`node_tool/remove.rs`). The departing name is queried before the cut only while the Hub serves it at admission. A name the Hub does not serve, as on a retry after the DNS publication, is never queried. The records and catalog digests prove its withdrawal.
+
+While the removal runs or after it failed, the bus admits the departing executor on its own subjects until the record is deleted. A peer whose executor cannot refresh its peer DNS is listed in the result's `peer_dns_pending`, not refused.
 
 ## Receipt-bound Instance plans in the development spike
 
