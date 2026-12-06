@@ -267,3 +267,12 @@ Deno.test("session identifiers are secret fields in text", () => {
         "The session ended after an hour.",
     );
 });
+
+Deno.test("a 64-hex credential printed in colour is redacted, and plain output stays", () => {
+    const hex = "a1".repeat(32);
+    assertEquals(
+        redactText("key: \x1b[31m" + hex + "\x1b[0m done"),
+        "key: [REDACTED] done",
+    );
+    assertEquals(redactText("plain output, no secrets\n"), "plain output, no secrets\n");
+});

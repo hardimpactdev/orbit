@@ -257,15 +257,16 @@ function replaceValues(text: string, values: string[]): string {
 
 /** Credential shapes first, then the values of secret-named fields. */
 function replacePatterns(raw: string, credentialHex: boolean): string {
-    let text = credentialHex
-        ? raw.replace(
+    // Terminal escape sequences carry no evidence. Strip them first: the `m` that ends a
+    // colour code would otherwise defeat the word boundary of the rules below.
+    // deno-lint-ignore no-control-regex
+    let text = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+    if (credentialHex) {
+        text = text.replace(
             /(?<![A-Za-z0-9])[a-fA-F0-9]{64}(?![A-Za-z0-9])/g,
             REDACTED,
-        )
-        : raw;
-    // Terminal escape sequences carry no evidence.
-    // deno-lint-ignore no-control-regex
-    text = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+        );
+    }
     text = text.replace(
         /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g,
         REDACTED,
