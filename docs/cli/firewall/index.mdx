@@ -202,6 +202,7 @@ The CLI validates the port, source, and protocol before it sends a request. Orbi
 | `firewall.backend_nft` | A ufw write reached a Node whose firewall is Orbit's nftables table. |
 | `firewall.migration_unsupported_rule` | HTTP 409 from `firewall:migrate`. The Node has ufw rules the table cannot express; `details.rules` lists them and ufw stays ([Migration](/reference/firewall-nftables#migration)). |
 | `firewall.migration_fact_missing` | HTTP 409 from `firewall:migrate`. The Node's agent has not reported its ufw rules. |
+| `firewall.migration_not_allowed` | HTTP 409 from `firewall:migrate`. The Node is not on the migration list (in phase 1, the nested proof fleet's network). Nothing is recorded. |
 | `firewall.migration_would_drop` | `firewall:migrate` failed at `enforce`: the shadow policy recorded traffic it would drop. |
 | `firewall.migration_ssh_unreachable` | `firewall:migrate` failed at `confirm`: a new SSH connection over `WireGuard` did not open, so the executor restores the shadow policy. |
 

@@ -120,7 +120,7 @@ fn the_nested_fleets_rules_all_sort() {
 }
 
 #[test]
-fn a_recorded_rule_is_a_row_and_an_unknown_orbit_rule_or_odd_shape_refuses() {
+fn a_recorded_rule_is_a_row_and_an_unknown_orbit_rule_odd_shape_or_interface_deny_refuses() {
     let rows = [OperatorRow {
         id: 4,
         action: "deny".into(),
@@ -144,7 +144,7 @@ fn a_recorded_rule_is_a_row_and_an_unknown_orbit_rule_or_odd_shape_refuses() {
             ("orbit", "row"),
             ("orbit:gone", "unsupported"),
             ("spike-t3 T3 from WireGuard", "unsupported"),
-            ("no mail on eth0", "retire"),
+            ("no mail on eth0", "unsupported"),
             ("", "unsupported"),
         ]
     );
@@ -207,5 +207,37 @@ fn the_body_takes_only_soak_seconds() {
         json!([]),
     ] {
         assert!(validated(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_deny_on_an_interface_is_never_retired_beside_an_allow_of_the_same_port() {
+    // Retiring the deny would leave `allow 5432/tcp` admitting Postgres from the internet on eth0.
+    let fact = json!({"rules": [
+        live("deny", "5432", "tcp", "0.0.0.0/0", "0.0.0.0/0", Some("eth0"), "no postgres on eth0", "v4"),
+        live("allow", "5432", "tcp", "0.0.0.0/0", "0.0.0.0/0", None, "postgres", "v4"),
+    ]});
+    assert_eq!(
+        classes(&sort(&fact, &[], &[], &[51820])),
+        [
+            ("no postgres on eth0", "unsupported"),
+            ("postgres", "adopt")
+        ]
+    );
+}
+
+#[test]
+fn only_nested_fleet_nodes_are_on_the_migration_list() {
+    assert!(on_migration_list(Some("10.45.0.1")));
+    assert!(on_migration_list(Some("10.45.0.254")));
+    for real in [
+        Some("10.44.0.7"),
+        Some("10.45.1.2"),
+        Some("10.4.0.1"),
+        Some("fd00::1"),
+        Some(""),
+        None,
+    ] {
+        assert!(!on_migration_list(real), "{real:?} must be refused");
     }
 }

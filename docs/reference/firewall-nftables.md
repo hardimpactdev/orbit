@@ -18,7 +18,7 @@ A Node keeps ufw until `firewall:migrate` moves it. Its backend is recorded on t
 
 A Node's report must list the action its backend needs, else `409 firewall.executor_unavailable` with reason `unsupported` ([firewall errors](/cli/firewall#error-codes)).
 
-In phase 1 only nested-fleet Nodes inside the firewall proof batches are migrated. The other ufw writers (Ansible tasks, the agent's `firewall rules` and `firewall route`, the instance crate's `ufw route`) move in PR 2, and ufw is removed in PR 3. Until then, real Nodes stay on ufw.
+In phase 1 only nested-fleet Nodes inside the firewall proof batches are migrated, and the Gateway enforces it ([Migration](#migration)). The other ufw writers (Ansible tasks, the agent's `firewall rules` and `firewall route`, the instance crate's `ufw route`) move in PR 2, and ufw is removed in PR 3. Until then, real Nodes stay on ufw.
 
 ## The policy
 
@@ -39,7 +39,7 @@ A catalog rule the policy cannot express refuses the change with `409 firewall.p
 
 ## Migration
 
-`POST /api/v1/nodes/{node}/firewall/migrate` (MCP tool `firewall-migrate`) moves one Linux Node. Its body takes `soak_seconds`, 1 to 86400, default 86400. Only the Rust Gateway serves it. A Node already on `nft` answers a succeeded Operation with `skipped: firewall.backend_nft`.
+`POST /api/v1/nodes/{node}/firewall/migrate` (MCP tool `firewall-migrate`) moves one Linux Node. Its body takes `soak_seconds`, 1 to 86400, default 86400. Only the Rust Gateway serves it. The Node must be on the migration list: in phase 1 that is the nested proof fleet's `WireGuard` network, `10.45.0.0/24`. Any other Node is refused with `409 firewall.migration_not_allowed`, and nothing is recorded. A Node already on `nft` answers a succeeded Operation with `skipped: firewall.backend_nft`.
 
 Admission runs the **complete-diff gate** over the agent's last `ufw` fact. Each live ufw rule (both families of one tuple are one rule) is sorted:
 
@@ -48,9 +48,9 @@ Admission runs the **complete-diff gate** over the agent's last `ufw` fact. Each
 | `catalog` | Its comment is a rule the catalog renders | Rendered from the catalog |
 | `row` | It matches a recorded firewall rule | Rendered from the record |
 | `floor` | The `WireGuard` port from anywhere, or SSH (TCP 22) on the `WireGuard` interface; nothing else on that interface | The executor's floor holds it |
-| `retire` | A catalog allow covers it, or it is a deny with an interface the drop policy covers | Dropped, with its note in the result |
+| `retire` | A catalog allow covers it | Dropped, with its note in the result |
 | `adopt` | Another rule Orbit's firewall rules can express: allow or deny, in, no interface, any destination, TCP, UDP or any, a port, a range or any (as `1:65535`) | Recorded as an `active` firewall rule with `origin` `ufw-adopted` and its comment as label |
-| `unsupported` | Anything else, an unreadable rule, or an Orbit comment the catalog does not render | Refuses the migration |
+| `unsupported` | Anything else, an unreadable rule, or an Orbit comment the catalog does not render. A deny Orbit can't express (an interface, a destination, a source port or another protocol) is unsupported too: an allow comes before the drop policy and could admit what it dropped | Refuses the migration |
 
 Any unsupported rule refuses the migration with `409 firewall.migration_unsupported_rule` and `details.rules`; nothing is recorded and ufw stays the Node's firewall. A Node whose agent never reported ufw is refused with `409 firewall.migration_fact_missing`.
 

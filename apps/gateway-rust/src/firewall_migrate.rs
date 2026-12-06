@@ -7,7 +7,7 @@
 //!    `firewall.policy.apply`, `firewall.policy.read` and `firewall.policy.confirm` (409 `firewall.executor_unavailable`).
 //! 2. A Node already on `nft` answers a succeeded Operation with `skipped: firewall.backend_nft`.
 //! 3. **The complete-diff gate** ([`sort`]): every live ufw rule in the agent's `ufw` fact is sorted into the catalog, a
-//!    recorded rule, the executor's floor, retired (covered by a catalog allow, or a deny the drop policy covers), adopted
+//!    recorded rule, the executor's floor, retired (covered by a catalog allow), adopted
 //!    (an operator rule Orbit can express: it becomes a firewall rule with `origin` `ufw-adopted`), or unsupported. Any
 //!    unsupported rule refuses the migration with 409 `firewall.migration_unsupported_rule` and records nothing; ufw stays.
 //! 4. The adopted rules are recorded `active`; the shadow and the enforcing policy are computed (two generations).
@@ -57,6 +57,23 @@ const FLAG_PATH: &str = "/etc/orbit/firewall-backend";
 const BOOT_PORT: u16 = 51820;
 /// The default soak: a day of real traffic.
 const SOAK_DEFAULT: u64 = 86_400;
+/// The migration list: the `WireGuard` networks whose Nodes `firewall:migrate` may move. Phase 1 holds only the nested
+/// proof fleet's network; a Node anywhere else is refused with 409 `firewall.migration_not_allowed` and nothing is recorded,
+/// so no real Node migrates by accident (docs/reference/firewall-nftables.md#migration).
+const MIGRATION_NETWORKS: [(std::net::Ipv4Addr, u8); 1] =
+    [(std::net::Ipv4Addr::new(10, 45, 0, 0), 24)];
+
+/// Whether a Node's `WireGuard` address is on the migration list.
+fn on_migration_list(wireguard_ip: Option<&str>) -> bool {
+    let Some(ip) = wireguard_ip.and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok()) else {
+        return false;
+    };
+    MIGRATION_NETWORKS.iter().any(|(network, prefix)| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(*prefix)).unwrap_or(0);
+        u32::from(ip) & mask == u32::from(*network) & mask
+    })
+}
+
 /// The actions a Node's executor must report.
 const NEEDED: [&str; 3] = [
     "firewall.policy.apply",
@@ -164,6 +181,24 @@ async fn admit(
     }
     let _writer = WRITER.lock().await;
     let mut tx = firewall::admission_transaction().await?;
+    let wireguard_ip = tx
+        .query("select wireguard_ip as value from nodes where id = ? limit 1")
+        .bind(target.id)
+        .select_one_as::<Text>()
+        .await?
+        .and_then(|t| t.value);
+    if !on_migration_list(wireguard_ip.as_deref()) {
+        tx.rollback().await?;
+        return Ok((
+            error(
+                StatusCode::CONFLICT,
+                "firewall.migration_not_allowed",
+                "The Node is not on the firewall migration list.",
+                json!({}),
+            ),
+            None,
+        ));
+    }
     let already = firewall_policy::backend(&mut tx, target.id).await? == "nft";
     let input =
         json!({"node_id": target.id, "caller_node_id": prelude.consumer, "soak_seconds": soak});
@@ -699,9 +734,8 @@ fn sort_one(
         };
         return sorted(Class::Adopt, "adopted as a firewall rule", Some(row));
     }
-    if action == "deny" && rule["out_interface"].is_null() {
-        return sorted(Class::Retire, "a deny the table's drop policy covers", None);
-    }
+    // A deny Orbit cannot express is never retired: a catalog, recorded or adopted allow comes before the drop policy and
+    // could admit the very traffic it dropped (`deny in on eth0 to any port 5432` beside `allow 5432/tcp`).
     sorted(
         Class::Unsupported,
         "a shape Orbit's firewall rules cannot express",
