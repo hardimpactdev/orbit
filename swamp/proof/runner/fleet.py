@@ -759,7 +759,7 @@ def restart_rust_gateway(why):
 
 # The Metrics fixture (metrics:credentials): the metrics family served by the Rust Gateway, the Metrics Node's executor enrolled as the
 # recipient through a base converge (as the database fixture), the Metrics role enabled through the Gateway's own
-# POST /api/v1/metrics, followed to its end, and a base converge of the Metrics Node after it: the role enables the executor's host
+# POST /api/v1/metrics, followed to its end, and a base converge of the Metrics Node after it: the role enables the executor's docker
 # family, which a converge installs. The setup never writes a key, a credential or a record.
 METRICS_FAMILIES = ('metrics',)
 METRICS_SECONDS = 900
@@ -786,7 +786,7 @@ def metrics_fixture(fleet, node, enabled):
         if made.get('status') != 202 or operation.get('status') != 'succeeded':
             raise FleetError(f"cannot enable Metrics on {node}: HTTP {made.get('status')}, Operation {operation.get('id')} "
                              f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
-    # The metrics role enables the executor's host family; a base converge installs the new enabled file.
+    # The metrics role enables the executor's docker family; a base converge installs the new enabled file.
     done = fleet.cli(['node:converge', str(fleet.nodes[node]['node_id']), '--base'])
     status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
     if done['rc'] or status != 'succeeded':

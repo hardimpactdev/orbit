@@ -53,9 +53,9 @@ final readonly class NodeExecutorInput
             'dns',
             'host',
         ],
-        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate).
+        // The Metrics Node runs Prometheus and Grafana in Docker and validates their configuration with promtool.
         RoleName::Metrics->value => [
-            'host',
+            'docker',
         ],
     ];
 
@@ -63,10 +63,12 @@ final readonly class NodeExecutorInput
      * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
      * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
      * firewall rule can name any Node, so the family does not depend on a role. `proof` lets every managed Node run signed proof orders.
+     * `host` holds the host-resource primitives: every eligible managed Linux Node can be a Metrics exporter member (its package,
+     * units, files and pools), and the Metrics Node itself runs the Grafana credential reset, whatever their roles.
      *
      * @var list<string>
      */
-    public const array LinuxFamilies = ['firewall', 'proof'];
+    public const array LinuxFamilies = ['firewall', 'host', 'proof'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
