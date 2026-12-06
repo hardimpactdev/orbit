@@ -33,6 +33,8 @@ Open:
 
 ## Decision
 
+A proof is a standalone job in the repository. CI copies the base snapshot itself, and the Gateway's proof Operations are retired.
+
 ### A proof is a standalone job
 
 `runner.py job <family>:<command>` is the one way to prove a command. `--case` and `--batch` narrow it to the cases a change selects; the verdict then says `partial`. The job uses neither the orbit CLI nor the Gateway API to start, place or settle itself.
@@ -71,7 +73,7 @@ The surface goes first. The CI job starts in shadow mode on the migration branch
 - **Migrate the proof Operations to the Rust Gateway.** It needs a generic "run this program in a copy" executor action, about 3–5 days, and it rebuilds what the 2026-12-04 decision retires.
 - **Keep them on PHP and Swamp outside phase 1.** It leaves a Swamp path behind the Rust Gateway.
 - **Run CI copies from the unprivileged runner containers.** A container cannot drive the host's Incus without getting host root.
-- **Keep the Club key as a GitHub secret.** It adds a copy of the key outside the hosts, and the per-boot cache already exists.
+- **Keep the Club key as a GitHub secret.** It adds a copy of the key outside the hosts. The hosts already cache the key in tmpfs on each boot.
 
 ## Consequences
 
@@ -83,7 +85,7 @@ The surface goes first. The CI job starts in shadow mode on the migration branch
 
 ## Affects
 
-- [Verification cases](/reference/verification-cases): the proof job and its flags.
-- [Implementation loop: CI](/reference/implementation-loop): the proof job.
-- [Feature flow](/reference/feature-flow) and [Command development pipeline](/reference/command-development-pipeline): how a change is proven.
-- [ADR 0260](/decisions/0260-share-ci-places-between-runners-and-proof-copies) and [ADR 0262](/decisions/0262-prove-changed-operations-on-the-pull-request).
+- Components: apps/gateway, apps/cli, apps/docs, packages/php-sdk
+- ADRs: changes [ADR 0260](/decisions/0260-share-ci-places-between-runners-and-proof-copies) (proof copies no longer take CI places) and [ADR 0262](/decisions/0262-prove-changed-operations-on-the-pull-request) (the proof job replaces `proof:run`); builds on [ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats).
+- Detail: [Verification cases: the proof job](/reference/verification-cases#the-proof-job), [Implementation loop: CI](/reference/implementation-loop#ci), [Feature flow](/reference/feature-flow), [Command development pipeline](/reference/command-development-pipeline).
+- Verify: `python3 -m unittest discover -s swamp/proof/runner/tests`, `runner.py job proof:retired` in a copy, `composer docs-build && composer docs-lint`.
