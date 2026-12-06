@@ -68,7 +68,7 @@ The `metrics` batch of `metrics:credentials` sets up Metrics through Orbit's own
 2. It adds `metrics` to the nested Gateway's `ORBIT_RUST_FAMILIES` and restarts the Rust Gateway when the `.env` changed.
 3. It enables the Metrics role on app-prod through `POST /api/v1/metrics` and follows the Operation to its end. The `metrics-family` batch stops before this step.
 
-Metrics runs on app-prod because app-dev holds the database fixture and its own Instance bridge. On a host whose outer egress proxy has the same address as that bridge, Docker on app-dev cannot pull the Metrics images.
+Metrics runs on app-prod, apart from app-dev, which carries the database fixture's servers and its own Instance bridge. The Metrics containers, their firewall rules and the recipient record a case clears then touch neither.
 
 The reset cases read the stored password through `GET /api/v1/metrics/credentials` and check it against Grafana from the Gateway Node with `grafana_login`. The password reaches `curl` on stdin and never the evidence. `grafana_down` is a labelled case input: it stops the Grafana container, as an outage would, and the case's cleanup starts it again.
 
