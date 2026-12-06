@@ -289,19 +289,26 @@ fn planned(plan: &Plan, steps: &[StepRow]) -> Result<Next, &'static str> {
             .as_str()
             .map(str::to_owned)
             .or_else(|| (!plan.start.is_empty()).then(|| plan.start.clone()));
+        // The work as the implementer handed it off, before the merge: only the result's `handed_off_*` name it.
         (
             json!({"head": merged["handed_head"], "tree": merged["handed_tree"], "default_commit": merged["default_commit"]}),
             start,
         )
     } else {
-        if !done(steps, "handed") {
-            return Ok(step("handed", plan.snapshot(None)));
-        }
-        let handed = snapshot_of(steps, "handed", &plan.root)?;
         (
-            json!({"head": handed["head"], "tree": handed["tree"], "default_commit": null}),
+            Value::Null,
             (!plan.start.is_empty()).then(|| plan.start.clone()),
         )
+    };
+    // The work as the check starts, after any merge: what the delivery gate compares with, as Swamp's check phase records it.
+    if !done(steps, "handed") {
+        return Ok(step("handed", plan.snapshot(None)));
+    }
+    let started = snapshot_of(steps, "handed", &plan.root)?;
+    let handed = if handed.is_null() {
+        json!({"head": started["head"], "tree": started["tree"], "default_commit": null})
+    } else {
+        handed
     };
     if !done(steps, "receipt-before") {
         return Ok(step("receipt-before", plan.clear(&plan.receipt, false)));
@@ -396,8 +403,8 @@ fn planned(plan: &Plan, steps: &[StepRow]) -> Result<Next, &'static str> {
         return Ok(step("after", plan.snapshot(before["tree"].as_str())));
     }
     let after = snapshot_of(steps, "after", &plan.root)?;
-    let moved =
-        plan.handoff_gate && (handed["head"] != before["head"] || handed["tree"] != before["tree"]);
+    let moved = plan.handoff_gate
+        && (started["head"] != before["head"] || started["tree"] != before["tree"]);
     let changed = before["head"] != after["head"] || before["tree"] != after["tree"] || moved;
     let local = if changed {
         "changed"
@@ -954,6 +961,72 @@ mod tests {
             name(&next(&input, &steps).unwrap()),
             "fail tasks.repository_execution_unknown"
         );
+    }
+
+    /// A gated handoff behind main: the merge succeeds, and the gate compares the work after the merge with the snapshot before
+    /// the deliverables (the review of #4706).
+    fn gated_after_merge(handed: Value) -> (Value, Vec<StepRow>) {
+        let mut input = plan(json!([]), true);
+        input["plan"]["handoff_gate"] = json!(true);
+        let merged =
+            json!({"head": MOVED, "tree": MOVED, "git_dir": "/srv/workspace/.git", "changed": []});
+        let mut steps = vec![
+            row("scratch-reset", json!({})),
+            row(
+                "merge",
+                json!({"state": "merged", "handed_head": HEAD, "handed_tree": TREE, "default_commit": MOVED, "commit": MOVED, "start_tree": null}),
+            ),
+            row("handed", handed),
+            row("receipt-before", json!({})),
+        ];
+        steps.extend(command("project", Some(0)));
+        steps.extend([
+            row("receipt", json!({"parts": null})),
+            row("receipt-after", json!({})),
+            row("before", merged.clone()),
+            row("after", merged),
+        ]);
+        (input, steps)
+    }
+
+    #[test]
+    fn a_gated_handoff_whose_clean_merge_passes_is_committed() {
+        let (input, mut steps) = gated_after_merge(
+            json!({"head": MOVED, "tree": MOVED, "git_dir": "/srv/workspace/.git"}),
+        );
+        assert_eq!(
+            name(&next(&input, &steps).unwrap()),
+            "commit",
+            "a clean merge under the gate commits"
+        );
+        steps.extend([
+            row("commit", json!({"committed": true, "commit": HEAD, "tree": MOVED, "parent": MOVED, "merge_facts": null})),
+            row("pin", json!({"commit": HEAD, "changes": 1})),
+            row("scratch-clear", json!({})),
+        ]);
+        let Next::Finish(decision) = next(&input, &steps).unwrap() else {
+            panic!("a decision")
+        };
+        // The result names the work as it was handed off, before the merge.
+        assert_eq!(
+            (
+                decision["outcome"].clone(),
+                decision["handed_off_head"].clone()
+            ),
+            (json!("passed"), json!(HEAD))
+        );
+    }
+
+    #[test]
+    fn a_gated_handoff_whose_work_moved_after_the_merge_is_changed() {
+        let (input, mut steps) = gated_after_merge(
+            json!({"head": MOVED, "tree": TREE, "git_dir": "/srv/workspace/.git"}),
+        );
+        steps.push(row("scratch-clear", json!({})));
+        let Next::Finish(decision) = next(&input, &steps).unwrap() else {
+            panic!("a decision")
+        };
+        assert_eq!(decision["outcome"], "changed");
     }
 
     #[test]
