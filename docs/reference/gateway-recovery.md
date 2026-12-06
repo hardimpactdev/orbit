@@ -515,7 +515,7 @@ Extensions can register release follow-up phases beside `fleet` (for example `ai
 
 ### Rollout set and order
 
-Fleet Rollout, Fleet CLI Converge, and Node Converge share a per-Node publication lease. Drain work admitted by the previous Gateway before enabling the lease on a serving Gateway.
+Fleet Rollout, Fleet CLI Converge, and Node Converge share a per-Node publication lease. A finished Operation releases that lease, including a converge that ends without an engine receipt. The next publication on that Node is admitted. A timed-out Operation keeps the lease while a native run or a signed write may still be active. Drain work admitted by the previous Gateway before enabling the lease on a serving Gateway.
 
 `fleet.rollout` includes every `active` managed Linux Node (with a WireGuard address and pinned SSH host key) that holds at least one active role other than `gateway` and a record-only role such as `agent` and is not the serving Gateway host. Roleless and macOS Nodes stay out and update via `orbit self-update`. The serving Gateway joins the verified release pass last for its own agent and workload roles.
 

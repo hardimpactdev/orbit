@@ -427,11 +427,36 @@ The `vpn` Node holds the WireGuard hub configuration (`ORBIT_HOME/generated/wire
 
 ## Remove a Node
 
-`orbit node:remove <node> [--offline] [--force]` admits one `node.remove` Operation on the Swamp Node. Remove all Instances, Database servers, Schedules, Routes, and user firewall rules first. The caller, `gateway`, `vpn`, and `swamp` Nodes are protected from removal.
+`orbit node:remove <node> [--offline] [--force]` admits one `node.remove` Operation, which the Gateway's Rust engine runs ([chart](/cli/node/remove)). Remove all Instances, Database servers, Schedules, Routes, and user firewall rules first. The caller, `gateway`, `vpn`, and `swamp` Nodes are protected from removal.
 
 While a [Gateway engine run](/reference/gateway-engine#processstart-and-processstop) holds a Process the Node owns, `node:remove` refuses `operation.target_busy`, and so does removing the `analytics` role while one holds its Plausible Process.
 
-Pass `--force` to shed mutable roles; pass `--offline --force` to remove an unreachable Node's Gateway records and hub peer while leaving the machine untouched (listing retained artifacts in `retained_on_node`). Online removal sheds roles via `node-role-remove`, restores public SSH, removes `orbit-agent` and management SSH keys, withdraws the WireGuard hub peer, and deletes the Gateway record only after native completion confirms `removed: true`.
+Pass `--force` to shed roles. Admission reads every Node the removal touches through signed executor reads, then records one ordered plan:
+
+1. Publish the Metrics membership without the Node, and remove each role ([remove a role](#remove-a-role)).
+2. On the departing Node: keep public SSH and withdraw the task host rules.
+3. Stop and remove `orbit-agent` and the exporter footprint.
+4. Revoke Orbit's management SSH keys, last of the departing steps, then check the removed paths are absent.
+5. Remove the Node's peer from the WireGuard Hub. This is the point of no return: Orbit reaches the departing Node over the bus through the Hub, so no later step reaches it.
+6. On other Nodes only: withdraw the Router ingress rules, refresh peer DNS, and publish the private DNS records without the Node.
+
+The Gateway deletes the Node record when the plan succeeds. An online result says `offline: false` and lists in `retained_on_node` only what stays on purpose: host-side WireGuard configuration, accounts, packages, data, and the Orbit executor.
+
+### Unreachable and offline Nodes
+
+An online removal reads the Node's executor first. A Node that does not answer is refused with `409 node.unreachable` and nothing is recorded. A macOS Node runs no executor, so it is refused with `node.executor_unavailable`.
+
+`--offline --force` plans no step on the departing Node: it removes the Hub peer, the DNS records and the other Nodes' state, and deletes the record. Its `retained_on_node` lists the departing artifacts no earlier run of this removal removed.
+
+### Retry a failed removal
+
+A failed removal leaves the Node `failed` and its record in place. Every step reads live state at admission, so a rerun plans only what is left.
+
+- A failure before the Hub cut leaves the Node reachable: rerun `orbit node:remove <node> --force`.
+- A failure at or after the Hub cut leaves the Node unreachable: rerun with `--offline --force`.
+- A retry after the DNS publication does not query the departing name again. The Hub has withdrawn it, and the records and catalog digests prove that.
+
+While a removal runs or after it failed, the bus still admits the departing Node's executor on its own subjects, until the record is deleted. So a token expiry or a reconnect never fails the run.
 
 A network converge holds its peer configuration through settlement. Node removal also holds the peers whose split DNS policy it updates. See [Repair one peer](/reference/private-dns#repair-one-peer).
 

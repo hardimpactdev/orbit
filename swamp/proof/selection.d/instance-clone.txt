@@ -29,3 +29,4 @@ swamp/extensions/behaviors/operations/instance-source-command/manifest.yaml inst
 swamp/extensions/behaviors/operations/instance-vp-command/manifest.yaml instance:clone
 swamp/extensions/behaviors/operations/schedule-run/manifest.yaml instance:clone
 swamp/extensions/behaviors/operations/tools/manifest.yaml instance:clone
+tools/swamp-proof-guest/production_clone.py              instance:clone
