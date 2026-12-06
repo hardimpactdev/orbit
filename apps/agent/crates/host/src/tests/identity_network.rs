@@ -227,6 +227,51 @@ fn sealed_file_checks_recipient_expected_revision_and_match_only_output() {
 }
 
 #[test]
+fn sealed_file_releases_its_locks_while_other_threads_fork() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let system = Fake::new();
+    fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
+        .expect("private directory");
+    let secret = SecretKey::generate(&mut OsRng);
+    system.write("/recipient", &secret.to_bytes());
+    fs::set_permissions(system.path("/recipient"), fs::Permissions::from_mode(0o600))
+        .expect("recipient mode");
+    let bytes = b"fixture-fork-value";
+    let sealed = secret.public_key().seal(&mut OsRng, bytes).expect("seal");
+    let input = json!({
+        "path": "/private", "recipient_path": "/recipient",
+        "owner": {"user": "self", "group": "self", "mode": "0600"},
+        "sealed": STANDARD.encode(&sealed), "sha256": sha256(bytes),
+    });
+    assert_eq!(sealed_file_ensure(&system, &input), Ok(1));
+    // A child forked by another thread shares each open descriptor until it execs.
+    // Only an explicit unlock frees the lock for the next order while that child lives.
+    let guarded = {
+        let mut guarded = input.clone();
+        guarded["from_sha256"] = json!(sha256(bytes));
+        guarded
+    };
+    let stop = AtomicBool::new(false);
+    let outcomes = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::process::Command::new("/bin/true").status();
+                }
+            });
+        }
+        let outcomes: Vec<_> = [&input, &guarded]
+            .iter()
+            .flat_map(|order| (0..300).map(|_| sealed_file_ensure(&system, order)))
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        outcomes
+    });
+    let failed: Vec<_> = outcomes.iter().filter(|outcome| **outcome != Ok(0)).collect();
+    assert!(failed.is_empty(), "{} of 600 repeats failed: {:?}", failed.len(), failed.first());
+}
+
+#[test]
 fn sealed_file_delivers_for_one_numeric_reader_at_mode_0400() {
     let system = Fake::new();
     fs::set_permissions(system.root(), fs::Permissions::from_mode(0o700))
