@@ -401,3 +401,15 @@ fn failed_unit_read_refuses_timeout_and_capture_failure() {
         "host.input_invalid",
     );
 }
+
+#[test]
+fn failed_unit_read_names_an_unreachable_system_bus() {
+    let host = Host::with_boot();
+    let input = json!({"timeout_seconds": 4});
+    host.listing.replace(Some(Ok(super::Exit { code: Some(1), stdout: Vec::new(), stderr: b"systemd bus unreachable".to_vec() })));
+    let failure = super::unit_failed_list(&host, &input).unwrap_err();
+    assert_eq!((failure.code, failure.detail.as_str()), ("systemd.unit_failed_list_failed", "systemd bus unreachable"));
+    host.listing.replace(Some(Ok(super::Exit { code: Some(1), stdout: Vec::new(), stderr: b"Access denied".to_vec() })));
+    let failure = super::unit_failed_list(&host, &input).unwrap_err();
+    assert_eq!(failure.detail, "cannot read a complete failed-unit listing");
+}

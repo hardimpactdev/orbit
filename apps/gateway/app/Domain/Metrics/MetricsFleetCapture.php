@@ -7,6 +7,7 @@ namespace App\Domain\Metrics;
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\NativeCaddyPublicationInput;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteWebRoot;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -217,6 +218,30 @@ final readonly class MetricsFleetCapture
         }
 
         return array_map(self::canonical(...), $value);
+    }
+
+    /**
+     * The digests Orbit renders for each exporter path of `$target`, enabled or disabled: file contents and the pinned digests
+     * of the downloaded binaries. An exporter enable accepts a live file outside this set only when it carries Orbit's marker.
+     *
+     * @return array<string, list<string>>
+     */
+    public function knownExporterDigests(Node $metrics, Node $target): array
+    {
+        $known = [];
+        foreach ([true, false] as $enabled) {
+            $service = $this->forExporter($metrics, $target, $enabled);
+            foreach (RouteExecutionProof::objects($service['files']) as $file) {
+                if (is_string($file['content'] ?? null) && $file['content'] !== '') {
+                    $known[ValidatedData::string($file['path'])][] = hash('sha256', $file['content']);
+                }
+            }
+            foreach (RouteExecutionProof::objects($service['downloads']) as $download) {
+                $known[ValidatedData::string($download['path'])][] = ValidatedData::string($download['checksum']);
+            }
+        }
+
+        return array_map(static fn (array $digests): array => array_values(array_unique($digests)), $known);
     }
 
     /** Full public configuration for official exporter models; no host work.

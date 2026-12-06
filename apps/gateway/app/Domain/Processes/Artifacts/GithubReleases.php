@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Processes\Artifacts;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\ProcessArtifact;
 use Illuminate\Http\Client\Response;
@@ -19,8 +20,6 @@ final readonly class GithubReleases
     public const string RepositoryPattern = '/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/D';
 
     public const string VersionPattern = '/\A[0-9A-Za-z][0-9A-Za-z._+-]{0,63}\z/D';
-
-    private const string Api = 'https://api.github.com';
 
     private const int ChecksumsMaxBytes = 262144;
 
@@ -41,7 +40,7 @@ final readonly class GithubReleases
         $release = null;
         $tag = null;
         foreach (['v'.$version, $version] as $candidate) {
-            $response = $this->get(self::Api.'/repos/'.$artifact->repository.'/releases/tags/'.rawurlencode($candidate), 'application/vnd.github+json');
+            $response = $this->get(ForgeUrls::github().'/repos/'.$artifact->repository.'/releases/tags/'.rawurlencode($candidate), 'application/vnd.github+json');
             if ($response?->status() === 404) {
                 continue;
             }
@@ -80,7 +79,7 @@ final readonly class GithubReleases
     /** The latest published, non-prerelease version of a repository, without its leading `v`; null when GitHub does not answer. */
     public function latest(string $repository): ?string
     {
-        $release = $this->json($this->get(self::Api.'/repos/'.$repository.'/releases/latest', 'application/vnd.github+json'));
+        $release = $this->json($this->get(ForgeUrls::github().'/repos/'.$repository.'/releases/latest', 'application/vnd.github+json'));
         if ($release === null || ($release['draft'] ?? true) !== false || ($release['prerelease'] ?? true) !== false || ! is_string($release['tag_name'] ?? null)) {
             return null;
         }

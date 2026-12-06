@@ -6,6 +6,7 @@ namespace App\Providers;
 
 use App\Console\Commands\AutomaticGatewayReleaseCommand;
 use App\Console\Commands\ConfigureGatewayReleaseCommand;
+use App\Console\Commands\GatewayForgesCommand;
 use App\Console\Commands\ListGatewayReleasesCommand;
 use App\Console\Commands\ResumeGatewayReleaseCleanupCommand;
 use App\Console\Commands\ShowGatewayReleaseCommand;
@@ -90,6 +91,7 @@ final class GatewayReleasesServiceProvider extends ServiceProvider
         $this->commands([
             AutomaticGatewayReleaseCommand::class,
             ConfigureGatewayReleaseCommand::class,
+            GatewayForgesCommand::class,
             ResumeGatewayReleaseCleanupCommand::class,
             ListGatewayReleasesCommand::class,
             ShowGatewayReleaseCommand::class,

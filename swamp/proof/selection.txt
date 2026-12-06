@@ -95,6 +95,10 @@ apps/agent/crates/host/src/file.rs                         process:create
 apps/agent/crates/docker/src/pull.rs                       process:create
 apps/agent/crates/docker/src/process*.rs                   analytics:update process:create
 apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update process:create
+# The retired proof routes answer 410 proof.retired (ADR 0277).
+apps/gateway/app/Http/Controllers/Api/RetiredProofController.php  proof:retired
+swamp/proof/proof/retired.cases.yaml                       proof:retired
+
 # conn:environment:renew on the signed executor (docs/cli/conn/environment-renew.mmd): its admission, plan, settlement and the guest
 # session primitive with the native Incus calls it uses.
 swamp/proof/conn/environment-renew.cases.yaml              conn:environment:renew

@@ -87,6 +87,11 @@ final readonly class MetricsRoleProjection implements DirectOperationProjection,
             $assignment = NodeRole::query()->whereKey($intent['assignment_id'])->where('node_id', $operation->node_id)->where('role', RoleName::Metrics)->firstOrFail();
             $success = $data['status'] === 'succeeded';
             if ($success) {
+                foreach (RouteExecutionProof::objects($intent['fleet'] ?? []) as $exporter) {
+                    if ($exporter['enabled'] === false && ($exporter['package_owned'] ?? false) === true) {
+                        app(ExporterPackageOwnership::class)->forget(ValidatedData::integer($exporter['exporter_node_id']));
+                    }
+                }
                 $certificates = ValidatedData::object($intent['certificates']);
                 foreach (RouteExecutionProof::objects($certificates['leaves']) as $leaf) {
                     app(NodeRolePublicationState::class)->record($certificates, 'certificates_published', ValidatedData::integer($leaf['node_id']));

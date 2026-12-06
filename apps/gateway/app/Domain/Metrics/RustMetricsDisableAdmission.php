@@ -146,7 +146,10 @@ final readonly class RustMetricsDisableAdmission
             }
         }
         $steps['reload-systemd'] = self::step('systemd.manager.ensure', ['reloaded' => true, 'budget_ms' => 30_000]);
-        $steps['remove-exporter-package'] = self::step('package.ensure', ['package' => MetricsFootprint::ExporterPackage, 'state' => 'absent']);
+        // The package goes only when Orbit installed it; an operator's own exporter stays.
+        if (app(ExporterPackageOwnership::class)->owns($node->id)) {
+            $steps['remove-exporter-package'] = self::step('package.ensure', ['package' => MetricsFootprint::ExporterPackage, 'state' => 'absent']);
+        }
 
         // The workflow's official firewall model writes inbound TCP rules from one source to any destination.
         foreach ([...RouteExecutionProof::objects($service['rules']), ValidatedData::object($input['firewall'])] as $index => $rule) {

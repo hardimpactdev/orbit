@@ -157,6 +157,14 @@ When the Gateway repairs DNS on a WireGuard peer, it takes the peer fence before
 
 macOS Nodes have no observer service, agent secret, or LaunchAgent; macOS releases ship command-mode binaries only (`macos-aarch64`, `macos-x86_64`).
 
+### Requirements
+
+A managed Linux Node needs a running system bus at `/run/dbus/system_bus_socket`. The observer, supervised commands and the executor's `systemd.unit.*` actions reach systemd only through it. There is no `systemctl` fallback. Ubuntu server images ship the bus, but a minimal image may not.
+
+`node:add` and `node:converge` install the `dbus` package when neither `dbus` nor `dbus-broker` is installed. They then enable and start `dbus.socket` before the agent starts. A Node that has the package and an active socket sees no change.
+
+Without the bus, the agent stops at startup with `systemd bus unreachable`. The converge fails at its system bus check with the same words. An executor systemd read logs that detail with its failure code, and Doctor reports the silent agent.
+
 ## What it observes
 
 The observer watches systemd over D-Bus (`orbit-process-*.service`) and `/run/docker.sock` (`orbit-process-*` containers), reporting `runtime_state` values matching the Process API (`active`, `inactive`, `failed`, `running`, `exited`, `restarting`). On a container Gateway, the host watch list omits the Horizon and scheduler units inside the live container.
