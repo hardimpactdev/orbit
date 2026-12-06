@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::Next;
+use super::stability::{self, Stability};
 use crate::engine::{StepRow, fail};
 
 const NETWORK_UNSAFE: &str = "instance.container_network_unsafe";
@@ -221,6 +222,9 @@ pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     if let Some(step) = proxy_restart(container, rust, &at, steps)? {
         return Ok(step);
     }
+    if let Some(step) = stable_units(rust, container, &at, steps)? {
+        return Ok(step);
+    }
     if !done(steps, "remove-asleep-marker") {
         return Ok(mutation(
             "remove-asleep-marker",
@@ -367,6 +371,84 @@ fn restart_after_php(at: &Value, steps: &[StepRow]) -> laravel::Result<Option<Ne
         }
     }
     Ok(None)
+}
+
+fn stable_units(
+    rust: &Value,
+    container: &Value,
+    at: &Value,
+    steps: &[StepRow],
+) -> laravel::Result<Option<Next>> {
+    if rust["stability"] != true {
+        return Ok(None);
+    }
+    stable(
+        rust,
+        steps,
+        "stable-unit",
+        at,
+        &started_units(container, steps)?,
+        START_FAILED,
+    )
+}
+
+/// The next stability read, a failure with `code`, or none once every unit stayed up. Operations admitted before the pair
+/// carry no `stability` marker and keep their single reads.
+fn stable(
+    rust: &Value,
+    steps: &[StepRow],
+    prefix: &str,
+    at: &Value,
+    units: &[String],
+    code: &'static str,
+) -> laravel::Result<Option<Next>> {
+    if rust["stability"] != true {
+        return Ok(None);
+    }
+    Ok(match stability::pair(steps, prefix, at, units)? {
+        Stability::Read(step) => Some(step),
+        Stability::Restarted => Some(Next::Fail(code)),
+        Stability::Stable => None,
+    })
+}
+
+/// The guest units this start booted or restarted: the web units and running Processes `boot_units` waited for, the PHP units
+/// `restart_after_php` restarted, and the T3 unit `proxy_restart` restarted.
+fn started_units(container: &Value, steps: &[StepRow]) -> laravel::Result<Vec<String>> {
+    let links = output(steps, "boot-links")?.ok_or_else(invalid)?;
+    let names = match links["state"].as_str() {
+        Some("present") => links["names"].as_array().ok_or_else(invalid)?.as_slice(),
+        Some("absent") => &[],
+        _ => return Err(invalid()),
+    };
+    let mut units = Vec::new();
+    let web = container["units"].as_array().ok_or_else(invalid)?;
+    let processes = container["processes"].as_array().ok_or_else(invalid)?;
+    for unit in web.iter().chain(
+        processes
+            .iter()
+            .filter(|unit| unit["desired"] == "running" && names.contains(&unit["name"])),
+    ) {
+        units.push(field(unit, "name")?.to_owned());
+    }
+    if let Some(listing) = output(steps, "php-active-services")? {
+        for (index, unit) in listing["units"]
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .enumerate()
+        {
+            if done(steps, &format!("php-unit-{index}")) {
+                units.push(unit.as_str().ok_or_else(invalid)?.to_owned());
+            }
+        }
+    }
+    if done(steps, "restart-proxy-t3") {
+        units.push(field(&container["clone"]["t3"], "unit")?.to_owned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    units.retain(|unit| seen.insert(unit.clone()));
+    Ok(units)
 }
 
 fn changed(steps: &[StepRow], names: &[&str]) -> laravel::Result<bool> {
@@ -1088,6 +1170,16 @@ fn fleet(input: &Value, at: &Value, steps: &[StepRow], club: &Value) -> laravel:
             return Ok(step);
         }
     }
+    if let Some(step) = stable(
+        &input["rust_start"],
+        steps,
+        "stable-tunnel",
+        at,
+        &[TUNNEL_UNIT.to_owned()],
+        "instance.fleet_tunnel_failed",
+    )? {
+        return Ok(step);
+    }
     let hub = field(&fleet["operator"], "hub")?;
     if let Some(step) = poll(
         steps,
@@ -1413,6 +1505,110 @@ mod tests {
             &rows(json!([agent, operator, operator])),
             &["gateway"]
         ));
+    }
+
+    #[test]
+    fn started_units_are_read_twice_and_a_crash_loop_fails_the_start() {
+        let container = json!({
+            "units": [{"name": "web.service"}],
+            "processes": [
+                {"name": "orbit-process-1.service", "desired": "running"},
+                {"name": "orbit-process-2.service", "desired": "stopped"}
+            ],
+            "clone": {"t3": {"unit": "t3-code@instance-42.service"}}
+        });
+        let at = json!({"instance": {"project": "instances", "name": "instance-42"}});
+        let mut steps = vec![
+            receipt(
+                "boot-links",
+                "file.read",
+                json!({"state": "present", "names": ["orbit-process-1.service", "orbit-process-2.service"]}),
+            ),
+            receipt(
+                "php-active-services",
+                "systemd.unit.read",
+                json!({"units": ["orbit-process-1.service", "orbit-php-fpm.service"]}),
+            ),
+            receipt("php-unit-0", "systemd.unit.ensure", json!({})),
+            receipt("php-unit-1", "systemd.unit.ensure", json!({})),
+            receipt("restart-proxy-t3", "systemd.unit.ensure", json!({})),
+        ];
+        assert_eq!(
+            started_units(&container, &steps).unwrap(),
+            [
+                "web.service",
+                "orbit-process-1.service",
+                "orbit-php-fpm.service",
+                "t3-code@instance-42.service",
+            ]
+        );
+
+        // An Operation admitted before the pair keeps its single reads.
+        assert!(
+            stable_units(&json!({}), &container, &at, &steps)
+                .unwrap()
+                .is_none()
+        );
+        let marked = json!({"stability": true});
+        let Some(Next::Step { name, spec }) =
+            stable_units(&marked, &container, &at, &steps).unwrap()
+        else {
+            panic!("expected the first stability read");
+        };
+        assert_eq!(name, "stable-unit-restarts-0");
+        assert_eq!(
+            spec["input"],
+            json!({"at": at, "unit": "web.service", "budget_ms": 5000, "stability": true})
+        );
+
+        let running = json!({"active_state": "active", "n_restarts": 0});
+        for index in 0..4 {
+            steps.push(receipt(
+                &format!("stable-unit-restarts-{index}"),
+                "systemd.unit.read",
+                running.clone(),
+            ));
+        }
+        let Some(Next::Step { name, spec }) =
+            stable_units(&marked, &container, &at, &steps).unwrap()
+        else {
+            panic!("expected the second stability read");
+        };
+        assert_eq!(name, "stable-unit-stable-0");
+        assert_eq!(spec["not_before_ms"], 1_500 + stability::DELAY_MS);
+        for index in 0..3 {
+            steps.push(receipt(
+                &format!("stable-unit-stable-{index}"),
+                "systemd.unit.read",
+                running.clone(),
+            ));
+        }
+        let Some(Next::Step { spec, .. }) = stable_units(&marked, &container, &at, &steps).unwrap()
+        else {
+            panic!("expected the T3 unit's second read");
+        };
+        assert_eq!(spec["input"]["template"], true);
+
+        let mut looping = steps.clone();
+        looping.push(receipt(
+            "stable-unit-stable-3",
+            "systemd.unit.read",
+            json!({"active_state": "active", "n_restarts": 2}),
+        ));
+        assert!(matches!(
+            stable_units(&marked, &container, &at, &looping).unwrap(),
+            Some(Next::Fail(START_FAILED))
+        ));
+        steps.push(receipt(
+            "stable-unit-stable-3",
+            "systemd.unit.read",
+            running,
+        ));
+        assert!(
+            stable_units(&marked, &container, &at, &steps)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
