@@ -1,6 +1,9 @@
 //! `docker.image.pull`: one image pulled by the tag or digest the order names, answered with the repository digest that
 //! Docker holds for it: the pinned reference a container create takes.
 
+use std::path::Path;
+
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -8,6 +11,11 @@ use crate::api::{encode, NodeSystem, API_FAILED};
 use crate::container::{invalid, system, unexpected};
 use crate::image::{budget, digest_ok, repository_ok};
 use crate::Failure;
+
+/// Where root's `docker login` keeps its registry credentials: the ones a root `docker pull` uses.
+const DOCKER_CONFIG: &str = "/root/.docker/config.json";
+/// The key Docker Hub's credential has in that file.
+const DOCKER_HUB: &str = "https://index.docker.io/v1/";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,26 +32,38 @@ struct PullInput {
 /// `repository@sha256:…`, the repository digest Docker holds for the image after the pull, and `changes` is 1 when the
 /// local image under that tag or digest changed. Every order asks the registry, so a moved tag pulls its new image.
 ///
+/// The registry credential is the one root's `docker login` stored for the image's registry (`/root/.docker/config.json`,
+/// `auths.<registry>.auth` or `identitytoken`), sent as `X-Registry-Auth`; with none the pull is anonymous, as `docker pull`
+/// is. A credential kept by a credential helper or store is not read: that registry is refused rather than pulled
+/// anonymously. No answer, failure detail or log line carries the credential.
+///
 /// # Errors
 ///
-/// `docker.input_invalid` for an input outside the admitted shape; `docker.pull_failed` when the registry refuses the
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.registry_auth_unsupported` when the registry's
+/// credential is kept by a credential helper or store; `docker.registry_auth_invalid` for a config file or credential that
+/// cannot be read; `docker.pull_failed` when the registry refuses the
 /// pull; `docker.image_unpinned` when the pulled image holds no repository digest of that repository (or, for a digest
 /// order, not that digest); `docker.api_failed` for another request Docker refuses or answers unexpectedly;
 /// `docker.timeout` past the budget; `docker.readback_mismatch` when the image is not there after the pull.
 pub fn image_pull(input: &Value) -> Result<Value, Failure> {
+    pull_with_config(input, Path::new(DOCKER_CONFIG))
+}
+
+/// [`image_pull`] with the Docker config file at `config`.
+pub(crate) fn pull_with_config(input: &Value, config: &Path) -> Result<Value, Failure> {
     let input: PullInput =
         serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     budget(input.socket.as_deref(), input.timeout_seconds)?;
     let (name, tag) = split(&input.image).ok_or_else(|| invalid("image"))?;
     let pinned = digest_ok(tag);
     let local = format!("{name}{}{tag}", if pinned { "@" } else { ":" });
+    let auth = registry_auth(config, registry_of(name))?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let before = inspect(&docker, &local)?.map(|(id, _)| id);
-    docker.pull(&format!(
-        "/images/create?fromImage={}&tag={}",
-        encode(name),
-        encode(tag)
-    ))?;
+    docker.pull_with_auth(
+        &format!("/images/create?fromImage={}&tag={}", encode(name), encode(tag)),
+        auth.as_deref(),
+    )?;
     let Some((id, digests)) = inspect(&docker, &local)? else {
         return Err(Failure::new(
             "docker.readback_mismatch",
@@ -67,6 +87,55 @@ pub fn image_pull(input: &Value) -> Result<Value, Failure> {
             )
         })?;
     Ok(json!({"changes": u32::from(before.as_deref() != Some(id.as_str())), "reference": reference}))
+}
+
+/// The registry of a repository name as Docker reads it: a first path part with a `.` or `:`, or `localhost`; any other
+/// name is on Docker Hub.
+fn registry_of(name: &str) -> &str {
+    match name.split_once('/') {
+        Some((first, _)) if first.contains(['.', ':']) || first == "localhost" => first,
+        _ => DOCKER_HUB,
+    }
+}
+
+/// The `X-Registry-Auth` value for `registry` from the Docker config file, or `None` for an anonymous pull.
+fn registry_auth(config: &Path, registry: &str) -> Result<Option<String>, Failure> {
+    let invalid = || Failure::new("docker.registry_auth_invalid", registry.to_owned());
+    let unsupported = || Failure::new("docker.registry_auth_unsupported", registry.to_owned());
+    let text = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    let config: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    let keys: Vec<String> = if registry == DOCKER_HUB {
+        [DOCKER_HUB, "https://index.docker.io/v1", "index.docker.io", "docker.io", "registry-1.docker.io"]
+            .map(str::to_owned)
+            .to_vec()
+    } else {
+        vec![registry.to_owned(), format!("https://{registry}"), format!("http://{registry}")]
+    };
+    if keys.iter().any(|key| config["credHelpers"].get(key).is_some()) {
+        return Err(unsupported());
+    }
+    let Some(entry) = keys.iter().find_map(|key| config["auths"].get(key)) else {
+        return Ok(None);
+    };
+    let credential = if let Some(token) = entry["identitytoken"].as_str().filter(|token| !token.is_empty()) {
+        json!({"identitytoken": token, "serveraddress": registry})
+    } else if let Some(auth) = entry["auth"].as_str().filter(|auth| !auth.is_empty()) {
+        let pair = base64::engine::general_purpose::STANDARD.decode(auth).map_err(|_| invalid())?;
+        let pair = String::from_utf8(pair).map_err(|_| invalid())?;
+        let (username, password) = pair.split_once(':').ok_or_else(invalid)?;
+        json!({"username": username, "password": password, "serveraddress": registry})
+    } else if config["credsStore"].is_string() {
+        // `docker login` with a credential store records the registry here and keeps the secret in the store.
+        return Err(unsupported());
+    } else {
+        return Ok(None);
+    };
+    let bytes = serde_json::to_vec(&credential).map_err(|_| invalid())?;
+    Ok(Some(base64::engine::general_purpose::URL_SAFE.encode(bytes)))
 }
 
 /// The repository and the tag or digest of an image reference, as `docker pull` splits it. Docker refuses a repository

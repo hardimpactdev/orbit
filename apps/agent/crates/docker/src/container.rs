@@ -380,9 +380,14 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         .and_then(|fields| fields.remove("expected_id"));
     let input: EnsureInput =
         serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
-    if let Some(expected_id) = expected_id {
-        return remove_expected(&input, &expected_id);
-    }
+    // `stopped` with an expected ID (feature `docker.container.stop_expected`) stops only that run; any other state with an
+    // expected ID is a fenced removal.
+    let fence = match expected_id {
+        Some(Value::String(id)) if input.state == State::Stopped && immutable_id(&id) => Some(id),
+        Some(_) if input.state == State::Stopped => return Err(invalid("expected_id")),
+        Some(expected_id) => return remove_expected(&input, &expected_id),
+        None => None,
+    };
     check(
         input.socket.as_deref(),
         &input.name,
@@ -434,6 +439,9 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
             format!("{} is missing", input.name),
         )
     })?;
+    if fence.as_deref().is_some_and(|id| container.id != id) {
+        return Err(Failure::new("docker.container_id_mismatch", input.name.clone()));
+    }
     let (want, url) = match (input.state, container.status.as_str()) {
         (State::Running, "running") | (State::Stopped, "exited") => return Ok(0),
         (State::Running, "exited" | "created") => {

@@ -942,6 +942,7 @@ mod tests {
             "docker.container.read_replay",
             "docker.container.create",
             "docker.container.expected_id",
+            "docker.container.stop_expected",
             "docker.container.read_presence",
             "docker.container.read_membership",
             "docker.container.read_runtime",

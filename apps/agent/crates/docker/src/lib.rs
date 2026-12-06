@@ -90,6 +90,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
             "docker.container.ensure",
             &["docker.container.expected_id"],
         ),
+        // `docker.container.ensure` `stopped` takes a full expected ID and stops only that run.
+        (
+            7,
+            "docker.container.ensure",
+            &["docker.container.stop_expected"],
+        ),
         (
             7,
             "docker.container.read",

@@ -256,14 +256,14 @@ it('settles a stopped container create as exited', function (): void {
         ->and(Process::query()->sole()->status)->toBe(LifecycleStatus::Active);
 });
 
-it('writes a managed systemd environment sealed into a root-only folder it removes only when it made it', function (): void {
+it('writes a managed systemd environment sealed into a root-only folder it removes only when it was absent before', function (): void {
     $keys = sodium_crypto_box_keypair();
     $this->node->forceFill(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey($keys))])->saveQuietly();
     $environment = "# Orbit Process 7\nTOKEN=\"synthetic-secret\"\n";
     $sealed = (new ReflectionMethod(RustProcessLifecycle::class, 'sealEnvironment'))->invoke(null, 7, $environment, sodium_crypto_box_publickey($keys));
     $plan = RustProcessLifecycle::create('orbit-process-7-collector.service', 7, "[Unit]\nX-Orbit-Process-ID=7\n", true, [], 'orbit', $sealed);
 
-    expect(array_keys($plan))->toBe(['check-account', 'check-mount', 'ensure-environment-folder', 'write-environment', 'remove-environment-folder',
+    expect(array_keys($plan))->toBe(['check-account', 'check-mount', 'read-environment-folder', 'ensure-environment-folder', 'write-environment', 'remove-environment-folder',
         'publish-unit', 'load-unit-file', 'apply-unit', 'activate-unit-file', 'first-stability-read', 'second-stability-read', 'verify-unit', 'clear-reload-marker'])
         ->and($plan['ensure-environment-folder']['input'])->toBe(['path' => '/etc/orbit/processes/7', 'state' => 'directory', 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700']])
         ->and($plan['write-environment']['action'])->toBe('file.sealed.ensure')
@@ -272,7 +272,8 @@ it('writes a managed systemd environment sealed into a root-only folder it remov
         ->and(sodium_crypto_box_seal_open(base64_decode($plan['write-environment']['input']['sealed']), $keys))->toBe($environment)
         ->and(json_encode($plan))->not->toContain('synthetic-secret')
         ->and($plan['remove-environment-folder'])->toMatchArray(['cleanup_only' => true, 'cleanup_after' => 'ensure-environment-folder',
-            'when' => ['step' => 'ensure-environment-folder', 'changed' => true]]);
+            'when' => ['step' => 'read-environment-folder', 'expect' => ['state' => 'absent']]])
+        ->and($plan['read-environment-folder'])->toBe(['action' => 'file.read', 'input' => ['path' => '/etc/orbit/processes/7'], 'observe' => true]);
 });
 
 it('refuses a managed systemd environment with process.executor_unavailable when the Node has no recipient key', function (): void {

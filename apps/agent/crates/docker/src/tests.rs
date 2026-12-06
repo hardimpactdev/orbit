@@ -79,6 +79,8 @@ struct State {
     registry: BTreeMap<String, String>,
     /// The tags Docker holds locally: `name:tag` to the `name@digest` key of its image.
     local_tags: BTreeMap<String, String>,
+    /// The `X-Registry-Auth` header of each pull, or `None` for an anonymous one.
+    pull_auth: Vec<Option<String>>,
     /// The body of each container create, so a test can see an env value reached Docker and nowhere else.
     create_bodies: Vec<String>,
     requests: Vec<String>,
@@ -312,6 +314,13 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
         line.split_once(':')
             .and_then(|(key, value)| key.trim().eq_ignore_ascii_case("content-type").then(|| value.trim().to_owned()))
     });
+    let registry_auth = head.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .and_then(|(key, value)| key.trim().eq_ignore_ascii_case("x-registry-auth").then(|| value.trim().to_owned()))
+    });
+    if head.starts_with("POST /images/create") {
+        state.lock().expect("state").pull_auth.push(registry_auth);
+    }
     let mut body_bytes = raw.split_off(head_end + 4);
     while body_bytes.len() < length {
         match stream.read(&mut buffer) {
@@ -1102,6 +1111,34 @@ fn fenced_absence_deletes_by_full_id_and_retries_without_changes() {
         fake.changing(),
         [format!("DELETE /containers/{id}?v=false&force=true")]
     );
+}
+
+#[test]
+fn a_fenced_stop_stops_only_the_expected_run_and_retries_without_changes() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    fake.with("web-1", &id, "running");
+    let order = fake.order(&json!({"state": "stopped", "expected_id": id}));
+    assert_eq!(container_ensure(&order), Ok(1));
+    assert_eq!(container_ensure(&order), Ok(0));
+    assert_eq!(fake.changing(), [format!("POST /containers/{id}/stop?t=10")]);
+}
+
+#[test]
+fn a_fenced_stop_refuses_another_run_a_missing_container_and_a_bad_id() {
+    let fake = Fake::new();
+    let id = "a".repeat(64);
+    let code = |order: &Value| container_ensure(order).map_err(|failure| failure.code);
+    let order = fake.order(&json!({"state": "stopped", "expected_id": id}));
+    assert_eq!(code(&order), Err("docker.container_missing"));
+    fake.with("web-1", &"b".repeat(64), "running");
+    assert_eq!(code(&order), Err("docker.container_id_mismatch"));
+    for bad in [json!("abc"), Value::Null, json!(7)] {
+        assert_eq!(code(&fake.order(&json!({"state": "stopped", "expected_id": bad}))), Err("docker.input_invalid"));
+    }
+    // A running state with an expected ID stays a fenced removal's input, which refuses it.
+    assert_eq!(code(&fake.order(&json!({"state": "running", "expected_id": id}))), Err("docker.input_invalid"));
+    assert_eq!(fake.changing().len(), 0);
 }
 
 #[test]
@@ -3451,4 +3488,66 @@ fn a_refused_pull_or_a_bad_reference_is_a_typed_error() {
     }
     assert!(image_pull(&json!({"socket": fake.socket, "image": "redis:7", "timeout_seconds": 3, "extra": 1})).is_err());
     assert!(fake.state.lock().expect("state").images.is_empty());
+}
+
+fn pull_with(fake: &Fake, image: &str, config: &str) -> Result<Value, &'static str> {
+    let folder = tempfile::tempdir().expect("temp dir");
+    let path = folder.path().join("config.json");
+    std::fs::write(&path, config).expect("config");
+    crate::pull::pull_with_config(&pull_order(fake, image), &path).map_err(|failure| failure.code)
+}
+
+fn registry_auth_of(header: &str) -> Value {
+    use base64::Engine as _;
+    serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE.decode(header).expect("base64")).expect("json")
+}
+
+#[test]
+fn a_pull_sends_roots_stored_credential_for_the_image_registry_and_none_for_another() {
+    use base64::Engine as _;
+    let fake = Fake::new();
+    publish_tag(&fake, "ghcr.io/acme/app:1", DIGEST);
+    publish_tag(&fake, "redis:7", OTHER_DIGEST);
+    let secret = base64::engine::general_purpose::STANDARD.encode("robot:synthetic-secret");
+    let config = format!(r#"{{"auths": {{"ghcr.io": {{"auth": "{secret}"}}}}}}"#);
+    assert!(pull_with(&fake, "ghcr.io/acme/app:1", &config).is_ok());
+    assert!(pull_with(&fake, "redis:7", &config).is_ok());
+    let sent = fake.state.lock().expect("state").pull_auth.clone();
+    assert_eq!(registry_auth_of(sent[0].as_deref().expect("a credential")),
+               json!({"username": "robot", "password": "synthetic-secret", "serveraddress": "ghcr.io"}));
+    assert_eq!(sent[1], None, "Docker Hub has no stored credential");
+}
+
+#[test]
+fn a_docker_hub_identity_token_is_sent_and_a_missing_config_pulls_anonymously() {
+    let fake = Fake::new();
+    publish_tag(&fake, "acme/app:1", DIGEST);
+    let config = r#"{"auths": {"https://index.docker.io/v1/": {"identitytoken": "synthetic-token"}}}"#;
+    assert!(pull_with(&fake, "acme/app:1", config).is_ok());
+    let folder = tempfile::tempdir().expect("temp dir");
+    assert!(crate::pull::pull_with_config(&pull_order(&fake, "acme/app:1"), &folder.path().join("missing.json")).is_ok());
+    let sent = fake.state.lock().expect("state").pull_auth.clone();
+    assert_eq!(registry_auth_of(sent[0].as_deref().expect("a token"))["identitytoken"], "synthetic-token");
+    assert_eq!(sent[1], None);
+}
+
+#[test]
+fn a_credential_kept_by_a_helper_or_store_or_unreadable_refuses_the_pull_without_leaking() {
+    let fake = Fake::new();
+    publish_tag(&fake, "ghcr.io/acme/app:1", DIGEST);
+    let helper = r#"{"credHelpers": {"ghcr.io": "gcr"}}"#;
+    let store = r#"{"auths": {"ghcr.io": {}}, "credsStore": "desktop"}"#;
+    assert_eq!(pull_with(&fake, "ghcr.io/acme/app:1", helper), Err("docker.registry_auth_unsupported"));
+    assert_eq!(pull_with(&fake, "ghcr.io/acme/app:1", store), Err("docker.registry_auth_unsupported"));
+    assert_eq!(pull_with(&fake, "ghcr.io/acme/app:1", "not json"), Err("docker.registry_auth_invalid"));
+    assert_eq!(pull_with(&fake, "ghcr.io/acme/app:1", r#"{"auths": {"ghcr.io": {"auth": "%%%"}}}"#), Err("docker.registry_auth_invalid"));
+    assert!(fake.state.lock().expect("state").pull_auth.is_empty(), "no pull was sent");
+    // A store with no entry for this registry leaves a public pull anonymous, as docker pull does.
+    assert!(pull_with(&fake, "ghcr.io/acme/app:1", r#"{"credsStore": "desktop"}"#).is_ok());
+    let folder = tempfile::tempdir().expect("temp dir");
+    let path = folder.path().join("config.json");
+    std::fs::write(&path, r#"{"auths": {"ghcr.io": {"auth": "cm9ib3Q6c3ludGhldGljLXNlY3JldA=="}}}"#).expect("config");
+    fake.state.lock().expect("state").pull_error = Some("denied".to_owned());
+    let failure = crate::pull::pull_with_config(&pull_order(&fake, "ghcr.io/acme/app:1"), &path).expect_err("refused");
+    assert!(!format!("{failure:?}").contains("synthetic-secret") && !format!("{failure:?}").contains("cm9ib3Q6"));
 }

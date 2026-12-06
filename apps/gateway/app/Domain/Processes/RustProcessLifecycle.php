@@ -42,7 +42,7 @@ final readonly class RustProcessLifecycle
     /** The executor actions and features a Node reports to create a Process container. */
     public const array ContainerActions = ['docker.image.pull', 'docker.container.process.create', 'docker.container.read', 'docker.container.ensure'];
 
-    public const array ContainerFeatures = ['docker.container.expected_id'];
+    public const array ContainerFeatures = ['docker.container.expected_id', 'docker.container.stop_expected'];
 
     /** The key the executor opens a sealed box with (docs/reference/executor.md#the-database-recipient-key). */
     private const string RecipientPath = '/etc/orbit/executor/database.key';
@@ -246,12 +246,14 @@ final readonly class RustProcessLifecycle
         }
         if ($environment !== null) {
             $folder = '/etc/orbit/processes/'.$id;
+            // The read before decides the cleanup: only a folder this create made (absent before) is removed on failure.
+            $plan['read-environment-folder'] = ['action' => 'file.read', 'input' => ['path' => $folder], 'observe' => true];
             $plan['ensure-environment-folder'] = ['action' => 'file.ensure', 'input' => [
                 'path' => $folder, 'state' => 'directory', 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700'],
             ]];
             $plan['write-environment'] = ['action' => self::EnvironmentAction, 'input' => $environment];
             $plan['remove-environment-folder'] = [...self::absent($folder, recursive: true), 'cleanup_only' => true,
-                'cleanup_after' => 'ensure-environment-folder', 'when' => ['step' => 'ensure-environment-folder', 'changed' => true]];
+                'cleanup_after' => 'ensure-environment-folder', 'when' => ['step' => 'read-environment-folder', 'expect' => ['state' => 'absent']]];
         }
         $plan['publish-unit'] = ['action' => 'file.ensure', 'input' => [
             'path' => '/etc/systemd/system/'.$unit, 'state' => 'file', 'content' => ['blob' => ['base64' => base64_encode($unitBytes)]],
@@ -406,7 +408,7 @@ final readonly class RustProcessLifecycle
         return match ($name) {
             'check-account' => 'Check the account',
             'first-stability-read', 'second-stability-read', 'first-container-read', 'second-container-read' => 'Verify it runs',
-            'ensure-environment-folder', 'write-environment', 'remove-environment-folder' => 'Write the environment',
+            'read-environment-folder', 'ensure-environment-folder', 'write-environment', 'remove-environment-folder' => 'Write the environment',
             'pull-image' => 'Pull the image',
             'create-container' => 'Run the container',
             'stop-container' => 'Stop the container',
