@@ -1,4 +1,5 @@
 command: task:check
+chart: task/check
 target: app-dev
 sources: [gateway]
 baseline: [operations]
