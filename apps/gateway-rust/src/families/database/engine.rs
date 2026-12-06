@@ -37,7 +37,7 @@ pub(super) struct Definition {
 }
 
 /// What one kind adds to its step table: a step it polls, its own reading of receipts and the result fields of a
-/// failure. Only `database.import` has one; every other kind runs unchanged.
+/// failure. `database.import` and `database.read` have one; every other kind runs unchanged.
 pub(super) struct Extension {
     /// The step whose order is a read outside the journal, sent again until it answers a final state.
     pub poll_step: &'static str,
@@ -45,6 +45,8 @@ pub(super) struct Extension {
     pub poll_ms: i64,
     /// Reads one receipt of a step; it replaces the step's evidence.
     pub verdict: fn(&str, &Value, Option<&Value>, orbit_nats::machine::Outcome) -> Verdict,
+    /// What a step's row keeps of its proof. The final step's whole proof still goes to the projection.
+    pub step_record: fn(&str, &Value) -> Value,
     /// The result fields of a failure without evidence (a timeout, an interrupted run), by step.
     pub failure_result: fn(&str) -> Value,
 }
@@ -61,7 +63,16 @@ pub(super) enum Verdict {
 
 /// The extension of a kind, if it has one.
 fn extension(kind: &str) -> Option<&'static Extension> {
-    (kind == super::import::KIND).then_some(&super::import::EXTENSION)
+    match kind {
+        super::import::KIND => Some(&super::import::EXTENSION),
+        super::read::KIND => Some(&super::read::EXTENSION),
+        _ => None,
+    }
+}
+
+/// Whether a step is a kind's read that runs outside the journal: `database.read`'s read, which keeps no answer on the Node.
+fn unjournaled_read(kind: &str, step: &str) -> bool {
+    kind == super::read::KIND && step == super::read::READ_STEP
 }
 
 /// Whether a step is a kind's polled read.
@@ -137,8 +148,10 @@ fn order_input(
     previous: Option<&Value>,
 ) -> laravel::Result<Value> {
     let input = (def.order_input)(intent, previous)?;
-    // A polled read may run outside the journal: each send is a fresh read and it changes nothing.
-    if (def.action.outside_journal(&input) && !(def.action.read_only() && polled(kind, def.name)))
+    // A polled read, or a kind's read step, may run outside the journal: each send is a fresh read and it changes nothing.
+    if (def.action.outside_journal(&input)
+        && !(def.action.read_only()
+            && (polled(kind, def.name) || unjournaled_read(kind, def.name))))
         || (!def.action.read_only() && !def.action.receipt_fenced())
     {
         return Err(invalid("engine.order_not_journaled"));
@@ -350,10 +363,12 @@ fn mutates(kind: &str, action: Action) -> bool {
 }
 
 /// Whether the Operation's status also broadcasts on private-orbit, as PHP does for these endpoints.
+/// Kinds whose updates PHP also broadcast on `private-orbit`, not only on their own channel.
 fn fleet_broadcast(kind: &str) -> bool {
     kind == super::create::worker::KIND
         || kind == super::destroy::KIND
         || kind == super::import::KIND
+        || kind == super::read::KIND
 }
 
 fn is_recovery(run: &Run) -> bool {
@@ -783,7 +798,8 @@ pub(super) async fn on_receipt(def: &Definition, node: i64, line: Value) -> lara
         if let Some(extension) = extension(def.kind) {
             match (extension.verdict)(run.spec.name, &run.intent, run.previous.as_ref(), outcome) {
                 Verdict::Proof(proof) => {
-                    settle_step(&mut tx, &run, Some(&proof), None).await?;
+                    let record = (extension.step_record)(run.spec.name, &proof);
+                    settle_step(&mut tx, &run, Some(&record), None).await?;
                     if run.final_step {
                         return finish_receipt(tx, id, def, &mut run, &proof).await;
                     }
