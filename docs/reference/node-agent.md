@@ -64,6 +64,8 @@ The Incus and Git families follow, each on app-dev Nodes only.
 
 - **Incus instance:** Agent `0.39.0` turns on the [incus family](/reference/executor#the-incus-family) on app-dev Nodes with `incus.instance.ensure`, one Incus instance through the Incus API over its unix socket.
 - **Git primitives:** Agent `0.42.0` turns on the [git family](/reference/executor#the-git-family) with `git.fetch`, `git.checkout`, `git.ref.ensure` and `git.worktree.read` on app-dev Nodes.
+- **Git fetch through the relay:** a first `git.fetch` of a new tracking-heads repository uses the service's HTTPS relay (`HTTPS_PROXY` on the executor unit), like every other HTTPS fetch.
+- **app-prod families:** converge enables `git`, `host` and `route` on app-prod for a production clone's signed plan, beside the `host` and `incus` of `env:import`.
 - **Docker primitives:** Agent `0.42.0` turns on the [docker family](/reference/executor#the-docker-family) with `docker.container.ensure` and `docker.container.restart` on app-dev Nodes.
 - **Strict units:** Agent `0.42.0` adds `strict` to `systemd.unit.ensure` in the [host family](/reference/executor#the-host-family) and reports the `systemd.unit.strict` feature.
 
