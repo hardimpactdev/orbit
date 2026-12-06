@@ -797,8 +797,8 @@ impl Client {
         })
     }
 
-    /// Runs one statement and answers its rows, each a list of text fields. A NULL field reads as the clients printed it:
-    /// `NULL` for MySQL, the empty string for PostgreSQL.
+    /// Runs one statement and answers its rows, each a list of text fields. A `NULL` field reads as the clients printed it:
+    /// `NULL` for `MySQL`, the empty string for `PostgreSQL`.
     pub(crate) fn exec(&mut self, sql: &str) -> Result<Vec<Vec<String>>, Failure> {
         let Some(mut connection) = self.connection.take() else {
             return Err(Failure::new(self.code, format!("{} session ended", self.engine.name())));
