@@ -449,7 +449,8 @@ An online removal reads the Node's executor first. A Node that does not answer i
 A failed removal leaves the Node `failed` and its record in place. Every step reads live state at admission, so a rerun plans only what is left.
 
 - A failure before the Hub cut leaves the Node reachable: rerun `orbit node:remove <node> --force`.
-- A failure at or after the Hub cut leaves the Node unreachable: rerun with `--offline --force`. A retry after the DNS publication does not query the departing name again: the Hub no longer serves it, and the records and catalog digests prove the withdrawal.
+- A failure at or after the Hub cut leaves the Node unreachable: rerun with `--offline --force`.
+- A retry after the DNS publication does not query the departing name again. The Hub has withdrawn it, and the records and catalog digests prove that.
 
 While a removal runs or after it failed, the bus still admits the departing Node's executor on its own subjects, until the record is deleted. So a token expiry or a reconnect never fails the run.
 
