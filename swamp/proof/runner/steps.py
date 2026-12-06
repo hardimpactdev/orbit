@@ -2183,11 +2183,12 @@ ROUTE_READERS = ('app-prod', 'app-dev')
 ROUTE_SECONDS = 10
 
 
-def cli_document(run, argv, what):
-    """One JSON CLI call that must succeed: its document. A refusal or a failed Operation fails the step with its code."""
+def cli_document(run, argv, what, operation=False):
+    """One JSON CLI call that must succeed: its document. A refusal fails the step with its code, and so does an Operation
+    (`operation`) that did not succeed. A record's own `status` (an Instance's `active`) is no Operation status."""
     result = run.cli([str(item) for item in argv])
     document = result['json'] if isinstance(result['json'], dict) else {}
-    if result['rc'] != 0 or document.get('status', 'succeeded') != 'succeeded':
+    if result['rc'] != 0 or (operation and document.get('status') != 'succeeded'):
         run.failed_calls.append(failed_call(argv, result))
         detail = document.get('failed_step') or ' '.join(terminal.plain(result.get('stderr') or '').split())[-STDERR_TAIL:]
         raise Failed(f"{what}: exit {result['rc']}, status {document.get('status')}, code {error_code(document)} ({detail})")
@@ -2224,7 +2225,7 @@ def production_release(run, args):
     candidate = args.get('candidate') or default_candidate(run)
     name, preview, health = args.get('name', 'production'), args.get('preview', 'preview'), args.get('health', '/up')
     node = run.fleet.nodes['app-prod']['node_id']
-    cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone')
+    cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone', operation=True)
     instance = (cloned.get('result') or {}).get('instance_id')
     if not isinstance(instance, int):
         raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
@@ -2234,7 +2235,7 @@ def production_release(run, args):
         if step.get('phase'):
             argv.append(f"--phase={step['phase']}")
         recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
-    deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy')
+    deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy', operation=True)
     release = (deployed.get('result') or {}).get('release')
     if not release:
         raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')

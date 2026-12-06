@@ -24,6 +24,7 @@ class ProductionFleet(FakeFleet):
         super().__init__()
         self.instances = [{'id': 2, 'name': 'default', 'node_id': NODE_IDS['app-dev'], 'status': 'active'}]
         self.deploy = {'status': 'succeeded', 'result': {'release': 'f32d7019cbd0', 'commit': 'f' * 40}}
+        self.clone_status = 'succeeded'
         self.pages = {'app-prod': completed(out='200'), 'app-dev': completed(out='200')}
 
     def cli(self, args, timeout=240, form='json', node=None):
@@ -32,14 +33,14 @@ class ProductionFleet(FakeFleet):
         if args[0] == 'instance:list':
             document = {'instances': self.instances}
         elif args[0] == 'instance:clone':
-            document = {'id': 432, 'status': 'succeeded', 'result': {'instance_id': 4}}
+            document = {'id': 432, 'status': self.clone_status, 'result': {'instance_id': 4}}
         elif args[0] == 'instance:deploy-step:create':
             document = {'name': args[2], 'phase': 'before_activation'}
         elif args[0] == 'instance:deploy':
             document = {'id': 435, **self.deploy}
             code = 0 if self.deploy['status'] == 'succeeded' else 1
         elif args[0] == 'instance:show':
-            document = {'id': 4, 'domain': 'preview.nested-prod', 'production_home': '/home/orbit-app-2'}
+            document = {'id': 4, 'status': 'active', 'domain': 'preview.nested-prod', 'production_home': '/home/orbit-app-2'}
         else:
             raise AssertionError('the fake fleet does not know: ' + ' '.join(args))
         return {'rc': code, 'json': document, 'stdout': json.dumps(document), 'stderr': '', 'secs': 0.1, 'args': ['orbit', *args, '--json']}
@@ -89,6 +90,11 @@ class ProductionReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(steps.Failed, r'instance:deploy: exit 1, status failed, code deployment.not_ready \(Check the Instance candidate\)'):
             steps.production_release(self.run, {'as': 'prod'})
         self.assertEqual(self.run.failed_calls[0]['code'], 'deployment.not_ready')
+
+    def test_an_operation_that_did_not_succeed_fails_even_with_exit_0(self):
+        self.fleet.clone_status = 'cancelled'
+        with self.assertRaisesRegex(steps.Failed, r'instance:clone: exit 0, status cancelled'):
+            steps.production_release(self.run, {'as': 'prod'})
 
     def test_a_route_that_does_not_answer_200_from_a_node_is_a_failure(self):
         self.fleet.pages['app-dev'] = completed(out='500')
