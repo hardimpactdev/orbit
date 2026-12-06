@@ -3,7 +3,7 @@ and the facts a renewal changes (swamp/proof/conn/environment-renew.cases.yaml).
 import json
 import shlex
 
-from clone_lifecycle import CloneLane, ProofFailure, parsed, require
+from clone_lifecycle import CloneLane, ProofFailure, anonymous_origin, parsed, require
 
 # The folder the Node's Incus keeps an instance's logs in; `record-output` would write an exec's output under its `exec-output`.
 INCUS_LOGS = '/var/log/incus'
@@ -14,13 +14,20 @@ GATEWAY_LABEL = 'Orbit Gateway'
 
 
 class RenewLane(CloneLane):
-    """A clone lane with one engine clone, `renewed`, made through the product path with Conn on, so its create registered the
-    clone's server and the Gateway's first session on it."""
+    """One disposable Project with its seeded default and one clone, `renewed`, made through the public API on the fleet the proof
+    setup prepared (its executors and machine bus as converge installs them), with Conn on, so the clone's create registered the
+    clone's server and the Gateway's first session on it. It installs nothing of its own, unlike the clone lane's fixture, so its
+    cleanup is the batch's restore of `base`."""
 
     def setup(self, repository, branch, project_type='laravel-package', root=None):
         self.enable_conn()
-        super().setup(repository, branch, project_type, root)
-        self.renewed = self.create('renewed', 'engine')['instance']
+        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': project_type,
+                                                             'repository_url': anonymous_origin(repository), 'default_branch': branch,
+                                                             'root': root or self.ROOT})
+        require(code == 201, f'disposable project admission: HTTP {code} {error}')
+        self.project = int(project['id'])
+        self.default = self.instance('default', seed=True)
+        self.renewed = self.instance('renewed')
         found = self.db(f'SELECT environment_id FROM conn_environments WHERE instance_id={int(self.renewed)}')
         require(len(found) == 1, f'the create of Instance {self.renewed} registered no Conn server')
         self.environment = found[0]['environment_id']
@@ -28,8 +35,24 @@ class RenewLane(CloneLane):
             WHERE instance_id={int(self.renewed)}''')
         require(runtime and runtime[0]['container_server'] in PROGRAMS, f'Instance {self.renewed} records no container server')
         self.container = runtime[0]
-        self.record('renew-fixture', {'instance': self.renewed, 'environment': self.environment, 'container': self.container})
+        self.record('renew-fixture', {'project': self.project, 'default': self.default, 'instance': self.renewed,
+                                      'environment': self.environment, 'container': self.container})
         return {'env': self.environment, 'instance': self.renewed}
+
+    def instance(self, name, seed=False):
+        """One Instance of the Project on app-dev through POST /api/v1/instances, followed to its end: the first is the seeded default."""
+        admitted = self.admitted('POST', 'instances', {'project_id': self.project, 'node_id': self.node_id, 'name': name}, name + '-create')
+        operation, instance = int(admitted['id']), int(admitted['target_id'])
+        row = self.terminal(operation, seconds=1200 if seed else 600)
+        completion = (row.get('result') or {}).get('completion_operation_id')
+        if completion:
+            self.terminal(int(completion), seconds=600)
+        require(self.api('GET', f'instances/{instance}')[1]['status'] == 'active', f'Instance {instance} is not active')
+        self.record(name + '-create', {'instance': instance, 'operation': operation, 'completion': completion, 'runtime': self.runtime(instance)})
+        return instance
+
+    def cleanup(self):
+        """Nothing to undo: the fixture installed nothing, and the batch's next reset restores the fleet."""
 
     def facts(self, after=None, cleanup_seconds=0):
         """What a renewal changes, with no session in it: the Gateway's row and whether its stored session works at the server
@@ -71,7 +94,6 @@ class RenewLane(CloneLane):
 def setup(run, fleet_module, args):
     """The `renew_fixture` step: the lane, its clone, and the names the cases read (`env`, `instance`)."""
     lane = RenewLane(run, fleet_module)
-    lane.anonymous_source = True
     run.clone_lane = lane
     try:
         names = lane.setup(**args)
