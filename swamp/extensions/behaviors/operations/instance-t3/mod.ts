@@ -124,6 +124,78 @@ export async function createRegister(raw: z.input<typeof CreateArgs>, ctx: Conte
     return { dataHandles: handles };
 }
 
+const RenewArgs = z.object({
+    instance_id: z.number().int().positive(),
+    folder: z.string().regex(/^\/tmp\/orbit-ansible-[A-Za-z0-9-]+$/),
+    url: z.string().regex(/^http:\/\/[0-9.]{7,15}:[0-9]{1,5}$/),
+    environment_id: z.string().regex(/^[A-Za-z0-9._-]{1,255}$/),
+});
+const Issued = z.object({ token: z.string().min(1).max(16384) });
+
+/** A renewal never stores a session that this read of the recorded URL did not prove (docs/cli/conn/environment-renew.mmd). */
+async function prove(args: z.infer<typeof RenewArgs>, token: string) {
+    const read = async (path: string, headers: Record<string, string> = {}) => {
+        try {
+            const response = await fetch(args.url + path, { headers, signal: AbortSignal.timeout(10_000) });
+            return { status: response.status, body: await response.text() };
+        } catch {
+            throw new Error("conn.server_unreachable");
+        }
+    };
+    const served = await read("/.well-known/t3/environment");
+    let environment: z.infer<typeof Environment>;
+    try {
+        environment = Environment.parse(JSON.parse(served.body));
+    } catch {
+        throw new Error("conn.response_invalid");
+    }
+    if (environment.environmentId !== args.environment_id) throw new Error("conn.environment_mismatch");
+    const session = check(await read("/api/auth/session", { Authorization: `Bearer ${token}` }));
+    if (!GATEWAY_SCOPES.every((scope) => session.scopes.includes(scope))) {
+        throw new Error("conn.admin_scope_missing");
+    }
+    return { environment, session };
+}
+
+/**
+ * The renewal of a container's Gateway session. The Node step issued it in the container as `agent` and the copy step brought it
+ * here; this step removes that copy on every path, proves the session with one authenticated read, and only then stores it.
+ * A refusal returns its `conn.*` code as the run's public report and stores nothing.
+ */
+export async function renew(args: z.infer<typeof RenewArgs>, ctx: Context) {
+    const modelId = z.string().uuid().parse(ctx.modelId);
+    const input = RenewArgs.parse(args);
+    let report: Record<string, unknown>;
+    const handles = [];
+    try {
+        let token: string;
+        try {
+            token = Issued.parse(JSON.parse(await Deno.readTextFile(`${input.folder}/issued.json`))).token;
+        } catch {
+            throw new Error("conn.response_invalid");
+        } finally {
+            await Deno.remove(input.folder, { recursive: true }).catch(() => undefined);
+        }
+        const { environment, session } = await prove(input, token);
+        handles.push(await ctx.writeResource("session", `gateway-${input.instance_id}`, { token }));
+        report = {
+            outcome: "succeeded",
+            environment_id: environment.environmentId,
+            server_version: environment.serverVersion,
+            expires_at: session.expiresAt,
+            gateway_session: {
+                vault: "orbit-control-inputs",
+                key: `nckrtl-instance-t3-${modelId}-renew-session-gateway-${input.instance_id}-token`,
+            },
+        };
+    } catch (error) {
+        const code = error instanceof Error && /^conn\.[a-z_]{1,80}$/.test(error.message) ? error.message : "conn.response_invalid";
+        report = { outcome: "failed", error_code: code };
+    }
+    handles.push(await ctx.writeResource("terminal", "terminal", { stdout: JSON.stringify(report) }));
+    return { dataHandles: handles };
+}
+
 /**
  * The one registration method, `register`: the method name is part of the sessions' vault keys, which the Gateway reads and its grant
  * allows. A migrate passes `{instance_id, folder}`; a clone create passes the create's result inputs (`intent` among them). The
@@ -155,6 +227,12 @@ export const behavior = {
                 "Check a T3 reply and store its Gateway and Swamp sessions as native sensitive fields; for a clone create, also return the create's result",
             arguments: RegisterArgs,
             execute: register,
+        },
+        renew: {
+            description:
+                "Prove a container's renewed Gateway session over the recorded URL, then store it as a native sensitive field",
+            arguments: RenewArgs,
+            execute: renew,
         },
     },
 };
