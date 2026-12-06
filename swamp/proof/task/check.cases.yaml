@@ -197,8 +197,10 @@ cases:
       - api: {method: POST, path: ai-router/task-guard, body: {}, key: check-proof-b-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
       - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200}}
       - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
-      # The head has a file the start tree lacks: the Project command writes it before the deliverables run.
-      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo base-proof > base-proof.txt"}, expect: {status: 200}}
+      # The head has files the start tree lacks: the Project command writes them before the deliverables run. Only the test file
+      # under tests/ is overlaid onto the start (admission takes only a test file, admitted by the created file deliverable), so
+      # base-proof.txt at the root stays missing there.
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo base-proof > base-proof.txt; mkdir -p tests; echo overlay > tests/base-proof.txt"}, expect: {status: 200}}
       - api:
           method: POST
           path: tasks
@@ -209,8 +211,9 @@ cases:
             orchestration: external
             brief: "**Problem:**\n- The proof needs deliverables that must fail on the start tree.\n\n**Expected outcome:**\n- The base runs decide each deliverable.\n\n**Guardrails:**\n- Decided: proof only; no change lands."
             deliverables:
-              - {id: needs-head, type: command, description: Fails on the start., command: "test -f base-proof.txt && { test -d vendor || test -d node_modules; }", fails_on_base: true}
-              - {id: passes-anyway, type: command, description: Passes on the start too., command: "true", fails_on_base: true}
+              - {id: needs-head, type: command, description: Fails on the start., command: "test -f base-proof.txt && { test -d vendor || test -d node_modules; }", fails_on_base: true, paths: [tests/base-proof.txt]}
+              - {id: passes-anyway, type: command, description: Passes on the start too., command: "test -f tests/base-proof.txt", fails_on_base: true, paths: [tests/base-proof.txt]}
+              - {id: overlay-file, type: file, description: The overlaid test file., path: tests/base-proof.txt, change: created}
           save: {data.id: group}
           expect: {status: 201}
       - api: {method: POST, path: "tasks/${group}/start", body: {}, key: check-base-start, expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: kind, equals: instance.create}]}}
@@ -258,7 +261,9 @@ cases:
             orchestration: external
             brief: "**Problem:**\n- The proof needs an overlay path that does not exist.\n\n**Expected outcome:**\n- The check ends deliverable_invalid.\n\n**Guardrails:**\n- Decided: proof only; no change lands."
             deliverables:
-              - {id: overlay, type: command, description: Overlays a missing path., command: "true", fails_on_base: true, paths: [no/such/file.txt]}
+              # Admission takes the path because the file deliverable names it as created; nothing writes it, so the overlay fails.
+              - {id: overlay, type: command, description: Overlays a missing path., command: "true", fails_on_base: true, paths: [tests/missing-proof.txt]}
+              - {id: missing-file, type: file, description: Never written., path: tests/missing-proof.txt, change: created}
           save: {data.id: group}
           expect: {status: 201}
       - api: {method: POST, path: "tasks/${group}/start", body: {}, key: check-overlay-start, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
