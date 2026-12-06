@@ -4,6 +4,7 @@
  * (task-vm-host-incus.ts), which stays as every other case uses it.
  *
  * - `systemctl show -p NeedDaemonReload --value t3.service` prints `yes` for a container in the state's `need_reload`.
+ *   For a container in `fail_show_once` it fails once instead, as a busy container's exec can, and leaves that list.
  * - `systemctl daemon-reload` takes the container out of `need_reload`.
  * - `systemctl is-active t3.service` prints `inactive` (exit 3) for a container in `t3_inactive`, else `active`.
  * - The agent's thread list (`runuser -u agent ... node - PROGRAM`) prints one `running` thread for a container in `t3_busy`, fails
@@ -67,7 +68,12 @@ if (command[0] === "/usr/sbin/runuser" || command[1] === "is-active") {
     Deno.exit(0);
 }
 Deno.writeTextFileSync(`${folder}/calls`, JSON.stringify(Deno.args) + "\n", { append: true });
-if (command[1] === "show") {
+if (command[1] === "show" && (state.fail_show_once ?? []).includes(name)) {
+    state.fail_show_once = state.fail_show_once.filter((held: string) => held !== name);
+    Deno.writeTextFileSync(file, JSON.stringify(state));
+    console.error("Error: Failed to retrieve PID of executing child process");
+    Deno.exit(1);
+} else if (command[1] === "show") {
     console.log((state.need_reload ?? []).includes(name) ? "yes" : "no");
 } else if (command[1] === "daemon-reload") {
     state.need_reload = (state.need_reload ?? []).filter((held: string) => held !== name);

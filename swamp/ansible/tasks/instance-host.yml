@@ -151,6 +151,12 @@
         instance_t3_restart_list: /var/lib/orbit/instance-t3-restart.json
       changed_when: (t3_files.stdout | from_json).written | length > 0
       failed_when: t3_files.rc != 0
+      # One more pass after a failed one: a busy container's file or exec call can fail once while it stays in its state, and that
+      # alone failed beast's whole Node converge (operation 55208; the same input passed when replayed later). The pass rereads what it
+      # changes and keeps the restart list on disk, so a second pass repeats nothing that took; only a second failure fails the step.
+      retries: 1
+      delay: 3
+      until: t3_files.rc == 0
 
     # The running containers whose T3 reads a new drop-in at its restart in the agent folder's step.
     - name: Keep the containers whose T3 restarts for its drop-ins
