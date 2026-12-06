@@ -59,7 +59,7 @@ mod guest_conn_project;
 mod guest_conn_transport;
 mod guest_file_move;
 mod guest_check;
-pub use guest_check::{check_output_read, check_path_clear, check_receipt_read};
+pub use guest_check::{guest_output_read, guest_path_clear, guest_receipt_read};
 mod guest_dotenv_merge;
 mod guest_task;
 mod busy;

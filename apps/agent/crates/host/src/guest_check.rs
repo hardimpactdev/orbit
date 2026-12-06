@@ -1,5 +1,5 @@
-//! Reads of one task check's private files inside a verified local guest (`task.check.output.read`,
-//! `task.check.receipt.read`). Each file must be a regular file that the check's own non-root account owns, reached with no
+//! Reads of one task check's private files inside a verified local guest (`guest.output.read`,
+//! `guest.receipt.read`). Each file must be a regular file that the check's own non-root account owns, reached with no
 //! link on the way. Only the redacted tail of a command's output, or the validated part table of the delivery receipt,
 //! leaves the Node: raw bytes never do.
 
@@ -49,7 +49,7 @@ fn parse(input: &Value) -> Result<Input, Failure> {
 }
 
 fn failed(detail: impl Into<String>) -> Failure {
-    Failure::new("task.check_read_failed", detail)
+    Failure::new("guest.file_read_failed", detail)
 }
 
 /// The file at `path`, reached from the guest root with no link on the way and opened only after `fstat` saw a regular
@@ -111,13 +111,13 @@ fn tail(file: &mut std::fs::File, size: u64, limit: u64) -> std::io::Result<Vec<
     Ok(bytes)
 }
 
-/// `task.check.output.read`: the redacted tail of one command's output file. `{"state":"absent"}` when the command wrote
+/// `guest.output.read`: the redacted tail of one command's output file. `{"state":"absent"}` when the command wrote
 /// none; otherwise whole redacted lines, at most 16 KiB, and whether older output was left out.
 ///
 /// # Errors
 ///
 /// The input, guest or file is not what the check admitted.
-pub fn check_output_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
+pub fn guest_output_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let input = parse(input)?;
     let Some((guest, mut file, size)) = open(system, &input.at, &input.path, input.uid)? else {
         return Ok(json!({"state": "absent"}));
@@ -165,14 +165,14 @@ pub(crate) fn public_tail(raw: &[u8], head: Head, limit: usize) -> (String, bool
     (kept.join("\n"), raw.len() > limit)
 }
 
-/// `task.check.receipt.read`: the part table of the delivery receipt the Project check wrote. `{"parts": null}` without a
+/// `guest.receipt.read`: the part table of the delivery receipt the Project check wrote. `{"parts": null}` without a
 /// usable table: a missing, oversized or malformed receipt is no table, never a failed read. Each part keeps only its
 /// redacted name, its result and its seconds.
 ///
 /// # Errors
 ///
 /// The input or guest is not what the check admitted, or the receipt is not the check account's regular file.
-pub fn check_receipt_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
+pub fn guest_receipt_read(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let input = parse(input)?;
     let Some((guest, mut file, size)) = open(system, &input.at, &input.path, input.uid)? else {
         return Ok(json!({"parts": null}));
@@ -222,14 +222,14 @@ struct Clear {
     then: Option<String>,
 }
 
-/// `task.check.path.clear`: nothing at `path` anymore, and with `then: "directory"` a new private folder (0700) there. Both
+/// `guest.path.clear`: nothing at `path` anymore, and with `then: "directory"` a new private folder (0700) there. Both
 /// run inside the guest as the check account itself (the Incus exec API's `user` and `group`), never as root: `rm -rf` removes a link it meets,
 /// never what it names, and the account can remove only what it could remove anyway. Answers `{"cleared": true}`.
 ///
 /// # Errors
 ///
 /// The input or guest is not what the check admitted, or the removal or the new folder failed.
-pub fn check_path_clear(system: &impl System, input: &Value) -> Result<Value, Failure> {
+pub fn guest_path_clear(system: &impl System, input: &Value) -> Result<Value, Failure> {
     let clear: Clear = serde_json::from_value(input.clone()).map_err(|_| invalid("task check clear input"))?;
     let checked = parse(&json!({"at": input["at"], "uid": clear.uid, "gid": clear.gid, "path": clear.path}))?;
     if !matches!(clear.then.as_deref(), None | Some("directory")) || checked.path.matches('/').count() < 2 {

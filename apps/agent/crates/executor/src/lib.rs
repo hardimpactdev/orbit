@@ -286,9 +286,9 @@ impl Run for Families {
                 orbit_executor_instance::t3_thread_send(&system, order, std::path::Path::new(&recipient))
                     .map_or_else(|failure| Outcome::failed(failure.code), json)
             }
-            Action::TaskCheckOutputRead => host(order, orbit_executor_host::check_output_read, json),
-            Action::TaskCheckPathClear => host(order, orbit_executor_host::check_path_clear, json),
-            Action::TaskCheckReceiptRead => host(order, orbit_executor_host::check_receipt_read, json),
+            Action::GuestOutputRead => host(order, orbit_executor_host::guest_output_read, json),
+            Action::GuestPathClear => host(order, orbit_executor_host::guest_path_clear, json),
+            Action::GuestReceiptRead => host(order, orbit_executor_host::guest_receipt_read, json),
             Action::TcpConnectRead => host(order, orbit_executor_host::tcp_connect_read, json),
             Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TcpSendQueueRead => host(order, orbit_executor_host::tcp_send_queue_read, json),

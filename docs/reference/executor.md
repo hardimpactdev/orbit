@@ -217,6 +217,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `git.worktree.snapshot` | The tree of one guest work tree as it stands, through a private index | Built ([contract](#task-check-reads)) | The snapshots of `tasks.check` |
 | `grafana.admin_password.rotate` | The administrator password of one Grafana on the Node, rotated over loopback with both generations sealed to the Node | Built ([contract](#grafana-administrator-password)) | The Swamp curl steps and the Gateway-side HTTP of `metrics.credentials_reset` |
+| `guest.output.read` | The redacted tail of one check command's output file | Built ([contract](#task-check-reads)) | `tasks.check` output |
+| `guest.path.clear` | Clear one check path as the check's account, optionally leaving a private folder | Built ([contract](#task-check-reads)) | `tasks.check` scratch and receipt |
+| `guest.receipt.read` | The validated part table of one check's delivery receipt | Built ([contract](#task-check-reads)) | `tasks.check` part table |
 | `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
@@ -314,9 +317,6 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
-| `task.check.output.read` | The redacted tail of one check command's output file | Built ([contract](#task-check-reads)) | `tasks.check` output |
-| `task.check.path.clear` | Clear one check path as the check's account, optionally leaving a private folder | Built ([contract](#task-check-reads)) | `tasks.check` scratch and receipt |
-| `task.check.receipt.read` | The validated part table of one check's delivery receipt | Built ([contract](#task-check-reads)) | `tasks.check` part table |
 | `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
@@ -1551,16 +1551,16 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 - A read reaches the path from the guest root with no link on the way, and reads only an entry the check account owns.
 - A clear runs inside the guest as the check account itself. No action runs on the Node itself or as guest root.
 
-`task.check.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
+`guest.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
 
 - The output holds whole redacted lines, at most 16 KiB. Redaction also removes every standalone run of exactly 64 hex digits, as a likely credential.
 - A first partial line is dropped.
 - An over-long line becomes `[a line of N bytes omitted]`.
 - A missing file answers `{"state": "absent"}`. No raw output leaves the Node.
 
-`task.check.receipt.read` reads a delivery receipt of at most 64 KiB. It answers `{"parts": [...]}`, each part with its redacted `name`, its `result` and its `seconds`. A missing, oversized or malformed receipt answers `{"parts": null}`.
+`guest.receipt.read` reads a delivery receipt of at most 64 KiB. It answers `{"parts": [...]}`, each part with its redacted `name`, its `result` and its `seconds`. A missing, oversized or malformed receipt answers `{"parts": null}`.
 
-`task.check.path.clear` runs `rm -rf` on the path inside the guest as the check account. A link is removed, never followed. With `then: "directory"`, it then makes a new 0700 folder as that account. It answers `{"cleared": true}`.
+`guest.path.clear` runs `rm -rf` on the path inside the guest as the check account. A link is removed, never followed. With `then: "directory"`, it then makes a new 0700 folder as that account. It answers `{"cleared": true}`.
 
 `git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
 

@@ -25,8 +25,8 @@ final readonly class RustTaskCheck
     private const int OutputBytes = 16384;
 
     private const array Actions = [
-        'incus.instance.read', 'account.read', 'git.worktree.snapshot', 'task.check.path.clear', 'task.check.receipt.read',
-        'task.check.output.read', 'systemd.guest_service.start', 'systemd.guest_service.observe', 'systemd.guest_service.read',
+        'incus.instance.read', 'account.read', 'git.worktree.snapshot', 'guest.path.clear', 'guest.receipt.read',
+        'guest.output.read', 'systemd.guest_service.start', 'systemd.guest_service.observe', 'systemd.guest_service.read',
         'systemd.guest_service.stop',
     ];
 
@@ -75,7 +75,7 @@ final readonly class RustTaskCheck
         $at = ['instance' => $runtime];
         $agent = ['at' => $at, 'uid' => $uid, 'gid' => $gid];
         $git = ['worktree' => TaskInstanceWorkspace::Root, 'at' => [...$at, 'user' => 'agent']];
-        $clear = static fn (string $path, array $more = []): array => ['action' => 'task.check.path.clear', 'input' => [...$agent, 'path' => $path, ...$more], 'receipt_expect' => (object) []];
+        $clear = static fn (string $path, array $more = []): array => ['action' => 'guest.path.clear', 'input' => [...$agent, 'path' => $path, ...$more], 'receipt_expect' => (object) []];
         $observe = static fn (string $action, array $input): array => ['action' => $action, 'input' => $input, 'observe' => true];
         $receipt = self::receipt();
         $steps = [
@@ -105,13 +105,13 @@ final readonly class RustTaskCheck
             ];
         }
         $steps += [
-            'receipt' => $observe('task.check.receipt.read', [...$agent, 'path' => $receipt]),
+            'receipt' => $observe('guest.receipt.read', [...$agent, 'path' => $receipt]),
             'receipt-after' => $clear($receipt),
             'before' => $observe('git.worktree.snapshot', $git),
             'after' => [...$observe('git.worktree.snapshot', $git), 'input_from' => ['step' => 'before', 'field' => 'tree', 'target' => 'diff_from']],
         ];
         if ($command !== null) {
-            $steps['output'] = $observe('task.check.output.read', [...$agent, 'path' => $scratch.'/project.out']);
+            $steps['output'] = $observe('guest.output.read', [...$agent, 'path' => $scratch.'/project.out']);
             // A cancel or failure after an ambiguous start: find the unit by its name and stop it.
             $steps['recover-project'] = ['action' => 'systemd.guest_service.read', 'input' => ['service' => $service], 'receipt_expect' => (object) [],
                 'cleanup_after' => 'scratch-reset', 'only_before' => 'remove-project'];

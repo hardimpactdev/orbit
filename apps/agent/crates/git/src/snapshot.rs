@@ -73,7 +73,7 @@ pub fn worktree_snapshot(system: &NodeSystem, input: &Value) -> Result<Snapshot,
     let head = system.text(CODE, &tree, &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])?;
     let head = commit(head.trim())?.to_owned();
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
-    let index = git_dir.join(format!("orbit-snapshot-{}-{nanos}.index", std::process::id()));
+    let index = git_dir.join(format!("snapshot-{}-{nanos}.index", std::process::id()));
     let index_text = index.display().to_string();
     let result = snapshot(system, &tree, &git_dir, &index_text, from.as_deref());
     // The private index and its lock go whatever happened; a failed removal only leaves the user's own scratch file.
