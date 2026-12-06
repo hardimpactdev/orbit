@@ -33,6 +33,7 @@ Common failure modes:
 - **Composer fails on Ubuntu 26.04:** Requires `php-curl` and `php-xml` (installed by the role baseline).
 - **Agents emit no events:** Reverb apps carrying agent traffic must set `accept_client_events_from` to `members` ([Node agent channels](/reference/events#node-agent-channels)).
 - **Gateway reports disconnected:** Reverb reports `serving` every 5 seconds; the Gateway expires stale reports after 60 seconds (15 seconds for app operations) and clears confirmation on reboot.
+- **Caddy publication pending:** another write holds the Node, so the converge or attach answers HTTP 409 `caddy.publication_pending` with `error.details.operation_id`. Its [Node Caddy publication](/reference/operations) runs when that write ends.
 - **Converge refuses or rollback fails:** Preflight refuses Nodes missing a bindable Caddy listen address without changing state. Activation failures require forward recovery; a failed rollback returns `websocket.rollback_failed`.
 
 Override defaults in Gateway `.env` with `ORBIT_WEBSOCKET_REPOSITORY`, `ORBIT_WEBSOCKET_INSTALL_PATH`, and `ORBIT_WEBSOCKET_PORT` (the pinned server ref comes from the Gateway release).
