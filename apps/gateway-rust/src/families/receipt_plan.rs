@@ -1110,9 +1110,12 @@ pub(super) async fn advance_plan(
                         && planner.is_some()
                         && state["engine"]["receipt_outcome"]["status"] == "failed"
                     {
-                        let input: Value = serde_json::from_str(&row.input).map_err(engine::fail)?;
+                        let input: Value =
+                            serde_json::from_str(&row.input).map_err(engine::fail)?;
                         state["engine"]["receipt_result"] =
-                            super::instance_fleet::instance_sync_environment::written(&input, &steps);
+                            super::instance_fleet::instance_sync_environment::written(
+                                &input, &steps,
+                            );
                     }
                     let projected = (row.kind == analytics_update::KIND).then(|| state.clone());
                     engine::change(
