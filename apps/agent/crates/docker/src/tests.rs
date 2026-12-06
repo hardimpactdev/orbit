@@ -3557,3 +3557,19 @@ fn a_credential_kept_by_a_helper_or_store_or_unreadable_refuses_the_pull_without
     let failure = crate::pull::pull_with_config(&pull_order(&fake, "ghcr.io/acme/app:1"), &path).expect_err("refused");
     assert!(!format!("{failure:?}").contains("synthetic-secret") && !format!("{failure:?}").contains("cm9ib3Q6"));
 }
+
+#[test]
+fn a_docker_hub_host_in_the_name_uses_the_hub_credential_and_its_helper_refusal() {
+    let fake = Fake::new();
+    publish_tag(&fake, "docker.io/acme/app:1", DIGEST);
+    let token = r#"{"auths": {"https://index.docker.io/v1/": {"identitytoken": "synthetic-token"}}}"#;
+    assert!(pull_with(&fake, "docker.io/acme/app:1", token).is_ok());
+    let sent = fake.state.lock().expect("state").pull_auth.clone();
+    let credential = registry_auth_of(sent[0].as_deref().expect("the Hub credential"));
+    assert_eq!(credential["identitytoken"], "synthetic-token");
+    assert_eq!(credential["serveraddress"], "https://index.docker.io/v1/");
+    for name in ["index.docker.io/acme/app:1", "registry-1.docker.io/acme/app:1"] {
+        assert_eq!(pull_with(&fake, name, r#"{"credHelpers": {"index.docker.io": "desktop"}}"#), Err("docker.registry_auth_unsupported"), "{name}");
+    }
+    assert_eq!(fake.state.lock().expect("state").pull_auth.len(), 1, "no refused pull was sent");
+}

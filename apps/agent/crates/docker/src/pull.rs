@@ -90,9 +90,11 @@ pub(crate) fn pull_with_config(input: &Value, config: &Path) -> Result<Value, Fa
 }
 
 /// The registry of a repository name as Docker reads it: a first path part with a `.` or `:`, or `localhost`; any other
-/// name is on Docker Hub.
+/// name is on Docker Hub, and so are Docker Hub's own hosts (`docker.io`, `index.docker.io`, `registry-1.docker.io`), whose
+/// credential `docker login` keeps under `https://index.docker.io/v1/`.
 fn registry_of(name: &str) -> &str {
     match name.split_once('/') {
+        Some(("docker.io" | "index.docker.io" | "registry-1.docker.io", _)) => DOCKER_HUB,
         Some((first, _)) if first.contains(['.', ':']) || first == "localhost" => first,
         _ => DOCKER_HUB,
     }
