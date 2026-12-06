@@ -1857,14 +1857,12 @@ def start_grafana(run, node):
     if done.returncode:
         raise Infra(f'cannot start Grafana on {node} again: {(done.stderr or done.stdout).strip()[-200:]}')
     run.__dict__.get('grafana_stopped', set()).discard(node)
-    for _ in range(60):
-        health = run.fleet.sh(node, shlex.join(['docker', 'inspect', '--format', '{{.State.Health.Status}}', GRAFANA_CONTAINER]), timeout=20)
-        if health.stdout.strip() in ('healthy', '') and health.returncode == 0:
-            ready = run.fleet.sh(node, "ss -ltn | grep -q ':3000 '", timeout=20)
-            if ready.returncode == 0:
-                return
-        time.sleep(2)
-    raise Infra(f'Grafana on {node} did not come back after grafana_up')
+    # Grafana answers once its port listens and its health check, when it has one, says healthy.
+    wait = ('until [ "$(docker inspect --format \'{{if .State.Health}}{{.State.Health.Status}}{{else}}healthy{{end}}\' "$1")" = healthy ] '
+            '&& ss -ltn | grep -q ":3000 "; do sleep 2; done')
+    ready = run.fleet.sh(node, f'timeout 120 sh -c {shlex.quote(wait)} sh {GRAFANA_CONTAINER}', timeout=130)
+    if ready.returncode:
+        raise Infra(f'Grafana on {node} did not come back after grafana_up')
 
 
 def restart_grafana(run):
