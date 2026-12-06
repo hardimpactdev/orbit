@@ -26,7 +26,7 @@ final readonly class ShowAiRouterStatusAction
             $this->state->enabled(),
             $this->state->nodeId(),
             $this->state->cacheConnection(),
-            $pending ? null : $this->snapshots->snapshot()?->collectedAt,
+            $pending ? null : $this->snapshots->lastCollectedAt(),
             AiRouterHostname::Value,
             $pending,
         );
