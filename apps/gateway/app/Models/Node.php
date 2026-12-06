@@ -50,6 +50,7 @@ use Illuminate\Database\Eloquent\Relations\MorphMany;
  * @property array<string, mixed>|null $settings
  * @property array<string, mixed>|null $id_ranges
  * @property string|null $agent_secret_hash
+ * @property string|null $agent_secret_pending_hash
  * @property int|null $ssh_jump_node_id
  * @property-read Collection<int, NodeRole> $roles
  * @property-read Collection<int, ToolManagerRecord> $toolManagers
@@ -79,6 +80,7 @@ final class Node extends Model
     #[\Override]
     protected $hidden = [
         'agent_secret_hash',
+        'agent_secret_pending_hash',
     ];
 
     /** @var list<string> */
@@ -261,6 +263,7 @@ final class Node extends Model
             'primary_agent' => 'boolean',
             'ci_nested_hosting' => 'boolean',
             'agent_secret_hash' => NodeAgentSecretHash::class,
+            'agent_secret_pending_hash' => NodeAgentSecretHash::class,
         ];
     }
 }
