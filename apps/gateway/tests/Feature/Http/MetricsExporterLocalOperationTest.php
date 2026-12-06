@@ -305,3 +305,29 @@ it('refuses a credential reset that reaches PHP instead of the Rust metrics fami
     'metrics family selected' => ['metrics'],
     'all families off' => [''],
 ]);
+
+it('hands a credential reset receipt to the Rust worker, while other local plans keep dropping theirs', function (): void {
+    config(['orbit.rust_engine_socket' => '/test/engine.sock']);
+    $now = now()->getTimestampMs();
+    $local = function (string $kind, array $input, string $lock) use ($now): Operation {
+        $operation = Operation::query()->create([
+            'operation_version' => 1, 'kind' => $kind, 'target_type' => 'metrics', 'target_id' => $this->target->id,
+            'node_id' => $this->target->id, 'input' => $input, 'status' => 'running', 'lock_key' => $lock,
+        ]);
+        $operation->forceFill(['state' => ['engine' => ['owner' => 'rust', 'local_plan' => $kind === 'metrics.credentials_reset' ? $kind : RustLocalOperation::MetricsExporter,
+            'deadline_ms' => $now + 900_000, 'budget_seconds' => 900, 'start_pending' => false], 'swamp_run_id' => 'engine-'.$operation->id]])->save();
+
+        return $operation->refresh();
+    };
+    $reset = $local('metrics.credentials_reset', ['address' => '10.44.0.2', 'pending_fingerprint' => str_repeat('a', 64)], MetricsMutationFence::LockKey);
+    expect(RustLocalOperation::owns($reset))->toBeTrue()
+        ->and(RustLocalOperation::receivesReceipts($reset))->toBeTrue();
+
+    Http::fake(['*/engine/receipt' => Http::response(null, 204)]);
+    $receipt = ['node' => $this->target->id, 'line' => ['operation' => $reset->id.':rotate', 'status' => 'output', 'stdout' => '{"verified":true}']];
+    expect(app(App\Infrastructure\Engine\RustEngineWorker::class)->deliverIfOwned($reset->id, 'receipt', $receipt))->toBeTrue();
+    Http::assertSent(fn ($request): bool => str_ends_with($request->url(), '/engine/receipt')
+        && $request['line']['operation'] === $reset->id.':rotate');
+
+    expect(RustLocalOperation::receivesReceipts(Operation::query()->make(['kind' => 'metrics.exporter_enable'])))->toBeFalse();
+});

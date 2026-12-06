@@ -2028,7 +2028,7 @@ The input names `address`, `port`, `user` and `pending_sha256`. The `address` mu
 
 The action refuses a pair that does not open for this order with `grafana.credential_invalid`. It also refuses a pending password that does not match `pending_sha256` with that code. A missing or unsafe key file fails with `grafana.recipient_unavailable`.
 
-First the action logs in with the pending password (`GET /api/user`). Only a definite `401` lets it change the password (`PUT /api/user/password`). The change uses the active password as the credential and as Grafana's old-password guard. Then the action logs in with the pending password again. Every request stays on the loopback interface, takes no proxy and follows no redirect.
+First the action logs in with the pending password (`GET /api/user`). Only a definite `401` lets it change the password (`PUT /api/user/password`). The change uses the active password as the credential and as Grafana's old-password guard. Then the action logs in with the pending password again. Every request leaves from the loopback address on the loopback interface, takes no proxy and follows no redirect.
 
 When the pending password already logs in as the administrator, nothing changes. An answer the action cannot read never leads to a change. The action never sends the change twice.
 

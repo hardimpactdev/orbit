@@ -67,6 +67,15 @@ final readonly class RustLocalOperation
         return self::binding($operation) !== null;
     }
 
+    /**
+     * Whether the local plan sends executor orders, so its receipts belong to the Rust worker. The credential reset runs one
+     * `rotate` step on the Metrics Node's executor; every other local plan has no engine steps, and a receipt for it has no reader.
+     */
+    public static function receivesReceipts(Operation $operation): bool
+    {
+        return $operation->kind === self::MetricsCredentialReset && self::owns($operation);
+    }
+
     /** @return array{deadline_ms: int, budget_seconds: int, start_pending: bool}|null */
     public static function binding(Operation $operation): ?array
     {

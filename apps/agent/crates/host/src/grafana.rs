@@ -194,8 +194,11 @@ impl<'a> LocalGrafana<'a> {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST);
-        // A local destination routes over loopback. Pinning the socket there keeps a removed address from routing the
-        // passwords off the machine between the check and the request.
+        // A local destination routes over loopback. Pinning the socket to `lo` with a loopback source keeps the passwords on
+        // the machine even if the address goes away between the check and the request: a loopback source cannot leave it.
+        // The source must be the loopback address: bound to `lo`, a connection from the Grafana address itself never completes.
+        let source = if target.is_ipv4() { IpAddr::from([127, 0, 0, 1]) } else { IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]) };
+        let builder = builder.local_address(source);
         #[cfg(target_os = "linux")]
         let builder = builder.interface("lo");
         let client = builder.build().map_err(|_| ())?;
