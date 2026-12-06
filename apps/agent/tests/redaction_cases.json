@@ -1098,5 +1098,15 @@
         "name": "JWT at line start",
         "input": "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJvcmJpdCJ9.",
         "expected": "[REDACTED]"
+    },
+    {
+        "name": "GitHub token wrapped in a console error box",
+        "input": "In BaseIO.php line 143:\n                                                                               \n  Your github oauth token for github.com contains invalid characters: \"ghs_ABCDEFGHIJKLMNOPQRSTUVWX_eyJhbGciOiJSUzI1NiJ9.eyJpYXQiOjE3NjIzMzQ2NjV9.sig-na  \n  ture_ok\"                                                                     \n",
+        "expected": "In BaseIO.php line 143:\n                                                                               \n  Your github oauth token for github.com contains invalid characters: \"[REDACTED]\"                                                                     \n"
+    },
+    {
+        "name": "plain lines after a GitHub token stay",
+        "input": "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\nDone\nvendor",
+        "expected": "token [REDACTED]\nDone\nvendor"
     }
 ]

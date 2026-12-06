@@ -25,8 +25,11 @@ struct Patterns {
     begin: Regex,
     end: Regex,
     github: Regex,
+    continuation: Regex,
+    after_continuation: Regex,
     jwt: Regex,
     word: Regex,
+    escape: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -61,8 +64,14 @@ fn patterns() -> &'static Patterns {
             // The leading group stands in for the Gateway's `(?<![A-Za-z0-9])`.
             github: compile(r"(?-u)(\A|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_[A-Za-z0-9_]{20,})"),
             // A JSON Web Token: two base64url segments that start `eyJ`, then the signature.
+            // A console error box wraps a token over padded lines: each further piece has the box margin on both sides.
+            continuation: compile(r"(?-u)\A[ \t]{2,}\r?\n[ \t]{2,}[A-Za-z0-9_.-]+"),
+            // What must follow a piece for it to be one (the Gateway's lookahead): an optional quote, the margin, the line end.
+            after_continuation: compile(r#"(?-u)\A["']?[ \t]{2,}(?:\r?\n|\z)"#),
             jwt: compile(r"(?-u)(\A|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
             word: compile(r"(?-u)[A-Za-z0-9]+"),
+            // A terminal escape sequence (CSI): colour and cursor codes carry no evidence and would split a token from its margin.
+            escape: compile(r"(?-u)\x1b\[[0-?]*[ -/]*[@-~]"),
         }
     })
 }
@@ -74,11 +83,13 @@ pub fn redact_text(text: &str) -> String {
     into_string(redact_after_pem(&pem))
 }
 
-/// [`redact_text`], and first every standalone run of exactly 64 hexadecimal digits, as the Gateway's `redactText` does with
+/// [`redact_text`], after dropping terminal escape sequences and every standalone run of exactly 64 hexadecimal digits, as the Gateway's `redactText` does with
 /// `credentialHex`: for command output, where such a run is more likely a credential than a digest worth keeping.
 pub fn redact_credentials(text: &str) -> String {
     let p = patterns();
-    let bytes = text.as_bytes();
+    // Escape sequences go first, so a colour code never shields a token, and none is kept in stored output.
+    let stripped = p.escape.replace_all(text.as_bytes(), b"".as_slice());
+    let bytes: &[u8] = &stripped;
     let mut out = Vec::with_capacity(bytes.len());
     let mut copied = 0;
     for word in p.word.find_iter(bytes) {
@@ -89,7 +100,15 @@ pub fn redact_credentials(text: &str) -> String {
         }
     }
     out.extend_from_slice(&bytes[copied..]);
-    redact_text(&into_string(out))
+    let text = redact_text(&into_string(out));
+    // A tail cut inside a PEM block holds its end without its start: everything through the last `-----END ...-----` goes.
+    match text.rfind("-----END ") {
+        Some(end) => {
+            let tail = &text[end + 9..];
+            tail.find("-----").map_or_else(|| tail.to_owned(), |close| tail[close + 5..].to_owned())
+        }
+        None => text,
+    }
 }
 
 fn redact_after_pem(text: &[u8]) -> Vec<u8> {
@@ -97,13 +116,38 @@ fn redact_after_pem(text: &[u8]) -> Vec<u8> {
     let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
     let text = replace_authorization(p, &text);
     let text = p.bearer.replace_all(&text, b"Bearer [REDACTED]".as_slice());
-    let text = p.github.replace_all(&text, b"${1}[REDACTED]".as_slice());
+    let text = replace_github(p, &text);
     let text = p.jwt.replace_all(&text, b"${1}[REDACTED]".as_slice());
     let text = p.env.replace_all(&text, b"${1}=[REDACTED]".as_slice());
     let text = p.json.replace_all(&text, b"${1}\"[REDACTED]\"".as_slice());
     p.colon
         .replace_all(&text, b"${1}: [REDACTED]".as_slice())
         .into_owned()
+}
+
+/// Each bare GitHub token, with up to six pieces a console error box wrapped onto further padded lines, becomes one marker.
+fn replace_github(patterns: &Patterns, text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(captures) = patterns.github.captures_at(text, at) {
+        let whole = captures.get(0).expect("group 0 always matches");
+        let start = whole.start() + captures.get(1).map_or(0, |prefix| prefix.len());
+        let mut end = whole.end();
+        for _ in 0..6 {
+            let Some(piece) = patterns.continuation.find(&text[end..]) else { break };
+            if !patterns.after_continuation.is_match(&text[end + piece.end()..]) {
+                break;
+            }
+            end += piece.end();
+        }
+        out.extend_from_slice(&text[copied..start]);
+        out.extend_from_slice(REDACTED.as_bytes());
+        copied = end;
+        at = end;
+    }
+    out.extend_from_slice(&text[copied..]);
+    out
 }
 
 /// PCRE rejects a start position whose value begins with `[REDACTED]` (ASCII case-insensitive) and
@@ -210,6 +254,19 @@ mod credential_tests {
         assert_eq!(redact_credentials(&commit), commit);
         // The default keeps digests: the executor's own lines name them.
         assert_eq!(redact_text(&digest), digest);
+    }
+
+    #[test]
+    fn command_output_drops_escape_codes_so_none_shields_a_token() {
+        assert_eq!(redact_credentials("\x1b[31mghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\x1b[0m failed"), "[REDACTED] failed");
+        assert_eq!(redact_credentials("\x1b[1;33meyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkw.sig\x1b[0m"), "[REDACTED]");
+        assert_eq!(redact_credentials(&format!("key \x1b[31m{}\x1b[0m end", "a".repeat(64))), "key [REDACTED] end");
+        assert_eq!(redact_credentials("\x1b[32mPASS\x1b[0m tests/Unit"), "PASS tests/Unit");
+    }
+
+    #[test]
+    fn a_tail_cut_inside_a_pem_block_keeps_only_what_follows_its_end() {
+        assert_eq!(redact_credentials("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\nnext"), "\nnext");
     }
 }
 
