@@ -1096,7 +1096,9 @@ def install_shim(run, node):
 
 def release_lock(run, node):
     """End the lock that `busy_node` holds (its holder leads its own process group): the stalled writes go on."""
-    run.fleet.sh(node, f'kill -- -$(cat {SHIM_DIR}/holder.pid) 2>/dev/null; true')
+    run.fleet.sh(node, f'kill -- -$(cat {SHIM_DIR}/holder.pid) 2>/dev/null; '
+                       # On an nft Node the holder paused the executor: resume it even if the holder is gone.
+                       'p=$(systemctl show -p MainPID --value orbit-executor 2>/dev/null); [ "${p:-0}" -gt 0 ] && kill -CONT "$p"; true')
 
 
 def remove_shim(run, node):
@@ -1171,8 +1173,9 @@ def busy_node(run, args):
     if node_backend(run, node) == 'nft':
         # Orbit's nftables table runs no ufw program to stall: pause the executor instead, so the order stays in flight and the
         # Operation holds the Node. The holder resumes it when it ends, at the timeout or when the case's cleanup ends it.
-        resume = 'pkill -CONT -f "orbit-executor serve"'
-        script = f'pkill -STOP -f "orbit-executor serve"; trap \'{resume}\' EXIT TERM; sleep {seconds}'
+        # By the unit's main PID: a `pkill -f` pattern would match this holder's own command line and stop it too.
+        script = (f'p=$(systemctl show -p MainPID --value orbit-executor); [ "$p" -gt 0 ] || exit 1; '
+                  f'kill -STOP "$p"; trap \'kill -CONT "$p"\' EXIT TERM; sleep {seconds}')
         holder = f'setsid nohup sh -c {shlex.quote(script)} >/dev/null 2>&1 </dev/null & echo $! > {SHIM_DIR}/holder.pid'
     else:
         holder = f'setsid nohup flock -x {SHIM_DIR}/stall sleep {seconds} >/dev/null 2>&1 </dev/null & echo $! > {SHIM_DIR}/holder.pid'
@@ -1920,7 +1923,8 @@ def rule(run, args):
             source = source[:-3]
     else:
         source = args.get('from', 'any')
-    body = {'port': port, 'protocol': protos[0] if len(protos) == 1 else 'any'}
+    # Both protocols: the API takes no `protocol` at all (it records `any`).
+    body = {'port': port, **({'protocol': protos[0]} if len(protos) == 1 else {})}
     if source != 'any':
         body['source'] = source
     node_id = run.value(f'{node}.id')

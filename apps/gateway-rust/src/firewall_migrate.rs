@@ -286,6 +286,8 @@ pub(crate) fn plan(docker: bool, shadow: &Value, enforce: &Value, wireguard: Opt
 /// - `confirm` goes only after a new TCP connection to the Node's SSH over `WireGuard` succeeded: without the confirm the
 ///   executor restores the shadow policy by itself.
 /// - A file step's inline content is published to the Node's content store first.
+/// - A policy goes as a blob of its JSON: a Node's whole policy outgrows an order's 4096 bytes. Its digest is its content's,
+///   so a resend names the same blob.
 pub(crate) async fn order_input(_id: i64, step: &StepRow, recorded: &Value, outputs: &Outputs) -> laravel::Result<Result<Value, &'static str>> {
     let mut order = recorded.clone();
     match step.name.as_str() {
@@ -313,7 +315,10 @@ pub(crate) async fn order_input(_id: i64, step: &StepRow, recorded: &Value, outp
         }
         _ => {}
     }
-    if step.action == "file.ensure" {
+    if step.action == engine::POLICY_ACTION {
+        order = json!({"blob": {"content": order.to_string()}});
+    }
+    if step.action == "file.ensure" || step.action == engine::POLICY_ACTION {
         engine::put_content(step.node_id, &mut order).await?;
     }
     Ok(Ok(order))

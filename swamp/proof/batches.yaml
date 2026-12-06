@@ -30,6 +30,8 @@ batches:
     summary: As nft-fleet, and every Node also has an IPv6 address on the proof bridge.
     setup:
       - ipv6_addresses: {nodes: [gateway, app-dev, app-prod]}
+      # The IPv6 proof-network rule must be in the agents' ufw fact, or the migration does not adopt it.
+      - agent_report: {node: [gateway, app-dev, app-prod]}
       - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
   nft-full-list:
     summary: As nft-fleet, and no case of the same run has made an operator rule. For a case that checks the complete list.

@@ -186,7 +186,7 @@ cases:
       - probe: {from: gateway, to: app-dev, port: "${outside}", expect: blocked}
       - probe: {from: app-prod, to: app-dev, port: ["${range.lo}", "${range.mid}", "${range.hi}"], expect: blocked}
       - probe: {from: "${sources}", to: app-dev, port: "${control}", expect: connect}
-      - record: {list: firewall:list, node: app-dev, where: {port: "${range.spec}", status: active}, count: 1}
+      - record: {list: firewall:list, node: app-dev, where: {action: allow, port: "${range.spec}", status: active}, count: 1}
       - rules: {on: app-dev, family: 4, rows: [{to: "${range.spec}/tcp", action: ALLOW, from: "${gateway.src}"}, {ref: deny-range}]}
       - unchanged: {since: act, except: {port: "${range.spec}"}}
     negative:

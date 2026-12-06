@@ -33,7 +33,7 @@ An operator rule renders on the input hook. It renders on the forward hook too, 
 
 The executor's lockout floor comes before all of it. An operator rule is named `orbit:rule-<id>` in the table; its label stays in the record, so a label change never changes the Node. A rule with protocol `any` and a port renders once for TCP and once for UDP.
 
-The policy carries a generation. The Gateway keeps the last generation and the hash of the policy's content on the Node (`firewall_generation`, `firewall_policy_sha`). A change that leaves the content as it was sends the same generation, and the executor answers 0 changes: the Operation succeeds with `skipped: firewall.rule_exists`. A removal always changes the content, so it never skips on `nft`. The policy is computed once per Operation and kept in its state, so a resend of the step signs the same policy.
+The policy carries a generation. The Gateway keeps the last generation and the hash of the policy's content on the Node (`firewall_generation`, `firewall_policy_sha`). A change that leaves the content as it was sends the same generation, and the executor answers 0 changes: the Operation succeeds with `skipped: firewall.rule_exists`. A removal always changes the content, so it never skips on `nft`. The policy is computed once per Operation and kept in its state, so a resend of the step signs the same policy. The order carries it as a blob in the Node's content store, because a whole policy outgrows an order's 4096 bytes; the blob's digest is its content's, so a resend names the same blob.
 
 A catalog rule the policy cannot express refuses the change with `409 firewall.policy_unrenderable`.
 
