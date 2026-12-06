@@ -42,7 +42,7 @@ When a sleep stops rather than freezes the container, the command says that its 
 
 The Instance must be a development container. No other lifecycle work may run in it. Planned: a production Instance is accepted too, and the command puts its live release container to sleep ([Production containers](/reference/production-containers#sleep-and-wake)).
 
-A task blocks sleep only while its agent is live. A live session is idle, working, or asking for input, and its last report is within one turn (3,600 seconds). An unfinished turn that started within that bound also counts, because the session stays working until the turn ends. A failed or done session does not count. A live session whose last report is older than one turn does not count either.
+An active task blocks sleep before its first session, between turns, and while it waits for input. If its newest session failed, or was idle or working and last reported more than one turn ago (3,600 seconds), the Instance can sleep. An unfinished turn that started within that time still blocks sleep.
 
 Sleeping an Instance that already sleeps runs again and changes nothing. If the freeze fails and the container still runs, Orbit removes the marker. If signed sleep fails after freezing, it reports the failure and keeps the marker and swap state. Wake the Instance through the same engine.
 

@@ -198,10 +198,8 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
     }
 
     /**
-     * A top-level task of the Instance whose agent is live. The task status stays as recorded. A session counts while it is
-     * idle, working or asking for input and its last report is inside one turn, or while an unfinished turn that started inside
-     * that bound holds the thread. A failed or done session does not count, and neither does a report older than one turn
-     * (docs/cli/instance/sleep.mdx).
+     * An active top-level task keeps its Instance awake between turns and while it waits for input. A failed session or
+     * stale idle or working report releases that guard once no recent unfinished turn holds a thread.
      */
     public static function hasActiveTask(Instance $instance): bool
     {
@@ -210,9 +208,18 @@ abstract readonly class InstancePower implements DirectOperationProjection, Dire
             return false;
         }
         $since = now()->subSeconds(TaskTurn::TurnSeconds);
+        $latest = AgentThread::query()->whereIn('task_group_id', $tasks)->selectRaw('max(id)')->groupBy('task_group_id');
+        $threads = AgentThread::query()->whereIn('id', $latest)->get(['task_group_id', 'state', 'observed_at'])->keyBy('task_group_id');
 
-        return AgentThread::query()->whereIn('task_group_id', $tasks)->whereIn('state', AgentThreadState::live())
-            ->where('observed_at', '>=', $since)->exists()
+        return array_any($tasks, static function (int $task) use ($threads, $since): bool {
+            $thread = $threads->get($task);
+
+            return match ($thread?->state) {
+                AgentThreadState::Failed => false,
+                AgentThreadState::Idle, AgentThreadState::Working => $thread->observed_at?->lt($since) !== true,
+                AgentThreadState::Done, AgentThreadState::AskingForInput, null => true,
+            };
+        })
             || Operation::query()->where('target_type', OperationKinds::TaskGroupTarget)->whereIn('target_id', $tasks)
                 ->whereNotIn('status', OperationStatus::terminalValues())
                 ->where(static fn (Builder $query) => $query->where('started_at', '>=', $since)

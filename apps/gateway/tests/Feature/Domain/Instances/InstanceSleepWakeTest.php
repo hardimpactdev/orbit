@@ -58,8 +58,8 @@ beforeEach(function (): void {
     Http::preventStrayRequests();
 });
 
-/** A running development clone of a container default, with its own T3 port. A task-owned clone's agent is live unless `$agent` says otherwise. */
-function sleepingClone(bool $taskOwned = false, string $agent = 'live'): Instance
+/** A running development clone of a container default, with its own T3 port. */
+function sleepingClone(bool $taskOwned = false, string $agent = 'done'): Instance
 {
     $node = containerDefaultNode();
     $project = containerDefaultProject(ProjectType::LaravelApp, '8.5');
@@ -74,7 +74,8 @@ function sleepingClone(bool $taskOwned = false, string $agent = 'live'): Instanc
                 'dead' => [AgentThreadState::Failed, now()],
                 'stale' => [AgentThreadState::Working, now()->subSeconds(TaskTurn::TurnSeconds + 1)],
                 'asking' => [AgentThreadState::AskingForInput, now()],
-                default => [AgentThreadState::Working, now()],
+                'older done' => [AgentThreadState::Done, now()->subDay()],
+                default => [AgentThreadState::Done, now()],
             };
             AgentThread::query()->create(['task_group_id' => $owner, 'role' => 'implementer', 'driver' => 't3', 'runtime_key' => 'task:'.$owner,
                 'external_id' => 'session-'.$owner, 'state' => $state, 'observed_at' => $observed]);
@@ -214,11 +215,12 @@ it('refuses sleep while a task agent is live and admits a running task whose age
     }
     expect($task->refresh()->status)->toBe(TaskGroupStatus::Running);
 })->with([
-    'live' => ['live', true],
+    'between turns' => ['done', true],
+    'between turns for more than an hour' => ['older done', true],
     'asking' => ['asking', true],
     'dead' => ['dead', false],
     'stale' => ['stale', false],
-    'no session' => ['none', false],
+    'no session yet' => ['none', true],
 ]);
 
 it('treats an unfinished turn inside its bound as a live agent and an older turn as stale', function (int $age, bool $blocks): void {
