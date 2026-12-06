@@ -7,6 +7,10 @@
 # fixture server proof-pgsql, a ClickHouse Process and the analytics role, which runs Plausible at the default pin 3.2.1. The cases run
 # in file order on that one role: the update to 3.2.2, then the cases that start from it.
 #
+# Labelled workaround (not product setup): when the role's first convergence ends failed, the fixture converges it once more through
+# the same endpoint. Plausible's first start can outlast role add's 60 s health wait on a loaded host (a finding for the analytics
+# role track).
+#
 # Case inputs (labelled, never product setup): `plausible_fault park_main` leaves what an interrupted earlier update left (historical:
 # its stop-aside done, its create never run); `plausible_fault stop_clickhouse` is an outside fault that fails Plausible's health while
 # its container keeps running; `plausible_fault plant_migrate` leaves another Operation's migrate one-shot running (historical: a

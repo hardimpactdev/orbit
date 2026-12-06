@@ -16,8 +16,8 @@
 //! - [`boot_read`] (`machine.boot.read`): the kernel boot id, read only.
 //! - [`machine_reboot`] (`machine.reboot`): one reboot of this machine, once for the step reference the order carries,
 //!   recorded in the marker file the order names.
-//! - [`mysql_database_ensure`], [`mysql_dump`], [`mysql_role_ensure`], [`mysql_grant_ensure`], [`mysql_restore`]: one
-//!   `MySQL` database, its snapshot, one `MySQL` role, or one privilege set of one role on one database.
+//! - [`mysql_dump`] (`mysql.dump`) and [`mysql_restore`] (`mysql.restore`): one snapshot of one `MySQL` database, written
+//!   or loaded back through sqlx.
 //! - [`package_ensure`] (`package.ensure`): one Debian package at one exact version, or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
@@ -36,9 +36,8 @@
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
 //!   namespace of one Incus instance on it.
 //! - [`cgroup_busy_read`] (`cgroup.busy.read`): whether one cgroup has a live member process, read only.
-//! - [`postgres_database_ensure`], [`postgres_dump`], [`postgres_role_ensure`], [`postgres_grant_ensure`],
-//!   [`postgres_restore`]: one `PostgreSQL` database, its snapshot, one role, or one privilege set of one role on one
-//!   database.
+//! - [`postgres_dump`] (`postgres.dump`) and [`postgres_restore`] (`postgres.restore`): one snapshot of one `PostgreSQL`
+//!   database, written or loaded back through sqlx.
 //! - [`tcp_connect_read`] (`tcp.connect.read`): one TCP handshake from an explicit local source.
 //! - [`tcp_listen_read`] (`tcp.listen.read`): the listeners on one address or one port, read only.
 //! - [`user_tty_read`] (`user.tty.read`): whether one session or one tty is active, read only.
@@ -169,9 +168,7 @@ mod unit_ensure_at_tests;
 #[cfg(test)]
 mod row2_tests;
 #[cfg(test)]
-mod mysql_tests;
-#[cfg(test)]
-mod postgres_tests;
+mod snapshot_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -198,7 +195,7 @@ pub use veth::{veth_pair_ensure, PairIdentity, VethPair};
 pub use ipv4_address::{ipv4_address_ensure, Ipv4Address};
 pub use ipv4_route::{ipv4_route_ensure, Ipv4Route};
 pub use config::config_apply;
-pub use mysql::{mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore, mysql_role_ensure};
+pub use mysql::{mysql_dump, mysql_restore};
 pub use dotenv::{dotenv_ensure, dotenv_ensure_report};
 pub use download::download_ensure;
 pub use file_version::file_version_check;
@@ -252,7 +249,7 @@ pub use sql_load::{database_dump_load_read, database_dump_load_start};
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};
 pub use valkey::{valkey_acl_file_create, valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_authenticate, valkey_endpoint_read};
-pub use postgres::{postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore, postgres_role_ensure};
+pub use postgres::{postgres_dump, postgres_restore};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -985,6 +982,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
         (5, "file.ensure", &["file.ensure.path_guard"]),
         (5, "file.sealed.ensure", &["file.sealed.ensure_numeric_owner"]),
+        // `file.sealed.ensure` opens a recipient file in base64 text, as converge writes it, beside the raw 32 bytes.
+        (5, "file.sealed.ensure", &["file.sealed.ensure_recipient_base64"]),
         (5, "file.private.match", &["file.private.match_numeric_owner"]),
         (5, "postgres.role.create", &["postgres.role.create_attempt"]),
         (5, "postgres.database.create", &["postgres.database.create_attempt"]),

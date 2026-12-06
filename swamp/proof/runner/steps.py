@@ -556,14 +556,23 @@ def record(run, args):
 
 
 def service(run, args):
+    """`active` or `inactive` checks a unit; `stop` and `start` change it. A unit the case stopped is started again in the case's
+    cleanup, so a failed case does not leave it down."""
     node = nodes_of(run, 'service', args['on'])[0]
-    if args['state'] not in ('active', 'inactive', 'stop'):
-        raise Infra('service state is active, inactive or stop')
-    command = ['systemctl', 'stop' if args['state'] == 'stop' else 'is-active', args['name']]
-    done = run.fleet.sh(node, shlex.join(command))
+    if args['state'] not in ('active', 'inactive', 'stop', 'start'):
+        raise Infra('service state is active, inactive, stop or start')
+    verb = args['state'] if args['state'] in ('stop', 'start') else 'is-active'
+    done = run.fleet.sh(node, shlex.join(['systemctl', verb, args['name']]))
     run.evidence_text('service-' + args['name'] + '.txt', done.stdout + done.stderr)
+    stopped = run.__dict__.setdefault('stopped_services', [])
     if args['state'] == 'stop':
+        if done.returncode == 0 and (node, args['name']) not in stopped:
+            stopped.append((node, args['name']))
         return [] if done.returncode == 0 else [f'service {node}: stop failed: {done.stderr}']
+    if args['state'] == 'start':
+        if done.returncode == 0 and (node, args['name']) in stopped:
+            stopped.remove((node, args['name']))
+        return [] if done.returncode == 0 else [f'service {node}: start failed: {done.stderr}']
     return [] if done.stdout.strip() == args['state'] else [f'service {node} {args["name"]}: {done.stdout.strip()}, expected {args["state"]}']
 
 
@@ -1219,6 +1228,9 @@ def cleanup(run):
     for process in run.background:
         process.finish(CLEANUP_SECONDS)
     run.background.clear()
+    for node, name in getattr(run, 'stopped_services', ()):
+        run.fleet.sh(node, shlex.join(['systemctl', 'start', name]))
+    run.__dict__.pop('stopped_services', None)
     for node in sorted(run.shimmed):
         remove_shim(run, node)
     if lane := getattr(run, 'clone_lane', None):
@@ -1476,6 +1488,35 @@ def database_facts(run, args):
     return check_json(facts, args.get('expect') or [])
 
 
+def websocket_facts(run, args):
+    """What the WebSocket registry holds and whether the nested Reverb serves an app (tools/swamp-proof-guest/websocket-facts.php on
+    the nested Gateway): `registry` (the revision, the app names, the websocket.app_create Operations), `app` (one app's stored shape),
+    `operation` (kind, status, error code and engine owner), `serving` with `seconds` (waits for the no-runtime rule to answer that
+    value) or `reverb` (joins Reverb with the app's key and subscribes to a private channel signed with its stored secret). `expect`
+    checks paths of the facts; `save` binds values of them. No secret leaves the guest."""
+    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb') if key in args]
+    if len(modes) != 1:
+        raise Infra('websocket_facts needs one of registry, app, operation, serving or reverb')
+    request = {modes[0]: args[modes[0]]}
+    if 'seconds' in args:
+        request['seconds'] = args['seconds']
+    if modes[0] == 'reverb':
+        peer = fleet_module.NESTED_GATEWAY
+        request.update({'gateway': f'https://{peer}', 'peer': peer, 'reverb_address': peer, 'ca': fleet_module.NODE_HOME + '/.orbit/ca/root.pem'})
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/websocket-facts.php']))
+    done = run.fleet.sh('gateway', command, timeout=int(args.get('seconds', 0)) + 60, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    run.calls += 1
+    run.evidence_text(f'websocket-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
+    if done.returncode or not facts:
+        raise Infra(f'websocket_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return check_json(facts, args.get('expect') or [])
+
+
 def dump_file(run, args):
     """Setup only, caller input: the dump a caller copies to the server's Node before database:import (as `scp` would), at `path` on `on`
     (default app-dev). `content` is written as the Node's SSH user (the `user` the Node record shows), compressed with `gzip: true`.
@@ -1719,7 +1760,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'mcp': mcp, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'database_facts': database_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'mcp': mcp, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
