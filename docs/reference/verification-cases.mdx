@@ -64,9 +64,11 @@ The servers still ride `database_server.create`'s Swamp workflow until that oper
 
 The `metrics` batch of `metrics:credentials` sets up Metrics through Orbit's own paths only (`metrics_fixture` in `steps.py` and `fleet.py`). Each step changes nothing when the fleet already holds it:
 
-1. It enrolls app-dev's executor as the recipient as the database fixture does: a `node:converge --base` of app-dev when the Gateway records no key.
+1. It enrolls app-prod's executor as the recipient as the database fixture does: a `node:converge --base` of app-prod when the Gateway records no key.
 2. It adds `metrics` to the nested Gateway's `ORBIT_RUST_FAMILIES` and restarts the Rust Gateway when the `.env` changed.
-3. It enables the Metrics role on app-dev through `POST /api/v1/metrics` and follows the Operation to its end. The `metrics-family` batch stops before this step.
+3. It enables the Metrics role on app-prod through `POST /api/v1/metrics` and follows the Operation to its end. The `metrics-family` batch stops before this step.
+
+Metrics runs on app-prod because app-dev holds the database fixture and its own Instance bridge. On a host whose outer egress proxy has the same address as that bridge, Docker on app-dev cannot pull the Metrics images.
 
 The reset cases read the stored password through `GET /api/v1/metrics/credentials` and check it against Grafana from the Gateway Node with `grafana_login`. The password reaches `curl` on stdin and never the evidence. `grafana_down` is a labelled case input: it stops the Grafana container, as an outage would, and the case's cleanup starts it again.
 
