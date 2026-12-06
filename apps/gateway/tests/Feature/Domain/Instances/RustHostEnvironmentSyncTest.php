@@ -222,3 +222,21 @@ it('settles the .env.testing write beside the .env write', function (): void {
 
     expect($operation->refresh()->result)->toMatchArray(['changed' => true, 'environment_changed' => false, 'testing_status' => 'written', 'test_database' => 'testing']);
 });
+
+it('never binds the host unregister plan to a production Instance, though app-prod reports the host actions', function (): void {
+    hostSyncFixture(['file.ensure', 'file.read'], []);
+    $node = containerDefaultNode('app-prod', '10.44.0.9');
+    $node->roles()->update(['role' => App\Domain\Nodes\RoleName::AppProd]);
+    $instance = Instance::query()->create(['project_id' => containerDefaultProject()->id, 'node_id' => $node->id, 'name' => 'prod',
+        'checkout_path' => '/home/orbit-app-1', 'root' => '.', 'status' => 'active', 'provisioning_step' => 'active',
+        'source_is_laravel' => false, 'first_setup_pending' => false]);
+    request()->attributes->set('orbit.instance_rust_admission', 'instance:unregister');
+    $input = ['members' => [['route_id' => null, 'run_teardown' => false]], 'additional_route_ids' => [], 'after_operation_id' => null,
+        'direct_destroy' => ['teardown' => [['steps' => []]], 'runtime' => ['processes' => [], 'schedules' => []], 'routes' => [],
+            'database' => ['connection_ids' => [], 'servers' => [], 'sqlite' => []]],
+        'native_destroy' => ['native_runtime' => ['processes' => [], 'schedules' => []]]];
+
+    expect($instance->refresh()->placedOnAppDev())->toBeFalse()
+        ->and(app(App\Domain\Instances\RustInstanceAdmission::class)->unregister($instance, $input, 'operator', null))->toBeNull()
+        ->and(Operation::query()->count())->toBe(0);
+});
