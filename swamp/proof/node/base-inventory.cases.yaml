@@ -5,8 +5,8 @@
 #
 # The nested Gateway Node holds the websocket role, so its profile is services, the profile that runs on the executor;
 # app-dev holds none of the inventory roles. Its executor reports the host and docker families its websocket role adds,
-# through the base converge. `agent_plant broken_unit` is a case input: an outside change that makes the agent unit fail
-# at its next start, so a rekey leaves its new key pending.
+# through the base converge. `agent_plant blocked_binary` is a case input: an outside change that leaves the agent binary
+# without execute bits, so a rekey cannot restart the agent and its new key stays pending.
 command: node:base-inventory
 chart: node/base-inventory
 target: gateway
@@ -144,7 +144,7 @@ cases:
       or the pending verifier.
     timeout: 600
     setup:
-      - agent_plant: {on: gateway, kind: broken_unit}
+      - agent_plant: {on: gateway, kind: blocked_binary}
       - artisan:
           run: [orbit:node-agent-rekey, "${gateway.id}", --attempt=1]
           expect: {exit: 0, operation: [{path: status, equals: failed}]}

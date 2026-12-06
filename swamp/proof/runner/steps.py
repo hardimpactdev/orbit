@@ -1717,6 +1717,9 @@ AGENT_PLANTS = {
     # keeps running; a converge writes the unit again.
     'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
                    "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
+    # The agent binary loses its execute bits: no start of the unit can run it, whatever the unit says. A converge installs
+    # the binary again.
+    'blocked_binary': 'chmod 0644 /usr/local/bin/orbit-agent',
     # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
     'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
                    '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
@@ -1724,8 +1727,9 @@ AGENT_PLANTS = {
 
 
 def agent_plant(run, args):
-    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start) or
-    `foreign_key` (someone else's key in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
+    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start),
+    `blocked_binary` (the agent binary without execute bits, so no start can run it) or `foreign_key` (someone else's key
+    in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
     node = nodes_of(run, 'agent_plant', args['on'])[0]
     script = AGENT_PLANTS.get(args['kind'])
     if script is None:
