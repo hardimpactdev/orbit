@@ -72,6 +72,7 @@ final readonly class AdmitNodeRemovalOperationAction
             $planner = app(RustNodeRemovalPlan::class);
             $plan = $planner->plan($node, $intent, $offline);
             $intent = self::residue($node, $intent, $offline, $plan['unaddressable']);
+            $intent['peer_dns_pending'] = $plan['peer_dns_pending'];
 
             return app(PeerConfigurationFence::class)->hold($nodes, function () use ($node, $caller, $offline, $force, $snapshot, $execution, $intent, $requestId, $nodes, $plan): Operation {
                 $operation = $this->operations->execute('node.remove', 'node', $node->id, $node->id,

@@ -62,7 +62,7 @@ final readonly class RustNodeRemovalPlan
 
     /**
      * @param  array<string,mixed>  $intent  NodeRemovalInput::capture's intent
-     * @return array{steps: array<string,array<string,mixed>>, participants: list<int>, unaddressable: list<string>}
+     * @return array{steps: array<string,array<string,mixed>>, participants: list<int>, unaddressable: list<string>, peer_dns_pending: list<int>}
      *
      * @throws ResourceOperationException node.executor_unavailable, node_role.ci_busy
      */
@@ -89,11 +89,21 @@ final readonly class RustNodeRemovalPlan
             $add("withdraw-router-rule-{$index}", ValidatedData::integer($row['node_id']), [
                 'action' => 'ufw.ensure_rule', 'input' => [...ValidatedData::object($row['rule']), 'ensure' => 'absent']]);
         }
+        // A peer without an executor that refreshes its DNS keeps the departing Node's routing domain: harmless, since the
+        // private DNS answers NXDOMAIN for the removed name. The result names it for `orbit fleet:peer-dns`.
+        $pending = [];
         foreach (RouteExecutionProof::objects($intent['peers']) as $row) {
             $member = $this->nodeOf($row);
             $peer = Node::query()->findOrFail($member);
-            $plan = $this->peerDns->plan($member, ['public_key' => $peer->wireguard_public_key, 'server' => $row['server'],
-                'domains' => $row['domains'], 'probe' => $row['probe']]) ?? throw self::unavailable();
+            $plan = $this->worker->available(self::Kind, $member, RustPeerDnsAdmission::Actions, RustPeerDnsAdmission::Features, owned: true)
+                ? $this->peerDns->plan($member, ['public_key' => $peer->wireguard_public_key, 'server' => $row['server'],
+                    'domains' => $row['domains'], 'probe' => $row['probe']], self::Kind, owned: true)
+                : null;
+            if ($plan === null) {
+                $pending[] = $member;
+
+                continue;
+            }
             foreach ($plan as $name => $step) {
                 $add("peer-dns-{$member}-{$name}", $member, $step);
             }
@@ -118,7 +128,7 @@ final readonly class RustNodeRemovalPlan
             }
         }
 
-        return ['steps' => $steps, 'participants' => $participants, 'unaddressable' => $unaddressable];
+        return ['steps' => $steps, 'participants' => $participants, 'unaddressable' => $unaddressable, 'peer_dns_pending' => $pending];
     }
 
     /**
