@@ -205,3 +205,11 @@ fn an_external_answer_must_say_so() {
         Verdict::Failed { .. }
     ));
 }
+
+#[test]
+fn a_connection_without_a_password_redacts_only_credential_shapes() {
+    assert_eq!(stored_password(None).ok().as_deref(), Some(""));
+    assert_eq!(stored_password(Some("")).ok().as_deref(), Some(""));
+    let rows = json!({"rows":[{"name":"items"}]});
+    assert_eq!(redact(rows.clone(), ""), rows);
+}

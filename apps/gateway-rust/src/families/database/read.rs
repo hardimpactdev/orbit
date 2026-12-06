@@ -732,10 +732,19 @@ async fn connection_password(intent: &Value) -> laravel::Result<String> {
                 .as_i64()
                 .ok_or_else(intent_invalid)?,
         )
-        .scalar::<String>()
+        .scalar::<Option<String>>()
         .await?
         .ok_or_else(intent_invalid)?;
-    credential(&ciphertext).ok_or_else(intent_invalid)
+    stored_password(ciphertext.as_deref())
+}
+
+/// The stored password to redact, or none: a SQLite connection has no password (its column is NULL), so its result gets
+/// only the general credential redaction. A stored value that does not decrypt is refused.
+fn stored_password(ciphertext: Option<&str>) -> laravel::Result<String> {
+    match ciphertext.filter(|ciphertext| !ciphertext.is_empty()) {
+        None => Ok(String::new()),
+        Some(ciphertext) => credential(ciphertext).ok_or_else(intent_invalid),
+    }
 }
 
 async fn intent_payload(
