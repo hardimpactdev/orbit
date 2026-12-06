@@ -105,7 +105,7 @@ cases:
       # scratch went.
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "sleep 300"}, expect: {status: 200}}
       - api: {method: POST, path: "tasks/${group}/check", body: {phase: baseline}, key: check-long, save: {data.id: long}, expect: {status: 202}}
-      - api: {method: POST, path: "operations/${long}/cancel", body: {}, expect: {status: 202}}
+      - api: {method: POST, path: "operations/${long}/cancel", body: {}, expect: {status: 200}}
       - api: {method: GET, path: "operations/${long}", expect: {status: 200, operation: [{path: status, equals: cancelled}]}}
       - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo after cancel"}, expect: {status: 200}}
       - api:
