@@ -5,20 +5,24 @@ declare(strict_types=1);
 use App\Actions\Processes\CreateProcessAction;
 use App\Data\Processes\AddProcessData;
 use App\Domain\Agents\AgentStateView;
+use App\Domain\Operations\OperationRequestFingerprint;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessTargetType;
 use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\Engine\UnitStability;
+use App\Models\Activity;
 use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Process;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -60,6 +64,17 @@ function processContainerExecutor(RustExecutorFixture $executor): void
 {
     $executor->actions = [...ProcessCreateActions, ...RustProcessLifecycle::ContainerActions];
     $executor->features = [...ProcessCreateFeatures, ...RustProcessLifecycle::ContainerFeatures];
+}
+
+function processApiCaller(Node $target): Node
+{
+    $caller = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'operator', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.9',
+        'public_ssh_host' => '10.44.0.9', 'user' => 'orbit',
+    ]));
+    $caller->accessibleNodes()->attach($target);
+
+    return $caller;
 }
 
 it('routes only a Node-owned plain systemd create to the executor', function (array $process, array $input, bool $engine): void {
@@ -226,6 +241,79 @@ it('seals a container environment into the create order and never into the Opera
     expect($create['seal_environment'])->toBeTrue()
         ->and(json_encode([$operation->state, $operation->input, OperationEngineStep::query()->where('operation_id', $operation->id)->get()->toArray()]))
         ->not->toContain('synthetic-secret');
+});
+
+it('keeps the Process environment out of the stored fingerprint and preserves keyed conflicts', function (bool $updating): void {
+    processContainerExecutor($this->executor);
+    $this->node->forceFill(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey(sodium_crypto_box_keypair()))])->saveQuietly();
+    $secret = 'synthetic-process-environment';
+    $path = '/api/v1/processes';
+    $body = ['target_type' => 'node', 'target_id' => $this->node->id, 'name' => 'cache',
+        'runtime' => 'docker', 'image' => 'redis:7', 'command' => ['redis-server']];
+    $target = [];
+    if ($updating) {
+        $process = $this->node->processes()->create([
+            'name' => 'cache', 'runtime' => 'docker', 'runtime_config' => ['image' => 'redis:7', 'command' => ['redis-server']],
+            'restart_policy' => 'never', 'desired_state' => 'stopped', 'status' => 'active',
+        ]);
+        $path .= '/'.$process->id;
+        $target = ['process' => $process->id];
+        $body = [];
+    }
+
+    $this->withServerVariables(['REMOTE_ADDR' => processApiCaller($this->node)->wireguard_ip])
+        ->withHeader('Idempotency-Key', 'process-environment');
+    $send = fn (array $input) => $updating ? $this->patchJson($path, $input) : $this->postJson($path, $input);
+    $input = [...$body, 'environment' => ['REDIS_PASSWORD' => $secret]];
+    $first = $send($input)->assertAccepted();
+    $operation = Operation::query()->sole();
+    $fingerprints = app(OperationRequestFingerprint::class);
+    $withoutEnvironment = $body === [] ? '{}' : json_encode($body, JSON_THROW_ON_ERROR);
+    $expected = $fingerprints->make(null, null, $target, $withoutEnvironment, new StartsOperation($operation->kind));
+    $oldFingerprint = $fingerprints->make(null, null, $target, json_encode($input, JSON_THROW_ON_ERROR), new StartsOperation($operation->kind));
+
+    expect($operation->idempotency_fingerprint)->toBe($expected)->not->toBe($oldFingerprint)
+        ->and(json_encode($operation->getAttributes(), JSON_THROW_ON_ERROR))->not->toContain($secret, $oldFingerprint)
+        ->and($operation->toArray())->not->toHaveKey('idempotency_secret_verifier');
+    $first->assertJsonPath('data.id', $operation->id)->assertDontSee($secret);
+
+    $assertReplay = function () use ($send, $input, $body, $operation, $secret): void {
+        $send($input)->assertAccepted()->assertJsonPath('data.id', $operation->id)->assertDontSee($secret);
+        $send([...$body, 'environment' => ['REDIS_PASSWORD' => 'different-synthetic-value']])
+            ->assertConflict()->assertJsonPath('error.code', 'operation.idempotency_conflict');
+    };
+    $assertReplay();
+
+    $migration = require database_path('migrations/2027_04_08_000001_protect_process_idempotency_verifiers.php');
+    $migration->down();
+    expect(DB::table('operations')->value('idempotency_fingerprint'))->toBe($oldFingerprint);
+    $migration->up();
+    expect($operation->refresh()->idempotency_fingerprint)->toBeNull()
+        ->and(json_encode($operation->getAttributes(), JSON_THROW_ON_ERROR))->not->toContain($secret, $oldFingerprint);
+    $assertReplay();
+
+    $invalidSecret = 'synthetic-invalid-environment';
+    $this->withHeader('Idempotency-Key', 'invalid-environment');
+    $send([...$body, 'environment' => $invalidSecret])->assertUnprocessable()->assertDontSee($invalidSecret);
+
+    expect(Operation::query()->count())->toBe(1)
+        ->and(Activity::query()->get()->toJson())->not->toContain($secret, 'different-synthetic-value', $invalidSecret);
+})->with(['create' => false, 'update' => true]);
+
+it('masks Process environment bindings in SQL errors', function (): void {
+    DB::unprepared("CREATE TRIGGER reject_process_insert BEFORE INSERT ON processes BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    $this->withServerVariables(['REMOTE_ADDR' => processApiCaller($this->node)->wireguard_ip])->withoutExceptionHandling();
+
+    try {
+        $this->postJson('/api/v1/processes', [
+            'target_type' => 'node', 'target_id' => $this->node->id, 'name' => 'cache',
+            'runtime' => 'docker', 'image' => 'redis:7', 'command' => ['redis-server'],
+            'environment' => ['REDIS_PASSWORD' => 'synthetic-process-environment'],
+        ]);
+        $this->fail('The database trigger did not reject the write.');
+    } catch (QueryException $error) {
+        expect($error->getMessage())->toContain('test failure')->not->toContain('synthetic-process-environment');
+    }
 });
 
 it('refuses a container create with process.executor_unavailable when the Node cannot pull by tag', function (): void {
