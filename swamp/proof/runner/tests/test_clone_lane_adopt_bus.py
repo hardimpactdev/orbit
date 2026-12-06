@@ -92,6 +92,12 @@ class CloneLaneAdoptBusTest(unittest.TestCase):
         self.assertEqual(found.taken, ['app-dev'])
         self.assertTrue(found.nats_identity['adopted'])
 
+    def test_an_executor_that_also_trusts_the_proof_key_is_adopted(self):
+        # The batch setup pins the proof key's public half beside the Gateway's own keys.
+        found = lane(node_files={'gateway.pub': KEYS + 'proof-key\n'})
+        found.install()
+        self.assertTrue(found.adopted)
+
     def test_kinds_the_fleet_already_routes_are_not_written_again(self):
         found = lane(kinds='firewall.allow,instance.create,instance.destroy')
         found.install()
@@ -102,8 +108,8 @@ class CloneLaneAdoptBusTest(unittest.TestCase):
     def test_an_inactive_unit_or_mismatched_keys_are_refused(self):
         with self.assertRaisesRegex(ProofFailure, r'nats-server.service is inactive'):
             lane(units='inactive').install()
-        with self.assertRaisesRegex(ProofFailure, r'mismatched keys'):
-            lane(keys='another-key\n').install()
+        with self.assertRaisesRegex(ProofFailure, r'lacks 1 of .*mismatched keys'):
+            lane(keys='key-one\nanother-key\n').install()
         with self.assertRaisesRegex(ProofFailure, r'does not name Node 3'):
             lane(node_files={'node': '9'}).install()
         with self.assertRaisesRegex(ProofFailure, r"bus nats://elsewhere:4222 is not the Gateway's"):

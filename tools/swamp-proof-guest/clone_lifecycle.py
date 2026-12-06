@@ -428,10 +428,12 @@ class CloneLane:
                               'adopted': True, 'kinds_added': self.kinds_added}
 
     def check_executor(self, node, node_id, settings):
-        """An adopted fleet's executor on `node` must trust the Gateway's signing keys, name its own Node and reach the Gateway's bus."""
-        held = self.guest(node, 'cat', '/etc/orbit/executor/gateway.pub')
-        require(held.split() == settings['executor_keys'].split(),
-                f'{node}: the executor\'s gateway.pub does not match the Gateway\'s ORBIT_EXECUTOR_PUBLIC_KEYS (mismatched keys)')
+        """An adopted fleet's executor on `node` must trust every key the Gateway signs with, name its own Node and reach the
+        Gateway's bus. Its gateway.pub may hold more: the batch setup pins the proof key's public half beside the Gateway's keys."""
+        held = set(self.guest(node, 'cat', '/etc/orbit/executor/gateway.pub').split())
+        missing = [key for key in settings['executor_keys'].split() if key not in held]
+        require(settings['executor_keys'].split() and not missing,
+                f'{node}: the executor\'s gateway.pub lacks {len(missing)} of the Gateway\'s ORBIT_EXECUTOR_PUBLIC_KEYS (mismatched keys)')
         require(self.guest(node, 'cat', '/etc/orbit/executor/node') == str(node_id), f'{node}: the executor does not name Node {node_id}')
         bus = json.loads(self.guest(node, 'cat', '/etc/orbit/executor/nats.json'))
         require(bus.get('url') == json.loads(settings['executor_bus'])['url'],
