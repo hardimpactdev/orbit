@@ -42,33 +42,42 @@ struct Secret {
     pending: String,
 }
 
-/// What one login with the pending password showed.
+/// Which password generation a login uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Generation {
+    Active,
+    Pending,
+}
+
+/// What one login showed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Login {
-    /// The pending password logs in as the named administrator.
+    /// The password logs in as the named administrator.
     Admin,
-    /// Grafana refused the pending password outright (HTTP 401).
+    /// Grafana refused the password outright (HTTP 401).
     Unauthorized,
     /// Anything else: a redirect, a transport error, another status, or a success for another user.
     Indeterminate,
 }
 
 pub(crate) trait Grafana {
-    async fn pending_login(&mut self) -> Login;
+    async fn login(&mut self, generation: Generation) -> Login;
     /// Change the password with the active one as both the credential and Grafana's old-password guard. Its answer is never
     /// trusted: the following login settles even a lost response, and the change is never sent twice.
     async fn change_password(&mut self);
 }
 
-/// Only a definite refusal of the pending password permits a change, and only an observed administrator login with it
-/// verifies the rotation. A repeat after a success sees the pending password work and changes nothing.
+/// The change runs only after the active password is seen to log in as the administrator, and only an observed
+/// administrator login with the pending one verifies the rotation. The normal path makes no failed login: Grafana locks a
+/// user after a few failed logins in a short time, which would lock the administrator out. Only when the active password is
+/// refused does it try the pending one, which settles a change an earlier reset made without confirming it.
 pub(crate) async fn rotate(grafana: &mut impl Grafana) -> bool {
-    match grafana.pending_login().await {
-        Login::Unauthorized => grafana.change_password().await,
-        Login::Admin => (),
+    match grafana.login(Generation::Active).await {
+        Login::Admin => grafana.change_password().await,
+        Login::Unauthorized => (),
         Login::Indeterminate => return false,
     }
-    grafana.pending_login().await == Login::Admin
+    grafana.login(Generation::Pending).await == Login::Admin
 }
 
 /// Rotate the Grafana administrator's password from the sealed active generation to the sealed pending one.
@@ -207,11 +216,15 @@ impl<'a> LocalGrafana<'a> {
 }
 
 impl Grafana for LocalGrafana<'_> {
-    async fn pending_login(&mut self) -> Login {
+    async fn login(&mut self, generation: Generation) -> Login {
+        let password = match generation {
+            Generation::Active => self.active,
+            Generation::Pending => self.pending,
+        };
         let Ok(mut response) = self
             .client
             .get(format!("{}/api/user", self.base))
-            .basic_auth(self.user, Some(self.pending))
+            .basic_auth(self.user, Some(password))
             .send()
             .await
         else {
@@ -263,13 +276,15 @@ mod tests {
     use super::*;
 
     struct Fixture {
-        observations: VecDeque<Login>,
+        observations: VecDeque<(Generation, Login)>,
         changes: usize,
     }
 
     impl Grafana for Fixture {
-        fn pending_login(&mut self) -> impl std::future::Future<Output = Login> {
-            std::future::ready(self.observations.pop_front().unwrap())
+        fn login(&mut self, generation: Generation) -> impl std::future::Future<Output = Login> {
+            let (expected, login) = self.observations.pop_front().unwrap();
+            assert_eq!(generation, expected);
+            std::future::ready(login)
         }
 
         fn change_password(&mut self) -> impl std::future::Future<Output = ()> {
@@ -283,15 +298,19 @@ mod tests {
     }
 
     #[test]
-    fn rotation_requires_an_observed_admin_and_never_changes_twice() {
+    fn rotation_changes_only_after_the_active_login_and_never_changes_twice() {
+        use Generation::{Active, Pending};
         use Login::{Admin, Indeterminate, Unauthorized};
         for (observations, verified, changes) in [
-            (vec![Unauthorized, Admin], true, 1),
-            (vec![Admin, Admin], true, 0),
-            (vec![Unauthorized, Unauthorized], false, 1),
-            (vec![Unauthorized, Indeterminate], false, 1),
-            (vec![Admin, Unauthorized], false, 0),
-            (vec![Indeterminate], false, 0),
+            // The normal path: no failed login.
+            (vec![(Active, Admin), (Pending, Admin)], true, 1),
+            (vec![(Active, Admin), (Pending, Unauthorized)], false, 1),
+            (vec![(Active, Admin), (Pending, Indeterminate)], false, 1),
+            // An earlier reset changed it without confirming: settle it, change nothing.
+            (vec![(Active, Unauthorized), (Pending, Admin)], true, 0),
+            (vec![(Active, Unauthorized), (Pending, Unauthorized)], false, 0),
+            // Unclear state: no change, no further login.
+            (vec![(Active, Indeterminate)], false, 0),
         ] {
             let mut grafana = Fixture { observations: observations.into(), changes: 0 };
             assert_eq!(block(rotate(&mut grafana)), verified);
@@ -344,10 +363,16 @@ mod tests {
                 let target = server.local_addr().unwrap();
                 let fixture = tokio::spawn(async move {
                     let script: Vec<(&str, &str, &str, &str, &str)> = if redirected {
-                        vec![("GET /api/user ", "Basic YWRtaW46bmV3", "302 Found", "Location: /wrong\r\n", "")]
+                        vec![("GET /api/user ", "Basic YWRtaW46b2xk", "302 Found", "Location: /wrong\r\n", "")]
                     } else {
                         vec![
-                            ("GET /api/user ", "Basic YWRtaW46bmV3", "401 Unauthorized", "", ""),
+                            (
+                                "GET /api/user ",
+                                "Basic YWRtaW46b2xk",
+                                "200 OK",
+                                "Content-Type: application/json\r\n",
+                                r#"{"login":"admin","isGrafanaAdmin":true}"#,
+                            ),
                             ("PUT /api/user/password ", "Basic YWRtaW46b2xk", "200 OK", "", ""),
                             (
                                 "GET /api/user ",
@@ -415,7 +440,7 @@ mod tests {
                 socket.write_all(wire.as_bytes()).await.unwrap();
             });
             let mut grafana = LocalGrafana::new(target, "admin", "old", "new").unwrap();
-            assert_eq!(grafana.pending_login().await, Login::Indeterminate);
+            assert_eq!(grafana.login(Generation::Pending).await, Login::Indeterminate);
             fixture.await.unwrap();
         });
     }
