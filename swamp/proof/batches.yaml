@@ -32,6 +32,12 @@ batches:
     summary: As fresh-fleet, and app-prod has no access grant to app-dev.
     setup:
       - node_access_remove: {consumer: app-prod, serving: app-dev}
+  conn-renew:
+    summary: >-
+      As fresh-fleet. conn:environment:renew's cases each make a disposable Project, its seeded default and one clone on app-dev, and
+      one runs app-dev's executor without its host family, so they keep apart from fresh-fleet's clone cases.
+    # Two fixtures of about 8 minutes each and their removal, x 1.5 plus the reset and setup bounds, rounded up to five minutes.
+    budget_seconds: 3600
   database:
     summary: >-
       As fresh-fleet, with the managed database fixture the base preparation makes: the database family on the Rust Gateway, app-dev's

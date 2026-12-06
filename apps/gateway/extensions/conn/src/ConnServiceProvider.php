@@ -17,6 +17,7 @@ use App\Domain\Nodes\NodeAccessRemovalHook;
 use App\Domain\Nodes\NodeAccessRemovalTransactionHook;
 use App\Domain\Nodes\NodeRemovalHook;
 use App\Domain\Operations\DirectOperationContribution;
+use App\Domain\Operations\DirectReceiptContribution;
 use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationSecretSource;
 use App\Domain\RoutedClients\RoutedClientApply;
@@ -43,6 +44,7 @@ use Orbit\Extensions\Conn\Domain\ConnNodeAccessRemoval;
 use Orbit\Extensions\Conn\Domain\ConnNodeRemoval;
 use Orbit\Extensions\Conn\Domain\ConnProfileEvents;
 use Orbit\Extensions\Conn\Domain\ConnProviderStarts;
+use Orbit\Extensions\Conn\Domain\ConnReceiptProjections;
 use Orbit\Extensions\Conn\Domain\ConnReservations;
 use Orbit\Extensions\Conn\Domain\ConnServerLifetimes;
 use Orbit\Extensions\Conn\Domain\ConnThreadIndex;
@@ -93,6 +95,7 @@ final class ConnServiceProvider extends ExtensionServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/launch.php', 'conn_launch');
         $this->contribute(DirectOperationContribution::class, ConnDirectOperations::class);
+        $this->contribute(DirectReceiptContribution::class, ConnReceiptProjections::class);
         $this->contribute(OperationSecretSource::class, ConnLaunchDispatchSource::class);
         $this->contribute(OperationRecordCoordinator::class, ConnLaunchSettlement::class);
         // Reserved clones that nobody finalized expire and are destroyed (/reference/conn#reserve-a-clone).

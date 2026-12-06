@@ -2,10 +2,12 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\ContainerServer;
+use App\Domain\Instances\InstanceFolderPlan;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Nodes\RoleName;
@@ -16,7 +18,11 @@ use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
 use App\Infrastructure\AgentView\WebSocketEndpoint;
+use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustReceiptSettlement;
+use App\Infrastructure\MachineSoftware\CurrentRecipe;
+use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
@@ -24,8 +30,11 @@ use App\Models\NodeAccess;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Project;
+use Basis\Nats\Client;
+use Basis\Nats\Message\Payload;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Orbit\Extensions\Conn\Actions\AdmitConnCleanupAction;
@@ -39,16 +48,56 @@ use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnOwedGatewayRevoke;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use Tests\Support\MigratedDatabaseCopy;
 use Tests\Support\SwampNodeFixture;
 
 use function Pest\Laravel\freezeTime;
 
 uses(LazilyRefreshDatabase::class);
 
-const RenewRun = '0f6b6c1e-6c1a-4e1f-9d0e-2a7b0c4d5e61';
-const RenewKey = 'nckrtl-instance-t3-00000000-0000-4000-8000-000000000001-renew-session-gateway-%d-token';
-
 beforeEach(function (): void {
+    // A renewal runs only on the executor: the private worker serves this database and every Node's executor reports the action.
+    $database = tempnam(sys_get_temp_dir(), 'orbit-gateway-conn-renew-');
+    if ($database === false) {
+        throw new RuntimeException('Could not create the renewal fixture database.');
+    }
+    MigratedDatabaseCopy::write($database);
+    config(['database.connections.sqlite.database' => $database, 'orbit.rust_engine_socket' => '/test/engine.sock']);
+    DB::purge('sqlite');
+    $this->beforeApplicationDestroyed(static function () use ($database): void {
+        DB::purge('sqlite');
+        @unlink($database);
+    });
+    $store = stat($database);
+    $this->plans = ['conn.environment_renew.r1'];
+    Http::fake(['*/engine/local-plans' => fn () => Http::response(['plans' => $this->plans, 'store' => ['device' => $store['dev'], 'inode' => $store['ino']]])]);
+    $this->executor = new class extends Client
+    {
+        public bool $reports = true;
+
+        /** @var list<string> */
+        public array $sent = [];
+
+        public function ping(): bool
+        {
+            return true;
+        }
+
+        public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
+        {
+            $this->sent[] = $name;
+            if (str_contains($name, 'KV_NODES')) {
+                $actions = $this->reports ? [ConnRenewalPlan::Action] : ['file.read'];
+
+                return new Payload(json_encode(['actions' => $actions, 'node_targets' => $actions], JSON_THROW_ON_ERROR));
+            }
+
+            return new Payload('{"seq":1}');
+        }
+    };
+    $executor = $this->executor;
+    app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $executor));
+    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
     Queue::fake();
     freezeTime();
     app(ExtensionStore::class)->set('conn', true);
@@ -108,7 +157,7 @@ function renewNode(int $index): Node
 function renewServer(Project $project, Node $node, string $name, float $days, bool $t3 = true, ContainerServer $server = ContainerServer::T3): ConnEnvironment
 {
     $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $node->id, 'name' => $name, 'checkout_path' => '/srv/'.$name, 'status' => InstanceState::Active]);
-    InstanceRuntime::query()->create(['node_id' => $node->id, 'power_state' => 'running', 'runtime_version' => 'test', 'agent_version' => 'test', 'instance_id' => $instance->id,
+    InstanceRuntime::query()->create(['node_id' => $node->id, 'power_state' => 'running', 'runtime_version' => 'test', 'agent_version' => renewAgentVersion(), 'instance_id' => $instance->id,
         'incus_project' => 'orbit-instances', 'container_name' => 'instance-'.$instance->id, 'bridge_address' => preg_replace('~0/24\z~', '', (string) $node->instance_bridge).($instance->id % 250 + 2),
         't3_port' => $t3 ? 3800 + $instance->id : null, 'container_server' => $t3 ? $server : null]);
     $environment = ConnEnvironment::query()->create(['environment_id' => 'env-'.$name, 'label' => 'tool / '.$name, 'url' => 'http://'.$node->wireguard_ip.':'.(3800 + $instance->id),
@@ -118,26 +167,63 @@ function renewServer(Project $project, Node $node, string $name, float $days, bo
     return $environment;
 }
 
+/** The agent folder version of the current recipe on a Node whose containers mount it shifted, as each runtime records it. */
+function renewAgentVersion(): string
+{
+    return InstanceFolderPlan::for(app(CurrentRecipe::class)->currentRecipe()->instances ?? throw new RuntimeException('no Instance folders'))['agent']['version'];
+}
+
+/** The server program in the current agent folder: what the step runs and the intent names. */
+function renewBinary(string $bin): string
+{
+    foreach (app(CurrentRecipe::class)->currentRecipe()->instances?->agent ?? [] as $part => $pin) {
+        if (! $pin->nodeOnly && isset($pin->bin[$bin])) {
+            return '/opt/orbit-agent/'.renewAgentVersion().'/agent/'.$part.'/'.$pin->bin[$bin];
+        }
+    }
+    throw new RuntimeException("no agent part names {$bin}");
+}
+
 function renewOperation(ConnEnvironment $environment): Operation
 {
     $operation = app(AdmitConnRenewalAction::class)->execute($environment);
-    $operation->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => RenewRun]])->save();
+    $operation->forceFill(['status' => OperationStatus::Running])->save();
 
     return $operation;
 }
 
-/** @param array<string,mixed> $report */
-function renewEnd(Operation $operation, string $status, array $report): Operation
+/**
+ * Settles a renewal as the private worker ends it: the executor's step and the run's outcome, then the Gateway's settlement.
+ * A done step carries the sealed session; `$server` is what the recorded URL answers when the Gateway proves it.
+ *
+ * @param  array{environment_id?: string, authenticated?: bool}  $server
+ */
+function renewSettle(Operation $operation, ConnEnvironment $environment, string $outcome, ?string $stepError = null, array $server = [], string $token = 'renewed-session-sentinel'): Operation
 {
-    return app(ConnRenewalProjection::class)->apply($operation, ['run_id' => RenewRun, 'status' => $status,
-        'started_at' => now()->subSeconds(5)->toIso8601String(), 'finished_at' => now()->toIso8601String(),
-        'error_code' => $status === 'succeeded' ? null : ($report['error_code'] ?? 'operation.native_failed'), 'result' => $report]);
-}
+    $operation->refresh();
+    $expires = '2027-01-12T10:00:00.000Z';
+    $recipient = base64_decode(ExecutorOrderSigner::fromConfig()->sealRecipient(), true);
+    $sealed = base64_encode(sodium_crypto_box_seal(json_encode(['token' => $token, 'expires_at' => $expires], JSON_THROW_ON_ERROR), $recipient));
+    $engine = $operation->state['engine'];
+    $operation->forceFill(['state' => [...$operation->state, 'engine' => [...$engine,
+        'started_ms' => (int) now()->subSeconds(5)->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
+        'receipt_outcome' => ['status' => $outcome]]]])->save();
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', ConnRenewalPlan::Step)->sole();
+    $step->forceFill($stepError === null
+        ? ['status' => 'done', 'first_order_expires_ms' => (int) now()->getTimestampMs(), 'output' => json_encode([
+            'session_id' => '0f6b6c1e-6c1a-4e1f-9d0e-2a7b0c4d5e61', 'scopes' => IssueConnPairingAction::Scopes, 'sealed' => $sealed], JSON_THROW_ON_ERROR)]
+        : ['status' => 'failed', 'first_order_expires_ms' => (int) now()->getTimestampMs(), 'error_code' => $stepError])->save();
+    Http::fake([
+        $environment->url.'/.well-known/t3/environment' => Http::response(['environmentId' => $server['environment_id'] ?? $environment->environment_id,
+            'label' => 'renewed', 'serverVersion' => '0.1.10']),
+        // Conn 0.7.0 reports effective scopes, fewer than the scope list in its issuance receipt.
+        $environment->url.'/api/auth/session' => Http::response(['authenticated' => $server['authenticated'] ?? true, 'expiresAt' => $expires, 'scopes' => [
+            'orchestration:read', 'orchestration:operate', 'terminal:operate', 'relay:read', 'access:read', 'access:write', 'relay:write',
+        ]]),
+    ]);
+    app(RustReceiptSettlement::class)->apply($operation->id);
 
-function renewReport(ConnEnvironment $environment, string $expires = '2027-01-12T10:00:00.000Z'): array
-{
-    return ['outcome' => 'succeeded', 'environment_id' => $environment->environment_id, 'server_version' => '0.1.7', 'expires_at' => $expires,
-        'gateway_session' => ['vault' => 'orbit-control-inputs', 'key' => sprintf(RenewKey, $environment->instance_id)]];
+    return $operation->refresh();
 }
 
 it('renews a session in time: within the seven-day margin, never earlier', function (): void {
@@ -158,7 +244,10 @@ it('renews a session that ended while the container was stopped, with no old ses
         ->and($operation->triggered_by)->toBe('schedule')
         ->and(json_encode($operation->input))->not->toContain('old-session-woken')
         ->and($operation->input['intent'])->toMatchArray(['instance_id' => $ended->instance_id, 'environment_id' => 'env-woken', 'url' => $ended->url,
-            't3' => '/opt/orbit-agent/current/agent/bin/t3', 'container' => ['project' => 'orbit-instances', 'name' => 'instance-'.$ended->instance_id]]);
+            't3' => renewBinary('t3'), 'container' => ['project' => 'orbit-instances', 'name' => 'instance-'.$ended->instance_id]])
+        ->and($operation->node_id)->toBe($ended->node_id)
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($operation->input['intent'])->not->toHaveKey('ssh_execution');
 });
 
 it('issues the session with the program of the container\'s recorded server: a Conn Server container renews through conn-server', function (): void {
@@ -167,7 +256,8 @@ it('issues the session with the program of the container\'s recorded server: a C
     $operation = Operation::query()->findOrFail(app(ConnRenewalSweep::class)->run()[0]);
 
     expect($operation->target_id)->toBe($conn->id)
-        ->and($operation->input['intent']['t3'])->toBe('/opt/orbit-agent/current/agent/bin/conn-server');
+        ->and($operation->input['intent']['t3'])->toBe(renewBinary('conn-server'))
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->sole()->action)->toBe(ConnRenewalPlan::Action);
 });
 
 it('admits at most five per tick, the earliest end first and one per Node, when thirty fall due at once', function (): void {
@@ -188,10 +278,10 @@ it('admits at most five per tick, the earliest end first and one per Node, when 
     expect(app(ConnRenewalSweep::class)->run())->toHaveCount(1);
 });
 
-it('records a renewal refusal on the server and keeps its session', function (string $code): void {
+it('records a failed issue on the server and keeps its session', function (string $stepError, string $code): void {
     $environment = renewServer($this->project, renewNode(1), 'refused', 2);
 
-    $projected = renewEnd(renewOperation($environment), 'failed', ['outcome' => 'failed', 'error_code' => $code]);
+    $projected = renewSettle(renewOperation($environment), $environment, 'failed', $stepError);
     $environment->refresh();
 
     expect($projected->status)->toBe(OperationStatus::Failed)
@@ -200,17 +290,15 @@ it('records a renewal refusal on the server and keeps its session', function (st
         ->and($environment->renewal_error_code)->toBe($code)
         ->and($environment->renewal_checked_at?->toIso8601String())->toBe(now()->toIso8601String())
         ->and($environment->admin_session)->toBe('old-session-refused')
-        ->and($environment->cleanup_version)->toBe(0);
-})->with(['conn.environment_stopped', 'conn.server_unreachable', 'conn.session_rejected', 'conn.environment_mismatch', 'conn.node_unreachable']);
-
-it('names a failure without a conn code conn.renewal_failed', function (): void {
-    $environment = renewServer($this->project, renewNode(1), 'unknown', 2);
-
-    $projected = renewEnd(renewOperation($environment), 'failed', ['error_code' => 'operation.native_failed']);
-
-    expect($projected->error_code)->toBe('conn.renewal_failed')
-        ->and($environment->refresh()->renewal_error_code)->toBe('conn.renewal_failed');
-});
+        ->and($environment->cleanup_version)->toBe(0)
+        ->and(ConnOwedGatewayRevoke::query()->exists())->toBeFalse();
+})->with([
+    'uncertain issue' => ['conn.issue_outcome_unknown', 'conn.issue_outcome_unknown'],
+    'issued before' => ['conn.session_issued', 'conn.session_issued'],
+    'environment changed' => ['conn.environment_changed', 'conn.environment_changed'],
+    'untrusted binary' => ['conn.binary_untrusted', 'conn.binary_untrusted'],
+    'any other code' => ['conn.guest_session_failed', 'conn.session_issue_failed'],
+]);
 
 it('tries again after a failure on the next tick, but a stopped container only after six hours', function (): void {
     $failed = renewServer($this->project, renewNode(1), 'failed', 2);
@@ -229,7 +317,7 @@ it('stores the proven session, clears the last refusal, and only then admits the
     $environment->forceFill(['renewal_error_code' => 'conn.server_unreachable', 'renewal_checked_at' => now()->subHour()])->save();
     $operation = renewOperation($environment);
 
-    $projected = renewEnd($operation, 'succeeded', renewReport($environment));
+    $projected = renewSettle($operation, $environment, 'succeeded');
     $environment->refresh();
     $cleanup = Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->sole();
 
@@ -242,30 +330,28 @@ it('stores the proven session, clears the last refusal, and only then admits the
         ->and($cleanup->input['cleanup_version'])->toBe(1)
         ->and($cleanup->input['intent']['labels'])->toBe(['Orbit Gateway'])
         ->and($cleanup->id)->toBeGreaterThan($projected->id);
-    // The renewed session never enters an Operation input or result, and its vault copy is removed.
+    // The renewed session never enters an Operation input, result or state, and the step's sealed copy is gone.
     foreach (Operation::query()->get() as $record) {
         expect(json_encode([$record->input, $record->result, $record->state]))->not->toContain('renewed-session-sentinel');
     }
-    expect(collect($this->vault->sent)->where('type', 'vault.delete')->pluck('payload.key')->all())->toBe([sprintf(RenewKey, $environment->instance_id)]);
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->sole()->output)->toBeNull();
 });
 
 it('projects only a verified signed renewal receipt for the admitted revision', function (string $fate): void {
     $host = renewNode(1);
     $environment = renewServer($this->project, $host, 'signed', -1, server: ContainerServer::Conn);
     $operation = renewOperation($environment);
-    $keys = sodium_crypto_sign_keypair();
-    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($keys))]);
     $recipient = base64_decode(ExecutorOrderSigner::fromConfig()->sealRecipient(), true);
     $expires = now()->addYears(5)->toISOString();
     $private = ['token' => 'signed-session-sentinel', 'expires_at' => $expires];
     $sealed = base64_encode(sodium_crypto_box_seal(json_encode($private, JSON_THROW_ON_ERROR), $recipient));
-    $operation->forceFill(['node_id' => $host->id, 'input' => [...$operation->input, 'cleanup_version' => 0],
+    expect($operation->node_id)->toBe($host->id)->and($operation->input['cleanup_version'])->toBe(0);
+    $operation->forceFill([
         'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id), 'engine' => [
             'owner' => 'rust', 'started_ms' => (int) now()->subSeconds(5)->getTimestampMs(), 'finished_ms' => (int) now()->getTimestampMs(),
             'receipt_plan' => ['kind' => $operation->kind], 'receipt_outcome' => ['status' => $fate === 'cancelled' ? 'cancelled' : 'succeeded'],
         ]]])->save();
-    $step = new OperationEngineStep(['operation_id' => $operation->id, 'name' => ConnRenewalPlan::Step, 'action' => ConnRenewalPlan::Action,
-        'node_id' => $host->id, 'target' => (string) $host->id, 'after' => [], 'budget_ms' => 180000, 'resend_ms' => 10000]);
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->sole();
     $step->forceFill(['status' => 'done', 'first_order_expires_ms' => (int) now()->getTimestampMs(), 'output' => json_encode([
         'session_id' => '0f6b6c1e-6c1a-4e1f-9d0e-2a7b0c4d5e61', 'scopes' => IssueConnPairingAction::Scopes, 'sealed' => $sealed,
     ], JSON_THROW_ON_ERROR)])->save();
@@ -283,7 +369,7 @@ it('projects only a verified signed renewal receipt for the admitted revision', 
     $settlement = app(RustReceiptSettlement::class);
     $settlement->apply($operation->id);
     $settlement->apply($operation->id);
-    Http::assertSentCount(2);
+    expect(Http::recorded(fn (Request $request): bool => str_starts_with($request->url(), $environment->url)))->toHaveCount(2);
     Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/api/auth/session')
         && $request->hasHeader('Authorization', 'Bearer signed-session-sentinel'));
     expect($step->fresh()->output)->toBeNull()->and($operation->refresh()->lock_key)->toBeNull();
@@ -307,16 +393,19 @@ it('projects only a verified signed renewal receipt for the admitted revision', 
         ->and(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->sole()->input['cleanup_version'])->toBe(1);
 })->with(['current revision' => ['current'], 'replaced revision' => ['stale'], 'cancel after issue' => ['cancelled']]);
 
-it('refuses a report that names another environment or another Instance key, and stores nothing', function (array $change): void {
+it('stores nothing when the recorded URL serves another environment or does not accept the session', function (array $server, string $code): void {
     $environment = renewServer($this->project, renewNode(1), 'clone-a', 3);
-    $operation = renewOperation($environment);
 
-    expect(fn () => renewEnd($operation, 'succeeded', [...renewReport($environment), ...$change]))
-        ->toThrow(ResourceOperationException::class, 'The renewal report does not match its intent.');
-    expect($environment->refresh()->admin_session)->toBe('old-session-clone-a');
+    $projected = renewSettle(renewOperation($environment), $environment, 'succeeded', server: $server);
+
+    expect($projected->status)->toBe(OperationStatus::Failed)
+        ->and($projected->error_code)->toBe($code)
+        ->and($environment->refresh()->admin_session)->toBe('old-session-clone-a')
+        ->and($environment->cleanup_version)->toBe(0)
+        ->and(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->exists())->toBeFalse();
 })->with([
-    'another environment' => [['environment_id' => 'env-default']],
-    'another Instance key' => [['gateway_session' => ['vault' => 'orbit-control-inputs', 'key' => sprintf(RenewKey, 999)]]],
+    'another environment' => [['environment_id' => 'env-default'], 'conn.environment_mismatch'],
+    'a rejected session' => [['authenticated' => false], 'conn.session_rejected'],
 ]);
 
 it('renews each clone in its own container, never another Instance, and never a container that runs no T3', function (): void {
@@ -340,7 +429,7 @@ it('defers the cleanup while a pairing that carries the old session runs, and th
     $pairing = Operation::query()->create(['kind' => 'conn.pairing_create', 'target_type' => 'conn_pairing', 'target_id' => 1, 'node_id' => SwampNodeFixture::Id,
         'status' => OperationStatus::Running, 'input' => ['conn_environment_id' => $environment->id]]);
 
-    renewEnd(renewOperation($environment), 'succeeded', renewReport($environment));
+    renewSettle(renewOperation($environment), $environment, 'succeeded');
 
     expect($environment->refresh()->admin_session)->toBe('renewed-session-sentinel')
         ->and(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->exists())->toBeFalse()
@@ -357,7 +446,7 @@ it('defers the cleanup while a held session hold that carries the old session ru
     Operation::query()->create(['kind' => 'conn.session_hold', 'target_type' => 'conn_pairing', 'target_id' => 1, 'node_id' => SwampNodeFixture::Id,
         'status' => OperationStatus::Running, 'input' => ['conn_environment_id' => $environment->id]]);
 
-    renewEnd(renewOperation($environment), 'succeeded', renewReport($environment));
+    renewSettle(renewOperation($environment), $environment, 'succeeded');
 
     expect(Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->exists())->toBeFalse()
         ->and(fn () => app(AdmitConnCleanupAction::class)->execute($environment, renewNode(9)))->toThrow(ResourceOperationException::class, 'still runs with the earlier session');
@@ -371,7 +460,7 @@ it('renews the due held sessions of a server once its renewed Gateway session is
     $due = ConnPairing::query()->create(['node_id' => $phone->id, 'conn_environment_id' => $environment->id, 'client_label' => 'host-2 via Orbit due00000', 'held' => true,
         'session' => 'held-session', 'session_expires_at' => now()->addDays(3), 'pairing_link_id' => 'link-due', 'expires_at' => now()->subDays(27)]);
 
-    renewEnd(renewOperation($environment), 'succeeded', renewReport($environment));
+    renewSettle(renewOperation($environment), $environment, 'succeeded');
 
     $hold = Operation::query()->where('kind', 'conn.session_hold')->sole();
     expect($hold->input['renews_pairing_id'])->toBe($due->id)->and($hold->input['caller_node_id'])->toBe($phone->id);
@@ -423,17 +512,32 @@ it('refuses the route without node access to the server, and for a host server',
     expect(app(ConnRenewalSweep::class)->run())->toBe([]);
 });
 
-it('refuses signed renewal admission without a worker serving the Gateway database', function (): void {
+it('refuses with conn.executor_unavailable and records nothing when the executor cannot run the renewal', function (string $gap): void {
     $host = renewNode(1);
-    renewServer($this->project, $host, 'signed-unavailable', 2, server: ContainerServer::Conn);
+    $environment = renewServer($this->project, $host, 'unavailable', 2, server: ContainerServer::Conn);
     $caller = renewNode(7);
     $caller->accessibleNodes()->attach($host->id);
-    config(['orbit.rust_receipt_plans' => [AdmitConnRenewalAction::Kind], 'orbit.rust_engine_socket' => '']);
+    match ($gap) {
+        'no worker' => config(['orbit.rust_engine_socket' => '']),
+        'worker without the plan' => $this->plans = [],
+        'node without the action' => $this->executor->reports = false,
+    };
 
     $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip])
-        ->postJson('/api/v1/conn/environments/env-signed-unavailable/renew', [], ['Idempotency-Key' => 'renew-signed-unavailable'])
-        ->assertServiceUnavailable()->assertJsonPath('error.code', 'conn.renewal_unavailable');
-    expect(Operation::query()->where('kind', AdmitConnRenewalAction::Kind)->exists())->toBeFalse();
+        ->postJson('/api/v1/conn/environments/env-unavailable/renew', [], ['Idempotency-Key' => 'renew-unavailable'])
+        ->assertConflict()->assertJsonPath('error.code', 'conn.executor_unavailable');
+    expect(fn () => app(AdmitConnRenewalAction::class)->execute($environment))->toThrow(ResourceOperationException::class, "The Instance's Node cannot run the session renewal on its executor.")
+        ->and(app(ConnRenewalSweep::class)->run())->toBe([])
+        ->and(Operation::query()->where('kind', AdmitConnRenewalAction::Kind)->exists())->toBeFalse();
+})->with(['no worker', 'worker without the plan', 'node without the action']);
+
+it('refuses a server whose recorded agent folder is not in the current recipe', function (): void {
+    $environment = renewServer($this->project, renewNode(1), 'stale', 2);
+    InstanceRuntime::query()->where('instance_id', $environment->instance_id)->update(['agent_version' => 'stale-folder']);
+
+    expect(fn () => app(AdmitConnRenewalAction::class)->execute($environment))
+        ->toThrow(ResourceOperationException::class, 'The recorded Instance server program is outside the current machine recipe.')
+        ->and(Operation::query()->where('kind', AdmitConnRenewalAction::Kind)->exists())->toBeFalse();
 });
 
 it('never lets a server that keeps failing hold its Node slot from a due server on the same Node', function (): void {
@@ -457,22 +561,23 @@ it('admits a pairing with the session the server row holds now, not the one its 
         ->and(collect($this->vault->sent)->where('type', 'vault.put')->pluck('payload.value')->all())->toBe(['renewed-session-sentinel']);
 });
 
-it('hands the native run its intent and an empty secrets map, never a credential', function (): void {
+it('never starts a Swamp run, and refuses a Swamp report for a renewal', function (): void {
     $environment = renewServer($this->project, renewNode(1), 'dispatch', 2);
     $operation = app(AdmitConnRenewalAction::class)->execute($environment);
 
-    $inputs = app(DirectOperation::class)->workflowInputs($operation);
-
-    expect($inputs['kind'])->toBe('conn.environment_renew')
-        ->and($inputs['execution_secrets'])->toEqual((object) [])
-        ->and(json_encode($inputs))->toContain('"execution_secrets":{}')
-        ->and(json_encode($inputs))->not->toContain('old-session-dispatch')
-        ->and($inputs['intent']['container']['name'])->toBe('instance-'.$environment->instance_id);
+    expect($operation->state)->not->toHaveKey('swamp_start')
+        ->and($operation->state['engine']['receipt_plan']['kind'])->toBe(AdmitConnRenewalAction::Kind)
+        ->and(json_encode($operation->input))->not->toContain('old-session-dispatch')
+        ->and(app(DirectOperation::class)->definition($operation))->toBeNull()
+        ->and(app(DirectOperation::class)->receiptProjection($operation))->toBeInstanceOf(ConnRenewalProjection::class)
+        ->and(fn () => app(DirectOperation::class)->projection($operation))
+        ->toThrow(ResourceOperationException::class, 'A declared direct Swamp intent is required.');
+    Queue::assertNothingPushed();
 });
 
 it('hands the cleanup run after a renewal its vault reference to the new session, never the session', function (): void {
     $environment = renewServer($this->project, renewNode(1), 'cleaned', 3);
-    renewEnd(renewOperation($environment), 'succeeded', renewReport($environment));
+    renewSettle(renewOperation($environment), $environment, 'succeeded');
     $cleanup = Operation::query()->where('kind', 'conn.gateway_sessions_revoke')->sole();
 
     $inputs = app(DirectOperation::class)->workflowInputs($cleanup);
@@ -509,8 +614,8 @@ it('skips a sleeping Instance, whose wake renews its session at once, also one t
         ->and(json_encode($renewal->input))->not->toContain('old-session-asleep');
 
     // The run issued a new session without the ended one: the server mints pairings again, so a device renews its own pairing.
-    $renewal->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => RenewRun]])->save();
-    renewEnd($renewal->refresh(), 'succeeded', renewReport($asleep));
+    $renewal->forceFill(['status' => OperationStatus::Running])->save();
+    renewSettle($renewal, $asleep, 'succeeded');
     expect($asleep->refresh()->admin_session)->toBe('renewed-session-sentinel')
         ->and($asleep->admin_session_expires_at->isFuture())->toBeTrue()
         ->and(ConnEnvironmentData::fromModel($asleep->load('instance.runtime'))->status)->toBe('registered');
@@ -554,4 +659,16 @@ it('projects a Rust cleanup receipt only for the admitted revision', function ()
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($environment->refresh()->cleanup_completed_version)->toBe(2)
         ->and($operation->result)->toBe(['backend' => 'revoked', 'revoked_sessions' => 0]);
+});
+
+it('lets the reconciler republish the start of a renewal whose start event was lost', function (): void {
+    $environment = renewServer($this->project, renewNode(1), 'lost-start', 2);
+    $operation = app(AdmitConnRenewalAction::class)->execute($environment);
+    expect($operation->state['engine']['start_pending'])->toBeTrue();
+    $this->executor->sent = [];
+
+    app(ReconcileSwampOperations::class)->settleOne($operation->id, app(SwampCommandStep::class), app(ExpireOperationAction::class));
+
+    expect($this->executor->sent)->toBe(['orbit.engine.start'])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Queued);
 });

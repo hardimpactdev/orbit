@@ -1228,6 +1228,34 @@ def route_fixture(run, args):
     return []
 
 
+def renew_fixture(run, args):
+    """conn:environment:renew's fixture (tools/swamp-proof-guest/conn_renew.py): a clone whose create registered its container server
+    with the Gateway, and the names `env` (its environment id) and `instance`."""
+    import conn_renew
+
+    return conn_renew.setup(run, fleet_module, args)
+
+
+def renew_facts(run, args):
+    """What a renewal changes, with no session in it: the Gateway's row of the fixture's server, whether its stored session works at
+    the server, the sessions the server lists, and the exec output files the Node's Incus keeps for the container. `after` adds
+    `ends_later`; `cleanup_seconds` first waits for the cleanup a renewal admits; `save` keeps fact paths as names."""
+    from clone_lifecycle import ProofFailure, ProofInfrastructure
+
+    lane = getattr(run, 'clone_lane', None)
+    if not hasattr(lane, 'facts'):
+        raise Infra('renew_facts needs renew_fixture first')
+    try:
+        facts = lane.facts(after=args.get('after'), cleanup_seconds=args.get('cleanup_seconds', 0))
+    except ProofInfrastructure as error:
+        raise Infra(str(error)) from None
+    except ProofFailure as error:
+        raise Failed(str(error)) from None
+    for path, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, path)
+    return [f'renew_facts: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
 def clone_step(method):
     def step(run, args):
         from clone_lifecycle import ProofFailure, ProofInfrastructure
@@ -2239,6 +2267,7 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'clone_fixture': lambda run, args: clone_fixture(run, args, anonymous=True), 'clone_create': clone_step('create'), 'clone_create_failed': clone_step('create_failed'), 'clone_destroy': clone_step('destroy'), 'clone_work': clone_step('work'), 'clone_work_compose': clone_step('work_compose'),
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
+                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),

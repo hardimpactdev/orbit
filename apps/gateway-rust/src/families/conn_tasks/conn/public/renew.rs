@@ -1,4 +1,9 @@
 //! Public HTTP and worker admission for `POST /api/v1/conn/environments/{environment}/renew`.
+//!
+//! The renewal runs only on the executor of the Instance's Node, as one receipt-plan step `conn.guest_session.issue`
+//! (docs/reference/conn.md#instance-servers). A Node that does not report that action gets `409 conn.executor_unavailable`
+//! and nothing is recorded; there is no Swamp path. The server program is found in the current machine recipe here,
+//! without starting PHP.
 use std::time::Duration;
 
 use laravel::{axum::http::StatusCode, db::AnyTransaction};
@@ -16,7 +21,6 @@ use crate::{
 
 const KIND: &str = "conn.environment_renew";
 pub(super) const COMMAND: &str = "conn:environment:renew";
-const WORKFLOW: &str = "operation-conn-environment-renew";
 const STEP_NAME: &str = "issue-session";
 const STEP_ACTION: &str = "conn.guest_session.issue";
 const AGENT_UID: i64 = 2750;
@@ -81,6 +85,9 @@ struct PreparedReceiptStep {
     binary: String,
     step_spec: Value,
 }
+
+/// The folder every container mounts the shared agent folder at (docs/reference/development-containers.md#shared-folders).
+const AGENT_FOLDER: &str = "/opt/orbit-agent";
 
 pub(super) async fn admit_http(
     request: &super::relay::Request<'_>,
@@ -248,18 +255,15 @@ pub(crate) async fn commit(
         {
             return Ok(answer);
         }
-        let pair = if receipt_plan_enabled() {
-            match load_instance_and_runtime(&mut read_tx, &env_snap).await? {
-                Ok(pair) => Some(pair),
-                Err(answer) => return Ok(answer),
-            }
-        } else {
-            None
+        let pair = match load_instance_and_runtime(&mut read_tx, &env_snap).await? {
+            Ok(pair) => pair,
+            Err(answer) => return Ok(answer),
         };
         (env_snap, pair)
     };
 
-    let prepared_step = if let Some((inst, rt)) = snap_pair {
+    let prepared_step = {
+        let (inst, rt) = snap_pair;
         if inst.status != "active" {
             return Ok(conflict(
                 "instance.lifecycle_not_active",
@@ -267,11 +271,9 @@ pub(crate) async fn commit(
             ));
         }
         match prepare_receipt_step(&env_snap, &rt).await? {
-            Ok(step) => Some(step),
+            Ok(step) => step,
             Err(answer) => return Ok(answer),
         }
-    } else {
-        None
     };
 
     let writer = engine::WRITER.lock().await;
@@ -313,20 +315,11 @@ pub(crate) async fn commit(
         ));
     }
 
-    let server = runtime
-        .container_server
-        .as_deref()
-        .ok_or_else(|| engine::fail("conn.renewal_server_missing"))?;
-    let program = server_program(server)?;
-
-    let (op_node_id, input, engine_step) = if let Some(mut step) = prepared_step {
+    let (op_node_id, input, step_spec) = {
+        let mut step = prepared_step;
         if step.node_id != runtime.node_id {
-            return Ok(error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "conn.renewal_unavailable",
-                "The Gateway or Instance Node cannot run signed session renewal.",
-                json!({}),
-            ));
+            // The Instance moved to another Node after the snapshot: that Node's executor was not checked.
+            return Ok(executor_unavailable());
         }
         // Keep subject in sync with committed cleanup_version.
         step.step_spec["input"]["session"]["subject"] =
@@ -347,29 +340,7 @@ pub(crate) async fn commit(
                 },
             },
         });
-        (runtime.node_id, input, Some(step.step_spec))
-    } else {
-        let ssh_execution = match crate::swamp_start::ssh_input(&mut tx, runtime.node_id).await? {
-            Ok(ssh) => ssh,
-            Err(answer) => return Ok(answer),
-        };
-        let input = json!({
-            "conn_environment_id": env.id,
-            "instance_id": instance.id,
-            "caller_node_id": actor.id,
-            "intent": {
-                "instance_id": instance.id,
-                "environment_id": env.environment_id,
-                "url": env.url,
-                "t3": program,
-                "container": {
-                    "project": runtime.incus_project,
-                    "name": runtime.container_name,
-                },
-                "ssh_execution": ssh_execution,
-            },
-        });
-        (gateway_id, input, None)
+        (runtime.node_id, input, step.step_spec)
     };
 
     let lock_key = format!("conn_environment:{}", env.id);
@@ -413,19 +384,14 @@ pub(crate) async fn commit(
         Ok(None) => return Err(engine::fail("conn.renewal_operation_missing")),
     };
 
-    let engine_owned = engine_step.is_some();
-    if let Some(step_spec) = engine_step {
-        bind_receipt_plan(&mut tx, op_id, runtime.node_id, &lock_key, step_spec).await?;
-    } else {
-        crate::swamp_start::start(&mut tx, op_id, gateway_id, Some(WORKFLOW)).await?;
-    }
+    bind_receipt_plan(&mut tx, op_id, runtime.node_id, &lock_key, step_spec).await?;
 
     crate::firewall_notices::operation(&mut tx, op_id, true, true).await?;
     let answer = accepted_operation(&mut tx, op_id, false, request_id).await?;
     deadline.commit(tx).await?;
     drop(writer);
 
-    if engine_owned && engine::publish_start(op_id).await.is_err() {
+    if engine::publish_start(op_id).await.is_err() {
         tracing::warn!(
             operation = op_id,
             "Conn environment renewal start remains pending"
@@ -548,24 +514,10 @@ fn valid_json_body(body: &[u8]) -> bool {
     true
 }
 
-fn receipt_plan_enabled() -> bool {
-    crate::var("ORBIT_RUST_RECEIPT_PLANS", "")
-        .split(',')
-        .any(|entry| entry.trim() == KIND)
-}
-
 fn server_bin(server: &str) -> laravel::Result<&'static str> {
     match server {
         "t3" => Ok("t3"),
         "conn" => Ok("conn-server"),
-        _ => Err(engine::fail("conn.renewal_server_invalid")),
-    }
-}
-
-fn server_program(server: &str) -> laravel::Result<&'static str> {
-    match server {
-        "t3" => Ok("/opt/orbit-agent/current/agent/bin/t3"),
-        "conn" => Ok("/opt/orbit-agent/current/agent/bin/conn-server"),
         _ => Err(engine::fail("conn.renewal_server_invalid")),
     }
 }
@@ -586,12 +538,7 @@ async fn prepare_receipt_step(
         })
     });
     if !node_ready {
-        return Ok(Err(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "conn.renewal_unavailable",
-            "The Gateway or Instance Node cannot run signed session renewal.",
-            json!({}),
-        )));
+        return Ok(Err(executor_unavailable()));
     }
 
     let server = runtime
@@ -600,8 +547,9 @@ async fn prepare_receipt_step(
         .ok_or_else(|| engine::fail("conn.renewal_server_missing"))?;
     let bin = server_bin(server)?;
     let agent_version = runtime.agent_version.as_deref().unwrap_or_default();
-    let binary = resolve_renewal_binary(runtime.node_id, agent_version, bin).await?;
-    let Some(binary) = binary else {
+    let recipe = super::readiness::instance_recipe()?;
+    let Some(binary) = renewal_binary(&recipe, &current_agent_versions(), agent_version, bin)
+    else {
         return Ok(Err(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "conn.renewal_unavailable",
@@ -645,39 +593,53 @@ async fn prepare_receipt_step(
     }))
 }
 
-async fn resolve_renewal_binary(
-    node_id: i64,
+/// The current agent folder versions of the recipe, for shifted and unshifted containers, as the Gateway's start publishes
+/// them (`ORBIT_INSTANCE_AGENT_VERSION_*`); none when the recipe has no Instance folders.
+fn current_agent_versions() -> Vec<String> {
+    [
+        "ORBIT_INSTANCE_AGENT_VERSION_SHIFTED",
+        "ORBIT_INSTANCE_AGENT_VERSION_UNSHIFTED",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|version| !version.is_empty())
+    })
+    .collect()
+}
+
+/// The server program of a container whose agent folder is `agent_version`, as `ConnRenewalPlan` and the agent folder plan
+/// place it: `<agent folder>/<version>/agent/<part>/<path>`, for the first agent part that is not node-only and names
+/// `server_bin`. `None` when the recorded version is not a current one: a folder version is a digest that already differs
+/// by the Node's shift, so it matches exactly one of the current versions.
+fn renewal_binary(
+    recipe: &Value,
+    current: &[String],
     agent_version: &str,
     server_bin: &str,
-) -> laravel::Result<Option<String>> {
-    let checkout = crate::var("ORBIT_GATEWAY_CHECKOUT", "/home/orbit/orbit/apps/gateway");
-    let php = std::env::var("ORBIT_PHP_BIN").unwrap_or_else(|_| "php".into());
-    let script = std::env::var("ORBIT_RUST_START_HELPER").unwrap_or_else(|_| {
-        format!(
-            "{}/../../swamp/ansible/files/gateway-web/orbit-gateway-rust-start.php",
-            checkout.trim_end_matches('/')
-        )
-    });
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(php)
-            .kill_on_drop(true)
-            .arg(&script)
-            .arg("conn-renewal-binary")
-            .arg(node_id.to_string())
-            .arg(agent_version)
-            .arg(server_bin)
-            .current_dir(&checkout)
-            .output(),
-    )
-    .await
-    .map_err(|_| engine::fail("conn.renewal_binary_timeout"))?
-    .map_err(|_| engine::fail("conn.renewal_binary_failed"))?;
-    if !output.status.success() {
-        return Err(engine::fail("conn.renewal_binary_failed"));
+) -> Option<String> {
+    if agent_version.is_empty() || !current.iter().any(|version| version == agent_version) {
+        return None;
     }
-    let parsed: Value = serde_json::from_slice(&output.stdout)?;
-    Ok(parsed["binary"].as_str().map(str::to_owned))
+    let plain = |text: &str| {
+        !text.is_empty()
+            && !text
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+    };
+    recipe["agent"].as_object()?.iter().find_map(|(part, pin)| {
+        let path = pin["bin"][server_bin].as_str()?;
+        (pin["node_only"] != true && plain(part) && plain(path))
+            .then(|| format!("{AGENT_FOLDER}/{agent_version}/agent/{part}/{path}"))
+    })
+}
+
+fn executor_unavailable() -> Answer {
+    conflict(
+        "conn.executor_unavailable",
+        "The Instance's Node cannot run the session renewal on its executor.",
+    )
 }
 
 async fn bind_receipt_plan(
@@ -761,5 +723,54 @@ mod json_tests {
         assert!(!valid_json_body(nested(512).as_bytes()));
         assert!(valid_json_body(br#"{"escaped":"[\"\ud83d\ude00"}"#));
         assert!(!valid_json_body(br#"{"unpaired":"\ud800"}"#));
+    }
+}
+
+#[cfg(test)]
+mod binary_tests {
+    use serde_json::json;
+
+    use super::renewal_binary;
+
+    fn recipe() -> serde_json::Value {
+        json!({"agent": {
+            "t3": {"bin": {"t3": "t3-0.1.7-linux-x64/t3"}},
+            "grok": {"node_only": true, "bin": {"conn-server": "package/conn-server"}},
+            "conn-server": {"bin": {"conn-server": "conn-server-0.7.1-linux-x64/conn-server"}},
+            "odd": {"bin": {"evil": "../../etc/passwd"}},
+        }})
+    }
+
+    #[test]
+    fn places_the_server_program_of_a_current_agent_folder_only() {
+        let current = ["aaa111".to_owned(), "bbb222".to_owned()];
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "bbb222", "conn-server").as_deref(),
+            Some(
+                "/opt/orbit-agent/bbb222/agent/conn-server/conn-server-0.7.1-linux-x64/conn-server"
+            ),
+            "the node-only part is skipped"
+        );
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "aaa111", "t3").as_deref(),
+            Some("/opt/orbit-agent/aaa111/agent/t3/t3-0.1.7-linux-x64/t3")
+        );
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "old999", "t3"),
+            None,
+            "a stale folder version"
+        );
+        assert_eq!(renewal_binary(&recipe(), &current, "", "t3"), None);
+        assert_eq!(
+            renewal_binary(&recipe(), &[], "aaa111", "t3"),
+            None,
+            "a recipe without Instance folders"
+        );
+        assert_eq!(
+            renewal_binary(&recipe(), &current, "aaa111", "evil"),
+            None,
+            "a path that leaves its part"
+        );
+        assert_eq!(renewal_binary(&json!({}), &current, "aaa111", "t3"), None);
     }
 }
