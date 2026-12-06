@@ -1600,13 +1600,15 @@ def unit_facts(run, args):
 @registry.step('unit_plant', ('setup', 'act'), {'on', 'unit', 'kind'}, set())
 def unit_plant(run, args):
     """An outside change to a unit's file on a Node, a case input no product path makes: `kind: strip_marker` removes Orbit's
-    X-Orbit-Process-ID line, so the file is no longer the Process's own."""
+    X-Orbit-Process-ID line, and `kind: remove` removes the file and reloads the manager."""
     node = nodes_of(run, 'unit_plant', args['on'])[0]
     unit = str(args['unit'])
-    if args['kind'] != 'strip_marker' or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
-        raise Infra('unit_plant: kind strip_marker on a service unit')
+    edits = {'strip_marker': 'sed -i "/^X-Orbit-Process-ID=/d" "$1"', 'remove': 'rm -- "$1"'}
+    edit = edits.get(args['kind'])
+    if edit is None or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra('unit_plant: use kind strip_marker or remove on a service unit')
     path = '/etc/systemd/system/' + unit
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', 'test -f "$1" && sed -i "/^X-Orbit-Process-ID=/d" "$1" && systemctl daemon-reload', 'sh', path]))
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', f'test -f "$1" && {edit} && systemctl daemon-reload', 'sh', path]))
     return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
 
 # process:create's Process containers: `container_facts` reads one by name (labels and environment names only, never a value);
@@ -1666,23 +1668,30 @@ def container_plant(run, args):
     return [] if done.returncode == 0 else [f'container_plant {node} {name}: {done.stderr.strip()[-200:]}']
 
 
-@registry.step('path_facts', ('setup', 'expect'), {'on', 'path'}, {'expect'})
+@registry.step('path_facts', ('setup', 'expect'), {'on', 'path'}, {'expect', 'save'})
 def path_facts(run, args):
     """One path on a Node: `type` (file, directory or absent), and when present its octal `mode` and `owner` (user:group).
-    `expect` checks paths of those facts."""
+    For a file, `fingerprint` includes the digest, inode and modification time. `save` binds selected facts."""
     node = nodes_of(run, 'path_facts', args['on'])[0]
     path = str(args['path'])
     if not path.startswith('/') or '..' in path.split('/'):
         raise Infra(f'path_facts: not an absolute path: {path}')
+    expect = args.get('expect') or []
+    save = args.get('save') or {}
+    fingerprint = 'fingerprint' in save or any(check.get('path') == 'fingerprint' for check in expect)
     script = ('if [ -d "$1" ]; then echo Type=directory; elif [ -f "$1" ]; then echo Type=file; else echo Type=absent; exit 0; fi; '
-              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"')
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path]))
+              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"; '
+              'if [ "$2" = yes ] && [ -f "$1" ]; then digest=$(sha256sum < "$1") && file=$(stat -Lc "%i:%y" -- "$1") '
+              '&& printf "Fingerprint=%s:%s\\n" "${digest%% *}" "$file"; fi')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, 'yes' if fingerprint else 'no']))
     if done.returncode:
         raise Infra(f'path_facts {node} {path}: {done.stderr.strip()[-200:]}')
     raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
-    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner')}
-    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + '.json', json.dumps(facts, indent=2))
-    return [f'path_facts {path}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'fingerprint': raw.get('Fingerprint')}
+    for key, name in save.items():
+        run.names[name] = json_value(facts, key)
+    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + f'-{run.calls}.json', json.dumps(facts, indent=2))
+    return [f'path_facts {path}: {failure}' for failure in check_json(facts, expect)]
 
 
 @registry.step('executor_families', ('setup',), {'on', 'without'}, set(), names_node=True)
@@ -2585,6 +2594,7 @@ def env_host_fixture(run, args):
     planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
                         'env_host_fixture')
     run.names[args['save']] = int(planted['instance'])
+    run.names[args['save'] + '.path'] = path
     run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
     return []
 
@@ -2602,9 +2612,32 @@ def env_prod_fixture(run, args):
     instance = (cloned.get('result') or {}).get('instance_id')
     if not isinstance(instance, int):
         raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
-    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id')}))
+    home = cli_document(run, ['instance:show', instance], 'instance:show').get('production_home')
+    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id'), 'home': home}))
     run.names[args['save']] = instance
+    run.names[args['save'] + '.home'] = home
     return []
+
+
+@registry.step('env_file', ('expect',), {'path'}, {'on', 'expect'}, lock='read', names_node=True)
+def env_file(run, args):
+    """What a Node holds at one file, never its values: its owner, group and mode, the SHA-256 of its bytes and its dotenv key
+    names, sorted, and as `has.<KEY>`. A missing file answers `{"state": "absent"}`. `on` is the Node (default app-dev)."""
+    node = args.get('on', 'app-dev')
+    script = ('[ -e "$1" ] || { echo absent; exit 0; }; stat -c "%U %G %a %F" -- "$1"; sha256sum -- "$1" | cut -d" " -f1; '
+              'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', str(args['path'])]))
+    lines = done.stdout.splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'env_file {node}: {done.stderr.strip()[-200:]}')
+    if lines[0] == 'absent':
+        facts = {'state': 'absent'}
+    else:
+        owner, group, mode, kind = lines[0].split(' ', 3)
+        facts = {'state': 'present', 'type': kind, 'owner': owner, 'group': group, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
+    run.calls += 1
+    run.evidence_text(f'env-file-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
 
 
 @registry.step('env_values', ('expect',), {'instance'}, {'expect'}, lock='read')
@@ -2846,6 +2879,15 @@ registry.register('route_main_serves', clone_step('route_main_serves'), ('act',)
 registry.register('route_clone_destroy', clone_step('route_clone_destroy'), ('act',), {'name', 'via', 'sibling', 'route'}, {'fault', 'kept'})
 registry.register('route_compare', clone_step('route_compare'), ('expect',), {'engine', 'swamp'}, {'kind'})
 registry.register('access_fixture', lambda run, args: clone_fixture(run, args, 'AccessLane', 'route_access'), ('setup',), {'repository', 'branch', 'laravel_branch'}, set(), lock='global')
+# The production clone fixture (tools/swamp-proof-guest/production_clone.py): instance:clone on the signed plan.
+registry.register('prod_clone_fixture', lambda run, args: clone_fixture(run, args, 'ProductionCloneLane', 'production_clone'), ('setup',), {'repository', 'branch'}, {'project_type', 'root'}, lock='global')
+registry.register('prod_clone', clone_step('clone_run'), ('act',), {'name'}, {'candidate', 'branch', 'local_branch', 'fault', 'expect', 'code'})
+registry.register('prod_clone_refused', clone_step('clone_refused'), ('act',), {'name', 'family'}, set())
+registry.register('prod_preview_withdraw', clone_step('preview_withdraw'), ('act',), {'name'}, set())
+registry.register('prod_foreign_account', clone_step('foreign_account'), ('act',), set(), set())
+registry.register('prod_foreign_untouched', clone_step('foreign_untouched'), ('expect',), {'name'}, set())
+registry.register('prod_failed_site_recorded', clone_step('failed_site_recorded'), ('act', 'expect'), {'name'}, set())
+registry.register('prod_clone_cleanup', clone_step('cleanup'), ('expect',), set(), set())
 registry.register('host_route', clone_step('host_route'), ('act',), {'name', 'via', 'sibling'}, set())
 registry.register('access_compare', clone_step('access_compare'), ('expect',), {'engine', 'swamp'}, set())
 registry.register('host_refused_site', clone_step('host_refused_site'), ('act',), {'name', 'host', 'web_root'}, set())
