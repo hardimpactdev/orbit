@@ -1,0 +1,297 @@
+"""The production clone fixture (swamp/proof/instance/clone.cases.yaml): `instance:clone` from a host checkout on app-dev into a production
+Instance on app-prod, through the Gateway's public API, on the signed Rust plan.
+
+The fixture adopts the nested fleet's running bus (CloneLane.adopt), so it runs only in a copy whose converge installed NATS and the engine
+(a migration clone). It turns `instance.clone` on in `ORBIT_RUST_RECEIPT_PLANS` and puts the Gateway's .env back at its cleanup.
+
+Case inputs, labelled as such (Recall proof-planted-case-inputs-allowed):
+- the candidate is a fixture row (`host-route-instance`) for a checkout the fixture unpacks on app-dev from a fresh clone of a public
+  repository: Orbit makes no new host checkout;
+- `foreign_account` creates `orbit-app-<project>` on app-prod by hand: an account Orbit did not make (outside data);
+- `fault: probe` drops the Gateway's TLS connections to app-prod, so the clone fails after its preview site is written;
+- `family` turns one executor family off on app-prod, as a Node with an older delivery would report it.
+Every other piece of state comes from the product: the Project, the clone, the destroy and the converge-made executors."""
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from clone_lifecycle import (APP_SERVICES, CloneLane, ENGINE_UNIT, EXECUTOR_UNIT, ProofInfrastructure, anonymous_origin, require,
+                             wait_for)
+
+PROD = 'app-prod'
+PLAN = 'instance.clone'
+RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
+CADDYFILE = '/etc/caddy/Caddyfile'
+PROBE_TABLE = 'orbit_proof_clone_probe'
+# The fixed answer of a preview site until a release serves the clone (docs/reference/instance-cloning.md#preview-route).
+UNAVAILABLE = 'Orbit Route unavailable'
+# A clone reads its candidate, fetches, writes its files and publishes its preview within the run budget; this bound waits it out.
+CLONE_SECONDS = 600
+DESTROY_SECONDS = 600
+
+
+class ProductionCloneLane(CloneLane):
+    KINDS = ()
+
+    def __init__(self, run, fleet_contract):
+        super().__init__(run, fleet_contract)
+        self.prod_id = int(run.fleet.nodes[PROD]['node_id'])
+        self.candidates = {}
+        self.targets = {}
+        self.attempts = {}
+        self.foreign = []
+        self.foreign_before = None
+        self.family_off = None
+        self.enabled_before = None
+        self.probe_blocked = False
+        self.repository = None
+        self.branch = None
+        self.prod_address = None
+
+    def setup(self, repository, branch):
+        """Adopt the fleet's bus, route `instance.clone` to the signed plan, and make a web-serving Project with one host candidate."""
+        self.install()
+        require(self.adopted, 'the production clone proof needs a nested fleet that already runs the bus (a migration clone)')
+        self.set_receipt_plan()
+        self.prod_address = self.guest(PROD, 'sh', '-c', "ip -4 -o address show dev orbit | awk '{print $4}' | cut -d/ -f1")
+        require(self.prod_address.count('.') == 3, f'{PROD}: no orbit address')
+        self.repository = anonymous_origin(repository)
+        self.branch = branch
+        # A laravel-app with web root `src`: a web-serving type, so the clone gets a preview Route. laravel/prompts declares no
+        # laravel/framework and has no artisan, which that type's Composer rules take as a non-Laravel source.
+        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-app', 'repository_url': self.repository,
+                                                              'default_branch': branch, 'root': 'src'})
+        require(code == 201, f'disposable project admission: HTTP {code} {error}')
+        self.project = int(project['id'])
+        self.candidate('main')
+        self.record('production-clone-setup', {'project': self.project, 'repository': self.repository, 'branch': branch,
+                                               'candidate': self.candidates['main'], 'prod_node': self.prod_id})
+
+    def set_receipt_plan(self):
+        env = self.gateway_app + '/.env'
+        current = self.guest('gateway', 'sh', '-c', 'sed -n "s/^ORBIT_RUST_RECEIPT_PLANS=//p" "$1" | tail -n 1', 'sh', env)
+        plans = [plan for plan in current.split(',') if plan]
+        if PLAN not in plans:
+            self.guest('gateway', 'sh', '-eu', '-c', '''
+                next=$(mktemp "$1.XXXXXX")
+                grep -vE '^ORBIT_RUST_RECEIPT_PLANS=' "$1" > "$next" || :
+                printf 'ORBIT_RUST_RECEIPT_PLANS=%s\\n' "$2" >> "$next"
+                cat "$next" > "$1"
+                rm -f "$next"
+            ''', 'sh', env, ','.join([*plans, PLAN]))
+        self.gateway_php('config:clear')
+        self.systemctl('gateway', 'restart', ENGINE_UNIT, *RUST_UNITS, *APP_SERVICES)
+
+    def candidate(self, name, branch=None):
+        """A host checkout of the Project on app-dev, unpacked from a fresh clone made in the copy, and its fixture row. `branch` names a
+        local branch the checkout moves to, at the same commit."""
+        require(name.isalpha() and name not in self.candidates, 'one candidate per name')
+        label = f'{self.prefix}-{name}'
+        path = '/home/orbit/' + label
+        with tempfile.TemporaryDirectory(prefix='orbit-proof-candidate-') as directory:
+            tree = Path(directory) / 'tree'
+            done = subprocess.run(['git', 'clone', '--quiet', '--branch', self.branch, self.repository, str(tree)],
+                                  capture_output=True, text=True, timeout=300, check=False)
+            if done.returncode:
+                raise ProofInfrastructure(f'candidate clone of {self.repository}: exit {done.returncode}')
+            archive = Path(directory) / 'tree.tgz'
+            subprocess.run(['tar', 'czf', str(archive), '-C', str(tree), '.'], check=True, timeout=120)
+            self.push('app-dev', archive, f'/run/{label}.tgz')
+        self.guest('app-dev', 'sh', '-c', 'test ! -e "$1"', 'sh', path)
+        self.guest('app-dev', 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c', 'mkdir "$1"; tar xzf "$2" -C "$1"', 'sh', path,
+                   f'/run/{label}.tgz', timeout=120)
+        self.guest('app-dev', 'rm', '-f', f'/run/{label}.tgz')
+        if branch is not None:
+            self.guest('app-dev', 'runuser', '-u', 'orbit', '--', 'git', '-C', path, 'checkout', '--quiet', '-b', branch)
+        current, commit = (self.guest('app-dev', 'runuser', '-u', 'orbit', '--', 'git', '-C', path, 'rev-parse', *flag, 'HEAD')
+                           for flag in (['--abbrev-ref'], []))
+        instance = int(self.helper('host-route-instance', self.project, self.node_id, label, path, current, commit)['instance'])
+        self.candidates[name] = {'instance': instance, 'path': path, 'branch': current, 'commit': commit}
+
+    # Acts.
+
+    def clone_run(self, name, candidate='main', branch=None, fault=None, expect='succeeded', code=None, local_branch=None):
+        """POST instances/{candidate}/clone onto app-prod and follow its Operation: on the Rust plan, to `expect`."""
+        if candidate not in self.candidates:
+            self.candidate(candidate, local_branch)
+        source = self.candidates[candidate]
+        preview = f'{name}-{self.prefix.removeprefix("proof-clones-")}'
+        body = {'node_id': self.prod_id, 'name': name, 'preview_name': preview, **({'branch': branch} if branch else {})}
+        if fault == 'probe':
+            self.block_probe(True)
+        try:
+            # A repeat of the identical request is a new admission (a retry), so each attempt has its own idempotency key.
+            attempt = self.attempts.get(name, 0) + 1
+            self.attempts[name] = attempt
+            row = self.admitted('POST', f"instances/{source['instance']}/clone", body, f'{name}-clone-{attempt}')
+            operation = int(row['id'])
+            done = self.terminal(operation, expect=expect, seconds=CLONE_SECONDS)
+        finally:
+            if fault == 'probe':
+                self.block_probe(False)
+        facts = self.db(f"SELECT target_id, error_code, json_extract(state,'$.engine.owner') AS owner, result FROM operations WHERE id={operation}")[0]
+        require(facts['owner'] == 'rust', f'{name}: the clone ran on {facts["owner"]}, not the Rust plan')
+        target = int(facts['target_id'])
+        domain = f'{preview}.nested-prod'
+        state = {'operation': operation, 'instance': target, 'domain': domain, 'status': done['status'], 'error_code': facts['error_code'],
+                 'result': json.loads(facts['result']) if facts['result'] else None, 'node': self.facts(target, domain)}
+        self.targets[name] = state
+        self.record(name + '-clone', state | {'steps': self.steps(operation)})
+        if expect == 'succeeded':
+            result = state['result'] or {}
+            same = branch is None or branch == source['branch']
+            require(result.get('commit') and result.get('branch') == (branch or source['branch']), f'{name}: result {result}')
+            require(result.get('candidate_commit') == (source['commit'] if same else None),
+                    f'{name}: candidate_commit {result.get("candidate_commit")} (same branch: {same})')
+            require(not same or result['commit'] == source['commit'], f'{name}: the clone does not hold the candidate commit')
+            require(isinstance(result.get('php_version'), str) and result.get('laravel') is False, f'{name}: profile {result}')
+            node = state['node']
+            require(node['account'] and node['marker'] == 'root:root 600' and node['env'] == f'orbit-app-{self.project}:orbit-env 640'
+                    and node['head'] == result['commit'], f'{name}: app-prod files {node}')
+            route = self.route(domain)
+            require(route and route['status'] == 'active' and route['sites_published'] == 1, f'{name}: preview Route {route}')
+            require(node['site'] and self.answer(domain) == ('503', UNAVAILABLE), f'{name}: the preview site does not answer as unavailable')
+        else:
+            require(state['error_code'] == code, f'{name}: failed with {state["error_code"]}, expected {code}')
+        return []
+
+    def foreign_account(self):
+        """Case input (outside data): an account of the Project's production name that Orbit did not make."""
+        user = f'orbit-app-{self.project}'
+        self.guest(PROD, 'useradd', '--system', '--create-home', '--home-dir', f'/home/{user}', '--shell', '/usr/sbin/nologin', user)
+        self.foreign.append(user)
+        self.foreign_before = self.guest(PROD, 'getent', 'passwd', user)
+        return []
+
+    def foreign_untouched(self, name):
+        """The refused clone changed the foreign account in nothing and wrote no marker and no .env."""
+        user = f'orbit-app-{self.project}'
+        state = self.targets[name]
+        require(self.guest(PROD, 'getent', 'passwd', user) == self.foreign_before, f'{name}: the foreign account changed')
+        require(not state['node']['marker'], f'{name}: a marker was written for a foreign account')
+        require(not state['node']['env'], f'{name}: the refused clone wrote a .env')
+        return []
+
+    def failed_site_recorded(self, name):
+        """After a failure that followed the site write, the pending Route is recorded as published, and its site is on app-prod."""
+        state = self.targets[name]
+        route = self.route(state['domain'])
+        require(route and route['status'] == 'pending' and route['sites_published'] == 1, f'{name}: pending Route after the failure {route}')
+        require(state['node']['site'], f'{name}: no site was written before the failure')
+        return []
+
+    def clone_destroy(self, name):
+        """Destroy the clone through the public API; its preview site and Route must be gone from app-prod and the Gateway."""
+        state = self.targets[name]
+        row = self.admitted('DELETE', f"instances/{state['instance']}", {'force': True}, name + '-destroy')
+        self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
+        after = self.facts(state['instance'], state['domain'])
+        route = self.route(state['domain'])
+        self.record(name + '-destroy', {'operation': int(row['id']), 'route': route, 'node': after})
+        require(route is None, f'{name}: the preview Route outlived the destroy: {route}')
+        require(not after['site'], f'{name}: the preview site outlived the destroy on {PROD}')
+        require(not self.db(f"SELECT id FROM instances WHERE id={state['instance']}"), f'{name}: the Instance row outlived the destroy')
+        state['destroyed'] = True
+        return []
+
+    def clone_refused(self, name, family):
+        """With `family` off on app-prod, the clone refuses with 409 instance.executor_unavailable and records nothing."""
+        self.set_family(family, False)
+        try:
+            source = self.candidates['main']
+            before = self.db("SELECT count(*) AS n FROM operations WHERE kind='instance.clone'")[0]['n']
+            code, _data, error = self.api('POST', f"instances/{source['instance']}/clone",
+                                          {'node_id': self.prod_id, 'name': name, 'preview_name': f'{name}-{self.prefix[-8:]}'}, name + '-refused')
+            require(code == 409 and error == 'instance.executor_unavailable', f'{name}: HTTP {code} {error}, expected 409 instance.executor_unavailable')
+            require(not self.db(f"SELECT id FROM instances WHERE project_id={self.project} AND name='{name}'"), f'{name}: a target was reserved')
+            require(not self.db(f"SELECT id FROM routes WHERE domain LIKE '{name}-%'"), f'{name}: a preview Route was recorded')
+            require(self.db("SELECT count(*) AS n FROM operations WHERE kind='instance.clone'")[0]['n'] == before, f'{name}: an Operation was recorded')
+        finally:
+            self.set_family(family, True)
+        self.record(name + '-refused', {'family': family, 'code': code, 'error': error})
+        return []
+
+    # Facts and faults.
+
+    def facts(self, instance, domain):
+        user = f'orbit-app-{self.project}'
+        script = '''
+            user=$1; home=$2; marker=$3; domain=$4; caddy=$5
+            if getent passwd "$user" >/dev/null; then echo "account=yes"; else echo "account="; fi
+            if test -f "$marker"; then echo "marker=$(stat -c '%U:%G %a' "$marker")"; else echo "marker="; fi
+            if test -f "$home/.env"; then echo "env=$(stat -c '%U:%G %a' "$home/.env")"; else echo "env="; fi
+            echo "head=$(git -c safe.directory='*' -C "$home/releases/initial" rev-parse HEAD 2>/dev/null)"
+            if grep -qF -- "$domain" "$caddy" 2>/dev/null; then echo "site=yes"; else echo "site="; fi
+        '''
+        lines = self.guest(PROD, 'sh', '-c', script, 'sh', user, f'/home/{user}',
+                           f'/var/lib/orbit/app-instance-sources/{instance}/release-layout', domain, CADDYFILE).splitlines()
+        found = dict(line.split('=', 1) for line in lines if '=' in line)
+        return {key: (found.get(key) or None) for key in ('account', 'marker', 'env', 'head', 'site')}
+
+    def route(self, domain):
+        rows = self.db(f"SELECT id, status, sites_published FROM routes WHERE domain='{domain}'")
+        return rows[0] if rows else None
+
+    def answer(self, domain):
+        done = subprocess.run(['curl', '--noproxy', '*', '--silent', '--max-time', '8', '--cacert', self.ca_path, '--resolve',
+                               f'{domain}:443:{self.prod_address}', '--write-out', '\n%{http_code}', f'https://{domain}/'],
+                              capture_output=True, text=True, timeout=12, check=False)
+        body, _, status = done.stdout.rpartition('\n')
+        return status or '000', body.strip()
+
+    def block_probe(self, blocked):
+        """Fault: app-prod drops the Gateway's TLS connections, so the preview probe fails after the site is written."""
+        if blocked:
+            rule = (f'table inet {PROBE_TABLE} {{ chain input {{ type filter hook input priority -10; '
+                    f'ip saddr {self.gateway_address} tcp dport 443 drop; }} }}')
+            self.guest(PROD, 'nft', '-f', '-', stdin=rule + '\n')
+        else:
+            self.guest(PROD, 'sh', '-c', 'nft delete table inet "$1" 2>/dev/null || :', 'sh', PROBE_TABLE)
+        self.probe_blocked = blocked
+
+    def set_family(self, family, enabled):
+        path = '/etc/orbit/executor/enabled'
+        if not enabled and self.family_off is None:
+            self.enabled_before = self.guest(PROD, 'cat', path)
+            families = [line for line in self.enabled_before.splitlines() if line and line != family]
+            self.put(PROD, path, '\n'.join(families) + '\n')
+            self.family_off = family
+        elif enabled and self.family_off is not None:
+            self.put(PROD, path, self.enabled_before + '\n')
+            self.family_off = None
+        else:
+            return
+        self.guest(PROD, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(PROD, 'restart', EXECUTOR_UNIT)
+        probe = {'host': 'account.ensure', 'git': 'git.fetch'}.get(family, 'tls.ensure_csr')
+        wait_for(lambda: ((probe in self.helper('capabilities', self.prod_id)['actions']) is enabled) or None,
+                 f'{PROD} did not {"report" if enabled else "stop reporting"} {probe}', 30)
+
+    # Cleanup.
+
+    def cleanup(self):
+        if not self.installed or self.closed:
+            return
+        if self.probe_blocked:
+            self.block_probe(False)
+        if self.family_off is not None:
+            self.set_family(self.family_off, True)
+        for name, state in self.targets.items():
+            if not state.get('destroyed') and self.db(f"SELECT id FROM instances WHERE id={state['instance']}"):
+                row = self.admitted('DELETE', f"instances/{state['instance']}", {'force': True}, name + '-cleanup')
+                self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
+        for name, source in self.candidates.items():
+            if self.db(f"SELECT id FROM instances WHERE id={source['instance']}"):
+                row = self.admitted('DELETE', f"instances/{source['instance']}", {'force': True}, name + '-candidate-cleanup')
+                self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
+        if self.project is not None:
+            code, _data, error = self.api('DELETE', f'projects/{self.project}')
+            require(code in (200, 204), f'disposable project cleanup: HTTP {code} {error}')
+        for user in self.foreign:
+            self.guest(PROD, 'sh', '-c', 'userdel -r "$1" 2>/dev/null || :', 'sh', user)
+        self.uninstall()
+        self.systemctl('gateway', 'restart', *RUST_UNITS)
+        self.closed = True
+        self.record('cleanup', {'project_deleted': self.project, 'targets': sorted(self.targets), 'candidates': sorted(self.candidates)})

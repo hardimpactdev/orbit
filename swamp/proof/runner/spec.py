@@ -84,6 +84,15 @@ STEPS = {
     'route_clone_destroy': (('act',), {'name', 'via', 'sibling', 'route'}, {'fault', 'kept'}),
     'route_compare': (('expect',), {'engine', 'swamp'}, {'kind'}),
     'access_fixture': (('setup',), {'repository', 'branch', 'laravel_branch'}, set()),
+    # The production clone fixture (tools/swamp-proof-guest/production_clone.py): instance:clone on the signed plan.
+    'prod_clone_fixture': (('setup',), {'repository', 'branch'}, set()),
+    'prod_clone': (('act',), {'name'}, {'candidate', 'branch', 'local_branch', 'fault', 'expect', 'code'}),
+    'prod_clone_refused': (('act',), {'name', 'family'}, set()),
+    'prod_clone_destroy': (('act',), {'name'}, set()),
+    'prod_foreign_account': (('act',), set(), set()),
+    'prod_foreign_untouched': (('expect',), {'name'}, set()),
+    'prod_failed_site_recorded': (('expect',), {'name'}, set()),
+    'prod_clone_cleanup': (('expect',), set(), set()),
     'host_route': (('act',), {'name', 'via', 'sibling'}, set()),
     'access_compare': (('expect',), {'engine', 'swamp'}, set()),
     'host_refused_site': (('act',), {'name', 'host', 'web_root'}, set()),
@@ -129,7 +138,7 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
+GLOBAL_STEPS = {'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture', 'prod_clone_fixture'}
 READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
