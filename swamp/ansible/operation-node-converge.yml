@@ -103,6 +103,13 @@
         apply: { tags: [software] }
       when: intent.selected_roles | length > 0 or intent.tools | length > 0
       tags: [software]
+    # The roles phase's `timeout` (workflow-operation-node-converge-direct.yaml), which the shared folders' fetch must leave room in.
+    - name: Start the clock of the roles phase
+      ansible.builtin.include_tasks:
+        file: tasks/phase-clock.yml
+        apply: { tags: [roles] }
+      vars: { phase_seconds: "{{ intent.roles_seconds | default(900) }}" }
+      tags: [roles]
     - name: Reconcile selected recorded roles
       ansible.builtin.include_tasks:
         file: tasks/node-converge-role.yml

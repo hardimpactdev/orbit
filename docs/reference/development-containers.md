@@ -78,6 +78,24 @@ Each container has two application accounts:
 
 Incus mounts two recipe folders built on the host read-only into every container (`/opt/orbit-runtime` and `/opt/orbit-agent`, idmapped on real hosts and `shift=false` on third-level fleet Nodes).
 
+#### Fetching the pinned artifacts
+
+The host downloads each part with `curl` through the `orbit_artifact` module, verifies the part's pinned digest, and publishes the file only when it matches. A download that fails in transport keeps the bytes it had, beside the destination and for that URL and that pin alone, and the fetch task retries through the tool's own keywords: three more attempts, five seconds apart (`retries`, `delay` and `until`). Each attempt asks `curl` to continue (`--continue-at -`), so a dropped connection costs only what it had not yet fetched. A transfer that moves less than 10 KB/s for a minute counts as stalled and ends the same way.
+
+Only a failure that can pass is retried. The module reports `retryable` for a transport failure such as DNS, a refused or dropped connection or a timeout, and for an HTTP 408, 429 or 5xx. Curl's HTTP/2 stream and framing errors (92 and 16) count too: downloads from GitHub and its CDNs can end with them mid-transfer.
+
+A 404, a wrong digest, a full disk, a download over the size limit or any other error stops the part at once. Its partial file goes with it. A server that cannot resume loses its partial file and starts the next attempt from nothing. A partial file belongs to one pin. A destination named for the tool, as the Tool Manager's are, never resumes a new pin onto the bytes of an old one. The partial files of other pins and URLs go before a fetch starts.
+
+A part may name `mirrors`, HTTPS URLs for the same bytes that the host tries before the pin's own URL. A mirror that fails in transport falls through to the next URL within the run, and another URL never resumes a partial file. A wrong digest stops the part, from any URL, so a mirror is trusted with nothing.
+
+The time of a part is one budget. The part's `max_seconds`, from 120 to 1600 and 600 when it sets none, covers all its attempts, URLs and delays. The task gives each of its four runs a quarter, and the candidates of a run share that quarter. A mirror leaves the pin 35 seconds of the run, so a mirror that fails or hangs never takes the pin's attempt. A run too short for both, under 65 seconds, tries only the pin. A candidate with less than 30 seconds left is not tried.
+
+All parts share the time left in the phase. The phase's playbook notes the phase's end on the host's clock when the phase starts: the roles phase's `roles_seconds` (1,800 on an Instance host) in a converge, and the 900 seconds of the node step in a role add. Every fetch ends 300 seconds before that end, which the unpacking, the installers and the rest of the phase keep.
+
+A run takes no more than the fetch time left, none starts with less than 30 seconds, and a failure that leaves less than that is not retried. A cached part needs no time, so a host that fetched a part once never spends it again. The Rust release, 211 MB, has 1600: four runs of 400 seconds, so a resumed run is not cut where the first was, while the phase still has the time.
+
+A download is never over 512 MiB, however many runs resume it. Curl is allowed what is left of the limit, and a file that grew past it goes. A failed fetch names every URL, curl's exit code and curl's own message, such as `All artifact candidates failed in transport: https://...: curl exit 18: curl: (18) transfer closed with 100 bytes remaining to read`, and for an error that is no transport failure, the URL, the code and the message. The Tool Manager's fetches share the module and its partial files, and retry only where their task sets the keywords.
+
 ### The pinned shape tools
 
 The shared folders supply pinned static PHP, Composer, Vite+, Node.js, pnpm, Bun, ripgrep, `laravel-lsp`, `phpactor`, Rust (`rustc`, `cargo`, Clippy, `rustfmt`), `cargo-nextest`, `t3`, `conn-server`, `claude-code`, `codex`, `antigravity`, `chrome-headless-shell`, and `agent-browser` without installing copies inside each container.

@@ -142,7 +142,7 @@ SH);
     /**
      * @param  array<string, FolderPin>  $pins
      * @return list<array{name: string, version: string, url: string, archive: string, sha256?: string, sha512?: string, bin: array<string, string>,
-     *     trust_module?: array{source: string, path: string, library: string}, install?: array{argv: list<string>, remove: list<string>}}>
+     *     trust_module?: array{source: string, path: string, library: string}, install?: array{argv: list<string>, remove: list<string>}, mirrors?: list<string>, max_seconds?: int}>
      */
     private static function parts(array $pins): array
     {
@@ -164,6 +164,13 @@ SH);
             // An installer part runs its command in the unpacked archive; the folder keeps only what the command wrote into the part.
             if ($pin->install !== null) {
                 $part['install'] = $pin->install;
+            }
+            // The host tries the mirrors before the pin's URL, and gives each attempt the part's time; neither key is there when unset.
+            if ($pin->mirrors !== []) {
+                $part['mirrors'] = $pin->mirrors;
+            }
+            if ($pin->maxSeconds !== null) {
+                $part['max_seconds'] = $pin->maxSeconds;
             }
             // The trust module's package gives the folder only that module, at `TrustModule`, and nothing in `lib` or `fonts`
             // (docs/reference/development-containers.md#trust).

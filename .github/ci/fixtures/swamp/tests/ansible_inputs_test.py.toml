@@ -5,6 +5,7 @@ cases = [
   "test_seed_listener_addresses_the_default_node_only_while_the_seed_has_a_sender",
   "test_metrics_container_plan_preserves_the_admitted_state",
   "test_every_ansible_step_sends_its_failed_task_to_stderr",
+  "test_every_task_file_the_role_add_play_reaches_ships_in_the_manifest",
   "test_required_machine_phases_use_the_existing_ansible_entry_point",
   "test_observations_precede_pure_composition_and_machine_application",
   "test_chart_exposes_each_observe_compose_variables_and_apply_step",
@@ -22,5 +23,6 @@ inputs = [
   "bin/swamp-shape-gate",
   "docs/cli/node/role-add.mmd",
   "swamp/ansible/**",
+  "swamp/manifest.yaml",
   "swamp/workflows/workflow-operation-node-role-add.yaml",
 ]
