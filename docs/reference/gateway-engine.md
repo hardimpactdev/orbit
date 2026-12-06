@@ -103,6 +103,10 @@ With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit set
 
 A step that takes its input or expectation from an earlier step (`input_from`, `expect_from`) waits while that step is pending or sent. Once the earlier step has finished without the value, the dependent step fails with one of the two codes above. The run then stops through its normal failure and cleanup path, and the Operation fails.
 
+### Instance sleep
+
+PHP admits `instance.sleep` under the Instance hold for HTTP, MCP, idle sweep and Conn. It checks the owning executor and reads the live Incus project, name and UUID before recording. An unavailable executor returns `409 instance.executor_unavailable`. Rust quiesces container Schedule timers when present and publishes one signed sleep step. The worker correlates the authenticated Node and receipt nonce, and sleep projects the confirmed runtime state from the result. A dropped receipt is recovered through [executor journal read](/reference/executor#executor-journal-read) with the hold still in place.
+
 ## analytics.update
 
 `analytics.update` runs on the executor with no Swamp path. Rust admission takes the `process:<id>` fence. It refuses with `409 analytics.executor_unavailable`, before anything is recorded, when the analytics Node has no enrolled database recipient or does not report the docker actions it needs.

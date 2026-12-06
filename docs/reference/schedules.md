@@ -113,6 +113,8 @@ A Node-timer Schedule installs two root-owned `0644` unit files on its Node:
 
 The service sends an authenticated request to the Gateway run endpoint using the systemd invocation ID as the idempotency key and contains no command bytes or credentials. The timer sets `Persistent=true`. Standalone removal refuses while a run is active (`schedule.run_active`, 409); Instance removal stops and cleans up all Instance Schedules automatically.
 
+Before a development container freezes, the signed sleep plan quiesces its owned Schedule timers in the admitted guest. A failure before freeze re-arms enabled timers after the worker confirms the same guest still runs.
+
 ## Checkout migration
 
 [`instance:migrate`](/cli/instance/migrate) carries registered Node-timer Schedules into the Instance container with their UUID, name, calendar, timeout, and desired state intact. Schedules backed by cron workflows cannot migrate yet.
