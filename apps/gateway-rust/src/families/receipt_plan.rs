@@ -1945,10 +1945,10 @@ mod tests {
         empty.status = "done".into();
         for spec in [&expect, &input] {
             assert_eq!(
-                unresolved_reference(spec, &read, &[empty.clone()]),
+                unresolved_reference(spec, &read, std::slice::from_ref(&empty)),
                 Some("engine.evidence_missing")
             );
-            assert!(prepare(spec, &read, &[empty.clone()]).is_err());
+            assert!(prepare(spec, &read, std::slice::from_ref(&empty)).is_err());
             for status in ["failed", "skipped"] {
                 let mut ended = step(2, "create", None);
                 ended.status = status.into();
@@ -1972,7 +1972,10 @@ mod tests {
             }
             assert_eq!(unresolved_reference(spec, &read, &[]), None);
             let created = step(2, "create", Some(r#"{"id":"c1"}"#));
-            assert_eq!(unresolved_reference(spec, &read, &[created.clone()]), None);
+            assert_eq!(
+                unresolved_reference(spec, &read, std::slice::from_ref(&created)),
+                None
+            );
             assert!(prepare(spec, &read, &[created]).unwrap().is_some());
         }
         assert_eq!(
