@@ -17,6 +17,14 @@ declare(strict_types=1);
 //                                            joins the nested Reverb with the app's key and subscribes to a private channel
 //                                            signed with the app's stored secret: Reverb serves the app with the credentials
 //                                            the Gateway stored only when the subscription holds
+//   {"reverb_key": "<key>", "gateway", "peer", "reverb_address", "ca"}
+//                                            joins the nested Reverb with that app key only: whether Reverb accepts it, or the
+//                                            pusher:error code it answers (4001 for an app it does not serve)
+//   {"hold": "<name>", "file": "<path>", "gateway", "peer", "reverb_address", "ca"}
+//                                            holds a socket subscribed as above until it ends, appending JSON lines to <path>:
+//                                            {"event":"subscribed"} once the subscription holds (and <path>.ready), then
+//                                            {"event":"closed","code":<WebSocket close code>} or {"event":"ended"}. It runs until
+//                                            Reverb closes it or it is killed (swamp/proof/runner/steps.py `websocket_hold`).
 //
 // One JSON line on stdout. No secret leaves this program: it prints facts only.
 use App\Infrastructure\AgentView\StreamWebSocketClient;
@@ -36,7 +44,9 @@ $result = match (true) {
     isset($input['operation']) => factsOperation((int) $input['operation']),
     array_key_exists('serving', $input) => factsServing((bool) $input['serving'], (int) ($input['seconds'] ?? 30)),
     isset($input['reverb']) => factsReverb($input),
-    default => throw new InvalidArgumentException('name registry, app, operation, serving or reverb'),
+    isset($input['reverb_key']) => factsReverbKey($input),
+    isset($input['hold']) => factsHold($input),
+    default => throw new InvalidArgumentException('name registry, app, operation, serving, reverb, reverb_key or hold'),
 };
 echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
 
@@ -46,6 +56,7 @@ function factsRegistry(): array
         'revision' => (int) DB::table('websocket_registry')->where('id', 1)->value('revision'),
         'apps' => DB::table('websocket_apps')->orderBy('name')->pluck('name')->all(),
         'create_operations' => DB::table('operations')->where('kind', 'websocket.app_create')->count(),
+        'destroy_operations' => DB::table('operations')->where('kind', 'websocket.app_destroy')->count(),
         'registry_receipts' => DB::table('websocket_registry_operations')->count(),
     ];
 }
@@ -64,7 +75,9 @@ function factsApp(string $name): array
         $sealed = false;
     }
 
-    return ['recorded' => true, 'app_id_length' => strlen((string) $row->app_id), 'key_length' => strlen((string) $row->key),
+    // The app ID and key are public (every create and destroy reply holds them); the secret never leaves this program.
+    return ['recorded' => true, 'app_id' => (string) $row->app_id, 'key' => (string) $row->key,
+        'app_id_length' => strlen((string) $row->app_id), 'key_length' => strlen((string) $row->key),
         'secret_sealed' => $sealed, 'secret_length' => strlen($secret),
         'instance_ids' => DB::table('websocket_app_targets')->where('websocket_app_id', $row->id)->orderBy('instance_id')->pluck('instance_id')->all()];
 }
@@ -148,4 +161,126 @@ function factsReverb(array $input): array
     $ws->close();
 
     return $facts;
+}
+
+function factsEndpoint(array $input, string $key): WebSocketEndpoint
+{
+    $host = factsRealtimeHost((string) $input['gateway'], (string) $input['peer'], (string) $input['ca']);
+
+    return new WebSocketEndpoint((string) $input['reverb_address'], 443, $host,
+        '/app/'.rawurlencode($key).'?protocol=7&client=orbit-proof&version=1', (string) $input['ca']);
+}
+
+function factsReverbKey(array $input): array
+{
+    $ws = new StreamWebSocketClient;
+    $ws->connect(factsEndpoint($input, (string) $input['reverb_key']), 10);
+    $facts = ['connected' => false, 'error_code' => null];
+    $deadline = microtime(true) + 10;
+    while ($ws->isConnected() && microtime(true) < $deadline) {
+        foreach ($ws->receive(0.2) as $frame) {
+            $event = $frame['event'] ?? null;
+            $data = is_string($frame['data'] ?? null) ? json_decode($frame['data'], true) : ($frame['data'] ?? null);
+            if ($event === 'pusher:connection_established') {
+                $facts['connected'] = true;
+                break 2;
+            }
+            if ($event === 'pusher:error') {
+                $facts['error_code'] = is_array($data) ? ($data['code'] ?? null) : null;
+                break 2;
+            }
+        }
+    }
+    $ws->close();
+
+    return $facts;
+}
+
+/** Appends one JSON line to the hold file. */
+function factsHoldLine(string $file, array $line): void
+{
+    file_put_contents($file, json_encode($line, JSON_THROW_ON_ERROR)."\n", FILE_APPEND | LOCK_EX);
+}
+
+function factsHold(array $input): array
+{
+    $file = (string) $input['file'];
+    $row = DB::table('websocket_apps')->where('name', (string) $input['hold'])->first();
+    if ($row === null) {
+        throw new RuntimeException('no app '.$input['hold']);
+    }
+    $secret = Crypt::decryptString((string) $row->secret);
+    $channel = 'private-orbit-proof-hold';
+    $ws = new StreamWebSocketClient;
+    $ws->connect(factsEndpoint($input, (string) $row->key), 10);
+    $deadline = microtime(true) + 15;
+    $subscribed = false;
+    while (! $subscribed && $ws->isConnected() && microtime(true) < $deadline) {
+        foreach ($ws->receive(0.2) as $frame) {
+            $event = $frame['event'] ?? null;
+            if ($event === 'pusher:connection_established') {
+                $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
+                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel,
+                    'auth' => $row->key.':'.hash_hmac('sha256', $socket.':'.$channel, $secret)]]);
+            } elseif ($event === 'pusher_internal:subscription_succeeded') {
+                $subscribed = true;
+            }
+        }
+    }
+    if (! $subscribed) {
+        throw new RuntimeException('the hold did not subscribe');
+    }
+    factsHoldLine($file, ['event' => 'subscribed']);
+    touch($file.'.ready');
+    // The client keeps a close frame's code to itself, so read the raw frames from here on. Server frames are unmasked.
+    $stream = (fn () => $this->stream)->call($ws);
+    $buffer = (string) (fn () => $this->buffer)->call($ws);
+    $pong = fn (string $payload) => $this->writeFrame(0xA, $payload);
+    while (is_resource($stream)) {
+        $read = [$stream];
+        $write = $except = null;
+        if (@stream_select($read, $write, $except, 1) > 0) {
+            $chunk = @fread($stream, 65_536);
+            if ($chunk === false || ($chunk === '' && feof($stream))) {
+                break;
+            }
+            $buffer .= $chunk;
+        }
+        while (strlen($buffer) >= 2) {
+            $opcode = ord($buffer[0]) & 0x0F;
+            $length = ord($buffer[1]) & 0x7F;
+            $offset = 2;
+            if ($length === 126) {
+                if (strlen($buffer) < 4) {
+                    break;
+                }
+                $length = unpack('n', substr($buffer, 2, 2))[1];
+                $offset = 4;
+            } elseif ($length === 127) {
+                if (strlen($buffer) < 10) {
+                    break;
+                }
+                $length = unpack('J', substr($buffer, 2, 8))[1];
+                $offset = 10;
+            }
+            if (strlen($buffer) < $offset + $length) {
+                break;
+            }
+            $payload = substr($buffer, $offset, $length);
+            $buffer = substr($buffer, $offset + $length);
+            if ($opcode === 0x8) {
+                factsHoldLine($file, ['event' => 'closed', 'code' => strlen($payload) >= 2 ? unpack('n', $payload)[1] : null]);
+
+                return ['held' => true];
+            }
+            if ($opcode === 0x9) {
+                $pong->call($ws, $payload);
+            } elseif ($opcode === 0x1 && (json_decode($payload, true)['event'] ?? null) === 'pusher:ping') {
+                $ws->send(['event' => 'pusher:pong', 'data' => (object) []]);
+            }
+        }
+    }
+    factsHoldLine($file, ['event' => 'ended']);
+
+    return ['held' => true];
 }
