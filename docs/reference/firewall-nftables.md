@@ -54,7 +54,7 @@ Admission runs the **complete-diff gate** over the agent's last `ufw` fact. Each
 | `adopt` | Another rule Orbit's firewall rules can express: allow or deny, in, no interface, any destination, TCP, UDP or any, a port, a range or any (as `1:65535`) | Recorded as an `active` firewall rule with `origin` `ufw-adopted` and its comment as label |
 | `unsupported` | Anything else: an unreadable rule, an Orbit comment the catalog does not render, or a deny Orbit can't express | Refuses the migration |
 
-A deny Orbit can't express has an interface, a destination, a source port or another protocol. It is never retired: a catalog, recorded or adopted allow comes before the drop policy and could admit the traffic it dropped.
+A deny Orbit can't express has an interface, a destination, a source port or another protocol. The gate refuses the migration for it, because a catalog, recorded or adopted allow comes before the drop policy and could admit the traffic the deny dropped.
 
 Any unsupported rule refuses the migration with `409 firewall.migration_unsupported_rule` and `details.rules`; nothing is recorded and ufw stays the Node's firewall. A Node whose agent never reported ufw is refused with `409 firewall.migration_fact_missing`.
 
