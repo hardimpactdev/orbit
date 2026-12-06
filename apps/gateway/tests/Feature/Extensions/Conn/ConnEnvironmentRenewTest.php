@@ -39,6 +39,7 @@ use Orbit\Extensions\Conn\Actions\AdmitConnRenewalAction;
 use Orbit\Extensions\Conn\Actions\IssueConnPairingAction;
 use Orbit\Extensions\Conn\Data\ConnEnvironmentData;
 use Orbit\Extensions\Conn\Domain\ConnRenewalPlan;
+use Orbit\Extensions\Conn\Domain\ConnRenewalProjection;
 use Orbit\Extensions\Conn\Domain\ConnRenewalSweep;
 use Orbit\Extensions\Conn\Domain\RustConnOperations;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
@@ -560,8 +561,10 @@ it('never starts a Swamp run, and refuses a Swamp report for a renewal', functio
     expect($operation->state)->not->toHaveKey('swamp_start')
         ->and($operation->state['engine']['receipt_plan']['kind'])->toBe(AdmitConnRenewalAction::Kind)
         ->and(json_encode($operation->input))->not->toContain('old-session-dispatch')
-        ->and(fn () => app(DirectOperation::class)->projection($operation)->apply($operation, ['status' => 'succeeded', 'run_id' => 'swamp-run']))
-        ->toThrow(ResourceOperationException::class, 'This renewal uses its signed guest receipt.');
+        ->and(app(DirectOperation::class)->definition($operation))->toBeNull()
+        ->and(app(DirectOperation::class)->receiptProjection($operation))->toBeInstanceOf(ConnRenewalProjection::class)
+        ->and(fn () => app(DirectOperation::class)->projection($operation))
+        ->toThrow(ResourceOperationException::class, 'A declared direct Swamp intent is required.');
     Queue::assertNothingPushed();
 });
 

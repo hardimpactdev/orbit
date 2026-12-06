@@ -7,7 +7,6 @@ namespace Orbit\Extensions\Conn\Domain;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Operations\DirectOperation;
-use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -31,22 +30,11 @@ use SensitiveParameter;
  * Records a renewal of a container server's Gateway session from the executor's sealed receipt. A success stores the new
  * session, which this Gateway proves with one authenticated read, and only then admits the cleanup that revokes the older
  * `Orbit Gateway` sessions. A refusal keeps the old session and records its `conn.*` code on the server, where the next sweep
- * reads it. A renewal has no Swamp run, so no run report is ever applied.
+ * reads it. A renewal has no Swamp run; ConnReceiptProjections registers this projection for its receipt.
  */
-final readonly class ConnRenewalProjection implements DirectOperationProjection, DirectOperationReceiptProjection
+final readonly class ConnRenewalProjection implements DirectOperationReceiptProjection
 {
     public function __construct(private DirectOperation $direct) {}
-
-    public function input(Operation $operation): array
-    {
-        // No secret goes in; the dispatcher sends an empty map as `{}`.
-        return ['intent' => ValidatedData::object($operation->input['intent']), 'execution_secrets' => []];
-    }
-
-    public function apply(Operation $operation, array $data): Operation
-    {
-        throw new ResourceOperationException('operation.executor_forbidden', 'This renewal uses its signed guest receipt.', 403);
-    }
 
     public function applyReceipt(Operation $operation): void
     {
