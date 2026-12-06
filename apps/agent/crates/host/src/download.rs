@@ -536,7 +536,15 @@ mod tests {
         assert!(proxy(|_| None).is_none());
         assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| "::not a url::".to_owned())).is_none());
         // Only a plain relay: no credentials, path, other scheme or missing port; an unusable https_proxy falls to HTTPS_PROXY.
-        for value in ["http://user:secret@10.0.0.1:3128", "http://10.0.0.1:3128/path", "https://10.0.0.1:3128", "http://10.0.0.1", "http://10.0.0.1:0", "http://[::1]:3128"] {
+        let unusable = [
+            "http://user:secret@10.0.0.1:3128",
+            "http://10.0.0.1:3128/path",
+            "https://10.0.0.1:3128",
+            "http://10.0.0.1",
+            "http://10.0.0.1:0",
+            "http://[::1]:3128",
+        ];
+        for value in unusable {
             assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| value.to_owned())).is_none(), "{value}");
         }
         assert!(proxy(|name| (name == "HTTPS_PROXY").then(|| "http://proxy.orbit:3128/".to_owned())).is_some());
