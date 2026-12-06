@@ -21,6 +21,8 @@ batches:
     summary: As node-remove. A case makes ufw writes fail on app-prod, then retries the removal online.
   node-remove-retry-offline:
     summary: As node-remove. A case makes the Hub's dnsmasq test fail after the cut, then retries the removal offline.
+  node-remove-retry-after-dns:
+    summary: As node-remove. A case makes enabling the Hub's private DNS socket fail after the publication, then retries offline.
   node-remove-offline:
     summary: As node-remove. A case stops app-prod's executor and removes it offline.
   node-remove-refusal:
@@ -131,6 +133,36 @@ cases:
                       - Swamp worker unit, credentials and cache
         expect:
           - api: {method: GET, path: "nodes/${app-prod.id}", expect: {status: 404}}
+
+  - id: retry-after-dns
+    batch: node-remove-retry-after-dns
+    covers: [main, failed, succeeded]
+    timeout: 1200
+    summary: >-
+      A removal that fails after its private DNS publication landed: the Hub no longer serves the departing name, so the
+      offline retry does not query it again and finishes.
+    setup:
+      # The publication lands; the step after it, which enables the private DNS socket, fails.
+      - dns_listener_enable_fault: {on: gateway}
+    stages:
+      - act:
+          - cli: {run: [node:remove, "${app-prod.id}", --force], save: {id: first}, expect: {exit: 1, status: failed}}
+        expect:
+          - database_facts: {operation: "${first}", expect: [{path: failed_step, equals: enable-dns-listener}, {path: keys_before_hub, equals: true}]}
+          - file_text: {on: gateway, path: /var/lib/orbit/private-dns/catalog.json, lacks: [nested-prod]}
+      - act:
+          - dns_listener_enable_fault: {on: gateway, clear: true}
+          - cli: {run: [node:remove, "${app-prod.id}", --offline, --force], save: {id: offline}, expect: {exit: 0, status: succeeded}}
+          - api:
+              method: GET
+              path: "operations/${offline}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.result.offline, equals: true}
+        expect:
+          - api: {method: GET, path: "nodes/${app-prod.id}", expect: {status: 404}}
+          - service: {on: gateway, name: orbit-private-dns.socket, state: active}
 
   - id: offline-removal
     batch: node-remove-offline

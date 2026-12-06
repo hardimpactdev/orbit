@@ -1314,6 +1314,8 @@ def cleanup(run):
         restore_caddy(run, node)
     for node in sorted(getattr(run, 'dnsmasq_faults', ())):
         restore_dnsmasq(run, node)
+    for node in sorted(getattr(run, 'dns_listener_faults', ())):
+        restore_dns_listener(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
     restore_agent_verifiers(run)
@@ -2853,6 +2855,39 @@ def restore_dnsmasq(run, node):
     if done.returncode:
         raise Infra(f'dnsmasq_test_fault cleanup {node}: {done.stderr.strip()[-200:]}')
     run.__dict__.setdefault('dnsmasq_faults', set()).discard(node)
+
+
+DNS_SOCKET = 'orbit-private-dns.socket'
+SOCKETS_WANTS = '/etc/systemd/system/sockets.target.wants'
+
+
+@registry.step('dns_listener_enable_fault', ('setup', 'act'), {'on'}, {'clear'}, names_node=True)
+def dns_listener_enable_fault(run, args):
+    """Make enabling the private DNS socket fail on the Node `on`, while it keeps serving: the socket is disabled but stays
+    active, and a regular file takes the place of `sockets.target.wants`, so `systemctl enable` cannot link it. A private DNS
+    publication still lands; the step that enables the listener after it fails. `clear: true` puts the folder back and
+    enables the socket; so does the case's cleanup."""
+    node = nodes_of(run, 'dns_listener_enable_fault', args['on'])[0]
+    if args.get('clear'):
+        restore_dns_listener(run, node)
+        return []
+    wants, aside = shlex.quote(SOCKETS_WANTS), shlex.quote(SOCKETS_WANTS + '.proof-real')
+    done = run.fleet.sh(node, f'set -e; systemctl is-active --quiet {DNS_SOCKET}; systemctl disable --quiet {DNS_SOCKET}; '
+                              f'if [ -d {wants} ] && [ ! -e {aside} ]; then mv {wants} {aside}; fi; '
+                              f'[ -f {wants} ] || {{ rm -rf {wants}; echo proof > {wants}; }}; systemctl is-active --quiet {DNS_SOCKET}')
+    if done.returncode:
+        raise Infra(f'dns_listener_enable_fault {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dns_listener_faults', set()).add(node)
+    return []
+
+
+def restore_dns_listener(run, node):
+    wants, aside = shlex.quote(SOCKETS_WANTS), shlex.quote(SOCKETS_WANTS + '.proof-real')
+    done = run.fleet.sh(node, f'set -e; if [ -f {wants} ]; then rm -f {wants}; fi; '
+                              f'if [ -d {aside} ]; then mv {aside} {wants}; fi; systemctl enable --quiet {DNS_SOCKET}')
+    if done.returncode:
+        raise Infra(f'dns_listener_enable_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dns_listener_faults', set()).discard(node)
 
 
 AUTHORIZED_KEYS = '/home/orbit/.ssh/authorized_keys'

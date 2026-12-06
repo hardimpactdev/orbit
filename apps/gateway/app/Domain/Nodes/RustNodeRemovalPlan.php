@@ -262,7 +262,7 @@ final readonly class RustNodeRemovalPlan
         if ($dns !== null) {
             $add('read-neighbor-dns', $on, $read('dns.private.query', $dns['neighbor'], $dns['answer']));
             if ($dns['departing'] !== null) {
-                $add('read-departing-dns', $on, $read('dns.private.query', $dns['departing'], $dns['before']));
+                $add('read-departing-dns', $on, $read('dns.private.query', $dns['departing'], $dns['answer']));
             }
         }
         if ($present) {
@@ -292,20 +292,17 @@ final readonly class RustNodeRemovalPlan
             $add('verify-dns-catalog', $on, $read('file.read', $file(RouteHostSteps::Catalog), ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $after['catalog'])]));
             $add('verify-dns-listener', $on, $read('systemd.unit.read', ['unit' => self::DnsListener, 'budget_ms' => self::UnitBudgetMs], ['active_state' => 'active']));
             $add('verify-neighbor-dns', $on, $read('dns.private.query', $dns['neighbor'], $dns['answer']));
-            // A name the private DNS served stops being one it answers for: no authoritative NXDOMAIN follows, and the
-            // records and catalog digests above prove its withdrawal. A name it never served stays an authoritative NXDOMAIN.
-            if ($dns['departing'] !== null && ! $dns['named']) {
-                $add('verify-departing-dns', $on, $read('dns.private.query', $dns['departing'], $dns['missing']));
-            }
+            // The departing name is never queried after the publication. A withdrawn name gets no authoritative answer,
+            // only an upstream NXDOMAIN or a failure, so the records and catalog digests above prove its withdrawal.
         }
     }
 
     /**
      * The Hub's DNS work, when the Hub publishes private DNS: the neighbour name that must keep answering, the departing
-     * name's answer before and after from the admitted records, and the live digests the publication is guarded by.
+     * name while the Hub still serves it, and the live digests the publication is guarded by.
      *
      * @param  array<string,mixed>  $intent
-     * @return array{neighbor: array<string,string>, departing: array<string,string>|null, answer: array<string,mixed>, missing: array<string,mixed>, before: array<string,mixed>, named: bool, after_records: array{records: string, catalog: string}, live_records: ?string, live_catalog: ?string}|null
+     * @return array{neighbor: array<string,string>, departing: array<string,string>|null, answer: array<string,mixed>, after_records: array{records: string, catalog: string}, live_records: ?string, live_catalog: ?string}|null
      */
     private function hubDns(Node $node, array $intent, Node $hub): ?array
     {
@@ -321,14 +318,14 @@ final readonly class RustNodeRemovalPlan
             throw self::unavailable();
         }
         $answer = ['rcode' => 'NOERROR', 'authoritative' => true, 'matches' => true];
-        $missing = ['rcode' => 'NXDOMAIN', 'authoritative' => true, 'matches' => false];
         $tld = is_string($node->tld) && $node->tld !== '' ? $node->tld : null;
         if ($tld !== null && self::names($records, ValidatedData::string($after['catalog']), $tld) !== null) {
             // The admitted after records must no longer name the departing Node.
             throw self::unavailable();
         }
-        // The departing name's answer before the cut comes from what the Hub serves now: the recorded state of a Node whose
-        // earlier removal failed already leaves the name out, while the Hub still serves it until a publication lands.
+        // The departing name is read before the cut only while the Hub serves it now. The recorded state of a Node whose
+        // earlier removal failed already leaves the name out, while the Hub still serves it until a publication lands. A
+        // name it does not serve (never served, or withdrawn by an earlier run) gets no authoritative answer to expect.
         $window = ['offset' => 0, 'length' => 32_768];
         $live = $this->read($hub->id, ['records' => ['file.read', ['path' => RouteHostSteps::Records, 'content' => $window]],
             'catalog' => ['file.read', ['path' => RouteHostSteps::Catalog, 'content' => $window]]]);
@@ -341,13 +338,12 @@ final readonly class RustNodeRemovalPlan
         };
         $liveRecords = $text($live['records']) ?? '';
         $liveCatalog = $text($live['catalog']);
-        $known = $tld !== null && $liveCatalog !== null;
-        $named = $known && self::names($liveRecords, $liveCatalog, $tld) === $node->wireguard_ip;
+        $named = $tld !== null && $liveCatalog !== null && self::names($liveRecords, $liveCatalog, $tld) === $node->wireguard_ip;
 
         return [
             'neighbor' => ['server' => $hub->wireguard_ip, 'name' => PeerDnsPolicy::PRIVATE_PROBE, 'address' => $neighbor],
-            'departing' => $known ? ['server' => $hub->wireguard_ip, 'name' => $tld, 'address' => $node->wireguard_ip] : null,
-            'answer' => $answer, 'missing' => $missing, 'before' => $named ? $answer : $missing, 'named' => $named,
+            'departing' => $named ? ['server' => $hub->wireguard_ip, 'name' => $tld, 'address' => $node->wireguard_ip] : null,
+            'answer' => $answer,
             'after_records' => ['records' => $records, 'catalog' => ValidatedData::string($after['catalog'])],
             'live_records' => $digest($live['records']), 'live_catalog' => $digest($live['catalog']),
         ];

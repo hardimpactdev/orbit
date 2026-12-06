@@ -210,3 +210,18 @@ it('takes the departing name from the catalog suffixes the Hub serves now, not f
     expect($plan['steps']['read-departing-dns']['expect']['rcode'])->toBe('NOERROR')
         ->and($plan['steps'])->not->toHaveKey('verify-departing-dns');
 });
+
+it('never queries a departing name the Hub no longer serves, as on a retry after the DNS publication', function (): void {
+    $live = nodeRemoveLive($this->departing, $this->hubKey, $this->departingKey, peerPresent: false,
+        catalog: json_encode(['suffixes' => []]));
+    $live['file.read '.NodeWireGuardHubInput::peerFile($this->departing->id)] = ['state' => 'absent'];
+    // An earlier run published the withdrawal: the Hub serves neither a records line nor a suffix for the name.
+    $live['file.read '.RouteHostSteps::Records] = nodeRemoveFile("host-record=gateway.orbit,10.44.0.9\n");
+    nodeRemoveReads($live);
+
+    $steps = app(RustNodeRemovalPlan::class)->plan($this->departing, nodeRemoveIntent($this->hub), offline: true)['steps'];
+
+    expect($steps)->not->toHaveKey('read-departing-dns')
+        ->and($steps)->not->toHaveKey('verify-departing-dns')
+        ->and(array_keys($steps))->toContain('read-neighbor-dns', 'publish-dns', 'verify-dns-records', 'verify-dns-catalog');
+});

@@ -76,6 +76,7 @@ sequenceDiagram
     %%> Retry:
     %%> - before the Hub cut: rerun online; the plan reads live state and does only what is left
     %%> - at or after the cut: rerun with `--offline --force`; the result lists only what no run removed
+    %%> - a retry after the DNS publication does not query the departing name again; the records and catalog digests prove its withdrawal
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show TASK
