@@ -162,6 +162,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         "conn.environment_renew.r1",
         "conn.environment_restart.r1",
         crate::families::conn_tasks::tasks_check::PLAN,
+        crate::families::conn_tasks::tasks_check::HANDOFF_PLAN,
         crate::families::conn_tasks::tasks_copy_turn::PLAN,
         crate::families::conn_tasks::tasks_publish::PLAN,
     ]

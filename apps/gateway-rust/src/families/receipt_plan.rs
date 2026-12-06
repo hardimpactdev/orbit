@@ -511,7 +511,9 @@ pub(super) async fn advance_plan(
             let fleet_rollout = row.kind == rollout::KIND;
             let fleet_cli = row.kind == cli_converge::KIND;
             let spec = |step: &StepRow| &plan["steps"][&step.name];
-            let rollback = row.kind == "instance.rollback" && !plan["intent"].is_null();
+            // A handoff check's planner also cleans up when the run stops: it stops a unit that may still run and clears the scratch.
+            let rollback = (row.kind == "instance.rollback" && !plan["intent"].is_null())
+                || (row.kind == "tasks.check" && plan["dynamic"] == true);
             let cleanup = |step: &StepRow| {
                 if rollback && spec(step)["rollback_recovery"] == true {
                     return true;
@@ -1236,10 +1238,15 @@ async fn append_step(
     } else {
         mutation_success(&spec)
     };
+    // A step that waits on long work names its own budget, as a bound step does.
+    let budget = spec["budget_ms"]
+        .as_i64()
+        .filter(|budget| (1..=7_200_000).contains(budget))
+        .unwrap_or(180_000);
     tx.query("insert into operation_engine_steps
         (operation_id, name, node_id, action, target, after, budget_ms, resend_ms, success, optional, created_at, updated_at)
-        values (?, ?, ?, ?, ?, '[]', 180000, 10000, ?, ?, ?, ?)")
-        .bind(row.id).bind(name).bind(node).bind(action).bind(target).bind(success).bind(spec["optional"] == true)
+        values (?, ?, ?, ?, ?, '[]', ?, 10000, ?, ?, ?, ?)")
+        .bind(row.id).bind(name).bind(node).bind(action).bind(target).bind(budget).bind(success).bind(spec["optional"] == true)
         .bind(engine::now()).bind(engine::now()).statement().await?;
     spec["node"] = json!(node);
     plan_steps.insert(name.into(), spec);

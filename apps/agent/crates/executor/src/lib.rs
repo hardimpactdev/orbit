@@ -149,6 +149,7 @@ impl Run for Families {
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitCleanupEntry => git(order, orbit_executor_git::cleanup_entry),
+            Action::GitCommit => git(order, orbit_executor_git::worktree_commit),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
             Action::GitConfigRead => git(order, orbit_executor_git::config_read),
             // Not the common git arm: that arm logs `failure.detail`, and a scan failure must stay a fixed sentence.
@@ -157,6 +158,7 @@ impl Run for Families {
                 orbit_executor_git::fetch_with_private(system, input, orbit_executor_host::NodeSystem::private_order_blob)
             }),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
+            Action::GitMerge => git(order, orbit_executor_git::worktree_merge),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitTreeRead => git(order, orbit_executor_git::tree_read),

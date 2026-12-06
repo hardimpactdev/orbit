@@ -2,11 +2,13 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\CancelOperationAction;
 use App\Data\Tasks\StartTaskCheckData;
 use App\Domain\Instances\InstanceSourceLayout;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\OperationStore;
 use App\Domain\Projects\LifecyclePhase;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Shared\ResourceOperationException;
@@ -375,4 +377,103 @@ it('asks only a gated group\'s handoff check to keep the handed-off work as it w
 
     expect($ungated->input['handoff_gate'])->toBeFalse()
         ->and($gated->input['handoff_gate'])->toBeTrue();
+});
+
+/** A handoff check whose planner ran and recorded `$decision`, with the step answers that carry its output. */
+function handoffCheck(array $decision, string $status = 'succeeded', array $outputs = []): Operation
+{
+    [$group, $subtask, $instance] = instanceCheckWorld();
+    $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Handoff), 'test', null);
+    $operation->forceFill([
+        'status' => OperationStatus::Running, 'lock_key' => 'instance:'.$instance->id,
+        'input' => [...$operation->input, 'plan' => ['units' => []], 'base_state' => 'merged'],
+        'result' => ['base_operation_id' => 77],
+        'state' => ['swamp_run_id' => 'engine-'.$operation->id, 'engine' => ['owner' => 'rust', 'started_ms' => 1000, 'finished_ms' => 2000,
+            'receipt_plan' => ['kind' => 'tasks.check', 'dynamic' => true], 'receipt_outcome' => ['status' => $status], 'receipt_result' => $decision]],
+    ])->save();
+    foreach (['receipt' => ['parts' => null], 'output-project' => ['state' => 'present', 'output' => "Tests: 3 passed\n"], ...$outputs] as $name => $output) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id, 'action' => 'proof.noop',
+            'target' => (string) $operation->node_id, 'after' => [], 'status' => 'done', 'budget_ms' => 1000, 'resend_ms' => 1000,
+            'output' => json_encode($output, JSON_THROW_ON_ERROR)]);
+    }
+
+    return $operation;
+}
+
+it('projects a handoff check from the decision its planner recorded, with the commit and its base', function (): void {
+    $head = str_repeat('a', 40);
+    $operation = handoffCheck(['outcome' => 'passed', 'exit_code' => 0, 'deliverables' => [['id' => 'test', 'outcome' => 'passed', 'failures' => []]],
+        'failed_deliverables' => [], 'head_before' => $head, 'tree_before' => str_repeat('b', 40), 'head' => $head, 'tree' => str_repeat('b', 40),
+        'changed_paths' => [], 'evidence' => ['start' => null, 'diff' => [], 'commands' => ['test' => ['exit_code' => 0, 'unit' => 'd0']]],
+        'handed_off_head' => $head, 'handed_off_tree' => str_repeat('b', 40), 'commit' => str_repeat('c', 40), 'merge' => null],
+        outputs: ['output-d0' => ['state' => 'present', 'output' => 'ok']]);
+
+    app(TaskCheckProjection::class)->applyReceipt($operation);
+
+    $result = $operation->refresh()->result;
+    expect($operation->status)->toBe(OperationStatus::Succeeded)
+        ->and(TaskCheck::query()->sole()->status->value)->toBe('passed')
+        ->and($result['commit'])->toBe(str_repeat('c', 40))
+        ->and($result['base'])->toBe('merged')->and($result['base_operation_id'])->toBe(77)
+        ->and($result['output'])->toBe("Tests: 3 passed\nDeliverables\n  test: passed, exit 0\nTask check PASSED");
+});
+
+it('never passes a handoff check whose planner decided it failed, and names the deliverable', function (): void {
+    $head = str_repeat('a', 40);
+    $operation = handoffCheck(['outcome' => 'failed', 'exit_code' => 0, 'failed_deliverables' => ['test'],
+        'deliverables' => [['id' => 'test', 'outcome' => 'failed', 'failures' => ['test: the required command did not pass.']]],
+        'head_before' => $head, 'tree_before' => $head, 'head' => $head, 'tree' => $head, 'changed_paths' => [],
+        'evidence' => ['start' => null, 'diff' => [], 'commands' => ['test' => ['exit_code' => 2, 'unit' => 'd0']]], 'handed_off_head' => $head, 'handed_off_tree' => $head],
+        outputs: ['output-d0' => ['state' => 'present', 'output' => "assertion failed\n"]]);
+
+    app(TaskCheckProjection::class)->applyReceipt($operation);
+
+    $result = $operation->refresh()->result;
+    expect(TaskCheck::query()->sole()->status->value)->toBe('failed')
+        ->and($result['commit'])->toBeNull()
+        ->and($result['output'])->toEndWith("    Last lines of test:\n      assertion failed\nTask check FAILED: deliverable test did not pass");
+});
+
+it('fails a handoff check on a merge conflict with the conflicting paths', function (): void {
+    $operation = handoffCheck(['error_code' => 'tasks.check_conflict', 'conflicting_paths' => ['app/A.php'], 'conflicting_more' => 0], 'failed');
+
+    app(TaskCheckProjection::class)->applyReceipt($operation);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('tasks.check_conflict')
+        ->and($operation->result['conflicting_paths'])->toBe(['app/A.php']);
+});
+
+/** A handoff check that waits for its base sync, as TaskCheckBase::admit records it. */
+function waitingHandoff(): array
+{
+    [$group, $subtask, $instance] = instanceCheckWorld();
+    $intent = app(TaskCheckIntent::class)->capture($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Handoff));
+    $sync = Operation::query()->create(['kind' => 'tasks.sync', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => $instance->node_id,
+        'status' => OperationStatus::Running, 'input' => ['group_id' => $group->id, 'instance_id' => $instance->id], 'state' => []]);
+    $check = Operation::query()->create(['kind' => 'tasks.check', 'target_type' => 'task_group', 'target_id' => $group->id, 'node_id' => $instance->node_id,
+        'status' => OperationStatus::Running, 'input' => $intent, 'result' => ['base_operation_id' => $sync->id], 'state' => []]);
+
+    return [$check, $sync];
+}
+
+it('fails a waiting handoff check whose Node cannot run its plan when its sync ends, with the base unavailable', function (): void {
+    [$check, $sync] = waitingHandoff();
+
+    app(OperationStore::class)->change($sync, ['status' => OperationStatus::Failed, 'finished_at' => now(), 'error_code' => 'instance.sync_base_failed']);
+
+    expect($check->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($check->error_code)->toBe('tasks.executor_unavailable')
+        ->and($check->result['base'])->toBe('unavailable')
+        ->and(TaskCheck::query()->sole()->status->value)->toBe('failed');
+});
+
+it('cancels the base sync with a waiting handoff check', function (): void {
+    [$check, $sync] = waitingHandoff();
+
+    app(CancelOperationAction::class)->execute($check);
+
+    expect($check->refresh()->status)->toBe(OperationStatus::Cancelled)
+        ->and(TaskCheck::query()->sole()->status->value)->toBe('cancelled')
+        ->and($sync->refresh()->cancel_requested_at !== null || $sync->status->terminal())->toBeTrue();
 });
