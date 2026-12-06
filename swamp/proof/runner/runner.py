@@ -200,7 +200,7 @@ def execute(case, fleet, spec, evidence, negative=False):
         result['failed'] = failures
         if run.failed_calls:
             result['calls'] = run.failed_calls[:CALL_LIMIT]
-    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': run.names, 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
+    receipt = {**result, 'summary': case.summary, 'steps': run.log, 'phase_secs': run.timings, 'names': steps.redacted_names(run.names), 'sources': {f'{node}/v{family}': address for (node, family), address in run.sources.items()}, 'failed': failures}
     return result, receipt
 
 

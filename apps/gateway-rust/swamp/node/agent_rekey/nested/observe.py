@@ -117,7 +117,7 @@ if owner == "rust":
     assert set(graph) == {(action, "done") for action in [
         "file.sealed.ensure", "systemd.unit.restart", "systemd.unit.read", "file.private.match"
     ]}
-    assert len(graph) == 4 and len(orders) == len(receipts) == len(reads) == 2
+    assert len(graph) == 5 and len(orders) == len(receipts) == 2 and len(reads) == 3
     assert {event["body"]["action"] for event in reads} == {"systemd.unit.read", "file.private.match"}
     for order in orders + reads:
         assert order["signature_verified"] and order["body"]["operation"].startswith(f"{op_id}:")

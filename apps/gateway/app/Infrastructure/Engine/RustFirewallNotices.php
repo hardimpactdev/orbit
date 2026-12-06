@@ -16,16 +16,52 @@ use App\Models\NodeRole;
 use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
-final readonly class RustFirewallNotices
+final class RustFirewallNotices
 {
-    public function __construct(private RecordEventBroadcaster $broadcaster) {}
+    /** A notice that still cannot be built after this long is dropped, so its record's later notices go on. */
+    private const int DropUnbuiltAfterSeconds = 600;
 
-    /** Called by the Gateway's existing machine-bus subscriber, including while the Rust worker is offline. */
+    /** After the serving Reverb refused a broadcast, the relay rests this long, so an outage does not slow every engine tick. */
+    private const float PauseAfterFailedBroadcastSeconds = 10.0;
+
+    private float $resumeAt = 0.0;
+
+    /** @var array<int, true> The notice rows whose `orbit` event this process already published to the machine bus. */
+    private array $busPublished = [];
+
+    public function __construct(private readonly RecordEventBroadcaster $broadcaster) {}
+
+    /**
+     * Called by the Gateway's existing machine-bus subscriber, including while the Rust worker is offline. A notice is deleted only
+     * once the serving Reverb took it, so a failed broadcast is retried on the next tick; the first failure stops the batch to keep
+     * the order of an Operation's events. One relay runs at a time, so a notice is sent once unless its delete is lost after the
+     * broadcast, or a later channel of the same notice failed; a repeat carries the same record id and sequence.
+     */
     public function relay(): void
     {
-        foreach (DB::table('rust_firewall_notices')->whereNotExists(static function ($query): void {
+        Cache::lock('rust-firewall-notices:relay', 60)->get(function (): void {
+            $this->relayBatch(hrtime(true) / 1e9 >= $this->resumeAt);
+        });
+    }
+
+    /**
+     * One pass over the oldest notices, for two transports. The machine bus (NATS `EVENTS`) gets each notice's `orbit` event once,
+     * in id order, whatever Reverb does; `$busPublished` remembers the rows it has in this process. Reverb gets each notice in id
+     * order until it refuses one: then only Reverb waits behind it, rests for PauseAfterFailedBroadcastSeconds, and the passes in
+     * between do bus work only. A row is deleted once both have it.
+     *
+     * A notice that cannot be built (its record lookup or snapshot throws) is reported and kept, and its record's later notices
+     * wait behind it in this pass on both transports, while other records' notices go on; once it is older than
+     * DropUnbuiltAfterSeconds it is dropped.
+     */
+    private function relayBatch(bool $reverbOpen): void
+    {
+        $query = DB::table('rust_firewall_notices')->whereNotExists(static function ($query): void {
             $query->selectRaw('1')->from('rust_task_cancel_effects')
                 ->whereColumn('created_notice_id', 'rust_firewall_notices.id')
                 ->orWhereColumn('updated_notice_id', 'rust_firewall_notices.id');
@@ -33,15 +69,96 @@ final readonly class RustFirewallNotices
             $query->selectRaw('1')->from('rust_cluster_router_unset_notices')
                 ->whereColumn('created_notice_id', 'rust_firewall_notices.id')
                 ->orWhereColumn('updated_notice_id', 'rust_firewall_notices.id');
-        })->orderBy('id')->limit(16)->get() as $row) {
-            if (DB::table('rust_firewall_notices')->where('id', $row->id)->delete() !== 0) {
-                $this->deliver((string) $row->type, (string) $row->notice, (string) $row->created_at, (bool) $row->fleet);
+        });
+        if (! $reverbOpen && $this->busPublished !== []) {
+            // Reverb rests: only notices the bus does not have yet need work.
+            $query->whereNotIn('id', array_keys($this->busPublished));
+        }
+        $held = [];
+        foreach ($query->orderBy('id')->limit(16)->get() as $row) {
+            $id = (int) $row->id;
+            $record = self::record((string) $row->type, (string) $row->notice);
+            if ($record === null) {
+                // An unreadable notice can never be sent; keeping it would hold back every later one.
+                Log::error('Dropped an unreadable Rust record notice.', ['id' => $id, 'type' => $row->type]);
+                $this->forget($id);
+
+                continue;
             }
+            if (isset($held[$record])) {
+                continue;
+            }
+            try {
+                $broadcasts = $this->broadcasts((string) $row->type, (string) $row->notice, (string) $row->created_at, (bool) $row->fleet);
+            } catch (Throwable $exception) {
+                if (Carbon::parse((string) $row->created_at, 'UTC')->addSeconds(self::DropUnbuiltAfterSeconds)->isPast()) {
+                    Log::error('Dropped a Rust record notice that could not be built.', ['id' => $id, 'type' => $row->type, 'exception' => $exception->getMessage()]);
+                    $this->forget($id);
+
+                    continue;
+                }
+                report($exception);
+                $held[$record] = true;
+
+                continue;
+            }
+            if (! isset($this->busPublished[$id])) {
+                foreach ($broadcasts as $broadcast) {
+                    $this->broadcaster->publishBus($broadcast);
+                }
+                $this->busPublished[$id] = true;
+            }
+            if (! $reverbOpen) {
+                continue;
+            }
+            foreach ($broadcasts as $broadcast) {
+                if (! $this->broadcaster->deliverReverb($broadcast, ['type' => $broadcast->type->value, 'id' => $broadcast->id])) {
+                    $reverbOpen = false;
+                    $this->resumeAt = hrtime(true) / 1e9 + self::PauseAfterFailedBroadcastSeconds;
+
+                    continue 2;
+                }
+            }
+            $this->forget($id);
         }
     }
 
-    /** Deliver a snapshot already claimed from the durable relay. */
-    public function deliver(string $name, string $payload, string $createdAt, bool $fleet): void
+    private function forget(int $id): void
+    {
+        DB::table('rust_firewall_notices')->where('id', $id)->delete();
+        unset($this->busPublished[$id]);
+    }
+
+    /** The record a notice is about, such as `operation:7`, or null when the notice cannot be read. */
+    private static function record(string $type, string $notice): ?string
+    {
+        $decoded = json_decode($notice, true);
+        if (RecordEventType::tryFrom($type) === null || ! is_array($decoded) || ! is_int($decoded['id'] ?? null)) {
+            return null;
+        }
+
+        return strstr($type, '.', true).':'.$decoded['id'];
+    }
+
+    /** Deliver a snapshot at once on both transports: whether every channel's serving Reverb took it. */
+    public function deliver(string $name, string $payload, string $createdAt, bool $fleet): bool
+    {
+        foreach ($this->broadcasts($name, $payload, $createdAt, $fleet) as $broadcast) {
+            if (! $this->broadcaster->deliver($broadcast, ['type' => $broadcast->type->value, 'id' => $broadcast->id])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The events one notice sends, in order: an Operation update on its own channel first, then the `orbit` event. A record that is
+     * gone sends nothing.
+     *
+     * @return list<RecordBroadcast>
+     */
+    private function broadcasts(string $name, string $payload, string $createdAt, bool $fleet): array
     {
         $type = RecordEventType::from($name);
         $notice = ValidatedData::object(json_decode($payload, true, flags: JSON_THROW_ON_ERROR));
@@ -50,14 +167,14 @@ final readonly class RustFirewallNotices
         if (in_array($type, [RecordEventType::DatabaseCreated, RecordEventType::DatabaseUpdated], true)) {
             $connection = DatabaseConnection::query()->find($id);
             if ($connection === null) {
-                return;
+                return [];
             }
             $notice = DatabaseConnectionData::fromModel($connection)->toArray();
         }
         if ($type === RecordEventType::NodeUpdated) {
             $node = Node::query()->find($id);
             if ($node === null) {
-                return;
+                return [];
             }
             // Restore the committed role state even if another role writer has since changed the Node.
             $node->primary_agent = (bool) $notice['primary_agent'];
@@ -71,12 +188,14 @@ final readonly class RustFirewallNotices
             $node->setRelation('roles', new Collection($roles));
             $notice = NodeData::fromModel($node)->toArray();
         }
-        $context = ['type' => $type->value, 'id' => $id];
+        $broadcasts = [];
         if ($type === RecordEventType::OperationUpdated) {
-            $this->broadcaster->deliver(new RecordBroadcast($type, $id, $notice, OperationBroadcaster::channel($id), $at), $context);
+            $broadcasts[] = new RecordBroadcast($type, $id, $notice, OperationBroadcaster::channel($id), $at);
         }
         if ($fleet) {
-            $this->broadcaster->deliver(new RecordBroadcast($type, $id, $notice, 'orbit', $at), $context);
+            $broadcasts[] = new RecordBroadcast($type, $id, $notice, 'orbit', $at);
         }
+
+        return $broadcasts;
     }
 }

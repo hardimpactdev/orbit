@@ -19,12 +19,15 @@ struct Transfer {
     sealed: String,
 }
 
+/// The sealed key of a running rekey: the Node's one transfer, while it still holds the key this Operation admitted. The
+/// transfer outlives a failed attempt, so a retry sends the same key; it goes only when the pending key settles.
 pub(crate) async fn sealed_transfer(id: i64) -> laravel::Result<String> {
     let row = gateway_db()?
         .query(
             "SELECT t.sealed FROM node_agent_rekey_transfers t
-                JOIN operations o ON o.id=t.operation_id
-                WHERE t.operation_id=? AND o.kind=? AND o.status='running'",
+                JOIN operations o ON o.target_type='node' AND o.target_id=t.node_id
+                    AND json_extract(o.input, '$._agent_rekey.verifier_hash')=t.verifier_hash
+                WHERE o.id=? AND o.kind=? AND o.status='running'",
         )
         .bind(id)
         .bind(KIND)

@@ -11,6 +11,7 @@ WorkingDirectory=/home/orbit/orbit/apps/gateway
 Environment=ORBIT_RUST_PHP_USER=orbit
 Environment=ORBIT_RUST_LISTENER_USER=orbit-gateway-listener
 Environment=ORBIT_HOME=/home/orbit/.orbit
+Environment=ORBIT_RUST_VAULT_CLI=/usr/local/libexec/orbit-bw
 RuntimeDirectory=orbit-gateway-rust-worker
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=restart
