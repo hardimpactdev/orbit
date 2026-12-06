@@ -2217,7 +2217,7 @@ def route_pages(run, domain, health):
 
 
 def production_release(run, args):
-    """Setup: a production Instance on app-prod that serves a release, made through the public CLI only. It clones the candidate
+    """Setup or act: a production Instance on app-prod that serves a release, made through the public CLI only. It clones the candidate
     (`candidate`, or the fleet's default Instance) to app-prod as `name` with the preview `preview`, records each deploy step
     (`steps`, or composer install), deploys, and requires the Instance's Route to answer 200 on `health` from app-prod and app-dev.
     It binds `<as>.instance`, `<as>.domain`, `<as>.release`, `<as>.commit` and `<as>.home`. Batches restore `base` afterwards."""

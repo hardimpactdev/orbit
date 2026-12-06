@@ -125,16 +125,17 @@ class ProductionReleaseTest(unittest.TestCase):
 class ProductionReleaseSpecTest(unittest.TestCase):
     def test_the_deploy_cases_load_bind_the_names_and_run_alone(self):
         loaded = spec.load(PROOF / 'instance' / 'deploy.cases.yaml', BATCHES)
-        case = loaded.case('production-release-redeploy')
-        self.assertEqual([step.name for step in case.setup], ['production_release'])
+        case = loaded.case('production-release-serves')
+        self.assertEqual([step.name for step in case.stages[0].act], ['production_release', 'cli'])
+        self.assertEqual([step.name for step in case.stages[0].expect], ['production_route'])
         self.assertEqual(spec.lock_of(case, 'app-prod'), 'all')
         self.assertIn('prod.instance', spec.bound_names(spec.case_steps(case), set()))
 
-    def test_production_route_is_a_read_and_production_release_only_sets_up(self):
+    def test_production_route_is_a_read_and_production_release_sets_up_or_acts(self):
         self.assertIn('production_route', spec.READ_STEPS)
         self.assertIn('production_release', spec.GLOBAL_STEPS)
-        with self.assertRaisesRegex(spec.SpecError, 'not allowed in act'):
-            spec.parse_step({'production_release': {'as': 'prod'}}, 'act', 'x')
+        with self.assertRaisesRegex(spec.SpecError, 'not allowed in expect'):
+            spec.parse_step({'production_release': {'as': 'prod'}}, 'expect', 'x')
         with self.assertRaisesRegex(spec.SpecError, 'not allowed in setup'):
             spec.parse_step({'production_route': {'release': 'prod'}}, 'setup', 'x')
 

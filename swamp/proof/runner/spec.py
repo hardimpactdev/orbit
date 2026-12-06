@@ -130,7 +130,7 @@ STEPS = {
     'production_fixture': (('setup',), set(), set()),
     'prod_executor': (('act',), set(), set()),
     'prod_refused': (('act',), {'name'}, set()),
-    'production_release': (('setup',), {'as'}, {'candidate', 'name', 'preview', 'steps', 'health'}),
+    'production_release': (('setup', 'act'), {'as'}, {'candidate', 'name', 'preview', 'steps', 'health'}),
     'production_route': (('act', 'expect'), {'release'}, {'health'}),
     'restart_fixture': (('setup',), set(), set()),
     'process_restart': (('act',), {'name', 'via'}, {'sibling', 'on_demand', 'key'}),
