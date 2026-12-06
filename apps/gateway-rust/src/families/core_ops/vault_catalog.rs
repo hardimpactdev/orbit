@@ -10,7 +10,8 @@ const NOTES: &str = "Managed by Orbit. Orbit overwrites changes made here and de
 pub(super) struct LedgerItem {
     source: String,
     cipher_id: String,
-    revision_date: String,
+    // Option: a row an older Gateway stored without a revision still reads.
+    revision_date: Option<String>,
     fingerprint: String,
 }
 

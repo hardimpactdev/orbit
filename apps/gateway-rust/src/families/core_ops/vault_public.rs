@@ -43,6 +43,9 @@ pub(crate) enum Admission {
     Sync {
         #[serde(default)]
         scheduled: bool,
+        /// An operator confirms the removals a sync holds back as a mass delete; the scheduler never does.
+        #[serde(default)]
+        confirm_deletes: bool,
     },
     Teardown {
         keep_items: bool,
@@ -211,7 +214,30 @@ async fn prepare(
 
 fn parse(method: Method, body: &[u8]) -> Result<Admission, Answer> {
     if method == Method::POST {
-        return Ok(Admission::Sync { scheduled: false });
+        if matches!(
+            std::str::from_utf8(body).unwrap_or_default().trim(),
+            "" | "[]" | "{}"
+        ) {
+            return Ok(Admission::Sync {
+                scheduled: false,
+                confirm_deletes: false,
+            });
+        }
+        let fields = object(body, &["confirm_deletes"])?;
+        let confirm_deletes = match fields.get("confirm_deletes") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(validation(
+                    "confirm_deletes",
+                    "The confirm deletes field must be true or false.",
+                ));
+            }
+        };
+        return Ok(Admission::Sync {
+            scheduled: false,
+            confirm_deletes,
+        });
     }
     if method == Method::DELETE {
         if matches!(
@@ -497,7 +523,13 @@ pub(crate) async fn commit(
         return Ok(gateway_missing());
     };
     let local = matches!(input, Admission::Setup { .. } | Admission::Sync { .. });
-    let trigger = if matches!(input, Admission::Sync { scheduled: true }) {
+    let trigger = if matches!(
+        input,
+        Admission::Sync {
+            scheduled: true,
+            ..
+        }
+    ) {
         "schedule"
     } else {
         "operator"
@@ -578,18 +610,29 @@ pub(crate) async fn commit(
             let mut secret = existing.unwrap_or_default();
             let ledger = vault_catalog::ledger(&mut tx).await?;
             let sync = matches!(input, Admission::Sync { .. });
+            let confirm_deletes = matches!(
+                input,
+                Admission::Sync {
+                    confirm_deletes: true,
+                    ..
+                }
+            );
             let installation = vault_catalog::installation(&mut tx).await?;
             let wanted = if sync {
                 vault_catalog::wanted(&mut tx, &secret, &installation).await?
             } else {
                 Vec::new()
             };
-            let intent = json!({"url":secret["url"],"client_id":secret["client_id"],
+            let mut intent = json!({"url":secret["url"],"client_id":secret["client_id"],
                 "organization_id":secret["organization_id"],"collection_id":secret["collection_id"],"ledger":ledger,
                 "wanted":wanted.iter().map(|item| json!({"source":item.source,"fingerprint":item.fingerprint})).collect::<Vec<_>>()});
             secret["ledger"] = json!(ledger);
+            if confirm_deletes {
+                intent["confirm_deletes"] = json!(true);
+            }
             if sync {
                 secret["wanted"] = json!(wanted);
+                secret["confirm_deletes"] = json!(confirm_deletes);
                 secret["present"] = json!(vault_catalog::present(&mut tx).await?);
                 secret["installation"] = json!(installation);
                 secret["ca_file"] = json!(ca_file()?);
@@ -808,6 +851,35 @@ mod tests {
             assert_eq!((operations, settings), (Some(0), Some(1)));
         })
         .await;
+    }
+
+    #[test]
+    fn a_sync_body_may_only_confirm_held_deletes() {
+        for body in [&b""[..], b"{}", b"[]", b"{\"confirm_deletes\":false}"] {
+            assert!(matches!(
+                parse(Method::POST, body),
+                Ok(Admission::Sync {
+                    scheduled: false,
+                    confirm_deletes: false
+                })
+            ));
+        }
+        assert!(matches!(
+            parse(Method::POST, b"{\"confirm_deletes\":true}"),
+            Ok(Admission::Sync {
+                scheduled: false,
+                confirm_deletes: true
+            })
+        ));
+        for body in [
+            &b"{\"confirm_deletes\":\"yes\"}"[..],
+            b"{\"scheduled\":true}",
+        ] {
+            assert!(matches!(
+                parse(Method::POST, body),
+                Err((StatusCode::UNPROCESSABLE_ENTITY, _, _))
+            ));
+        }
     }
 
     #[test]
