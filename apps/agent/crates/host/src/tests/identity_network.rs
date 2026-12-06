@@ -195,7 +195,7 @@ fn authorized_key_absent_removes_every_copy_and_keeps_other_bytes() {
         "owner": {"user": "self", "group": "self", "mode": "0600"},
     });
     assert_eq!(authorized_key_ensure(&system, &missing).expect("no file holds no key"), 0);
-    let mut wrong = input.clone();
+    let mut wrong = input;
     wrong["state"] = json!("removed");
     assert!(authorized_key_ensure(&system, &wrong).is_err());
 }
