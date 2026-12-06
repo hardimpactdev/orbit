@@ -2,7 +2,10 @@
 
 declare(strict_types=1);
 
+use App\Domain\AppDev\PrivateDnsManager;
 use App\Domain\AppDev\RuntimeConvergenceException;
+use App\Domain\Certificates\GatewayCertificateIssuer;
+use App\Domain\Certificates\GatewayCertificatePaths;
 use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\Nodes\NodeRoleOperationException;
 use App\Domain\Nodes\RoleName;
@@ -10,6 +13,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\RoutePublicationSites;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\AgentCommands\AgentCommandRunner;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\RemoteAppDevCaddyManager;
 use App\Infrastructure\AppProd\RemoteAppProdCaddyManager;
@@ -19,6 +23,8 @@ use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildResult;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\Roles\CaddyRoleFailure;
+use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Processes\ProcessRunner;
 use App\Infrastructure\WebSocket\NativeWebSocketPublicationManager;
 use App\Infrastructure\WebSocket\NativeWebSocketRoutePublisher;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -43,6 +49,7 @@ use Orbit\Extensions\AiRouter\Domain\AiRouterPublicationManager;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
 use Orbit\Extensions\AiRouter\Infrastructure\AiRouterRouteTakeover;
 use Orbit\Extensions\AiRouter\Infrastructure\NativeAiRouterPublicationManager;
+use Orbit\Extensions\AiRouter\Infrastructure\RecordingAiRouterRuntimeLifecycle;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -130,7 +137,7 @@ it('returns pending at once, without polling or holding its locks, while its pub
     Bus::assertDispatched(StartAdmittedSwampRun::class);
 });
 
-it('answers 409 caddy.publication_pending with the Operation, not a convergence failure, in each caller', function (string $caller): void {
+it('answers each caller\'s pending publication by what follows it', function (string $caller): void {
     $holder = Operation::query()->create(['kind' => 'route.create', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $this->node->id,
         'status' => OperationStatus::Running, 'input' => [], 'state' => []]);
     DB::table('route_publication_holds')->insert(['node_id' => $this->node->id, 'operation_id' => $holder->id]);
@@ -139,21 +146,45 @@ it('answers 409 caddy.publication_pending with the Operation, not a convergence 
     $answer = null;
     try {
         match ($caller) {
-            'app-dev' => app(RemoteAppDevCaddyManager::class)->build($this->node),
-            'app-prod' => app(RemoteAppProdCaddyManager::class)->remove($this->node),
-            'websocket' => app(NativeWebSocketPublicationManager::class)->remove($this->node),
+            // A Route step verifies the site next: it answers pending and is retried.
+            'route step' => app(RemoteAppDevCaddyManager::class)->build($this->node),
+            // A role converge or removal goes on to its firewall step: the queued publication renders the stored state.
+            'app-dev role' => app(RemoteAppDevCaddyManager::class)->remove($this->node),
+            'app-prod role' => app(RemoteAppProdCaddyManager::class)->remove($this->node),
+            // Private DNS may name the Node only once its site serves: the role step fails, named, for node:converge to finish.
+            'websocket role' => app(NativeWebSocketPublicationManager::class)->remove($this->node),
         };
     } catch (Throwable $exception) {
         $answer = $exception;
     }
 
     $build = Operation::query()->where('kind', 'route.caddy_converge')->sole();
-    expect($answer)->toBeInstanceOf(ResourceOperationException::class)
-        ->and($answer->errorCode)->toBe('caddy.publication_pending')
-        ->and($answer->status)->toBe(409)
-        ->and($answer->details)->toBe(['operation_id' => $build->id]);
+    expect($build->status)->toBe(OperationStatus::Waiting);
     Sleep::assertNeverSlept();
-})->with(['app-dev', 'app-prod', 'websocket']);
+    match ($caller) {
+        'route step' => expect($answer)->toBeInstanceOf(ResourceOperationException::class)
+            ->and($answer->errorCode)->toBe('caddy.publication_pending')
+            ->and($answer->status)->toBe(409)
+            ->and($answer->details)->toBe(['operation_id' => $build->id]),
+        'app-dev role', 'app-prod role' => expect($answer)->toBeNull(),
+        'websocket role' => expect($answer)->toBeInstanceOf(NodeRoleOperationException::class)
+            ->and($answer->underlyingErrorCode)->toBe('caddy.publication_pending')
+            ->and($answer->step)->toBe('websocket-caddy'),
+    };
+})->with(['route step', 'app-dev role', 'app-prod role', 'websocket role']);
+
+it('lets a websocket attachment through while its publication is queued: nothing follows the publish', function (): void {
+    $holder = Operation::query()->create(['kind' => 'route.create', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Running, 'input' => [], 'state' => []]);
+    DB::table('route_publication_holds')->insert(['node_id' => $this->node->id, 'operation_id' => $holder->id]);
+    Sleep::fake();
+    $site = new DevelopmentSite($this->node->id, '10.44.0.7', 'default', '/home/orbit/projects/ws', '/home/orbit/projects/ws/public', null, 'ws.example.test');
+
+    app(RoutePublicationSites::class)->render(collect([$site]),
+        static fn () => app(NativeWebSocketRoutePublisher::class)->publish(new Route(['domain' => 'ws.example.test'])));
+
+    expect(Operation::query()->where('kind', 'route.caddy_converge')->sole()->status)->toBe(OperationStatus::Waiting);
+});
 
 it('runs the native publication while the Rust worker has no Caddy capture, even with the Route family in Rust', function (): void {
     config(['orbit.rust_families' => 'route']);
@@ -263,10 +294,12 @@ it('puts the ai-router settings back when setup\'s publication did not happen, a
     });
     $data = new EnableAiRouterData($this->node->id, $cache->slug, 'http://10.44.0.9:8317', 'inert-key');
 
-    expect(fn () => app(EnableAiRouterAction::class)->execute($data))->toThrow(ResourceOperationException::class);
+    expect(fn () => app(EnableAiRouterAction::class)->execute($data))->toThrow(ResourceOperationException::class, 'publication');
 
     $state = app(AiRouterState::class);
-    expect($state->enabled())->toBe($kept)
+    // A pending publication lands from the stored state, so the collector converges regardless and the 409 comes last.
+    expect(app(RecordingAiRouterRuntimeLifecycle::class)->converged)->toBe($kept)
+        ->and($state->enabled())->toBe($kept)
         ->and($state->nodeId())->toBe($kept ? $this->node->id : null)
         ->and($state->cacheConnection())->toBe($kept ? 'router-cache' : null);
 })->with([
@@ -361,6 +394,71 @@ it('keeps the taken-over Route withdrawn while the collector publication is pend
     $route->refresh();
     expect([$route->status->value, $route->sites_published])->toBe($pending ? ['retiring', false] : ['active', true]);
 })->with(['pending' => [true], 'failed' => [false]]);
+
+it('runs private DNS and the takeover Route removal regardless of a pending collector publication, then answers 409', function (bool $takeover): void {
+    $holder = Operation::query()->create(['kind' => 'route.create', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Running, 'input' => [], 'state' => []]);
+    DB::table('route_publication_holds')->insert(['node_id' => $this->node->id, 'operation_id' => $holder->id]);
+    Sleep::fake();
+    $route = null;
+    if ($takeover) {
+        $route = Route::query()->create(['kind' => 'custom_proxy', 'domain' => AiRouterHostname::Value,
+            'node_id' => $this->node->id, 'publication' => 'private', 'provenance' => 'explicit', 'status' => 'pending']);
+        $route->forceFill(['status' => 'active', 'sites_published' => true])->saveQuietly();
+        RouteCustomProxy::query()->create(['route_id' => $route->id, 'node_id' => $this->node->id, 'process_id' => null,
+            'upstream' => 'http://127.0.0.1:'.AiRouterProcess::PORT]);
+    }
+    $this->mock(AgentCommandRunner::class, fn ($mock) => $mock->shouldReceive('run')->andReturn([]));
+    // The takeover Route removal's own private DNS publication fails at the process boundary.
+    $this->mock(ProcessRunner::class, fn ($mock) => $mock->shouldReceive('run')->andReturn(new CommandResult(1, '', 'unreachable', 0, false)));
+    $directory = sys_get_temp_dir().'/ai-router-pending-'.getmypid();
+    @mkdir($directory);
+    file_put_contents($directory.'/cert.pem', 'certificate');
+    file_put_contents($directory.'/key.pem', 'key');
+    $dns = new class implements PrivateDnsManager
+    {
+        public int $converged = 0;
+
+        public function converge(?Node $pendingNode = null): void
+        {
+            $this->converged++;
+        }
+    };
+    $manager = app()->make(NativeAiRouterPublicationManager::class, [
+        'certificates' => new readonly class($directory) implements GatewayCertificateIssuer
+        {
+            public function __construct(private string $directory) {}
+
+            public function issue(string $hostname, string $wireguardIp): GatewayCertificatePaths
+            {
+                return new GatewayCertificatePaths($this->directory.'/key.pem', $this->directory.'/cert.pem');
+            }
+        },
+        'dns' => $dns,
+    ]);
+
+    $answer = null;
+    try {
+        $manager->converge($this->node, $route);
+    } catch (RuntimeException $exception) {
+        $answer = $exception;
+    }
+
+    $build = Operation::query()->where('kind', 'route.caddy_converge')->sole();
+    expect($build->status)->toBe(OperationStatus::Waiting)->and($dns->converged)->toBe(1);
+    if ($takeover) {
+        // The Route removal ran after the pending publish: here it stops at its own private DNS step, and that failure surfaces
+        // as it is. The Route stays withdrawn for the queued publication.
+        expect($answer)->toBeInstanceOf(RuntimeConvergenceException::class)
+            ->and($answer->step)->toBe('private-dns')
+            ->and(Route::query()->findOrFail($route->id)->sites_published)->toBeFalse();
+    } else {
+        expect($answer)->toBeInstanceOf(ResourceOperationException::class)
+            ->and($answer->errorCode)->toBe('ai_router.caddy_publication_pending')
+            ->and($answer->status)->toBe(409)
+            ->and($answer->details)->toBe(['operation_id' => $build->id]);
+    }
+})->with(['without a takeover' => [false], 'with a takeover' => [true]]);
 
 it('binds the executor builder for every caller', function (): void {
     expect(app(NodeCaddyBuilds::class))->toBeInstanceOf(NodeCaddyBuilder::class);

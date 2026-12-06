@@ -78,7 +78,7 @@ For Laravel Instances, pruning and restoration operate in the [application direc
 
 ## Wake
 
-A start that re-renders the Node's Caddyfile (a Vite dev server's port, a woken site) publishes it as a [Node Caddy publication](/reference/operations). When another write holds the Node, it answers HTTP 409 `caddy.publication_pending` with `error.details.operation_id`. That publication starts once the Node is free.
+A start that re-renders the Node's Caddyfile (a Vite dev server's port, a woken site) publishes it as a [Node Caddy publication](/reference/operations). When another write holds the Node, a Vite start goes on and launches. The publication starts once the Node is free and renders the stored port.
 
 Caddy checks for the awake marker (or container asleep marker) on every incoming request. When an Instance is asleep, Caddy calls `GET /api/v1/runtime-activations/app-instance/{id}` on the Gateway over WireGuard.
 

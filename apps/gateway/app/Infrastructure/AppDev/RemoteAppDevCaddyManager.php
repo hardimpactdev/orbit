@@ -15,6 +15,7 @@ use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\Roles\CaddyRoleFailure;
 use App\Models\Node;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Publishes a Node's Route sites by requesting a Node Caddy build (ADR 0141). Every caller commits the
@@ -41,7 +42,7 @@ final readonly class RemoteAppDevCaddyManager implements AppDevCaddyManager
                 errorCode: CaddyRoleFailure::code($role),
                 label: CaddyRoleFailure::sshLabel($role),
             );
-            $this->buildOwned($node, $role);
+            $this->buildOwned($node, $role, pendingIsDone: true);
         });
     }
 
@@ -59,15 +60,24 @@ final readonly class RemoteAppDevCaddyManager implements AppDevCaddyManager
     /** Role removal: the build renders the Route sites that stored state still places on the Node. */
     public function remove(Node $node, RoleName $role = RoleName::AppDev): void
     {
-        $this->owner()->run(fn () => $this->buildOwned($node, $role));
+        $this->owner()->run(fn () => $this->buildOwned($node, $role, pendingIsDone: true));
     }
 
-    private function buildOwned(Node $node, RoleName $role): void
+    /**
+     * `$pendingIsDone`: a role converge or removal needs no live site for its next steps (the firewall), and the queued publication
+     * renders the stored state when it starts, so a pending publication counts as done. A Route step verifies the site next, so
+     * there pending answers 409 `caddy.publication_pending` and the step is retried.
+     */
+    private function buildOwned(Node $node, RoleName $role, bool $pendingIsDone = false): void
     {
         try {
             $this->builds->build($node);
         } catch (NodeCaddyBuildPending $pending) {
-            // Queued behind another write on the Node, or still running: it publishes when it ends. Not a failed convergence.
+            if ($pendingIsDone) {
+                Log::info('Node Caddy publication queued; the role continues.', ['node_id' => $node->id, 'operation_id' => $pending->operationId]);
+
+                return;
+            }
             throw $pending->pending();
         } catch (NodeCaddyBuildException $exception) {
             throw new RuntimeConvergenceException(

@@ -12,6 +12,7 @@ use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Models\Node;
 use App\Models\Route;
+use Illuminate\Support\Facades\Log;
 
 final readonly class NativeWebSocketRoutePublisher implements WebSocketRoutePublisher
 {
@@ -24,8 +25,8 @@ final readonly class NativeWebSocketRoutePublisher implements WebSocketRoutePubl
             try {
                 $this->builds->build($node);
             } catch (NodeCaddyBuildPending $pending) {
-                // Queued behind another write on the Node, or still running: it publishes when it ends. Not a failed convergence.
-                throw $pending->pending();
+                // Nothing follows the publish: the queued publication renders the stored attachment when it starts.
+                Log::info('Node Caddy publication queued for the attachment.', ['node_id' => $node->id, 'operation_id' => $pending->operationId]);
             } catch (NodeCaddyBuildException $exception) {
                 throw new ResourceOperationException('websocket.route_publication_failed',
                     'The attachment environment is stored, but its Caddy build failed. Retry public attachment to publish, or run node:converge with --force on the Route serving Nodes to repair a withdrawal.',

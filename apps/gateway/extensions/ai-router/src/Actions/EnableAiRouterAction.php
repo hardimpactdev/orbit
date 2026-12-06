@@ -68,16 +68,25 @@ final readonly class EnableAiRouterAction
         );
         // Publish first: a takeover moves the name onto the collector site, which waits for the collector while
         // the runtime converge restarts it. The Route's site would fail those requests instead.
+        // A pending publication lands from the stored state, so the collector converges regardless and the pending answer
+        // comes last.
+        $pending = null;
         try {
             $this->publication->converge($node, takeover: $takeover);
         } catch (ResourceOperationException $exception) {
             if (in_array($exception->errorCode, self::UnpublishedCodes, true)) {
                 $this->state->restore($previous);
             }
-
-            throw $exception;
+            if ($exception->errorCode !== AiRouterPublicationManager::PendingCode) {
+                throw $exception;
+            }
+            $pending = $exception;
         }
         $this->runtime->converge($node, $this->environment->build($connection));
+
+        if ($pending !== null) {
+            throw $pending;
+        }
 
         return new AiRouterStatusData(
             true,

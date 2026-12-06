@@ -106,8 +106,16 @@ final readonly class NativeWebSocketPublicationManager implements WebSocketPubli
         try {
             $operation();
         } catch (NodeCaddyBuildPending $pending) {
-            // Queued behind another write on the Node, or still running: it publishes when it ends. Not a failed convergence.
-            throw $pending->pending();
+            // Private DNS may name this Node only once its site serves, so the role step stops here, named, and node:converge
+            // finishes it once the Node is free; the queued publication lands meanwhile.
+            throw new NodeRoleOperationException(
+                'websocket-caddy',
+                'node_role.convergence_failed',
+                'caddy.publication_pending',
+                $pending->getMessage(),
+                $pending->result(),
+                $pending,
+            );
         } catch (NodeCaddyBuildException $exception) {
             throw new NodeRoleOperationException(
                 'websocket-caddy',
