@@ -1,0 +1,27 @@
+---
+# The system bus of every managed Linux Node (docs/reference/node-agent.md#requirements). The agent and the executor read and write
+# systemd only through /run/dbus/system_bus_socket; there is no systemctl fallback. Ubuntu server images ship the bus, a minimal image
+# may not. A Node that has the dbus or dbus-broker package and an active dbus.socket sees no change.
+- name: Find the system bus package
+  ansible.builtin.import_tasks: apt-missing.yml
+  vars: { apt_wanted: [dbus, dbus-broker] }
+- name: Install the system bus
+  when: apt_missing | length > 0 and 'dbus' in apt_missing and 'dbus-broker' in apt_missing
+  ansible.builtin.apt:
+    name: dbus
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 86400
+    lock_timeout: 300
+  environment: { DEBIAN_FRONTEND: noninteractive, NEEDRESTART_MODE: l }
+- name: Start the system bus socket
+  ansible.builtin.systemd_service: { name: dbus.socket, enabled: true, state: started }
+- name: Read the system bus socket
+  ansible.builtin.stat: { path: /run/dbus/system_bus_socket, get_checksum: false }
+  register: system_bus_socket
+- name: Require the system bus
+  ansible.builtin.assert:
+    that: system_bus_socket.stat.issock | default(false)
+    fail_msg: "systemd bus unreachable: /run/dbus/system_bus_socket is not a socket, and the agent and the executor read systemd only through it."
+    quiet: true

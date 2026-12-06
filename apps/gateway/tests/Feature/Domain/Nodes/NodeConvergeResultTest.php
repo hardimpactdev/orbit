@@ -410,6 +410,27 @@ it('refuses an executor database recipient from an agent phase that did not pass
     'private length' => [[...converge_receipt(), 'executor_database_recipient' => str_repeat('A', 86).'==']],
 ]);
 
+it('records the executor transient recipient the same way and keeps it out of the result', function (): void {
+    $transient = str_repeat('T', 43).'=';
+    $operation = $this->operation->replicate()->fill(['lock_key' => 'converge-test-'.Str::random(8)]);
+    $operation->save();
+    $result = [...converge_receipt(null, [], ['tools']), 'executor_database_recipient' => str_repeat('D', 43).'=',
+        'executor_transient_recipient' => $transient];
+    app(NodeConvergeProjection::class)->apply($operation, [...$this->native, 'status' => $result['outcome'], 'result' => $result]);
+
+    expect($this->node->refresh()->executor_transient_recipient)->toBe($transient)
+        ->and($this->node->executor_database_recipient)->toBe(str_repeat('D', 43).'=')
+        ->and($operation->refresh()->result)->not->toHaveKey('executor_transient_recipient');
+});
+
+it('refuses an executor transient recipient from an agent phase that did not pass, or one that is no public key', function (array $receipt): void {
+    expect(fn () => NodeConvergeResult::parse($receipt))->toThrow(ResourceOperationException::class, 'terminal result is invalid');
+})->with([
+    'unchanged agent phase' => [[...converge_receipt(null, [], ['agent']), 'executor_transient_recipient' => str_repeat('A', 43).'=']],
+    'failed agent phase' => [[...converge_receipt('agent'), 'executor_transient_recipient' => str_repeat('A', 43).'=']],
+    'not base64' => [[...converge_receipt(), 'executor_transient_recipient' => str_repeat('!', 43).'=']],
+]);
+
 it('keeps the full-scope digests across a scoped converge and drops each phase it changed', function (int $agentChanges, ?array $network, array $unchanged, array $kept): void {
     // docs/reference/node-provisioning.md#skip-a-phase-whose-input-did-not-change: Op 30545 on Beast recorded its partial intent's
     // digests, and the next unchanged full converge ran every phase.

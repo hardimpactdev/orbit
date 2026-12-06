@@ -146,6 +146,51 @@ fn previous<'a>(steps: &'a [StepRow], step: &StepRow, name: &Value) -> laravel::
         .ok_or_else(|| engine::fail("engine.evidence_missing"))
 }
 
+/// Why a step's `input_from` or `expect_from` can never resolve, or `None` while it still can.
+///
+/// `prepare` fails both when the referenced step has not finished yet and when it finished without the value. The first
+/// must wait for a later advance. The second never changes, so the advance loop fails the step with this code instead
+/// of returning the error to the bus, which redelivers the same advance until the run budget.
+fn unresolved_reference(spec: &Value, step: &StepRow, steps: &[StepRow]) -> Option<&'static str> {
+    for (key, text) in [("input_from", true), ("expect_from", false)] {
+        let source = &spec[key];
+        if source.is_null() {
+            continue;
+        }
+        let Some(field) = source["field"].as_str() else {
+            return Some("engine.order_invalid");
+        };
+        let matching: Vec<&StepRow> = steps
+            .iter()
+            .filter(|other| other.id < step.id && source["step"] == other.name)
+            .collect();
+        let Some(done) = matching.iter().find(|other| other.status == "done") else {
+            let ended = |other: &&StepRow| matches!(other.status.as_str(), "failed" | "skipped");
+            if !matching.is_empty() && matching.iter().all(ended) {
+                return Some("engine.evidence_missing");
+            }
+            continue;
+        };
+        let Some(output) = done.output.as_deref() else {
+            return Some("engine.evidence_missing");
+        };
+        let value = serde_json::from_str::<Value>(output)
+            .ok()
+            .and_then(|data| data.get(field).cloned())
+            .filter(|value| {
+                if text {
+                    value.is_string()
+                } else {
+                    !value.is_null()
+                }
+            });
+        if value.is_none() {
+            return Some("engine.evidence_invalid");
+        }
+    }
+    None
+}
+
 fn local_resource(
     steps: &[StepRow],
     step: &StepRow,
@@ -727,7 +772,25 @@ pub(super) async fn advance_plan(
                         order["namespace_from"] = Value::Null;
                     }
                 }
-                let prepared = prepare(&order, step, &steps)?;
+                let prepared = match prepare(&order, step, &steps) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        let Some(code) = unresolved_reference(&order, step, &steps)
+                            .filter(|_| step.first_order_expires_ms.is_none())
+                        else {
+                            return Err(error);
+                        };
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='failed', done_ms=?, error_code=?, resend_at_ms=null",
+                            vec![json!(now), json!(code)],
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                };
                 let prepared = if analytics && !local {
                     match analytics_enable::prepare_host(&row, step, &steps, prepared) {
                         Err(_) if step.first_order_expires_ms.is_none() => {
@@ -1150,7 +1213,7 @@ pub(super) async fn advance_plan(
                 input = json!({"power_check": spec["power_check"], "input": input});
             }
             if spec["seal_environment"] == true {
-                // analytics.update: the Process environment travels only in the order's sealed box.
+                // analytics.update and process.create: the Process environment travels only in the order's sealed box.
                 let signed = analytics_update::sign_sealed(id, &step, input).await;
                 let fence = fence
                     .as_deref()
@@ -1898,6 +1961,62 @@ mod tests {
             &prepared,
             r#"{"active_state":"active","n_restarts":3}"#
         ));
+    }
+
+    /// #4682: a read whose `expect_from` names a create step that finished without output waited until the run
+    /// budget. A finished reference without the value fails the dependent step; an unfinished one still waits.
+    #[test]
+    fn a_reference_to_a_finished_step_without_its_value_fails_at_once() {
+        let read = step(3, "read", None);
+        let expect = json!({"expect_from": {"step": "create", "field": "id"}});
+        let input =
+            json!({"input_from": {"step": "create", "field": "id", "target": "expected_id"}});
+        let mut empty = step(2, "create", None);
+        empty.status = "done".into();
+        for spec in [&expect, &input] {
+            assert_eq!(
+                unresolved_reference(spec, &read, std::slice::from_ref(&empty)),
+                Some("engine.evidence_missing")
+            );
+            assert!(prepare(spec, &read, std::slice::from_ref(&empty)).is_err());
+            for status in ["failed", "skipped"] {
+                let mut ended = step(2, "create", None);
+                ended.status = status.into();
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[ended]),
+                    Some("engine.evidence_missing"),
+                    "{status}"
+                );
+            }
+            for output in [r#"{"other":"x"}"#, r#"{"id":null}"#, "not json"] {
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[step(2, "create", Some(output))]),
+                    Some("engine.evidence_invalid"),
+                    "{output}"
+                );
+            }
+            for status in ["pending", "sent"] {
+                let mut running = step(2, "create", None);
+                running.status = status.into();
+                assert_eq!(
+                    unresolved_reference(spec, &read, &[running]),
+                    None,
+                    "{status}"
+                );
+            }
+            assert_eq!(unresolved_reference(spec, &read, &[]), None);
+            let created = step(2, "create", Some(r#"{"id":"c1"}"#));
+            assert_eq!(
+                unresolved_reference(spec, &read, std::slice::from_ref(&created)),
+                None
+            );
+            assert!(prepare(spec, &read, &[created]).unwrap().is_some());
+        }
+        assert_eq!(
+            unresolved_reference(&input, &read, &[step(2, "create", Some(r#"{"id":7}"#))]),
+            Some("engine.evidence_invalid")
+        );
+        assert_eq!(unresolved_reference(&json!({}), &read, &[empty]), None);
     }
 
     /// A unit with `ExecStart=/bin/false` and `Restart=always` reads `active/running` with `n_restarts` 0 right after

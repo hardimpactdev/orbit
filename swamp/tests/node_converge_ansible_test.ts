@@ -1,4 +1,4 @@
-import { assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
+import { assert, assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
 import { parse } from "jsr:@std/yaml@1.0.12";
 import { fileURLToPath } from "node:url";
 import { codeTree } from "./phase_code_fixture.ts";
@@ -467,6 +467,45 @@ Deno.test("node.add and node.converge apply the same update policy from the inte
     assertEquals(imports.map((task) => [String(task["ansible.builtin.import_tasks"]).replace(/^tasks\//, ""), task.vars]), [
         ["node-update-policy.yml", { update_policy: "{{ intent.updates }}" }], ["node-update-policy.yml", { update_policy: "{{ intent.updates }}" }],
     ]);
+});
+
+Deno.test("node.add and node.converge reconcile the system bus before the agent starts", async () => {
+    const base = parse(await Deno.readTextFile(taskPath("node-converge-base"))) as Array<Record<string, unknown>>;
+    const names = base.map((task) => task.name);
+    const bus = base.find((task) => task.name === "Reconcile the system bus")!;
+    assertEquals(bus["ansible.builtin.import_tasks"], "node-system-bus.yml");
+    assert(names.indexOf("Reconcile the system bus") < names.indexOf("Start the agent and restart only for managed changes"));
+    const plays = parse(await Deno.readTextFile(new URL("../ansible/operation-node-add.yml", import.meta.url))) as Array<{ name: string; tasks: Array<Record<string, unknown>> }>;
+    const machine = plays[1].tasks.find((task) => task.name === "Reconcile the system bus")!;
+    assertEquals(machine["ansible.builtin.import_tasks"], "tasks/node-system-bus.yml");
+    assert(plays.findIndex((play) => play.tasks.includes(machine)) < plays.findIndex((play) => play.name === "Install the Node agent"));
+});
+
+Deno.test("the system bus check passes on a socket and names the unreachable bus otherwise", async () => {
+    const folder = await Deno.makeTempDir();
+    const socket = `${folder}/system_bus_socket`;
+    const listener = Deno.listen({ transport: "unix", path: socket });
+    try {
+        const tasks = parse(await Deno.readTextFile(taskPath("node-system-bus"))) as Array<Record<string, unknown>>;
+        const check = ["Read the system bus socket", "Require the system bus"].map((name) => structuredClone(tasks.find((task) => task.name === name)!));
+        assertEquals((check[0]["ansible.builtin.stat"] as { path: string }).path, "/run/dbus/system_bus_socket");
+        const at = (path: string) => JSON.parse(JSON.stringify(check).replaceAll("/run/dbus/system_bus_socket", path));
+        await localPlay({}, at(socket));
+        for (const path of [`${folder}/missing`, folder]) {
+            const play = `${folder}/play.json`;
+            await Deno.writeTextFile(play, JSON.stringify([{ hosts: "localhost", connection: "local", gather_facts: false, tasks: at(path) }]));
+            const result = await new Deno.Command("ansible-playbook", {
+                args: ["-i", "localhost,", play], stdout: "piped", stderr: "piped",
+                env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default" },
+            }).output();
+            const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr);
+            assertEquals(result.code, 2, output);
+            assertMatch(output, /systemd bus unreachable/);
+        }
+    } finally {
+        listener.close();
+        await Deno.remove(folder, { recursive: true });
+    }
 });
 
 Deno.test("the update policy creates the missing folders and writes each file with its mode once, and sets the daily timers from the intent", async () => {

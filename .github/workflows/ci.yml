@@ -606,11 +606,15 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['agent']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        duty: [check and lint, test]
+        include:
+          - duty: check and lint
+            timeout: 4
+          - duty: test
+            timeout: 8
     defaults:
       run:
         working-directory: apps/agent
@@ -641,11 +645,12 @@ jobs:
       - name: Test the agent and composed extension crates
         if: matrix.duty == 'test'
         run: scripts/check-crates test --locked
-      # The firewall's lockout tests load real nftables tables and send real packets, as root in a private mount and
-      # network namespace, so the runner's own firewall is never touched (crates/firewall/tests/netns.rs).
-      - name: Prepare nftables for the firewall's kernel tests
+      # Each firewall test loads real nftables tables and sends real packets in its own network namespace.
+      - name: Prepare nftables and WireGuard tools for the firewall's kernel tests
         if: matrix.duty == 'test'
-        run: ../../bin/ci-runner-prerequisites nftables
+        run: |
+          ../../bin/ci-runner-prerequisites nftables
+          ../../bin/ci-runner-prerequisites wireguard-tools
       - name: Test the firewall against the kernel in a private network namespace
         if: matrix.duty == 'test'
         run: crates/firewall/scripts/netns-tests
@@ -725,6 +730,8 @@ jobs:
       # A retarget to main does not rerun CI; see "The proof run job" in docs/reference/implementation-loop.md.
       proof_run: ${{ github.base_ref == 'feat/gateway-rust-migration' && 'false' || steps.plan.outputs.proof_run }}
       proof_base: ${{ steps.plan.outputs.proof_base }}
+      # The standalone proof (ADR 0277) reads the same selection, including pull requests into the migration branch.
+      proof_cases: ${{ steps.plan.outputs.proof_cases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1023,6 +1030,168 @@ jobs:
     secrets:
       SWAMP_API_KEY: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/task-') && endsWith(github.ref, '-handoff') && github.actor == 'orbit-nckrtl[bot]') && secrets.SWAMP_API_KEY || '' }}
       SWAMP_SIGNIN_TOKEN: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group' || github.event_name == 'push' && startsWith(github.ref, 'refs/heads/task-') && endsWith(github.ref, '-handoff') && github.actor == 'orbit-nckrtl[bot]') && secrets.SWAMP_SIGNIN_TOKEN || '' }}
+  # ADR 0277: the standalone proof, in shadow. For each command the selection list selects, it runs `runner.py job` in a disposable
+  # copy of the base snapshot on the host runner that the repository variable ORBIT_CI_PROOF_RUNNER names (a JSON list of labels).
+  # Until that runner exists the proof is inert: a hosted job says what was selected and that no case ran. While in shadow, no job
+  # of it is part of Required checks. tools/ci-proof/ci_proof.py owns the copy's lifecycle.
+  standalone-proof-plan:
+    name: Standalone proof plan
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.proof_cases != '' && needs.changes.outputs.proof_cases != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: tools/ci-proof
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Build the matrix of selected commands
+        id: matrix
+        env:
+          SELECTION: ${{ needs.changes.outputs.proof_cases }}
+        run: |
+          printf '{"files": %s}' "$SELECTION" > "$RUNNER_TEMP/proof-selection.json"
+          echo "matrix=$(python3 -I tools/ci-proof/ci_proof.py matrix --selection "$RUNNER_TEMP/proof-selection.json")" >> "$GITHUB_OUTPUT"
+
+  standalone-proof-inert:
+    name: Standalone proof (shadow, no runner)
+    needs: standalone-proof-plan
+    if: vars.ORBIT_CI_PROOF_RUNNER == '' && needs.standalone-proof-plan.outputs.matrix != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - env:
+          MATRIX: ${{ needs.standalone-proof-plan.outputs.matrix }}
+        run: >-
+          echo "::notice title=Standalone proof skipped::No standalone proof runner yet (the repository variable
+          ORBIT_CI_PROOF_RUNNER is unset). Selected: $MATRIX. No case ran; this is not a proof."
+
+  # The head's Rust Gateway for the copy, built here: a second call of rust-gateway-binary.yml in this workflow leaves the run
+  # pending without jobs. The steps are that workflow's build, without its release proof.
+  standalone-proof-binary:
+    name: Standalone proof Rust build
+    needs: changes
+    if: >-
+      vars.ORBIT_CI_PROOF_RUNNER != ''
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.changes.outputs.proof_cases != ''
+      && needs.changes.outputs.proof_cases != '[]'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-gateway-cargo
+        with:
+          profile: x86_64-musl-release
+      - name: Set up musl
+        run: |
+          for attempt in 1 2 3; do
+            if rustup target add x86_64-unknown-linux-musl; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep 5
+          done
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends --yes musl-tools
+      - name: Build the release files
+        run: |
+          version="$(bin/orbit-cli-release-version HEAD)"
+          bin/build-rust-gateway "$version" "$RUNNER_TEMP/rust-gateway"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-proof-rust-gateway
+          path: ${{ runner.temp }}/rust-gateway
+          if-no-files-found: error
+          retention-days: 3
+
+  standalone-proof:
+    name: Standalone proof (shadow) ${{ matrix.command }}
+    needs: [changes, standalone-proof-plan, standalone-proof-binary]
+    if: >-
+      vars.ORBIT_CI_PROOF_RUNNER != ''
+      && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && needs.standalone-proof-plan.outputs.matrix != '[]'
+    # The job runs only when the variable is set (see `if`); the literal keeps the label check able to read the expression.
+    runs-on: ${{ fromJSON(vars.ORBIT_CI_PROOF_RUNNER || '["self-hosted","orbit-shard"]') }}
+    # Shadow: a failure is reported, never blocking.
+    continue-on-error: true
+    # The slot wait (30 min), the copy and head install, the cases (at most 60 min) and cleanup.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.standalone-proof-plan.outputs.matrix) }}
+    # A new push cancels the previous push's proof of the same command; the cancel destroys its copy.
+    concurrency:
+      group: standalone-proof-${{ github.event.pull_request.number }}-${{ matrix.command }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: tools/ci-proof
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: standalone-proof-rust-gateway
+          path: ${{ runner.temp }}/rust-gateway
+      - name: Prove ${{ matrix.command }} in a copy of the base snapshot
+        env:
+          COMMAND: ${{ matrix.command }}
+          CASES: ${{ matrix.cases }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REF: refs/pull/${{ github.event.pull_request.number }}/head
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # The artifact must be the build of this head, not of the merge commit or another job's build.
+          built="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$RUNNER_TEMP/rust-gateway/rust-gateway-version.json")"
+          if [ "$built" != "$SHA" ]; then echo "::error::the Rust build is of $built, not the head $SHA"; exit 10; fi
+          binary="$(find "$RUNNER_TEMP/rust-gateway" -maxdepth 1 -type f -name 'orbit-gateway-*-linux-x86_64' | head -1)"
+          test -n "$binary"
+          printf '{"commit": "%s", "sha256": "%s"}' "$SHA" "$(sha256sum "$binary" | cut -d' ' -f1)" > "$binary.json"
+          python3 -I tools/ci-proof/ci_proof.py run --command "$COMMAND" --cases "$CASES" --sha "$SHA" --ref "$REF" \
+            --rust-bin "$binary" --run-id "$RUN_ID" --attempt "$ATTEMPT" --out "$RUNNER_TEMP/standalone-proof"
+      # A cancel or timeout signals only this job's shell; the tool's own cleanup may never run. This step always destroys the copy.
+      - name: Destroy the copy
+        if: always()
+        env:
+          COMMAND: ${{ matrix.command }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: python3 -I tools/ci-proof/ci_proof.py destroy --command "$COMMAND" --run-id "$RUN_ID" --attempt "$ATTEMPT"
+      - name: Keep the verdict and the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-proof-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/standalone-proof
+          if-no-files-found: warn
+          retention-days: 14
+
   gateway-release:
     # A pull request or merge queue run. The release reads `Gateway release inputs` on a commit, and the merge queue run
     # shares its commit with the main run, so this job has another name: main-release-inputs reports that one.

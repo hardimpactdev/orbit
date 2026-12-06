@@ -87,6 +87,7 @@ describe(ShowGatewayStatusRequest::class, function (): void {
             'auto_release' => null,
             'doctor' => null,
             'reconcile' => null,
+            'forge_overrides' => null,
             'request_id' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844',
         ]);
     });
@@ -164,3 +165,21 @@ it('preserves null and numeric reconcile durations', function (int|float|null $d
 
     expect($connector->send(new ShowGatewayStatusRequest)->dto()->reconcile)->toBe($reconcile);
 })->with([null, 0, 6.125]);
+
+it('maps the forge overrides and drops a malformed object', function (mixed $overrides, ?array $expected): void {
+    $connector = new GatewayConnector('https://10.70.0.1');
+    $connector->withMockClient(new MockClient([ShowGatewayStatusRequest::class => MockResponse::make([
+        'data' => ['forge_overrides' => $overrides], 'meta' => ['request_id' => '0198e15c-bf97-7c23-8f1f-61b8fe67a844'],
+    ])]));
+
+    $response = $connector->send(new ShowGatewayStatusRequest)->dto();
+    expect($response->forgeOverrides)->toBe($expected)
+        ->and(json_encode($response->toArray()['forge_overrides'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES))
+        ->toBe($expected === [] ? '{}' : json_encode($expected, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+})->with([
+    'overrides' => [['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080'], ['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080']],
+    'all defaults' => [[], []],
+    'hidden' => [null, null],
+    'a list' => [['http://127.0.0.1:18080'], null],
+    'a non-string origin' => [['ORBIT_GITHUB_API_URL' => 1], null],
+]);

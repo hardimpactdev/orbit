@@ -116,8 +116,10 @@ impl Run for Families {
             Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRename => orbit_executor_docker::container_rename(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
+            Action::DockerContainerSignal => orbit_executor_docker::container_signal(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerContainerSweep => orbit_executor_docker::container_sweep(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerImageEnsure => docker_image(order),
+            Action::DockerImagePull => orbit_executor_docker::image_pull(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
             Action::DockerPromtoolValidate => orbit_executor_docker::promtool_validate(order.input(), order.operation().as_str())
                 .map_or_else(|failure| docker_failed(order, &failure), applied),
             Action::DockerVolumeDedicated => orbit_executor_docker::volume_dedicated(order.input()).map_or_else(|failure| docker_failed(order, &failure), json),
@@ -136,6 +138,7 @@ impl Run for Families {
             Action::FileExecutableVersion => host(order, orbit_executor_host::file_version_check, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
+            Action::FileOverwriteInPlace => host(order, orbit_executor_host::file_overwrite_in_place, applied),
             Action::FilePrivateMatch => host(order, orbit_executor_host::private_file_match, json),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::FileSealedEnsure => host(order, orbit_executor_host::sealed_file_ensure, applied),
