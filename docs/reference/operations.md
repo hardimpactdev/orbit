@@ -249,6 +249,8 @@ Common Operation error codes across all kinds:
 
 Native workflows live under `swamp/` and are registered per family in `direct-operations.php`. Mutating external steps must declare `writes: true` (enforced by `swamp/tests/writes_declared_test.ts`) so Swamp retries only safe read-only or idempotent steps after a worker loss.
 
+A receipt-only kind has no Swamp workflow and no entry in that registry. It runs only as a Rust receipt plan on a Node's executor, and an extension names it with the projection that settles its receipt (`DirectReceiptContribution`, see [Extensions](/reference/extensions)). The Gateway admits it with no native start, and only the receipt settlement records its result. `conn.environment_renew` is one.
+
 ### Direct Swamp starts
 
 `StartSwampRun` submits `workflow.run` using `ORBIT_SWAMP_RUN_TOKEN` with `orbit_start_key`, a 15-second connect timeout, and a 120-second confirmation budget. The key is normally `operation:<id>`. A checked task publish that continues through the standard workflow for added docs waivers uses `operation:<id>:publish-waivers` for that second start. This lets recovery find it without matching the completed read run.
