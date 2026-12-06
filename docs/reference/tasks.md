@@ -256,7 +256,21 @@ In a development Gateway, an eligible sync can use the Rust engine worker with t
 
 A baseline check (`phase: baseline`) verifies the clean starting commit passes the Project check before implementation begins.
 
-The development receipt plan for `tasks.check` covers a clean baseline configured as `true` or `/usr/bin/true` without setup or deliverables. The Node binds the service result to its invocation and verifies the same clean Git HEAD and tree before and after the check. [Receipt plan settings](/reference/gateway-environment#rust-development-sockets)
+A baseline check of a task copy runs on the Node's executor when the Node has the [task check actions](/reference/executor#task-check-reads). Its engine owner is `rust`.
+
+- The Project check command runs as the copy's `agent` in its own transient unit (`tc-p-<token>`).
+- The unit runs for at most 3,600 s, with exactly the check environment and `/bin/bash -lc`.
+- Its output and errors go to one file, and its stdin is empty.
+- The agent's own shell writes that file into the check's private scratch (`/tmp/orbit-task-check-<token>`, 0700).
+
+Only the redacted tail reaches the Gateway, and the scratch is cleared after the read. Around the command:
+
+- The delivery receipt is cleared before and after the command. Only its validated part table is kept.
+- The work tree is read through a private index before and after the command. The repository's own index never changes.
+- A command that ends without an exit code fails with `tasks.workspace_phase_failed`. A timeout, a signal and an out-of-memory kill end that way. The part table so far is kept.
+- A cancel stops the unit.
+
+A handoff check still runs through Swamp. So do setup steps, command deliverables, and a check command over 1,024 bytes or with a line break.
 
 ### Check an external group
 
