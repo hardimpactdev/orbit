@@ -60,7 +60,7 @@ fn open(system: &impl System, at: &At, path: &str, uid: u32) -> Result<Option<(G
     let Some(folder) = guest.folder_across_mounts(parent).map_err(failed)? else {
         return Ok(None);
     };
-    let Some((file, size, (uid_seen, gid_seen))) = regular(&folder, leaf).map_err(failed)? else {
+    let Some(Regular { file, size, uid: uid_seen, gid: gid_seen }) = regular(&folder, leaf).map_err(failed)? else {
         return Ok(None);
     };
     let (owner, _) = guest.guest_ids(uid_seen, gid_seen).map_err(failed)?;
@@ -70,7 +70,15 @@ fn open(system: &impl System, at: &At, path: &str, uid: u32) -> Result<Option<(G
     Ok(Some((guest, file, size)))
 }
 
-fn regular(folder: &OwnedFd, leaf: &str) -> Result<Option<(std::fs::File, u64, (u32, u32))>, String> {
+/// One regular file opened for reading, its size, and its owner as the host sees it.
+struct Regular {
+    file: std::fs::File,
+    size: u64,
+    uid: u32,
+    gid: u32,
+}
+
+fn regular(folder: &OwnedFd, leaf: &str) -> Result<Option<Regular>, String> {
     let entry = match rustix::fs::openat(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
         Ok(entry) => entry,
         Err(Errno::NOENT) => return Ok(None),
@@ -92,7 +100,7 @@ fn regular(folder: &OwnedFd, leaf: &str) -> Result<Option<(std::fs::File, u64, (
         return Err(format!("{leaf} changed during the read"));
     }
     let size = u64::try_from(again.st_size).map_err(|_| format!("{leaf}: size"))?;
-    Ok(Some((std::fs::File::from(file), size, (again.st_uid, again.st_gid))))
+    Ok(Some(Regular { file: std::fs::File::from(file), size, uid: again.st_uid, gid: again.st_gid }))
 }
 
 fn tail(file: &mut std::fs::File, size: u64, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -116,17 +124,25 @@ pub fn check_output_read(system: &impl System, input: &Value) -> Result<Value, F
     };
     let bytes = tail(&mut file, size, CAPTURE_BYTES).map_err(|error| failed(error.to_string()))?;
     input.at.still(system, &guest).map_err(failed)?;
-    let (output, truncated) = public_tail(&bytes, size > CAPTURE_BYTES, TAIL_BYTES);
+    let head = if size > CAPTURE_BYTES { Head::Discarded } else { Head::Whole };
+    let (output, truncated) = public_tail(&bytes, head, TAIL_BYTES);
     Ok(json!({"state": "present", "output": output, "truncated": truncated || size > CAPTURE_BYTES}))
+}
+
+/// Whether older bytes of the output were discarded before `raw`, so its first line may start mid-line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Head {
+    Discarded,
+    Whole,
 }
 
 /// The redacted tail of `raw`, bounded by whole lines, as the Gateway's `publicTail` cuts it: the whole capture is
 /// redacted at once, a first line after discarded older bytes is dropped, and a line longer than the room left is named,
 /// not cut.
-pub(crate) fn public_tail(raw: &[u8], discarded: bool, limit: usize) -> (String, bool) {
+pub(crate) fn public_tail(raw: &[u8], head: Head, limit: usize) -> (String, bool) {
     let text = redact_text(&String::from_utf8_lossy(raw));
     let mut lines: Vec<&str> = text.split('\n').collect();
-    if discarded && !lines.is_empty() {
+    if head == Head::Discarded && !lines.is_empty() {
         lines.remove(0);
     }
     let mut kept: Vec<String> = Vec::new();
@@ -244,24 +260,24 @@ mod tests {
 
     #[test]
     fn keeps_whole_lines_from_the_end_and_names_a_long_line() {
-        let (output, truncated) = public_tail(b"one\ntwo\nthree", false, 9);
+        let (output, truncated) = public_tail(b"one\ntwo\nthree", Head::Whole, 9);
         assert_eq!(output, "two\nthree");
         assert!(truncated);
         let long = format!("start\n{}\nend", "x".repeat(40));
-        let (output, _) = public_tail(long.as_bytes(), false, 40);
+        let (output, _) = public_tail(long.as_bytes(), Head::Whole, 40);
         assert_eq!(output, "start\n[a line of 40 bytes omitted]\nend");
     }
 
     #[test]
     fn drops_the_first_line_after_discarded_bytes() {
-        let (output, truncated) = public_tail(b"partial\nwhole", true, 1024);
+        let (output, truncated) = public_tail(b"partial\nwhole", Head::Discarded, 1024);
         assert_eq!(output, "whole");
         assert!(!truncated);
     }
 
     #[test]
     fn redacts_before_cutting() {
-        let (output, _) = public_tail(b"API_TOKEN=supersecretvalue123\nok", false, 1024);
+        let (output, _) = public_tail(b"API_TOKEN=supersecretvalue123\nok", Head::Whole, 1024);
         assert!(!output.contains("supersecretvalue123"), "{output}");
         assert!(output.ends_with("ok"));
     }
