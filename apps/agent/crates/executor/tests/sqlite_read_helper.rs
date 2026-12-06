@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 //! The legacy `orbit-executor` binary still starts the SQLite read helper with the same argv as `orbit-agent`:
-//! `<binary> sqlite-read`. The full read through the binary is tested in the agent's tests/sqlite_read_helper.rs.
+//! `<binary> sqlite-read`. The full read through the binary is tested in the agent's `tests/sqlite_read_helper.rs`.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
