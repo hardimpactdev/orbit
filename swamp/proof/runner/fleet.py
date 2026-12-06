@@ -844,7 +844,7 @@ if [ "$(docker inspect -f '{{{{.State.Running}}}}' {VAULT_CONTAINER} 2>/dev/null
     -e DOMAIN=https://{VAULT_DOMAIN} -e SIGNUPS_ALLOWED=true -e SIGNUPS_VERIFY=false -e WEB_VAULT_ENABLED=false \
     -e LOGIN_RATELIMIT_SECONDS=1 -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOG_LEVEL=warn {VAULT_IMAGE} >/dev/null
 fi
-timeout 60 sh -c 'until curl -fs -o /dev/null http://127.0.0.1:{VAULT_PORT}/alive; do sleep 0.5; done'
+curl -fs -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors --max-time 5 http://127.0.0.1:{VAULT_PORT}/alive
 """
     done = fleet.sh(VAULT_NODE, script, timeout=VAULT_SECONDS)
     if done.returncode:

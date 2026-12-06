@@ -136,7 +136,7 @@ The API returns these errors synchronously before admitting an Operation:
 | `vault.not_configured` | 409 | Sync or teardown called before setup. |
 | `vault.sync_busy` | 409 | Another setup, sync, or teardown Operation is running. |
 | `vault.gateway_missing` | 409 | The Gateway Node record is missing. |
-| `vault.worker_unavailable` | 409 | Setup only. The Gateway's engine worker cannot run it: `error.details.reason` is `plan_unavailable` (the worker does not advertise `vault.setup.r1`) or `cli_unavailable` (`ORBIT_RUST_VAULT_CLI` is unset, not an executable file, or not the pinned 2026.6.0). Nothing is recorded and no Swamp run starts. |
+| `vault.worker_unavailable` | 409 | Setup only: the Gateway's engine worker cannot run it. `error.details.reason` says why ([the pinned CLI](#the-pinned-cli-on-the-gateway)). |
 | `validation.failed` | 422 | Invalid field length, or `url` is not an HTTPS origin on a `.orbit` host. |
 
 ### Operation errors
@@ -175,7 +175,7 @@ Because Vaultwarden assigns cipher IDs after creation, a timed-out create can st
 
 ### How setup keeps the secrets
 
-The Gateway's serving process holds no application key. The key-holding Rust engine worker admits the setup over its local admission socket and records:
+The Gateway's serving process holds no application key. The engine worker holds it, so the worker admits the setup over its local admission socket. It records:
 
 - the Operation, with the intent but neither secret;
 - a snapshot of the request, encrypted with the application key, whose SHA-256 binds it to the run;
@@ -183,8 +183,11 @@ The Gateway's serving process holds no application key. The key-holding Rust eng
 
 The worker then runs the CLI in a private 0700 workspace under `$ORBIT_HOME/vault-workspaces`:
 
-- The API key, the master password and the session reach the CLI only in its own cleared environment. Item data goes over stdin. No secret is ever a command-line argument.
-- The CLI is pinned to the admitted origin and the Orbit root CA, with redirects refused. Its stderr is discarded, and its stdout is parsed, never logged. Failures become fixed error codes.
+- The API key, the master password and the session reach the CLI only in its own cleared environment.
+- Item data goes over stdin. No secret is ever a command-line argument.
+- The CLI is pinned to the admitted origin and the Orbit root CA, with redirects refused.
+- The CLI's stderr is discarded. Its stdout is parsed, never logged.
+- Failures become fixed error codes.
 - The result holds only the account email and the organization and collection IDs and names. A result that contains a secret is refused (`vault.result_invalid`).
 - Logout and workspace removal end every run. A retry removes only its own Operation's stale workspace.
 
@@ -206,7 +209,7 @@ The Rust Gateway's install (`orbit-gateway-rust-install`) runs `orbit-bw-install
 - `@bitwarden/cli@2026.6.0`, from the committed lockfile with `npm ci`, which checks every package's integrity;
 - both under `/opt/orbit-bw`, run through `/usr/local/libexec/orbit-bw`.
 
-The engine worker unit names that path in `ORBIT_RUST_VAULT_CLI`, and the worker checks its version once per installed binary. The worker keeps the stock CLI because no maintained native Rust Bitwarden client exists. A native client would mean writing the account's key derivation and the organization's RSA and cipher-string encryption in Orbit.
+The engine worker unit names that path in `ORBIT_RUST_VAULT_CLI`, and the worker checks its version once per installed binary. When the worker does not advertise the plan `vault.setup.r1`, setup answers `vault.worker_unavailable` with `details.reason` `plan_unavailable`. When `ORBIT_RUST_VAULT_CLI` is unset, is not an executable file or is not version 2026.6.0, the reason is `cli_unavailable`. Either way nothing is recorded and no Swamp run starts. The worker keeps the stock CLI because no maintained native Rust Bitwarden client exists. A native client would mean writing the account's key derivation and the organization's RSA and cipher-string encryption in Orbit.
 
 ### Scheduled sync with the official CLI
 
