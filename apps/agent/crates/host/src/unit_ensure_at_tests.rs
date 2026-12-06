@@ -52,6 +52,10 @@ fn exec_prefix(seconds: &str) -> Vec<String> {
 }
 
 impl System for Guest {
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

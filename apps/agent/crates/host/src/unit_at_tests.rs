@@ -243,6 +243,10 @@ fn unit_diagnostics_reads_the_five_properties_only_in_the_guest() {
 }
 
 impl System for Guest {
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

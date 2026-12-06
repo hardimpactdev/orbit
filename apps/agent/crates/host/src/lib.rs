@@ -169,6 +169,10 @@ mod unit_ensure_at_tests;
 #[cfg(test)]
 mod row2_tests;
 #[cfg(test)]
+mod test_incus;
+#[cfg(test)]
+mod at_native_tests;
+#[cfg(test)]
 mod mysql_tests;
 #[cfg(test)]
 mod postgres_tests;

@@ -267,14 +267,8 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         let limit = Duration::from_millis(input.budget_ms);
         let failed =
             |detail: String| Failure::new("unit.read_failed", format!("{}: {detail}", input.unit));
-        let exit = system.run_for(limit, &at.state()).map_err(failed)?;
-        if exit.code != Some(0) {
-            return Err(failed(
-                String::from_utf8_lossy(&exit.stderr).trim().to_owned(),
-            ));
-        }
-        at.running(&String::from_utf8_lossy(&exit.stdout))
-            .map_err(failed)?;
+        let state = At::query_local(system, limit, &at.state()).map_err(failed)?;
+        at.running(&state).map_err(failed)?;
     }
     if input.diagnostics {
         return diagnostic_snapshot(system, at.as_ref(), &input);
