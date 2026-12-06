@@ -184,18 +184,85 @@ async fn project(
 }
 
 pub(super) async fn advance(id: i64, deadline_event: bool) -> laravel::Result<()> {
-    // A detect run reads GitHub and the registries before the write lock and any transaction (design note F3).
-    let detect = if deadline_event {
-        None
-    } else {
-        prepare_detect(id).await?
-    };
+    // A detect run reads GitHub and the registries for longer than one bus delivery may wait: it runs in the worker, once per
+    // Operation, and settles when it ends. The delivery answers at once; a deadline event still ends a run that never finishes.
+    if !deadline_event && detect_open(id).await? {
+        spawn_once(id, async move {
+            let outcome = prepare_detect(id).await?;
+            settle_now(id, false, outcome).await
+        });
+        return Ok(());
+    }
+    settle_now(id, deadline_event, None).await
+}
+
+async fn settle_now(
+    id: i64,
+    deadline_event: bool,
+    detect: Option<Result<Prepared, &'static str>>,
+) -> laravel::Result<()> {
     let _writer = crate::engine::WRITER.lock().await;
     let db = crate::activity_http::gateway_db()?;
     let mut tx = db.begin().await?;
     settle(&mut tx, id, deadline_event, detect).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The detect Operations this worker runs now.
+static RUNNING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Run `work` for Operation `id` in the background unless this worker already runs it; true when it started. A redelivered start
+/// event finds the run going and changes nothing.
+fn spawn_once<F>(id: i64, work: F) -> bool
+where
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
+    spawn_once_on(id, work, |task| {
+        laravel::task::spawn(task);
+    })
+}
+
+/// `spawn_once` with the spawner given: the application's (`laravel::task::spawn`, which keeps its scope) or a test's.
+fn spawn_once_on<F>(
+    id: i64,
+    work: F,
+    spawn: impl FnOnce(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
+) -> bool
+where
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
+    if !RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id)
+    {
+        return false;
+    }
+    spawn(Box::pin(async move {
+        if let Err(error) = work.await {
+            tracing::error!(operation = id, %error, "project.detect run ended without settling; its deadline settles it");
+        }
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }));
+    true
+}
+
+/// Whether `id` is a `project.detect` Operation still to run: queued or running, and not cancelled.
+async fn detect_open(id: i64) -> laravel::Result<bool> {
+    let open = crate::activity_http::gateway_db()?
+        .query(
+            "select 1 from operations where id = ? and kind = 'project.detect' and status in ('queued', 'running')
+             and cancel_requested_at is null",
+        )
+        .bind(id)
+        .select_as::<(i64,)>()
+        .await?;
+    Ok(!open.is_empty())
 }
 
 /// The outcome of a `project.detect` run, read without any lock; None for another kind, an ended or cancelled Operation, or a
@@ -371,6 +438,46 @@ async fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_slow_detect_run_neither_repeats_nor_blocks_another_operation() {
+        fn spawn_test<F>(id: i64, work: F) -> bool
+        where
+            F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+        {
+            spawn_once_on(id, work, |task| {
+                tokio::spawn(task);
+            })
+        }
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        // A run that waits until the test releases it, as a long inspection does.
+        assert!(spawn_test(9_101, async move {
+            let _ = held.await;
+            Ok(())
+        }));
+        // A redelivered start event for the same Operation starts nothing.
+        assert!(!spawn_test(9_101, async { Ok(()) }));
+        // Another Operation's run starts and ends while the first still runs.
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        assert!(spawn_test(9_102, async move {
+            let _ = done.send(());
+            Ok(())
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(RUNNING.lock().unwrap().contains(&9_101));
+        let _ = release.send(());
+        for _ in 0..50 {
+            if !RUNNING.lock().unwrap().contains(&9_101) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!RUNNING.lock().unwrap().contains(&9_101));
+        assert!(spawn_test(9_101, async { Ok(()) }));
+    }
     use laravel::{
         config::database::{ConnectionConfig, Database},
         db::DatabaseManager,

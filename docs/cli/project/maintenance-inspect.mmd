@@ -33,7 +33,7 @@ sequenceDiagram
   %%> Records:
   %%> - task #5150 on the Gateway Node, with a 900-second budget; no vault copy and no Swamp run
   GW-->>CLI: 202 Accepted<br/>task #5150
-  GW->>GH: Read the commit and its tree<br/>scoped token · no clone
+  GW->>GH: Read commit and tree<br/>scoped token · no clone
   %%> What it does:
   %%> - checks Project 4 against the checked-in policy (`projects.json`); a Project it does not name fails with `project.maintenance_not_configured`
   %%> - mints a GitHub App token with `contents: read` for this repository only; it stays in the Gateway's memory (`operation.github_token_unavailable` without App credentials)
