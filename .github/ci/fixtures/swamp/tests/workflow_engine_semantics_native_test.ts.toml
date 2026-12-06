@@ -14,7 +14,7 @@ cases = [
 ]
 file = "swamp/tests/workflow_engine_semantics_native_test.ts"
 self_hosted = true
-cost = 60 # 12 cases in 45-70 s locally on Beast; each case inits a repository and runs one real workflow with stubbed steps
+cost = 245 # 12 cases in 45-70 s locally on Beast, which the self-hosted shards ran 3.5 times slower: one unit of all of them was cut at 180 s in CI (#4552), so it is five units of two or three cases. Estimate ceil(local seconds * 3.5); each case inits a repository and runs one real workflow with stubbed steps
 inputs = [
   "swamp/workflows/workflow-operation-instance-destroy.yaml",
   "swamp/tests/_support/native_auth.ts",

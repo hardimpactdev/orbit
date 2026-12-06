@@ -279,6 +279,8 @@ describe('a clone of the container default', function (): void {
                 // All but the GitHub token's program, which the copy takes from its seed: the largest intent must stay one argument.
                 ...array_values(array_map(static fn (array $file): array => array_diff_key($file, ['existing' => true]),
                     array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] !== InstanceImage::GitHubToken))),
+                // The egress proxy of the copy's own Node, whatever Node its seed came from.
+                ...InstanceImage::proxyFiles('10.253.0.1'),
                 ['path' => '/etc/ld.so.cache', 'content' => '', 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
                 // The Node's root CA: no content in the intent; the clone script reads the one allowed Node file.
                 ['source' => '/etc/orbit/agent/ca.pem', 'path' => '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',
@@ -343,6 +345,41 @@ describe('a clone of the container default', function (): void {
         expect(InstanceRuntime::query()->where('instance_id', $operation->target_id)->sole()->inner_volume)->toBeNull()
             ->and($container)->not->toHaveKey('inner_volume')
             ->and(ValidatedData::object($container['clone']))->not->toHaveKey('inner_volume');
+    });
+
+    it('gives a clone on another Node the egress proxy of its own Node, not the one its default\'s seed names', function (): void {
+        // The incident of 3 December 2026: Instances created on shark from the default on beast carried beast's 10.253.0.1:3128 in apt's
+        // setting and in the environment of units and login shells, so apt, git and curl in them timed out.
+        $beast = containerDefaultNode('beast', '10.44.0.7');
+        $beast->update(['settings' => [...$beast->settings, 'nested_fleet' => true]]);
+        $project = containerDefaultProject(ProjectType::Monorepo);
+        $project->update(['nested_fleet' => true, 'root' => 'public']);
+        config(['proof.project' => $project->id]);
+        $commit = str_repeat('a', 40);
+        $default = Instance::query()->findOrFail(containerCreate($project->refresh(), $beast->refresh())->target_id);
+        $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->firstOrFail()->update([
+            'seed_commit' => $commit, 'seed_taken_at' => '2026-12-02 05:18:00', 'power_state' => InstanceRuntimePowerState::Running,
+        ]);
+        $shark = containerDefaultNode('shark', '10.44.0.10');
+        $shark->update(['settings' => [...$shark->settings, 'nested_fleet' => true, 'ci' => ['places' => 5, 'proof_only' => false]]]);
+        $shark->roles()->create(['role' => RoleName::CiRunner, 'status' => 'active']);
+        ProofSeed::query()->create(['node_id' => $shark->id, 'holder' => 'proof-seed', 'commit' => $commit, 'taken_at' => '2026-12-02 05:18:00', 'operation_id' => 1]);
+        $gateway = static fn (Node $node): string => InstanceHostIntent::gateway($node->refresh()) ?? '';
+
+        $clone = containerCreate($project, $shark->refresh(), 'on-shark');
+        $bootFiles = array_column(ValidatedData::object(containerIntentOf($clone)['clone'])['boot_files'], null, 'path');
+
+        expect($gateway($beast))->not->toBe($gateway($shark));
+        foreach (InstanceImage::proxyFiles($gateway($shark)) as $file) {
+            expect($bootFiles[$file['path']])->toBe($file)
+                ->and($bootFiles[$file['path']]['content'])->toContain($gateway($shark).':3128')->not->toContain($gateway($beast).':3128');
+        }
+        // A clone on the default's own Node names that Node's address.
+        $onBeast = array_column(ValidatedData::object(containerIntentOf(containerCreate($project, $beast->refresh(), 'on-beast'))['clone'])['boot_files'], null, 'path');
+        foreach (InstanceImage::proxyFiles($gateway($beast)) as $file) {
+            expect($onBeast[$file['path']])->toBe($file);
+        }
     });
 
     it('is refused while its default runs elsewhere or has no ready seed', function (Closure $arrange, string $code): void {
@@ -420,9 +457,11 @@ describe('a clone of the container default', function (): void {
             ->and($boot['/etc/nftables.conf'])->toBe(InstanceImage::firewall($gateway, true))
             ->and(implode('', $boot))->not->toContain($beastGateway.':3128');
 
-        // A copy on its default's own Node keeps the seed's files: they already name that Node's bridge.
+        // A copy on its default's own Node keeps the seed's firewall: it already names that Node's bridge. Every copy gets the proxy files.
         $local = containerIntentOf(containerCreate($project, $beast->refresh(), 'local-copy'));
-        expect(array_column(ValidatedData::object($local['clone'])['boot_files'], 'path'))->not->toContain('/etc/apt/apt.conf.d/90orbit-egress', '/etc/nftables.conf');
+        $localBoot = array_column(ValidatedData::object($local['clone'])['boot_files'], 'content', 'path');
+        expect($localBoot)->not->toHaveKey('/etc/nftables.conf')
+            ->and($localBoot['/etc/apt/apt.conf.d/90orbit-egress'])->toContain("Acquire::http::Proxy \"http://{$beastGateway}:3128\";\n");
 
         // A CI-only Node (no app-dev role) still refuses standalone clones even with a current ProofSeed.
         $ciOnly = Node::withoutEvents(fn (): Node => Node::query()->create([

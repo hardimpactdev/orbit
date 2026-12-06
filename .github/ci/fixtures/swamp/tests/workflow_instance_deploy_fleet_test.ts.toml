@@ -12,12 +12,14 @@ cases = [
   "only the proof default holds its seed, after the start and the probe, and a busy hold at its bound changes nothing",
   "a probe that finds the checkout already past the commit ends the run: no seed hold, fleet check, seed, bundle or restart, and nothing restores",
   "the restart after a restore keeps the failed phase's result and adds the receipt of the order it signed",
+  "a restore step that cannot reach the Node keeps the deployment's failure and adds its own text as restore_failure",
 ]
 file = "swamp/tests/workflow_instance_deploy_fleet_test.ts"
 cost = 1
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
+  "swamp/ansible/files/play_record.py",
   "swamp/ansible/instance-container.yml",
   "swamp/ansible/requirements.txt",
   "swamp/ansible/requirements.yml",

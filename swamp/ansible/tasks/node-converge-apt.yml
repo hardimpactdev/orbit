@@ -1,5 +1,78 @@
 ---
 # Packages install from the pinned Ubuntu snapshot through their own apt configuration; the Node's sources stay as they are.
+# Recover any interrupted dpkg transaction before reading installed packages or calling apt: an earlier timeout or crash during
+# unpack or configuration can leave pending updates or half-configured packages that cause apt to refuse subsequent runs (and
+# package_facts still reports an unpacked package as installed). A clean Node skips recovery with zero changes.
+- name: Inspect dpkg for an interrupted package transaction
+  check_mode: false
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - -c
+      - |
+        import json, os, subprocess, sys
+        updates_dir = sys.argv[1]
+        updates = sorted(name for name in os.listdir(updates_dir) if name.isdigit()) if os.path.isdir(updates_dir) else []
+        audit = subprocess.run(['dpkg', '--audit'], capture_output=True, text=True, check=False)
+        print(json.dumps({
+            'updates': len(updates),
+            'audit_rc': audit.returncode,
+            'audit_dirty': bool(audit.stdout.strip()),
+            'interrupted': bool(updates) or audit.returncode != 0 or bool(audit.stdout.strip()),
+        }))
+      - "{{ dpkg_updates_directory | default('/var/lib/dpkg/updates') }}"
+  register: dpkg_state_read
+  changed_when: false
+- name: Record whether dpkg needs recovery
+  ansible.builtin.set_fact:
+    dpkg_needs_recovery: "{{ (dpkg_state_read.stdout | from_json).interrupted }}"
+- name: Recover an interrupted dpkg transaction
+  when: dpkg_needs_recovery
+  block:
+    - name: Finish interrupted package configuration
+      ansible.builtin.include_tasks: node-converge-apt-run.yml
+      vars:
+        apt_run_name: dpkg --configure -a
+        apt_run_argv: [dpkg, --force-confdef, --force-confold, --configure, -a]
+        apt_run_deadline: "{{ apt_phase_deadline }}"
+        apt_run_changed: true
+        apt_run_allow_failure: true
+    # Recorded before the repair: each runner call below sets `apt_run_done` itself, and a block's condition is read again by every task in it.
+    - name: Record whether configuration alone failed
+      ansible.builtin.set_fact:
+        dpkg_configure_failed: "{{ not apt_run_done }}"
+    - name: Repair broken unpacked packages when configuration alone fails
+      when: dpkg_configure_failed
+      block:
+        - name: Configure apt for broken-package recovery
+          when: not (apt_configured | default(false))
+          ansible.builtin.import_tasks: node-converge-apt-config.yml
+        - name: Download missing dependencies for broken packages
+          ansible.builtin.include_tasks: node-converge-apt-run.yml
+          vars:
+            apt_run_name: the download of the dependencies of the broken packages
+            apt_run_argv:
+              [apt-get, install, --fix-broken, --download-only, --yes, --no-install-recommends, --no-remove, --allow-downgrades,
+               --allow-change-held-packages]
+            apt_run_deadline: "{{ apt_fetch_deadline }}"
+            apt_run_attempts: "{{ (apt_retries | int) + 1 }}"
+        - name: Install missing dependencies for broken packages
+          ansible.builtin.include_tasks: node-converge-apt-run.yml
+          vars:
+            apt_run_name: the install of the dependencies of the broken packages
+            apt_run_argv:
+              [apt-get, install, --fix-broken, --no-download, --yes, --no-install-recommends, --no-remove, --allow-downgrades,
+               --allow-change-held-packages, -o, "Dpkg::Options::=--force-confdef", -o, "Dpkg::Options::=--force-confold"]
+            apt_run_deadline: "{{ apt_phase_deadline }}"
+            apt_run_changed: true
+        - name: Finish package configuration after broken-package repair
+          ansible.builtin.include_tasks: node-converge-apt-run.yml
+          vars:
+            apt_run_name: dpkg --configure -a after the repair
+            apt_run_argv: [dpkg, --force-confdef, --force-confold, --configure, -a]
+            apt_run_deadline: "{{ apt_phase_deadline }}"
+            apt_run_changed: true
 - name: Read installed packages
   ansible.builtin.package_facts: { manager: apt }
 - name: Find the packages that miss their pin
@@ -26,21 +99,25 @@
 - name: Install what misses its pin
   when: ubuntu_missing | length > 0 or snapshot_missing | length > 0 or deb_missing | length > 0
   block:
-    - { name: Configure apt, ansible.builtin.import_tasks: node-converge-apt-config.yml }
-    - name: Install the Ubuntu packages
+    - name: Configure apt
+      when: not (apt_configured | default(false))
+      ansible.builtin.import_tasks: node-converge-apt-config.yml
+    # Retrieval runs separately with `--download-only`, so a stalled or slow fetch is cut without touching dpkg, and the local unpack and
+    # configuration then run with `--no-download`. Both run as units of their own (node-converge-apt-run.yml): the install gets the
+    # time left up to the install deadline, and a unit that passes it is stopped whole, dpkg included.
+    # Every retrieval, both package groups and their dependencies, ends before either install starts: an install may run past the
+    # retrieval deadline, and a retrieval started after it would find that deadline already gone.
+    - name: Download the Ubuntu packages
       when: ubuntu_missing | length > 0 or snapshot_missing | length > 0
-      ansible.builtin.apt:
-        name: "{{ ubuntu_missing + snapshot_missing }}"
-        state: present
-        install_recommends: false
-        fail_on_autoremove: true
-        allow_downgrade: true
-        allow_change_held_packages: true
-      environment: "{{ apt_environment }}"
-      register: apt_install
-      until: apt_install is succeeded
-      retries: "{{ apt_retries }}"
-      delay: "{{ apt_delay }}"
+      ansible.builtin.include_tasks: node-converge-apt-run.yml
+      vars:
+        apt_run_name: the download of the Ubuntu packages
+        apt_run_argv: >-
+          {{ ['apt-get', 'install', '--download-only', '--yes', '--no-install-recommends', '--no-remove',
+          '--allow-downgrades', '--allow-change-held-packages', '--']
+          + ubuntu_missing + snapshot_missing }}
+        apt_run_deadline: "{{ apt_fetch_deadline }}"
+        apt_run_attempts: "{{ (apt_retries | int) + 1 }}"
     - name: Create the package cache
       ansible.builtin.file: { path: /var/cache/orbit/debs, state: directory, owner: root, group: root, mode: "0755" }
     - name: Fetch the packages that a mirror holds
@@ -62,19 +139,41 @@
         mode: "0644"
       loop: "{{ deb_missing }}"
       loop_control: { label: "{{ item.name }}" }
+    - name: Download the dependencies of the file packages
+      when: deb_missing | length > 0
+      ansible.builtin.include_tasks: node-converge-apt-run.yml
+      vars:
+        apt_run_name: the download of the dependencies of the file packages
+        apt_run_argv: >-
+          {{ ['apt-get', 'install', '--download-only', '--yes', '--no-install-recommends', '--no-remove',
+          '--allow-downgrades', '--allow-change-held-packages', '--']
+          + deb_missing | map(attribute='path') | list }}
+        apt_run_deadline: "{{ apt_fetch_deadline }}"
+        apt_run_attempts: "{{ (apt_retries | int) + 1 }}"
+    - name: Install the Ubuntu packages
+      when: ubuntu_missing | length > 0 or snapshot_missing | length > 0
+      ansible.builtin.include_tasks: node-converge-apt-run.yml
+      vars:
+        apt_run_name: the install of the Ubuntu packages
+        apt_run_argv: >-
+          {{ ['apt-get', 'install', '--no-download', '--yes', '--no-install-recommends', '--no-remove',
+          '--allow-downgrades', '--allow-change-held-packages',
+          '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', '--']
+          + ubuntu_missing + snapshot_missing }}
+        apt_run_deadline: "{{ apt_phase_deadline }}"
+        apt_run_changed: true
     - name: Install the packages that come as files
       when: deb_missing | length > 0
-      ansible.builtin.command:
-        argv: >-
-          {{ ['apt-get', 'install', '--yes', '--no-install-recommends', '--no-remove', '--allow-downgrades',
-          '--allow-change-held-packages', '-o', 'Dpkg::Options::=--force-confold', '--']
+      ansible.builtin.include_tasks: node-converge-apt-run.yml
+      vars:
+        apt_run_name: the install of the packages that come as files
+        apt_run_argv: >-
+          {{ ['apt-get', 'install', '--no-download', '--yes', '--no-install-recommends', '--no-remove',
+          '--allow-downgrades', '--allow-change-held-packages',
+          '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', '--']
           + deb_missing | map(attribute='path') | list }}
-      environment: "{{ apt_environment }}"
-      register: apt_debs
-      until: apt_debs is succeeded
-      retries: "{{ apt_retries }}"
-      delay: "{{ apt_delay }}"
-      changed_when: true
+        apt_run_deadline: "{{ apt_phase_deadline }}"
+        apt_run_changed: true
 # One dpkg read covers the holds of this file and of the software phase. Only a name whose sole selection line is exactly
 # `<name> hold` skips the module; an architecture-qualified, missing or unheld entry still goes to it, so a repair,
 # check mode and an unknown package keep the module's own result.

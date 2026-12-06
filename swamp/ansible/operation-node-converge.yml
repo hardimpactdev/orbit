@@ -37,10 +37,24 @@
     vp_home: /opt/orbit/vite-plus
     vp_runtime_package: "{{ vp_home }}/recipe/vp-runtime-{{ recipe.tools.vp.lock_sha256 }}/node_modules/vite-plus/package.json"
     apt_directory: /var/tmp/orbit-converge-apt
-    apt_retries: 4
+    dpkg_updates_directory: /var/lib/dpkg/updates
+    # The software phase ends at 900 s (workflow-operation-node-converge-direct.yaml). Apt work shares the deadlines that
+    # node-converge-software.yml records at the phase start: the install deadline is `software_phase_seconds -
+    # apt_phase_reserve_seconds`, and retrieval ends `apt_install_reserve_seconds` before it so unpacking and configuring packages
+    # always have their time. A retrieval or install runs as long as it makes progress, up to the time left (a unit of its own that
+    # systemd ends at the bound, node-converge-apt-run.yml); a fetch that stalls fails on apt's idle timeouts (node-converge-apt-config.yml).
+    # `apt_retries` retries after the first attempt (3 attempts); each recounts the time left, waits `apt_delay` first, and runs
+    # only when the delay and `apt_min_call_seconds` still fit. `apt_stop_grace_seconds` is what systemd gets to stop a unit.
+    software_phase_seconds: 900
+    apt_phase_reserve_seconds: 100
+    apt_install_reserve_seconds: 240
+    apt_stop_grace_seconds: 15
+    apt_min_call_seconds: 30
+    apt_retries: 2
     apt_delay: 30
+    apt_poll_seconds: 5
+    apt_unit: orbit-converge-apt
     apt_environment: { APT_CONFIG: /var/tmp/orbit-converge-apt/apt.conf, DEBIAN_FRONTEND: noninteractive, NEEDRESTART_MODE: l }
-    apt_index_environment: "{{ apt_environment }}"
   handlers:
     - name: Reload units
       ansible.builtin.systemd: { daemon_reload: true }

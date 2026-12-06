@@ -109,7 +109,7 @@ final readonly class InstanceImage
                 ...self::egress($gateway),
                 ...self::shared(),
                 // The container environment for units (T3, its agents and every Orbit Process) and login shells; the Instance profile
-                // gives it to `incus exec` sessions.
+                // gives it to `incus exec` sessions. With apt's proxy setting these name the Node's egress proxy (self::proxyFiles).
                 // A login shell keeps the PATH it inherits, such as the agent folder that T3's unit gives `agent`.
                 ...self::runtimeFiles($gateway),
                 // Codex reads its update check only from its own configuration; the create flow adds the model provider.
@@ -140,19 +140,25 @@ final readonly class InstanceImage
         // A package's download URLs are transport alternatives for the same digest, so they do not name the image.
         $named = $nested ? [...$image, 'incus' => array_map(static fn (array $package): array => ['name' => $package['name'], 'sha256' => $package['sha256']], $image['incus'] ?? [])] : $image;
 
+        // The files that name the Node's egress proxy are written into every existing container too (the Node converge), and into every
+        // clone before its first start (InstanceContainer::bootFiles): a seed built on another Node holds that Node's address. The mark
+        // is no part of the definition, so the image keeps its name.
+        $image['files'] = array_map(static fn (array $file): array => in_array($file['path'], self::ProxyPaths, true) ? [...$file, 'existing' => true] : $file, $image['files']);
+
         return ['alias' => ($nested ? self::NestedAlias : self::StableAlias).'-'.substr(hash('sha256', json_encode($named, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)), 0, 12), ...$image];
     }
 
     /**
-     * The image's files that name the Node's Instance bridge address: the firewall, apt's egress proxy and the runtime environment.
-     * A copy on another Node than its seed's, such as a proof copy on a CI Node, gets them for its own Node before its first start
+     * The image's files that name the Node's Instance bridge address beside the egress proxy's (self::proxyFiles): the firewall.
+     * A copy on another Node than its seed's, such as a proof copy on a CI Node, gets it for its own Node before its first start
      * (InstanceContainer::clone): the seed holds the address of the Node it was taken on (docs/reference/development-containers.md#the-seed-on-each-ci-node).
+     * Every copy gets the proxy files for its own Node anyway (InstanceContainer::bootFiles).
      *
      * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
      */
     public static function nodeFiles(string $gateway, bool $nested): array
     {
-        return [self::firewallFile($gateway, $nested), ...self::egress($gateway), ...self::runtimeFiles($gateway)];
+        return [self::firewallFile($gateway, $nested)];
     }
 
     /** @return array{path: string, content: string, uid: int, gid: int, mode: string} */
@@ -161,13 +167,14 @@ final readonly class InstanceImage
         return ['path' => '/etc/nftables.conf', 'content' => self::firewall($gateway, $nested), 'uid' => 0, 'gid' => 0, 'mode' => '0640'];
     }
 
-    /** @return list<array{path: string, content: string, uid: int, gid: int, mode: string}> */
+    /**
+     * The runtime environment for units and login shells: the last two of self::proxyFiles.
+     *
+     * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
+     */
     private static function runtimeFiles(string $gateway): array
     {
-        return [
-            ['path' => '/etc/systemd/system.conf.d/90-orbit-runtime.conf', 'content' => "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=".self::assignments(self::Path, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
-            ['path' => '/etc/profile.d/90-orbit-runtime.sh', 'content' => "# Managed by Orbit.\nexport ".self::assignments(self::ShellPath, $gateway)."\n", 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
-        ];
+        return array_slice(self::proxyFiles($gateway), 1);
     }
 
     /**
@@ -178,6 +185,30 @@ final readonly class InstanceImage
     public static function environment(string $gateway): array
     {
         return [...self::RuntimeEnvironment, ...InstanceEgress::environment($gateway)];
+    }
+
+    /** The files that name a Node's egress proxy, by path: apt's setting, the units' environment and the login shells'. */
+    public const array ProxyPaths = ['/etc/apt/apt.conf.d/90orbit-egress', '/etc/systemd/system.conf.d/90-orbit-runtime.conf', '/etc/profile.d/90-orbit-runtime.sh'];
+
+    /**
+     * The files that name the egress proxy of the Node whose Instance bridge has `$gateway`, in the order of self::ProxyPaths: the one
+     * place that renders the address (docs/reference/development-containers.md#egress-and-dns). A container takes its proxy from them,
+     * so one that was copied from another Node's seed, or built from another Node's image, gets them again for its own Node.
+     *
+     * @return list<array{path: string, content: string, uid: int, gid: int, mode: string}>
+     */
+    public static function proxyFiles(string $gateway): array
+    {
+        $origin = InstanceEgress::origin($gateway);
+
+        return [
+            ['path' => self::ProxyPaths[0], 'content' => "// Managed by Orbit.\nAcquire::http::Proxy \"{$origin}\";\nAcquire::https::Proxy \"{$origin}\";\n",
+                'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+            ['path' => self::ProxyPaths[1], 'content' => "# Managed by Orbit.\n[Manager]\nDefaultEnvironment=".self::assignments(self::Path, $gateway)."\n",
+                'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+            ['path' => self::ProxyPaths[2], 'content' => "# Managed by Orbit.\nexport ".self::assignments(self::ShellPath, $gateway)."\n",
+                'uid' => 0, 'gid' => 0, 'mode' => '0644'],
+        ];
     }
 
     private static function assignments(string $path, string $gateway): string
@@ -438,12 +469,11 @@ final readonly class InstanceImage
      */
     private static function egress(string $gateway): array
     {
-        $origin = InstanceEgress::origin($gateway);
         $file = static fn (string $path, string $content, string $mode = '0644', string $comment = '#'): array => ['path' => $path,
             'content' => $comment." Managed by Orbit.\n".$content, 'uid' => 0, 'gid' => 0, 'mode' => $mode];
 
         return [
-            $file('/etc/apt/apt.conf.d/90orbit-egress', "Acquire::http::Proxy \"{$origin}\";\nAcquire::https::Proxy \"{$origin}\";\n", comment: '//'),
+            self::proxyFiles($gateway)[0],
             $file('/etc/netplan/90-orbit-no-dns.yaml', "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      dhcp4-overrides:\n        use-dns: false\n        use-domains: false\n", '0600'),
             $file('/etc/systemd/resolved.conf.d/90-orbit-no-dns.conf', "[Resolve]\nDNS=\nFallbackDNS=\n"),
         ];

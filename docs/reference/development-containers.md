@@ -263,6 +263,12 @@ Container `/etc/hosts` includes private hostnames from the Instance's access pla
 
 Containers have no direct DNS (`raw.dnsmasq=port=0`). All outbound HTTP/HTTPS goes through the Node's Squid egress proxy (`<gateway>:3128`). Host nftables table `orbit_instance_egress` rejects all private/special IPv4, WireGuard, local addresses, and IPv6, admitting only `127.0.0.53:53` (and parent proxy on nested fleet Nodes).
 
+Three files in each container name that proxy: apt's `90orbit-egress`, and `90-orbit-runtime.conf` and `90-orbit-runtime.sh`, the environment of units and of login shells. They come from `InstanceImage::proxyFiles`, with the address of the Node's own Instance bridge. A clone writes them before its first start. A clone made from a seed of another Node, such as a CI Node's copy of the default's seed, so names its own Node's proxy and never the seed's.
+
+The Node converge writes them into every existing container too, running, stopped or frozen. In a running container it also asks the manager what it holds (`systemctl show-environment`), and when that lacks an assignment of the environment file it runs `systemctl daemon-reload`, which makes systemd read `DefaultEnvironment` again. Units that start afterwards take the new environment; a unit that already runs, T3 and its agents among them, keeps its old one until its restart.
+
+A container that was frozen at the write, or whose reload failed, is reloaded by the next converge that finds it running. A stopped container reads the file at its next boot. Apt and login shells read their files at once.
+
 ### GitHub read token
 
 Every container on a Node leaves through the Node's one egress address. Composer downloads GitHub dists through `api.github.com`, so anonymous containers would share that address's 60 calls an hour. Each container's Composer uses a token of Orbit's [GitHub App](/reference/github-app) instead. npm and Bun install from their registries and never call `api.github.com`, so they get no token.
@@ -569,6 +575,24 @@ Task copies start from the clean default seed commit with no leftover untracked 
 
 Each task copy receives `ORBIT_COPY_KEY` and `ORBIT_COPY_API` so it can call the three exact [Orbit copy routes](/reference/ai-router#orbit-routes-for-task-copies) on the model forwarder (`/orbit/v1/copy/{whoami,pull-request,handoff}`).
 
+### When a play cannot say why it ended
+
+Each run of `instance-container.yml` writes `result.json` in its run folder, and the Gateway reads the failure's code and detail from it. The play's own `rescue` writes it for a failed task. An unreachable Node is no failed task: nothing rescues it, Ansible ends with exit 4, and a swamp step that exits nonzero keeps no output. Before this was handled, the Gateway could say only that the result could not be read.
+
+Every Swamp step that runs the play now runs it through `files/play_record.py`, shipped with the playbooks (`python -I play_record.py -- timeout N ansible-playbook ...`). The command's output and exit code pass through unchanged. After a nonzero exit that left no failure in `result.json`, it writes one. It tells whether the play wrote the file by looking at it before the run and after: another file, or other bytes, is the play's own, however recently the step before wrote the file it replaced.
+
+A failure the play wrote stays. A result without a failure keeps its other fields, such as the phases that passed and the receipts, and the failure goes over its detail. Such a result may come from the step before, or from a phase of this play that passed, as in a `start,probe` run whose `probe` cannot reach the Node.
+
+For exit 4 the code is `instance.host_unavailable` and the detail names the host, the last task and Ansible's own message, such as an SSH banner timeout, whether the message is a plain, quoted or block scalar. For the `timeout` exit 124 it names the last task and the time limit, and for any other exit the failed task's message. A failure that no step rewrote stays as it is. Either the play's own rescue wrote it, and Ansible leaves identical bytes alone, or an always-run step such as `stop` could not reach the Node and must not replace the failure it follows.
+
+After a failed deployment the restore steps run the play again with the deployment's failure in `failed.json`. When one of them fails, the failure keeps its code, detail and receipts, and the step's own text goes under `restore_failure`, as the play's own rescue does for `fleet_resume`: the recorder's text, or the detail of a failure the play wrote itself. "Restore the old seed" puts `failed.json` back only after a success, and "Start on the old seed" keeps `restore_failure` when it adds its receipt, so the file the Gateway reads holds both.
+
+A step that runs another play, or runs without `ORBIT_RUN`, writes nothing, and Ansible itself hides the output of a task with `no_log`. The Gateway redacts the detail again before it records it.
+
+A loaded Node can take longer than Ansible's default of 10 seconds to open an SSH session, which ended a deployment with exit 4. The shipped `ansible.cfg` sets `timeout = 25`, the SSH connect timeout. It stays below 30 seconds, the shortest `timeout` of a step that runs a play, so a Node that does not answer is reported before the step's bound kills the run. The seven play steps of a deployment set `ANSIBLE_TIMEOUT` to 60. Ansible's SSH `retries` stay off: they run a command again when SSH exits 255, which is wrong for a command that is not safe to repeat.
+
+A callback plugin would see more, but a plugin folder in the playbook bundle is code that the converge digest and the phase bundles cannot follow, and they refuse it.
+
 ## Sleep and wake
 
 Idle development containers sleep by freezing and reclaiming memory to swap (via either the [Rust executor](/reference/executor#rust-sleep-and-discard) when signed power is enabled or the [Python power helper](/reference/prepared-restore)).
@@ -629,7 +653,7 @@ Refresh compares `orbit:node-converge-digest --base` digests and skips convergin
 
 `instance.seed_copy` pushes updated nested-fleet default seeds over WireGuard port `8444` (`incus copy --refresh --mode=push`) to every CI Node offering proof places ([The seed listener](/reference/node-provisioning#the-seed-listener)).
 
-A seed holds the files that name its own Node's Instance bridge address: `/etc/nftables.conf`, apt's egress proxy in `/etc/apt/apt.conf.d/90orbit-egress`, and the runtime environment in `90-orbit-runtime.conf` and `90-orbit-runtime.sh`. So a copy made on another Node than its default's gets these files for its own Node's bridge before its first start. Without them, apt, the firewall and the units would use the default Node's address, which the copy's Node does not serve.
+A seed holds the files that name its own Node's Instance bridge address: `/etc/nftables.conf`, apt's egress proxy in `/etc/apt/apt.conf.d/90orbit-egress`, and the runtime environment in `90-orbit-runtime.conf` and `90-orbit-runtime.sh`. So a copy made on another Node than its default's gets these files for its own Node's bridge before its first start: every copy writes the [proxy files](#egress-and-dns), and such a copy also writes the firewall. Without them, apt, the firewall and the units would use the default Node's address, which the copy's Node does not serve.
 
 ### The doctor warning
 
