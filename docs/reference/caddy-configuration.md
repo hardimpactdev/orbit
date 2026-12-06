@@ -18,8 +18,12 @@ Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy.
 Every whole-Node build admits that Operation and waits up to 240 seconds. Route projection, app-dev and app-prod Caddy, websocket and ai-router publication, and `orbit:caddy-build` all build this way.
 
 - **Native publication:** the default. It runs over pinned SSH.
-- **Rust plan:** used when the Route family routes to Rust and the Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`). It runs `config.apply` with its staged Caddy publication on the Node's executor. A Node that does not report `config.caddy_staged_publication` refuses it with `route.executor_unavailable`.
-- **Outcome:** a refused or failed build changed nothing on the Node. A build still running when the wait ends is pending, and its Operation runs on.
+- **Rust plan:** used only with both settings below. It runs `config.apply` with its staged Caddy publication on the Node's executor.
+  - The Route family routes to Rust.
+  - The Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`).
+- **Executor refusal:** a Node without `config.caddy_staged_publication` refuses the Rust plan with `route.executor_unavailable`.
+- **Failure:** a refused or failed build changed nothing on the Node.
+- **Pending:** the wait ended before the build did. Its Operation runs on.
 - **Agent:** the frozen agent has no publish command.
 
 ## Native publication
