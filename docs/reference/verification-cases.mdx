@@ -267,6 +267,7 @@ A failed reset or setup leaves the cases of that batch `unrun` with cause `infra
 | `--club-key-path` | `ORBIT_PROOF_CLUB_KEY_PATH` | `/run/orbit-club/swamp-club-api-key` |
 | `--evidence` | `PROOF_EVIDENCE` | `./proof-evidence`. The job writes into a new folder `job-<family>-<command>-<time>` in it. |
 | `--verdict` | `ORBIT_PROOF_VERDICT` | `verdict.json` in the job's evidence folder |
+| `--case` (repeatable) | | every case. Runs only the named cases; each kept batch still resets and sets up, and a batch with none of them is skipped. A case that waits, or is not in the file (or in the `--batch` batches), is refused with exit 3 |
 | `--batch` (repeatable), `--parallel`, `--ready-seconds`, `--file`, `--batches` | | every batch, the file's `parallel`, 300 s, the file found from the command, `swamp/proof/batches.yaml` |
 
 The nested Gateway's Swamp needs the Swamp Club key. The reset writes a given key the way Orbit delivers it: owner `1000:1000`, mode `0600`, through a `.next` file and a rename, into the copy's `/run` (a tmpfs). The key goes only on standard input. It is never an argument, a log line or part of the verdict. Without a given key, the file must already be there. A missing key fails the reset with a message that says how to give it.
@@ -285,7 +286,7 @@ The verdict JSON holds:
 | `batches` | each batch with its reset result, fingerprint, `prepare` (the setup's phase times and how the proof-ready base was used), and `reset`, `setup` and `cases` seconds |
 | `cases` | each case's verdict line, with its `batch` and `evidence` folder |
 | `waiting` | the cases that wait, with their reason |
-| `scope` | `partial` (`true` when `--batch` chose some batches), the `batches` that ran, the `batch_filter`, and `planned_cases` and `selected_cases`: the full plan's count and the count chosen |
+| `scope` | `partial` (`true` when `--batch` chose some batches or `--case` some cases), the `batches` that ran, the `batch_filter`, the `case_filter`, and `planned_cases` and `selected_cases`: the full plan's count and the count chosen |
 | `summary`, `ok` | the counts, and `true` only when every case chosen passed. With `partial`, `ok` covers only the chosen batches, and the summary line says `partial` too. |
 
 ### Opt into merge-base replay
