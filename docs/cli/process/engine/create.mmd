@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% process.create on the Node's executor (phase 1 slice A1; RustProcessLifecycle::create): a Node-owned systemd Process with no container, Vite plan, preset, Project definition, on-demand start, earlier runtime or managed environment. Every other create keeps the Swamp flow of process/create.mmd until its slice moves (Docker: A2; Instance owners: B and C). Proved on a nested fleet by swamp/proof/process/create.cases.yaml.
+  %% process.create on the Node's executor (phase 1 slices A1 and A2; RustProcessLifecycle::create and createContainer): a Node-owned systemd unit or Docker container with no container placement, Vite plan, preset, Project definition, on-demand start or earlier runtime. Every other create keeps the Swamp flow of process/create.mmd until its slice moves (Instance owners: B and C). Proved on a nested fleet by swamp/proof/process/create.cases.yaml.
   %% status: built
   %% command: process:create
   %% kind: process.create
@@ -17,31 +17,35 @@ sequenceDiagram
   %%> Same admission and refusals as process/create.mmd: the request, the target Node, the name, the user and the start option
   alt the Node's executor cannot run it
     GW--xCLI: 409<br/>process.executor_unavailable
-    %%> - the Rust worker does not serve `process.create.r1`, or the Node does not report `account.read`, `file.ensure`, `file.read`, `systemd.manager.ensure`, `systemd.unit.ensure` and `systemd.unit.read` with the features of `RustProcessLifecycle::CreateFeatures` (`file.ensure.owner_line` among them), and `systemd.unit.read_stability` for a started unit
+    %%> - the Rust worker does not serve `process.create.r1`, or the Node does not report the runtime's actions and features: `RustProcessLifecycle::CreateActions` and `CreateFeatures` for a unit (`file.ensure.owner_line` among them, `systemd.unit.read_stability` when started), `ContainerActions` and `ContainerFeatures` for a container (`docker.image.pull` among them)
+    %%> - a managed environment also needs `file.sealed.ensure` and the Node's recipient key
     %%> - nothing is recorded: the Process row and the Operation roll back with the admission
   end
   Note over GW: Bind the plan<br/>lock process:id
   %%> - one Rust receipt plan, bound with the Operation under the lock `process:<id>` before the start event; no Swamp run starts
   GW-->>CLI: 202 Accepted<br/>Operation
-  EN->>N: Check the account<br/>account.read
-  %%> The unit's user must resolve on the Node (`state: present`)
-  opt started
-    EN->>N: Check required mounts<br/>file.read
-    %%> - each required mount path, or `/` when there is none, must be a folder; a stopped unit does not need them yet
+  alt systemd unit
+    EN->>N: Check the account<br/>account.read
+    %%> The unit's user must resolve on the Node (`state: present`); when started, each required mount (or `/`) must be a folder
+    opt managed environment
+      EN->>N: Write the environment<br/>file.sealed.ensure
+      %%> - `/etc/orbit/processes/<id>` (root, 0700), then the 0600 file the unit's `EnvironmentFile=` names, opened from a box sealed to the Node's recipient key
+      %%> - when the create fails, the folder is removed only if this create made it
+    end
+    EN->>N: Publish the unit<br/>owner_line guard
+    %%> - `file.ensure` of `/etc/systemd/system/orbit-process-<id>-<name>.service`, root 0644, with `owner_line: X-Orbit-Process-ID=<id>`
+    %%> - a missing file is written; a file that holds the Process's own marker line is converged; any other file fails `file.owner_mismatch` and stays untouched: the Operation fails with `process.unit_foreign`
+    EN->>N: Reload, apply, verify<br/>systemd
+    %%> - started: running and enabled, active across two reads 10 s apart with the same restart count; stopped: final stop, inactive and disabled
+  else Docker container
+    EN->>N: Pull the image<br/>docker.image.pull
+    %%> - by its tag or digest; the answer is the repository digest `repository@sha256:…`
+    EN->>N: Run the container<br/>pinned digest
+    %%> - `docker.container.process.create` from that digest with Orbit's labels (`orbit.managed`, `orbit.container.kind`, `orbit.process.id`, `orbit.process.spec`); the environment only in the order's sealed box
+    %%> - another container at the name fails `docker.container_exists` and stays untouched: the Operation fails with `process.container_foreign`
+    EN->>N: Keep or stop the run<br/>docker.container.read
+    %%> - started: two reads 10 s apart must show `running` with the same `started_at`; stopped: stopped by its run's ID, then it must read `exited`
   end
-  EN->>N: Publish the unit<br/>owner_line guard
-  %%> - `file.ensure` of `/etc/systemd/system/orbit-process-<id>-<name>.service`, root 0644, with `owner_line: X-Orbit-Process-ID=<id>`
-  %%> - a missing file is written; a file that holds the Process's own marker line is converged; any other file fails `file.owner_mismatch` and stays untouched: the Operation fails with `process.unit_foreign`
-  EN->>N: Reload and apply<br/>systemd
-  %%> - a manager reload when the publish changed the file, then `systemd.unit.ensure` strict: running and enabled when started, else stopped and disabled
-  alt started
-    EN->>N: Two stability reads<br/>10 s apart
-    %%> - the unit must read `active` twice with the same restart count, so a unit that exits at once and restarts fails
-  else stopped
-    EN->>N: Final stop<br/>systemd.unit.ensure
-  end
-  EN->>N: Verify the unit<br/>systemd.unit.read
-  %%> - loaded, `active` and `enabled` when started, else `inactive` and `disabled`
   Note over GW: Settle the receipt<br/>Process: active
-  %%> - success: the Process becomes active with its activation hash; `process.created` is broadcast
-  %%> - a failed step: the Process becomes failed with `process.unit_foreign` (a foreign unit file) or `operation.native_failed`, as the Swamp flow records it
+  %%> - success: the Process becomes active (`active`/`inactive` for a unit, `running`/`exited` for a container); `process.created` is broadcast
+  %%> - a failed step: the Process becomes failed with `process.unit_foreign`, `process.container_foreign` or `operation.native_failed`, as the Swamp flow records it
