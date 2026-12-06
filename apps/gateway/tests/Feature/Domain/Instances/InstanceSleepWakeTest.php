@@ -5,6 +5,8 @@ declare(strict_types=1);
 use App\Actions\GatewayReleases\WaitForGatewayReleaseIdleAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Data\Operations\OperationListItemData;
+use App\Domain\Engine\NodeReadBus;
+use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceLifecycleContribution;
 use App\Domain\Instances\InstanceLifecycleContributions;
@@ -41,6 +43,7 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Defer\DeferredCallbackCollection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Sleep;
@@ -112,6 +115,37 @@ it('admits a sleep with the live guest identity and the asleep marker under the 
         ->and($operation->state['engine']['owner'])->toBe('rust')
         ->and(OperationRunBudgets::seconds($operation->forceFill(['state' => ['swamp_run_id' => 'r']])))->toBe(150);
 });
+
+it('allows an independent SQLite writer during the live guest read and rechecks the runtime before admission', function (bool $changed): void {
+    $clone = sleepingClone();
+    $runtime = $clone->runtime()->firstOrFail();
+    $database = DB::connection()->getDatabaseName();
+    $wrote = false;
+    $this->mock(NodeReadBus::class)->shouldReceive('readAll')->once()
+        ->andReturnUsing(function (int $node, array $orders) use ($database, $runtime, $changed, &$wrote): array {
+            $writer = new PDO('sqlite:'.$database);
+            $writer->exec('PRAGMA busy_timeout = 0');
+            $update = $writer->prepare('UPDATE instance_runtimes SET power_state = ? WHERE id = ?');
+            $update->execute([$changed ? InstanceRuntimePowerState::Stopped->value : $runtime->power_state->value, $runtime->id]);
+            $wrote = $update->rowCount() === 1;
+
+            expect($orders)->toHaveCount(1);
+            $order = $orders[0];
+            expect($order)->toBeInstanceOf(SignedExecutorOrder::class);
+
+            return [['status' => 'output', 'action' => 'incus.instance.read', 'operation' => $order->operation, 'target' => (string) $node,
+                'stdout' => json_encode(['state' => 'present', 'config' => ['volatile.uuid' => InstanceSleepFixture::GuestUuid]], JSON_THROW_ON_ERROR)]];
+        });
+
+    $start = fn (): Operation => app(InstanceSleep::class)->start($clone, null, null);
+    if ($changed) {
+        expect($start)->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('instance.executor_unavailable'));
+        expect(Operation::query()->where('kind', InstanceSleep::Kind)->exists())->toBeFalse();
+    } else {
+        expect($start()->input['sleep_plan']['uuid'])->toBe(InstanceSleepFixture::GuestUuid);
+    }
+    expect($wrote)->toBeTrue();
+})->with(['same runtime' => false, 'changed power state' => true]);
 
 it('tells the sleep whether a published Route has a Caddy site to check, so an Instance without one sleeps with nothing to check', function (string $case, bool $site): void {
     $clone = sleepingClone();

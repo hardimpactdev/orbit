@@ -54,6 +54,42 @@ final readonly class RustInstanceAdmission
         return request()->attributes->get(self::Selected) === $route;
     }
 
+    /** @return array<string, mixed> The executor capabilities and live guest identity checked before taking the writer. */
+    public function prepareSleep(Instance $instance, InstanceRuntime $runtime): array
+    {
+        $node = $instance->node_id;
+        $timers = ContainerSchedulePower::sleepSchedules($instance, $runtime)->isNotEmpty();
+        $bus = app(EngineBus::class);
+        $receipts = app(RustReceiptPlan::class);
+        $actions = ['incus.instance.read', 'executor.journal.read'];
+        $features = [];
+        if ($timers) {
+            $actions[] = 'systemd.unit.ensure';
+            $features = ['systemd.unit.ensure_at', 'systemd.unit.ensure_uuid', 'systemd.unit.ensure_reset_failed'];
+        }
+        if ($runtime->node_id !== $node || $runtime->container_name !== 'instance-'.$instance->id
+            || ! in_array($runtime->incus_project, ['orbit-instances', InstancePlacement::NestedProject], true)
+            || ! $receipts->available(InstanceSleep::Kind, $node, $actions, $features, owned: true)
+            || ! in_array('sleep', $bus->nodeActions($node), true)) {
+            return [];
+        }
+        try {
+            $bus->ensureNode($node);
+        } catch (RuntimeException) {
+            return [];
+        }
+
+        $guest = ['project' => $runtime->incus_project, 'name' => $runtime->container_name];
+        $found = $receipts->read($node, ['guest' => ['incus.instance.read', [...$guest, 'timeout_seconds' => 3]]]);
+        $config = $found['guest']['config'] ?? null;
+        $uuid = is_array($config) ? ($config['volatile.uuid'] ?? null) : null;
+        if (($found['guest']['state'] ?? null) !== 'present' || ! is_string($uuid) || ! Str::isUuid($uuid)) {
+            return [];
+        }
+
+        return ['sleep_target' => [...self::sleepTarget($runtime), 'uuid' => $uuid], 'sleep_timers_checked' => $timers];
+    }
+
     /** @param array<string, mixed> $input */
     public function sleep(Instance $instance, InstanceRuntime $runtime, array $input, ?string $caller, ?string $requestId): Operation
     {
@@ -63,41 +99,28 @@ final readonly class RustInstanceAdmission
             throw new ResourceOperationException('operation.target_busy', 'Another Operation owns this target.', 409);
         }
         $schedules = ContainerSchedulePower::sleepSchedules($instance, $runtime);
-        $bus = app(EngineBus::class);
-        $receipts = app(RustReceiptPlan::class);
-        $actions = ['incus.instance.read', 'executor.journal.read'];
-        $features = [];
-        if ($schedules->isNotEmpty()) {
-            $actions[] = 'systemd.unit.ensure';
-            $features = ['systemd.unit.ensure_at', 'systemd.unit.ensure_uuid', 'systemd.unit.ensure_reset_failed'];
-        }
-        if ($runtime->node_id !== $node || $runtime->container_name !== 'instance-'.$instance->id
-            || ! in_array($runtime->incus_project, ['orbit-instances', InstancePlacement::NestedProject], true)
-            || ! $receipts->available(InstanceSleep::Kind, $node, $actions, $features, owned: true)
-            || ! in_array('sleep', $bus->nodeActions($node), true)) {
+        $target = $input['sleep_target'] ?? null;
+        $uuid = is_array($target) ? ($target['uuid'] ?? null) : null;
+        if ($runtime->node_id !== $node || ! is_string($uuid) || $target !== [...self::sleepTarget($runtime), 'uuid' => $uuid]
+            || ($schedules->isNotEmpty() && ($input['sleep_timers_checked'] ?? false) !== true)) {
             throw self::sleepUnavailable();
         }
-        try {
-            $bus->ensureNode($node);
-        } catch (RuntimeException) {
-            throw self::sleepUnavailable();
-        }
-
-        $guest = ['project' => $runtime->incus_project, 'name' => $runtime->container_name];
-        $found = $receipts->read($node, ['guest' => ['incus.instance.read', [...$guest, 'timeout_seconds' => 3]]]);
-        $config = $found['guest']['config'] ?? null;
-        $uuid = is_array($config) ? ($config['volatile.uuid'] ?? null) : null;
-        if (($found['guest']['state'] ?? null) !== 'present' || ! is_string($uuid) || ! Str::isUuid($uuid)) {
-            throw self::sleepUnavailable();
-        }
-        $guest['uuid'] = $uuid;
+        unset($input['sleep_target'], $input['sleep_timers_checked']);
+        $guest = ['project' => $runtime->incus_project, 'name' => $runtime->container_name, 'uuid' => $uuid];
         $operation = app(StartOperationAction::class)->execute(InstanceSleep::Kind, 'instance', $instance->id, $node,
             [...$input, ExecutorPowerIntent::Managed => true, 'container_schedule_power' => $schedules->isNotEmpty(),
                 'sleep_plan' => [...$guest, 'runtime_id' => $runtime->id, 'power_state' => $runtime->power_state->value]],
             $caller, $requestId, lockKey: $lock, start: false);
-        $receipts->bind($operation, ContainerSchedulePower::sleepSteps($instance->id, $guest, $schedules, $input['route'] === true));
+        app(RustReceiptPlan::class)->bind($operation, ContainerSchedulePower::sleepSteps($instance->id, $guest, $schedules, $input['route'] === true));
 
         return $operation;
+    }
+
+    /** @return array{runtime_id: int, node_id: int, project: string, name: string, power_state: string} */
+    private static function sleepTarget(InstanceRuntime $runtime): array
+    {
+        return ['runtime_id' => $runtime->id, 'node_id' => $runtime->node_id, 'project' => $runtime->incus_project,
+            'name' => $runtime->container_name, 'power_state' => $runtime->power_state->value];
     }
 
     private static function sleepUnavailable(): ResourceOperationException

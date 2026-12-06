@@ -152,11 +152,12 @@ final readonly class InstanceSleep extends InstancePower
             ? $operation : null;
     }
 
-    /** The extensions read the server's threads one last time, after the refusals and outside the Instance lock: a sleeping server cannot be read. */
     #[\Override]
-    protected function beforeAdmission(Instance $instance): void
+    protected function beforeAdmission(Instance $instance, InstanceRuntime $runtime): array
     {
         app(InstanceThreadContributions::class)->beforeSleep($instance);
+
+        return app(RustInstanceAdmission::class)->prepareSleep($instance, $runtime);
     }
 
     protected function refuse(Instance $instance, InstanceRuntime $runtime): void
