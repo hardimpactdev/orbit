@@ -135,12 +135,10 @@ def sleep_facts(run, args):
 @registry.step('sleep_route', ('setup',), set(), {'save'})
 def sleep_route(run, args):
     lane = lane_for(run)
-    domain = f'{lane.prefix}.proof.test'
-    operation = int(lane.admitted('POST', 'routes', {'instance_id': lane.renewed, 'domain': domain}, 'sleep-route')['id'])
-    lane.terminal(operation, seconds=250)
-    published = lane.db(f"SELECT id, sites_published FROM routes WHERE domain='{domain}'")
-    require(len(published) == 1 and published[0]['sites_published'] == 1, 'the sleep Route was not published')
-    return facts(run, args, {'domain': domain})
+    published = lane.db(f"""SELECT routes.domain FROM routes JOIN route_targets ON route_targets.route_id=routes.id
+        WHERE route_targets.instance_id={lane.renewed} AND routes.sites_published=1""")
+    require(len(published) == 1, 'Instance creation did not publish its Route')
+    return facts(run, args, published[0])
 
 
 @registry.step('sleep_missing_route_rule', ('act',), set(), {'save'})

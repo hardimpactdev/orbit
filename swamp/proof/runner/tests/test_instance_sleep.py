@@ -95,6 +95,15 @@ class SleepProofTest(unittest.TestCase):
         ])
         self.assertEqual(consumer.call_args_list, [call(self.lane, 'pause', 'orders'), call(self.lane, 'resume', 'orders')])
 
+    def test_routed_fixture_uses_the_route_from_instance_creation(self):
+        self.lane.db = Mock(return_value=[{'domain': 'renewed.proof.test'}])
+        with patch.object(sleep, 'facts', return_value=[]) as facts:
+            self.assertEqual(sleep.sleep_route(self.run, {}), [])
+        facts.assert_called_once_with(self.run, {}, {'domain': 'renewed.proof.test'})
+        query = self.lane.db.call_args.args[0]
+        self.assertIn('route_targets.instance_id=12', query)
+        self.assertIn('routes.sites_published=1', query)
+
     def test_node_refusal_uses_the_agent_ca(self):
         self.lane.db = Mock(return_value=[{'n': 0}])
         self.run.evidence_text = Mock()

@@ -231,7 +231,7 @@ try {
     require 'vendor/autoload.php';
     $app = require 'bootstrap/app.php';
     $app->make(Kernel::class)->bootstrap();
-    if (GatewayBus::address() !== '10.45.0.1' || ! is_file('/run/orbit-proof-clones/gateway-env')) {
+    if (gethostname() !== 'nested-gateway' || GatewayBus::address() !== '10.45.0.1') {
         throw new RuntimeException('The sleep fixture requires the isolated proof Gateway.');
     }
     $data = sleepCaseInput($argv[1] ?? '', $argv);

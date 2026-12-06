@@ -229,7 +229,7 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | `sleep_receipt_fault` | `act` | Drop the exact receipt or let the exact order expire while the consumer is paused. Check the hold, replay and journal settlement. |
 | `sleep_reclaim_fault` | `act` | Make the fixture guest's reclaim write fail after freeze, then clear the fault. |
 | `sleep_refusal` | `act` | Check an HTTP refusal, request header and unchanged Operation count. A request from a Node uses the agent’s pinned Gateway CA. |
-| `sleep_route` | `setup` | Publish the fixture guest's Route through the API. |
+| `sleep_route` | `setup` | Check the Route that the fixture’s Instance creation published. |
 | `sleep_timer` | `setup` | Select the container Schedule plan for the helper process and use product Schedule admission to install an enabled timer. |
 | `prod_clone_fixture` | `setup` | Adopt the copy's bus, turn `instance.clone` on in the Rust plan, and make a Project (`project_type`, `root`; default `laravel-app` with web root `src`) with one host candidate on app-dev. Runs alone ([production clones](#signed-clone-lifecycle)). |
 | `prod_clone` | `act` | Clone the candidate onto app-prod as `name` through the public API on the Rust plan, to `expect` (default succeeded) with `code`; `branch`, a `local_branch` candidate and `fault: probe` are optional. |
