@@ -90,10 +90,25 @@ mod tests {
         use tokio::net::TcpListener;
 
         for (status, headers, body, expected) in [
-            ("302 Found", "Location: /wrong\r\n", "", Login::Indeterminate),
+            (
+                "302 Found",
+                "Location: /wrong\r\n",
+                "",
+                Login::Indeterminate,
+            ),
             ("401 Unauthorized", "", "", Login::Unauthorized),
-            ("200 OK", "", r#"{"login":"viewer","isGrafanaAdmin":true}"#, Login::Indeterminate),
-            ("200 OK", "", r#"{"login":"admin","isGrafanaAdmin":true}"#, Login::Admin),
+            (
+                "200 OK",
+                "",
+                r#"{"login":"viewer","isGrafanaAdmin":true}"#,
+                Login::Indeterminate,
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"login":"admin","isGrafanaAdmin":true}"#,
+                Login::Admin,
+            ),
         ] {
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target = server.local_addr().unwrap();
@@ -108,10 +123,12 @@ mod tests {
                     };
                     assert!(head.starts_with("GET /api/user "));
                     // admin:new in basic auth.
-                    assert!(head.lines().any(|line| line
-                        .split_once(": ")
-                        .is_some_and(|(key, value)| key.eq_ignore_ascii_case("authorization")
-                            && value == "Basic YWRtaW46bmV3")));
+                    assert!(head.lines().any(|line| {
+                        line.split_once(": ").is_some_and(|(key, value)| {
+                            key.eq_ignore_ascii_case("authorization")
+                                && value == "Basic YWRtaW46bmV3"
+                        })
+                    }));
                     break;
                 }
                 let wire = format!(
@@ -127,7 +144,10 @@ mod tests {
             let app = laravel::Application::configure()
                 .replace_env(laravel::config::Env::default())
                 .create();
-            assert_eq!(app.scope(async || grafana.pending_login().await).await, expected);
+            assert_eq!(
+                app.scope(async || grafana.pending_login().await).await,
+                expected
+            );
             tokio::time::timeout(std::time::Duration::from_secs(2), fixture)
                 .await
                 .unwrap()

@@ -315,12 +315,21 @@ async fn step_forward(id: i64) -> laravel::Result<Option<Send>> {
             let pending = protected_setting(&mut tx, node, PENDING_KEY).await?;
             let ready = match (&recipient, &active, &pending) {
                 (Some(_), Some((_, active)), Some((_, pending))) => {
-                    active != pending && hex::encode(Sha256::digest(pending.as_bytes())) == fingerprint
+                    active != pending
+                        && hex::encode(Sha256::digest(pending.as_bytes())) == fingerprint
                 }
                 _ => false,
             };
             if !ready {
-                settle(&mut tx, id, &mut bound, "failed", Some("operation.native_failed"), now).await?;
+                settle(
+                    &mut tx,
+                    id,
+                    &mut bound,
+                    "failed",
+                    Some("operation.native_failed"),
+                    now,
+                )
+                .await?;
                 tx.commit().await?;
                 return Ok(None);
             }
@@ -352,7 +361,8 @@ async fn step_forward(id: i64) -> laravel::Result<Option<Send>> {
             step.status = "sent".into();
             step.sends = sends;
             step.resend_at_ms = Some(resend);
-            let (Some(recipient), Some((_, active)), Some((_, pending))) = (recipient, active, pending)
+            let (Some(recipient), Some((_, active)), Some((_, pending))) =
+                (recipient, active, pending)
             else {
                 return Err(invalid());
             };
@@ -452,9 +462,11 @@ pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
             return Ok(());
         }
         let identity = format!("{id}:{STEP}");
-        if let Some(receipt) = receipt_bound::result(&bound.step, &line, &identity, "output", |stdout| {
-            verified(stdout).is_some()
-        }) {
+        if let Some(receipt) =
+            receipt_bound::result(&bound.step, &line, &identity, "output", |stdout| {
+                verified(stdout).is_some()
+            })
+        {
             receipt_bound::record(&mut tx, &bound.step, receipt).await?;
         }
         tx.commit().await?;
@@ -534,18 +546,35 @@ mod tests {
         app.scope(async || {
             use base64::Engine as _;
             let db = crate::activity_http::gateway_db().unwrap();
-            db.query("create table nodes (id integer primary key, executor_database_recipient text)")
-                .statement().await.unwrap();
+            db.query(
+                "create table nodes (id integer primary key, executor_database_recipient text)",
+            )
+            .statement()
+            .await
+            .unwrap();
             let usable = base64::engine::general_purpose::STANDARD.encode([7_u8; 32]);
             let zero = base64::engine::general_purpose::STANDARD.encode([0_u8; 32]);
-            for (id, key) in [(1_i64, Some(usable.as_str())), (2, Some(zero.as_str())), (3, None)] {
-                db.query("insert into nodes values (?, ?)").bind(id).bind(key).statement().await.unwrap();
+            for (id, key) in [
+                (1_i64, Some(usable.as_str())),
+                (2, Some(zero.as_str())),
+                (3, None),
+            ] {
+                db.query("insert into nodes values (?, ?)")
+                    .bind(id)
+                    .bind(key)
+                    .statement()
+                    .await
+                    .unwrap();
             }
             let mut tx = db.begin().await.unwrap();
-            assert_eq!(recipient(&mut tx, 1).await.unwrap().as_deref(), Some(usable.as_str()));
+            assert_eq!(
+                recipient(&mut tx, 1).await.unwrap().as_deref(),
+                Some(usable.as_str())
+            );
             assert!(recipient(&mut tx, 2).await.unwrap().is_none());
             assert!(recipient(&mut tx, 3).await.unwrap().is_none());
             assert!(recipient(&mut tx, 4).await.unwrap().is_none());
-        }).await;
+        })
+        .await;
     }
 }

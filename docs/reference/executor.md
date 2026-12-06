@@ -2024,11 +2024,17 @@ The `http.probe.status_mode` capability extends `status` with `"any"` for final 
 
 `grafana.admin_password.rotate` changes one Grafana administrator password on the Node, from the active generation to the pending one. The resource is that administrator's password in the Grafana that serves on `address` and `port`.
 
-- **Input:** `address`, which must be one of the Node's own addresses, `port`, `user`, `pending_sha256`, and `sealed`: the active and pending passwords sealed to the Node's recipient key (`/etc/orbit/executor/database.key`) and bound to the order's action, operation, Node, nonce and input, as the database actions bind theirs. A pair that does not open for this order, or whose pending password does not match `pending_sha256`, fails with `grafana.credential_invalid`. A missing or unsafe key file fails with `grafana.recipient_unavailable`.
-- **Work:** it logs in with the pending password (`GET /api/user`). Only a definite `401` lets it change the password with the active one as both credential and old-password guard (`PUT /api/user/password`). It then logs in with the pending password again. Every request is pinned to the loopback interface, takes no proxy and follows no redirect.
-- **Desired state:** when the pending password already logs in as the administrator, nothing changes. An answer it cannot read is never followed by a change, and the change is never sent twice.
-- **Answer:** `{"verified": true}` only when the pending password logs in as `user` with Grafana administrator rights, otherwise `{"verified": false}`. No password is in the answer or the log.
-- **Journal:** the action runs at most once per order, and its open record leaves out `sealed`, so the journal never holds the ciphertext beside the key that opens it. A recovery answers `executor.run_interrupted`; the Gateway's next reset settles it from the pending login.
+The input names `address`, `port`, `user` and `pending_sha256`. The `address` must be one of the Node's own interface addresses. The field `sealed` holds the active and pending passwords, sealed to the Node's recipient key (`/etc/orbit/executor/database.key`). The seal binds them to the order's action, operation, Node, nonce and input, as the database actions bind theirs.
+
+The action refuses a pair that does not open for this order with `grafana.credential_invalid`. It also refuses a pending password that does not match `pending_sha256` with that code. A missing or unsafe key file fails with `grafana.recipient_unavailable`.
+
+First the action logs in with the pending password (`GET /api/user`). Only a definite `401` lets it change the password (`PUT /api/user/password`). The change uses the active password as the credential and as Grafana's old-password guard. Then the action logs in with the pending password again. Every request stays on the loopback interface, takes no proxy and follows no redirect.
+
+When the pending password already logs in as the administrator, nothing changes. An answer the action cannot read never leads to a change. The action never sends the change twice.
+
+The answer is `{"verified": true}` only when the pending password logs in as `user` with Grafana administrator rights. Otherwise it is `{"verified": false}`. No password appears in the answer or the log.
+
+The action runs at most once per order. Its open journal record leaves out `sealed`, so the journal never holds the ciphertext beside the key that opens it. A recovery answers `executor.run_interrupted`, and the Gateway's next reset settles the outcome from the pending login.
 
 #### Features of the host family
 
