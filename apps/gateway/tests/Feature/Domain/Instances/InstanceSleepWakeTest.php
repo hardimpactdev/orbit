@@ -16,6 +16,7 @@ use App\Domain\Instances\InstanceThreadContribution;
 use App\Domain\Instances\InstanceThreadContributions;
 use App\Domain\Instances\Power\ContainerIdleSweep;
 use App\Domain\Instances\Power\ContainerResume;
+use App\Domain\Instances\Power\ExecutorFence;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Nodes\RoleName;
@@ -36,6 +37,7 @@ use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Route;
 use App\Models\Task;
 use Carbon\CarbonInterval;
@@ -115,6 +117,26 @@ it('admits a sleep with the live guest identity and the asleep marker under the 
         ->and($operation->state['engine']['owner'])->toBe('rust')
         ->and(OperationRunBudgets::seconds($operation->forceFill(['state' => ['swamp_run_id' => 'r']])))->toBe(150);
 });
+
+it('releases the sleep fence when the worker settles the exact expired order as absent', function (bool $absent): void {
+    $clone = sleepingClone();
+    $sleep = app(InstanceSleep::class)->start($clone, null, null);
+    $now = now()->getTimestampMs();
+    $sleep->forceFill(['status' => 'running', 'state' => [...$sleep->state, ExecutorFence::Issued => true,
+        'engine' => [...$sleep->state['engine'], 'started_ms' => $now, 'finished_ms' => $now,
+            'receipt_outcome' => ['status' => 'failed']]]])->save();
+    OperationEngineStep::query()->where('operation_id', $sleep->id)->where('name', 'sleep')->update([
+        'status' => 'failed', 'error_code' => 'engine.order_not_run', 'first_order_expires_ms' => $absent ? null : $now,
+    ]);
+
+    app(InstanceSleep::class)->applyReceipt($sleep);
+
+    expect($sleep->refresh()->status->value)->toBe($absent ? 'failed' : 'interrupted')
+        ->and($sleep->error_code)->toBe($absent ? 'engine.order_not_run' : 'executor.result_unknown')
+        ->and($sleep->lock_key)->toBe($absent ? null : OperationStore::lockKey('instance', $clone->id))
+        ->and($sleep->state[ExecutorFence::Absent] ?? false)->toBe($absent)
+        ->and($clone->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Running);
+})->with(['absence proven' => [true], 'publication still unresolved' => [false]]);
 
 it('allows an independent SQLite writer during the live guest read and rechecks the runtime before admission', function (bool $changed): void {
     $clone = sleepingClone();

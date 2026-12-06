@@ -95,6 +95,21 @@ class SleepProofTest(unittest.TestCase):
         ])
         self.assertEqual(consumer.call_args_list, [call(self.lane, 'pause', 'orders'), call(self.lane, 'resume', 'orders')])
 
+    def test_nested_btrfs_fixture_retries_the_same_default_with_the_directory_layout(self):
+        self.lane.guest.return_value = '{"driver":"btrfs"}'
+        self.lane.project = 15
+        self.lane.admitted = Mock(return_value={'id': 42, 'target_id': 12})
+        self.lane.terminal = Mock(return_value={
+            'error_code': 'instance.container_container_failed',
+            'error': {'detail': 'Invalid option for volume: block.mount_options'},
+        })
+        self.lane.instance = Mock(return_value=12)
+        self.lane.record = Mock()
+        with patch.object(sleep, 'case_input', return_value={'instance': 12}) as helper:
+            self.assertEqual(sleep.SleepLane.nested_default(self.lane), 12)
+        helper.assert_called_once_with(self.lane, 'legacy-nested-default', 12, 42)
+        self.lane.instance.assert_called_once_with('default', seed=True)
+
     def test_routed_fixture_uses_the_route_from_instance_creation(self):
         self.lane.db = Mock(return_value=[{'domain': 'renewed.proof.test'}])
         with patch.object(sleep, 'facts', return_value=[]) as facts:
@@ -113,6 +128,29 @@ class SleepProofTest(unittest.TestCase):
         api_from.assert_called_once_with(self.run, 'app-prod', {
             'method': 'POST', 'path': '/api/v1/instances/12/sleep', 'headers': {}, 'ca': '/etc/orbit/agent/ca.pem',
         })
+
+    def test_expired_order_waits_for_the_recovery_deadline(self):
+        expiry = 9_000
+        first = {'first_order_expires_ms': expiry, 'sends': 1, 'first_sent_ms': 1000,
+                 'resend_ms': 90_000, 'resend_at_ms': 91_000}
+        recovered = {**first, 'resend_at_ms': 105_000}
+        self.lane.admitted = Mock(return_value={'id': 42})
+        self.lane.db = Mock(side_effect=[[first], [recovered]])
+        self.lane.terminal = Mock(return_value={'error_code': 'engine.order_not_run'})
+
+        def observe(read, message, *_args, **_kwargs):
+            if 'signed order' in message:
+                return read()
+            self.assertIsNone(read())
+            return read()
+
+        with patch.object(sleep, 'consumer'), patch.object(sleep, 'case_input', return_value={
+            'line': {'expires_ms': expiry},
+        }), patch.object(sleep, 'wait_for', side_effect=observe), patch.object(sleep, 'check_sleep_hold'), \
+                patch.object(sleep, 'facts', return_value=[]) as facts:
+            self.assertEqual(sleep.sleep_receipt_fault(self.run, {'fault': 'expire'}), [])
+        self.assertEqual(facts.call_args.args[2]['observation'], recovered)
+        self.lane.terminal.assert_called_once_with(42, expect='failed', seconds=45)
 
     def test_idle_sweep_restarts_timer_and_reports_refusal_reason(self):
         self.reply('')

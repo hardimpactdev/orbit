@@ -64,7 +64,7 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
             if ($event === 'pusher:connection_established') {
                 $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
                 $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
-                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
+                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
             } elseif ($event === 'pusher_internal:subscription_succeeded') {
                 touch($capture.'.ready');
             } elseif ($event === 'pusher:ping') {

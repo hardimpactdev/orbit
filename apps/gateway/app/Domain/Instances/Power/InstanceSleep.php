@@ -76,6 +76,11 @@ final readonly class InstanceSleep extends InstancePower
             $outcome = ValidatedData::object($engine['receipt_outcome'] ?? []);
             $step = OperationEngineStep::query()->where('operation_id', $current->id)->where('name', 'sleep')->firstOrFail();
             $receipt = $current->executor_result;
+            if ($receipt === null && $step->status === 'failed' && $step->error_code === 'engine.order_not_run'
+                && $step->first_order_expires_ms === null) {
+                // The worker cleared the publication after the exact journal read proved that sleep did not run.
+                $current->forceFill(['state' => [...($current->state ?? []), ExecutorFence::Absent => true]])->save();
+            }
             $slept = $step->status === 'done' && $receipt !== null && self::hasSleepOutcome($receipt);
             $incomplete = $step->error_code === self::IncompleteFreeze;
             $runtime = InstanceRuntime::query()->whereKey($binding['runtime_id'])->where('instance_id', $current->target_id)

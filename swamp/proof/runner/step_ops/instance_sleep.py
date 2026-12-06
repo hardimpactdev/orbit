@@ -51,11 +51,31 @@ class SleepLane(RenewLane):
         code, _, error = self.api('PATCH', f'nodes/{self.node_id}', {'nested_fleet': True})
         require(code == 200, f'nested fleet host setting: HTTP {code} {error}')
         self.converge(self.node)
-        self.default = self.instance('default', seed=True)
+        self.default = self.nested_default()
         self.renewed = self.instance('sleep-nested')
         self.container = self.runtime(self.renewed)
         require(self.container['incus_project'] == 'orbit-instances-nested', 'the product did not provision a nested guest')
         return {'instance': self.renewed}
+
+    def nested_default(self):
+        pool = json.loads(self.guest(self.node, 'incus', 'query', '/1.0/storage-pools/orbit-instances'))
+        if pool['driver'] == 'btrfs':
+            # This proof Node cannot create the current ZFS-backed inner volume. Keep the reservation as a labelled
+            # historical input and let the normal retry provision it using the supported directory layout.
+            args = {'project_id': self.project, 'node_id': self.node_id, 'name': 'default'}
+            admitted = self.admitted('POST', 'instances', args, 'nested-default-volume')
+            op, instance = int(admitted['id']), int(admitted['target_id'])
+            failed = self.terminal(op, expect='failed', seconds=900)
+            detail = (failed.get('error') or {}).get('detail') or ''
+            require(failed['error_code'] == 'instance.container_container_failed' and 'block.mount_options' in detail,
+                    f'nested default could not reach the inner-volume boundary: {failed["error_code"]}')
+            saved = case_input(self, 'legacy-nested-default', instance, op)
+            require(saved['instance'] == instance, 'the historical input changed the default identity')
+            self.record('legacy-nested-default', {'instance': instance, 'failed_create': op, 'layout': 'directory'})
+            ready = self.instance('default', seed=True)
+            require(ready == instance, 'the default retry changed the historical Instance identity')
+            return ready
+        return self.instance('default', seed=True)
 
 
 @registry.step('sleep_fixture', ('setup',), {'repository', 'branch'}, {'web', 'nested', 'save'}, lock='global')
@@ -226,11 +246,13 @@ def sleep_receipt_fault(run, args):
             lane.systemctl(lane.node, 'kill', '--kill-whom=main', '--signal=STOP', unit)
             try:
                 def rescheduled():
-                    rows = lane.db(f"SELECT first_order_expires_ms, sends, resend_at_ms FROM operation_engine_steps "
-                                   f"WHERE operation_id={op} AND name='sleep'")
-                    if not rows or rows[0]['resend_at_ms'] is None or rows[0]['resend_at_ms'] < expiry + 10_000:
+                    rows = lane.db(f"SELECT first_order_expires_ms, sends, first_sent_ms, resend_ms, resend_at_ms "
+                                   f"FROM operation_engine_steps WHERE operation_id={op} AND name='sleep'")
+                    if not rows or rows[0]['resend_at_ms'] is None:
                         return None
                     row = rows[0]
+                    if row['resend_at_ms'] <= row['first_sent_ms'] + row['resend_ms']:
+                        return None
                     require(row['first_order_expires_ms'] == expiry and row['sends'] == 1,
                             'journal recovery changed the signed order')
                     return row
@@ -267,7 +289,7 @@ def sleep_refusal(run, args):
     request = {'method': 'POST', 'path': f'/api/v1/instances/{instance}/sleep', 'headers': {}}
     # A Node agent verifies the Gateway using the CA supplied by converge.
     response = api_from(run, args['as'], {**request, 'ca': '/etc/orbit/agent/ca.pem'}) if args.get('as') else run.fleet.api(request)
-    run.evidence_text('sleep-refusal.json', json.dumps(response, indent=2))
+    run.evidence_text(f"sleep-refusal-{args['code']}.json", json.dumps(response, indent=2))
     error = (response.get('body') or {}).get('error') or {}
     require(response['status'] == (403 if args['code'] == 'node_access.required' else 409) and error.get('code') == args['code'],
             f'sleep refused with HTTP {response["status"]} {error.get("code")}')

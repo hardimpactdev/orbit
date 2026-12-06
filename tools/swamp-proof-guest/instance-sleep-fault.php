@@ -7,9 +7,14 @@ use App\Actions\Schedules\CreateScheduleAction;
 use App\Data\Projects\UpdateProjectData;
 use App\Data\Schedules\AddScheduleData;
 use App\Domain\Hibernation\RuntimeHibernation;
+use App\Domain\Instances\ContainerInstanceDestroy;
+use App\Domain\Instances\InstancePlacement;
+use App\Domain\Instances\InstanceRuntimePowerState;
+use App\Domain\Instances\NestedFleetInnerVolume;
 use App\Domain\Instances\Power\ContainerIdleSweep;
 use App\Domain\Instances\Power\NodeFileTimes;
 use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Schedules\ScheduleTargetType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
@@ -187,7 +192,23 @@ function sleepCaseInput(string $mode, array $argv): ?array
         return sleepMessage($mode, proofId($argv[2] ?? null), proofId($argv[3] ?? null), proofId($argv[4] ?? null));
     }
     $instance = Instance::query()->findOrFail(proofId($argv[2] ?? null));
-    proofProject($instance->project_id);
+    $project = proofProject($instance->project_id);
+    if ($mode === 'legacy-nested-default') {
+        $operation = Operation::query()->findOrFail(proofId($argv[3] ?? null));
+        $runtime = $instance->runtime()->firstOrFail();
+        if (! $project->nested_fleet || $instance->name !== 'default' || ! ContainerInstanceDestroy::failedDefault($instance)
+            || $runtime->incus_project !== InstancePlacement::NestedProject || $runtime->power_state !== InstanceRuntimePowerState::Stopped
+            || $runtime->inner_volume !== NestedFleetInnerVolume::name($runtime->container_name)
+            || $operation->kind !== 'instance.create' || $operation->status !== OperationStatus::Failed
+            || $operation->target_type !== 'instance' || $operation->target_id !== $instance->id || $operation->node_id !== $instance->node_id
+            || $operation->error_code !== 'instance.container_container_failed') {
+            throw new RuntimeException('The fixture has no failed nested default reservation to use.');
+        }
+        // Historical case input: this default predates a dedicated inner volume. Provisioning and cloning still run in Orbit.
+        $runtime->forceFill(['inner_volume' => null])->saveOrFail();
+
+        return ['instance' => $instance->id];
+    }
     if ($mode === 'container-timer') {
         // Case input: select the product's container Schedule admission for this process only.
         config(['orbit.rust_receipt_plans' => [...config('orbit.rust_receipt_plans'), 'schedule.container']]);
@@ -198,12 +219,18 @@ function sleepCaseInput(string $mode, array $argv): ?array
         return ['operation' => $operation->id];
     }
     if ($mode === 'active-task') {
-        $task = Task::query()->forceCreate([
-            'taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id, 'project_id' => $instance->project_id,
-            'title' => 'sleep proof stale task', 'brief' => 'Admission case input.', 'status' => 'running',
-        ]);
+        return DB::transaction(static function () use ($instance): array {
+            $task = Task::query()->forceCreate([
+                'project_id' => $instance->project_id, 'title' => 'sleep proof stale task',
+                'brief' => 'Admission case input.', 'status' => 'running',
+            ]);
+            // Case input: an older task still names this Instance after its worker stopped.
+            DB::table('tasks')->where('id', $task->id)->update([
+                'taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id,
+            ]);
 
-        return ['task' => $task->id];
+            return ['task' => $task->id];
+        });
     }
     fixtureHttpTime($instance, $argv[3] ?? null);
     if ($mode === 'conn-restore') {
