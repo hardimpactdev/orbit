@@ -535,6 +535,7 @@ A rule has a `comment` (1 to 96 printable bytes, no `"` or `\`; `nft list` shows
 
 | Match | Value |
 | --- | --- |
+| `family` | `ip` or `ip6`, for a rule without addresses that must match one family only, such as DHCP on a bridge |
 | `iifname`, `oifname` | An interface, 1 to 15 bytes of letters, digits, `_`, `.` and `-`; a trailing `*` matches a prefix such as `br-*`. `oifname` only in `forward`. |
 | `not_iifname`, `not_oifname` | Interfaces the rule does not match, such as Docker's bridges for hairpin traffic; at most 8 together |
 | `saddr`, `daddr` | One address or a canonical CIDR; both of one family |

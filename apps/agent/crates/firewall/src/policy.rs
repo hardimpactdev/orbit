@@ -51,6 +51,27 @@ impl Family {
     }
 }
 
+/// A rule's family on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum IpFamily {
+    /// IPv4.
+    #[serde(rename = "ip")]
+    Ip,
+    /// IPv6.
+    #[serde(rename = "ip6")]
+    Ip6,
+}
+
+impl IpFamily {
+    const fn family(self) -> Family {
+        match self {
+            Self::Ip => Family::Four,
+            Self::Ip6 => Family::Six,
+        }
+    }
+}
+
 /// Which address of a packet a match reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -143,6 +164,9 @@ pub struct Rule {
     pub comment: String,
     /// Accept or drop.
     pub action: Action,
+    /// `ip` or `ip6`: the rule matches only that family. Addresses imply it; this names it for a rule without one.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub family: Option<IpFamily>,
     /// The input interface; a trailing `*` matches a prefix.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "given")]
     pub iifname: Option<String>,
@@ -280,7 +304,7 @@ impl Rule {
         if bad {
             return Err(INVALID);
         }
-        let mut family = None;
+        let mut family = self.family.map(IpFamily::family);
         for address in [&self.saddr, &self.daddr].into_iter().flatten() {
             let (ip, _) = cidr(address).ok_or(INVALID)?;
             if family.is_some_and(|f| f != Family::of(ip)) {
@@ -496,6 +520,9 @@ fn matches(rule: &Rule) -> Vec<Expr> {
     }
     if let Some(original) = &rule.original {
         out.extend(self::original(original));
+    }
+    if let Some(family) = rule.family.filter(|_| rule.saddr.is_none() && rule.daddr.is_none()) {
+        out.extend(nfproto(family.family()));
     }
     if let Some(saddr) = &rule.saddr {
         out.extend(address(saddr, Side::Source));

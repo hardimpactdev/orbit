@@ -45,6 +45,8 @@ fn the_policy_shape_is_checked_field_by_field() {
         rule(json!({"original": {"protocol": "tcp", "dport": "80"}})),
         rule(json!({"unknown": 1})),
         rule(json!({"saddr": null})),
+        rule(json!({"family": "ip6", "saddr": "10.0.0.0/8"})),
+        rule(json!({"family": "inet"})),
     ] {
         assert!(!ok(json!([bad.clone()]), json!([])), "{bad}");
     }
@@ -174,6 +176,15 @@ fn a_rule_renders_its_matches_in_a_fixed_order() {
         Expr::Payload { dreg: R, base: Base::TRANSPORT, offset: 2, len: 2 },
         cmp(CmpOp::GTE, 1000u16.to_be_bytes()), cmp(CmpOp::LTE, 2000u16.to_be_bytes()),
     ]);
+}
+
+#[test]
+fn a_family_without_addresses_matches_that_family_only() {
+    let r: Rule = serde_json::from_value(rule(json!({"family": "ip", "iifname": "orbitinst0", "protocol": "udp", "dport": "67"}))).unwrap();
+    let e = matches(&r);
+    assert_eq!(&e[2..4], &[meta(MetaKey::NFPROTO), cmp(CmpOp::EQ, [2])]);
+    let with_address: Rule = serde_json::from_value(rule(json!({"family": "ip", "saddr": "10.0.0.0/8"}))).unwrap();
+    assert_eq!(matches(&with_address).iter().filter(|x| **x == meta(MetaKey::NFPROTO)).count(), 1, "no second family match");
 }
 
 #[test]
