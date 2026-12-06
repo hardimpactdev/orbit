@@ -177,7 +177,7 @@ cases:
       - database_facts: {operation: "${handoff}"}
       - database_facts: {operation: "${handoff_failed}"}
       # The fixture Node takes one task in motion: cancel this group so the next case can start its own copy.
-      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: check-copy-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {discard: true}, key: check-copy-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
       - events:
           has:
             - {event: operation.updated, where: [{path: data.id, equals: "${passed}"}, {path: data.data.status, equals: succeeded}]}
@@ -222,15 +222,21 @@ cases:
       - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy}, expect: {status: 200}}
       - api: {method: GET, path: "operations?kind=instance.complete&target_type=instance&target_id=${copy}", save: {"data[0].id": complete}, expect: {status: 200}}
       - api: {method: GET, path: "operations/${complete}", expect: {status: 200, operation: [{path: status, equals: succeeded}]}}
+      - events_listen: {}
     act:
+      # Each base run stages the copy's installed dependencies, which outlasts an api step's 150 s follow: the check's own end
+      # event is awaited below instead.
+      - api: {method: POST, path: "tasks/${group}/check", body: {phase: handoff}, key: check-fails-on-base, save: {data.id: based}, expect: {status: 202}}
+    expect:
+      - events:
+          seconds: 900
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${based}"}, {path: data.data.status, equals: succeeded}]}
       - api:
-          method: POST
-          path: "tasks/${group}/check"
-          body: {phase: handoff}
-          key: check-fails-on-base
-          save: {data.id: based}
+          method: GET
+          path: "operations/${based}"
           expect:
-            status: 202
+            status: 200
             operation:
               - {path: status, equals: succeeded}
               - {path: result.outcome, equals: failed}
@@ -240,10 +246,9 @@ cases:
               - {path: "result.deliverables[1].failures[0]", equals: "passes-anyway: the command did not reproduce the failure on the start commit."}
               - {path: result.evidence.commands.needs-head.base_started, equals: true}
               - {path: result.evidence.commands.needs-head.base_exit_code, equals: 1}
-    expect:
       - database_facts: {operation: "${based}"}
       # The fixture Node takes one task in motion: cancel this group so the next case can start its own copy.
-      - api: {method: POST, path: "tasks/${group}/cancel", body: {}, key: check-base-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: "tasks/${group}/cancel", body: {discard: true}, key: check-base-release, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
 
   - id: fails-on-base-missing-overlay
     batch: fresh-fleet
@@ -274,15 +279,15 @@ cases:
       - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy}, expect: {status: 200}}
       - api: {method: GET, path: "operations?kind=instance.complete&target_type=instance&target_id=${copy}", save: {"data[0].id": complete}, expect: {status: 200}}
       - api: {method: GET, path: "operations/${complete}", expect: {status: 200, operation: [{path: status, equals: succeeded}]}}
+      - events_listen: {}
     act:
-      - api:
-          method: POST
-          path: "tasks/${group}/check"
-          body: {phase: handoff}
-          key: check-missing-overlay
-          save: {data.id: overlay}
-          expect: {status: 202, operation: [{path: status, equals: failed}, {path: error_code, equals: tasks.deliverable_invalid}]}
+      - api: {method: POST, path: "tasks/${group}/check", body: {phase: handoff}, key: check-missing-overlay, save: {data.id: overlay}, expect: {status: 202}}
     expect:
+      - events:
+          seconds: 900
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${overlay}"}, {path: data.data.status, equals: failed}]}
+      - api: {method: GET, path: "operations/${overlay}", expect: {status: 200, operation: [{path: status, equals: failed}, {path: error_code, equals: tasks.deliverable_invalid}]}}
       - database_facts: {operation: "${overlay}"}
 
   - id: refused-without-copy
