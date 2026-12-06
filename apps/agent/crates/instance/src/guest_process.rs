@@ -30,6 +30,10 @@ struct Launch {
     directory: String,
     argv: Vec<String>,
     seconds: u32,
+    /// The service's whole environment besides what systemd sets (feature `systemd.guest_service.environment`). Names are
+    /// shell identifiers; values hold no line break or NUL. Systemd expands no `$` here, and `%` is escaped.
+    #[serde(default)]
+    environment: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -252,6 +256,19 @@ impl Service {
     }
 }
 
+/// At most 32 variables with shell-identifier names and single-line values of at most 1 KiB each.
+fn environment(variables: &std::collections::BTreeMap<String, String>) -> bool {
+    variables.len() <= 32
+        && variables.iter().all(|(name, value)| {
+            (1..=64).contains(&name.len())
+                && name.bytes().enumerate().all(|(index, byte)| {
+                    byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+                })
+                && value.len() <= 1024
+                && !value.contains(['\n', '\r', '\0'])
+        })
+}
+
 /// Starts a transient service for a non-privileged guest user and returns its invocation.
 /// Standard streams are discarded. The signed result carries only systemd's typed exit facts.
 ///
@@ -274,6 +291,7 @@ pub fn start(system: &impl System, input: &Value) -> Result<Value, Failure> {
             .argv
             .first()
             .is_some_and(|executable| path(executable))
+        || !environment(&input.environment)
     {
         return Err(invalid());
     }
@@ -292,6 +310,10 @@ pub fn start(system: &impl System, input: &Value) -> Result<Value, Failure> {
         format!("--uid={}", input.uid),
         format!("--gid={}", input.gid),
         format!("--working-directory={}", input.directory.replace('%', "%%")),
+    ]
+    .to_vec();
+    argv.extend(input.environment.iter().map(|(name, value)| format!("--setenv={name}={}", value.replace('%', "%%"))));
+    argv.extend([
         format!("--property=RuntimeMaxSec={}s", input.seconds),
         "--property=TimeoutStartSec=5s".into(),
         "--property=TimeoutStopSec=5s".into(),
@@ -301,8 +323,7 @@ pub fn start(system: &impl System, input: &Value) -> Result<Value, Failure> {
         "--property=StandardError=null".into(),
         "--property=NoNewPrivileges=yes".into(),
         "--".into(),
-    ]
-    .to_vec();
+    ]);
     argv.extend(input.argv.iter().map(|arg| arg.replace('%', "%%")));
     let launch = input.service.exec(system, &argv);
     input.service.assert_generation(system)?;
@@ -460,6 +481,32 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--property=StandardOutput=null")
         );
+    }
+
+    #[test]
+    fn sets_the_admitted_environment_with_specifiers_escaped() {
+        let held = status(INVOCATION);
+        let guest = Guest::new(&[GENERATION, "", "", GENERATION, "present", &held]);
+        let input = json!({"service":service(), "uid":1001, "gid":1001, "directory":"/srv/workspace",
+            "argv":["/bin/bash", "-lc", "true"], "seconds":3600,
+            "environment":{"HOME":"/home/agent", "ORBIT_SEED_PATH":"", "PCT":"50%"}});
+        start(&guest, &input).unwrap();
+        let commands = guest.commands.borrow();
+        for expected in ["--setenv=HOME=/home/agent", "--setenv=ORBIT_SEED_PATH=", "--setenv=PCT=50%%"] {
+            assert!(commands[2].iter().any(|arg| arg == expected), "{expected}");
+        }
+        let separator = commands[2].iter().position(|arg| arg == "--").unwrap();
+        assert!(commands[2][..separator].iter().all(|arg| !arg.starts_with("/bin/bash")));
+    }
+
+    #[test]
+    fn refuses_an_environment_it_cannot_pass_as_is() {
+        for environment in [json!({"lower":"x"}), json!({"1X":"x"}), json!({"X":"a\nb"}), json!({"X-Y":"x"})] {
+            let guest = Guest::new(&[]);
+            let input = json!({"service":service(), "uid":1001, "gid":1001, "directory":"/srv/workspace",
+                "argv":["/usr/bin/true"], "seconds":2, "environment":environment});
+            assert_eq!(start(&guest, &input).unwrap_err().code, invalid().code, "{environment}");
+        }
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub use image::{image_read, Image};
 pub use instance::instance_ensure;
 pub use launch::instance_launch;
 pub use local::{Local, LocalCommand};
-pub use listener::{listener_read, Listener};
+pub use listener::{listener_ensure, listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
@@ -234,5 +234,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
         // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.
         (9, "incus.acl.ensure", &["incus.acl.ensure_etag"]),
+        // `systemd.guest_service.start` takes `environment`: the service's variables, set as they are.
+        (9, "systemd.guest_service.start", &["systemd.guest_service.environment"]),
     ]
 }

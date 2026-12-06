@@ -133,6 +133,12 @@ impl Fake {
     }
 
     fn write(&self, argv: &[String]) -> Result<String, String> {
+        if let [program, verb, link] = argv {
+            if program == "resolvectl" && verb == "revert" {
+                self.links.borrow_mut().remove(link.as_str());
+                return Ok(String::new());
+            }
+        }
         let [program, verb, link, rest @ ..] = argv else {
             return Err(format!("not a resolvectl argv: {argv:?}"));
         };
@@ -762,4 +768,28 @@ fn link_ensure_reconciles_derived_default_route_from_no_to_yes_when_adding_root_
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
     assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn link_revert_runs_only_behind_both_guards() {
+    let fake = Fake::new();
+    let order = json!({"link": "orbit", "state": "reverted", "unless_path": "/etc/wireguard/orbit.dns-link"});
+    // No link: nothing to revert.
+    assert_eq!(link_ensure(&fake, &order).expect("no link"), 0);
+    std::fs::create_dir_all(fake.root.path().join("sys/class/net/orbit")).unwrap();
+    // A WireGuard DNS hook owns the link: it stays.
+    std::fs::create_dir_all(fake.root.path().join("etc/wireguard")).unwrap();
+    std::fs::write(fake.root.path().join("etc/wireguard/orbit.dns-link"), "").unwrap();
+    assert_eq!(link_ensure(&fake, &order).expect("guarded"), 0);
+    assert!(fake.ran.borrow().is_empty());
+    std::fs::remove_file(fake.root.path().join("etc/wireguard/orbit.dns-link")).unwrap();
+    assert_eq!(link_ensure(&fake, &order).expect("reverted"), 1);
+    assert_eq!(*fake.ran.borrow(), vec![strings(&["resolvectl", "revert", "orbit"])]);
+    for bad in [
+        json!({"link": "orbit", "state": "present", "unless_path": "/etc/wireguard/orbit.dns-link"}),
+        json!({"link": "orbit", "state": "reverted", "unless_path": "relative"}),
+        json!({"link": "orbit x", "state": "reverted", "unless_path": "/etc/x"}),
+    ] {
+        assert_eq!(link_ensure(&fake, &bad).unwrap_err().code, "host.input_invalid");
+    }
 }

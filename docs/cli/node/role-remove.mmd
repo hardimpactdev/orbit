@@ -1,19 +1,18 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, one Swamp run, Ansible phases for idempotent Node state (rule 22). docs/reference/node-provisioning.md.
+  %% Target design: ADR 0244 task; docs/reference/node-provisioning.md#remove-a-role; ADR 0271 and docs/reference/gateway-engine.md (execution).
+  %% Engine flow (phase 1): the Rust engine runs the removal's typed steps, in order, on the executors of the Nodes it names over NATS. Admission reads the Nodes it needs to plan, and requires each Node's executor to report every action and feature of its steps; otherwise the command fails with node.executor_unavailable before anything is recorded. No Swamp path. A node:remove child still runs the Swamp workflow until node:remove migrates.
   %% status: draft
   %% command: node:role:remove
   %% kind: node.role_remove
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   %% lane P icon=server pill=target tone=purple
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>workflow execution
-  participant N as Target Node<br/>reached over ssh
-  participant P as Fleet Nodes<br/>hub · DNS
+  participant GW as Gateway<br/>state machine
+  participant N as Target Node<br/>executor
+  participant P as Fleet Nodes<br/>Router · DNS
   CLI->>GW: node:role:remove<br/>NODE ROLE
   %%> Command:
   %%> - `orbit node:role:remove NODE ROLE`
@@ -49,71 +48,67 @@ sequenceDiagram
     %%> What you get:
     %%> - the task ID, at once; the task has ended `succeeded`
   else the role may have changed the Node
-    Note over GW: Mark removing
+    Note over GW: Read Nodes, plan steps
+    %%> What it does:
+    %%> - reads, with signed executor reads, what each step needs: unit and container presence, file and folder identity, and the live Caddyfile, PHP pool and DNS digests on the publishing Nodes
+    %%> - leaves out a step whose target is already gone
+    %%> - for `ci-runner`, reads the `orbit-ci` Incus project: a guest in it refuses the removal with `node_role.ci_busy`; a missing or idle project is drained
+    %%> Refusals, with nothing recorded:
+    %%> - a Node that can't answer a read, or whose executor lacks an action or feature of its steps (`node.executor_unavailable`)
+    %%> - a Route write that holds a publishing Node (`route.publication_held`)
+    Note over GW: Mark removing<br/>hold the publishing Nodes
     %%> Result:
-    %%> - the assignment is recorded as `removing`, and a task is recorded with the full intent
-    GW->>SW: Start run, full intent<br/>node-role-remove
+    %%> - the assignment is recorded as `removing`, and a task is recorded with the full intent and its ordered steps
+    %%> - the publishing Nodes are held for Route writes until the task ends
     GW-->>CLI: 202 Accepted<br/>task ID
     %%> What you get:
     %%> - the task ID, at once
     %%> Next:
     %%> - the CLI follows the task with `operation:show`
-    SW->>N: Reach the Node<br/>SSH argv
-    %%> What it does:
-    %%> - probes the Node with its approved identity
-    %%> - an unreachable Node without `--offline` fails the run here (`node.removal_incomplete`); a reachable Node gets ordinary cleanup even with `--offline`
-    opt CI role is being removed
-      SW->>N: Require drained CI<br/>SSH argv · native assert
-      %%> Why:
-      %%> - the run fails here, `node.removal_incomplete`, while CI guests still run on the Node, and the rerun after they are drained succeeds
-    end
     opt the last role leaves
-      SW->>N: Keep public SSH access<br/>SSH argv
+      GW->>N: Keep public SSH access<br/>ufw.ensure_rule present
       %%> Why first:
       %%> - removing the last role restores public recovery SSH before anything else is torn down, so the Node stays reachable
     end
-    SW->>P: Withdraw from the fleet<br/>PHP · sites · DNS · Metrics
+    GW->>P: Withdraw from the fleet<br/>config.apply · unit restart
     %%> What it does:
-    %%> - withdraws the role's PHP pools, Caddy sites, private DNS records, Metrics exporter entries and role certificates on the other Nodes
-    %%> - an `--offline` removal of an unreachable Node does only the work on other Nodes
-    opt Node reachable
-      SW->>N: Remove the role<br/>Ansible phase: remove
+    %%> - writes the role's Caddy sites, PHP pools and private DNS records without it, each guarded by the digest read at admission
+    %%> - removes the pool of a PHP version that leaves and restarts its FPM service
+    opt CI role is being removed
+      GW->>N: Retire the seed listener<br/>incus.listener.ensure absent
       %%> What it does:
-      %%> - on app-dev, withdraws its managed tmpfiles rule so later boots do not recreate the wake marker directory
-      %%> - stops the role's services and removes its files, configuration, containers, firewall rules and certificates
-      %%> - for a stale `router`: the Router LAN rules and the Router certificate folders of the Cluster's Routes; Caddy is rebuilt and reloaded, never stopped
-      %%> Retained:
-      %%> - role data, CI resources, release data and container volumes, unless `--purge-data`
-      opt --purge-data
-        SW->>N: Remove role data<br/>Ansible phase: purge
-        %%> What it does:
-        %%> - for `metrics`, the Prometheus and Grafana volumes and the stored credentials; for `websocket`, the Reverb checkout; for `ci-runner`, the Incus project, network and ACL
-      end
-      SW->>N: Check the removal<br/>Ansible phase: check
-      %%> Why:
-      %%> - the one end check: the removed files, directories and containers are gone
+      %%> - unsets the Incus listener address only when it is the admitted one, and removes the trust entries with the proof seed name
+    end
+    GW->>N: Remove the role<br/>units · containers · paths
+    %%> What it does:
+    %%> - stops and disables the role's units, removes its containers by the ID read at admission, and removes its files and folders by exact path; a folder only while its device and inode match
+    %%> - on app-dev, withdraws its managed tmpfiles rule so later boots do not recreate the wake marker directory
+    %%> - reloads systemd, then withdraws the role's firewall rules (`ufw.ensure_rule` absent)
+    %%> - for `gateway`, reverts the `orbit` link's DNS unless the WireGuard hook owns it (`resolved.link.ensure` reverted)
+    %%> - for a stale `router`: the Router LAN rules and the Router certificate folders of the Cluster's Routes; Caddy is rebuilt and reloaded, never stopped
+    %%> - the same steps apply to the Metrics fleet members' exporter units, files and rules
+    %%> Retained:
+    %%> - role data, CI resources, release data and container volumes, unless `--purge-data`
+    opt --purge-data
+      GW->>N: Remove role data<br/>volumes · Incus · absent
+      %%> What it does:
+      %%> - for `metrics`, the Prometheus and Grafana volumes by exact name, while no container uses them and their labels name no other owner; for `websocket`, the Reverb checkout; for `ci-runner`, the Incus project, network and ACL
     end
     alt every step passes
-      SW-->>GW: Run succeeded<br/>terminal event
-      %%> How the Gateway learns it:
-      %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
+      N-->>GW: receipts
       Note over GW: Delete the role
       %%> Result:
-      %%> - the assignment is deleted
+      %%> - the assignment is deleted, and the publication hold ends
     else a step fails
-      N--xSW: exit ≠ 0 or mismatch
-      SW--xGW: Run failed<br/>error_code, failed step
+      N--xGW: failed receipt
       Note over GW: Mark the role failed
       %%> Result:
-      %%> - the assignment stays, `failed` at `remove:STEP`, with the step's own error code
+      %%> - the assignment stays, `failed`, with the failed step and its error code
       %%> - a failed public SSH restore leaves the Node reachable, and the rerun restores it
       %%> On the Node:
       %%> - finished steps stay; there is no rollback
       %%> Retry:
-      %%> - run the same command again: each removal step is safe to repeat over what a failed convergence left
-    end
-    opt run completed or failed
-      SW->>SW: Remove the run folder<br/>private run files
+      %%> - run the same command again: each step is safe to repeat, and the new plan leaves out what is already gone
     end
   end
   loop every 2 s until terminal

@@ -11,6 +11,11 @@ from pathlib import Path
 
 UFW = '/usr/sbin/ufw.distrib'
 STATE = Path('/run/orbit-firewall')
+# `nft` once Orbit's nftables table enforces this Node's firewall (docs/reference/executor.md#the-firewall-family).
+BACKEND = Path('/etc/orbit/firewall-backend')
+# What may still run on such a Node: reads only.
+READS = (['status'], ['status', 'numbered'], ['status', 'verbose'], ['show', 'added'], ['show', 'raw'], ['version'],
+         ['--version'], ['--help'], ['help'])
 
 
 def check_args(args):
@@ -47,7 +52,17 @@ def agent_observed_owner(snapshot, invocation, number):
     return owner
 
 
+def nft_backend():
+    try:
+        return BACKEND.read_text().strip() == 'nft'
+    except OSError:
+        return False
+
+
 def main(args):
+    # On a Node that Orbit's nftables table governs, ufw is retired: no command may change its rules or enable it.
+    if nft_backend() and args not in READS:
+        sys.exit('ufw: this Node runs Orbit\'s nftables firewall; ufw changes are refused (firewall.backend_nft)')
     # UFW also serves unprivileged --help and --version. Its privileged frontend enforces root.
     if os.getuid() != 0:
         os.execv(UFW, [UFW, *args])

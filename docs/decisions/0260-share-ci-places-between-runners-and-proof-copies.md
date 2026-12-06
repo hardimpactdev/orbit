@@ -12,6 +12,8 @@ The CI Nodes form one pool. Each offers a fixed number of CI places, its `ci_pla
 
 In progress.
 
+[ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires the proof Operations, so proof copies no longer take CI places. Its open question decides whether the seeds and the CI places go in the same release.
+
 Build steps 5 and 8 are in work.
 
 Decided by the owner on 2026-11-15. The owner answered the open question on 2026-11-16. The owner added the warm proof copies on 2026-11-17 ([Warm proof copies](#warm-proof-copies)).
