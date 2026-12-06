@@ -481,6 +481,9 @@ fn log(line: &str) {
     eprintln!("{line}");
 }
 
+/// The subcommand of the SQLite read helper, routed to [`main`] by both binaries.
+pub use orbit_executor_host::SQLITE_READ_SUBCOMMAND;
+
 /// Runs the executor service, relay, or typed guest helper and returns its exit code.
 pub fn main(args: &[String]) -> i32 {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

@@ -1312,7 +1312,7 @@ Any failure with a known outcome, a timeout included, gives each surviving fence
 `database.sql.read` (read only, sealed to the database recipient) takes `driver`, `run` (as above, with the connection's user as `run.user`), `database`, `mode` (`query`, `tables`, `schema` or `describe`) and `table` (for `describe`). The sealed secret holds the connection's password and, for a query, the caller's SQL. The Gateway stores that SQL only encrypted, so it never enters the order input. The action:
 
 1. checks the input again:
-   - the database is one identifier;
+   - the database name follows the registration rule: a letter or underscore, then letters, digits, `_` or `$`;
    - a `describe` table follows the table rule;
    - a query is one non-empty statement of at most 16,384 bytes;
 2. attaches to the exact run and logs in as the connection's user at the published port: PostgreSQL with TLS preferred, MySQL over TLS;
@@ -1323,7 +1323,7 @@ Values are the server's text: PostgreSQL's simple query protocol and MySQL's tex
 
 A registered external PostgreSQL or MySQL database takes `external` (its `host`, `port` and the connection's `user`) in place of `run`, and no container read comes first. The sealed secret holds the stored password. The action checks that the host is one name or address, then logs in the same way, with TLS preferred for both drivers, inside a 40-second limit. The password never enters an argument list, an environment or a log.
 
-A SQLite file takes `file` (its `path` and the `owner` account) in place of `run`, and its sealed secret holds only the SQL. The executor reads the file in a helper: a copy of its own binary, started single-threaded with an empty environment. The executor itself never changes its user, since it runs many threads. The helper:
+A SQLite file takes `file` (its `path` and the `owner` account) in place of `run`, and its sealed secret holds only the SQL. The executor reads the file in a helper: its own binary started as `<binary> sqlite-read`, single-threaded, with an empty environment. Both `orbit-agent` and the legacy `orbit-executor` route that argument to the helper. The executor itself never changes its user, since it runs many threads. The helper:
 
 1. becomes the owner: no supplementary groups, the owner's group, then its user, and refuses uid 0 or a way back to root;
 2. opens the path with `openat2`, refusing a symbolic link anywhere in it, and requires a regular file;

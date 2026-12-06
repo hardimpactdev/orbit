@@ -52,7 +52,7 @@ const DENIED_FUNCTIONS: &[&str] = &[
     "edit",
     "fts3_tokenizer",
 ];
-/// Pragmas a read may use: the Gateway's read pragmas (sql_validation.rs), which only read the catalog whatever their argument.
+/// Pragmas a read may use: the Gateway's read pragmas (`sql_validation.rs`), which only read the catalog whatever their argument.
 /// `table_info` and `table_xinfo` also serve the catalog reads.
 const READ_PRAGMAS: &[&str] = &[
     "collation_list",
@@ -249,9 +249,15 @@ fn drop_to(owner: &str) -> Result<(), &'static str> {
         return Err("database.connect_failed");
     }
     let (uid, gid) = (entry.pw_uid, entry.pw_gid);
+    // A helper that already runs as the owner (not root: the owner is never uid 0) has nothing to drop.
     // SAFETY: these and the calls below are plain system calls with no pointers but a null, empty group list, made by this
     // single-threaded process before any thread or runtime exists. A process that can become root again was not dropped.
-    let dropped = unsafe { libc::setgroups(0, std::ptr::null()) } == 0
+    let already = unsafe { libc::getuid() } == uid
+        // SAFETY: see above.
+        && unsafe { libc::geteuid() } == uid;
+    let dropped = already
+        // SAFETY: see above.
+        || unsafe { libc::setgroups(0, std::ptr::null()) } == 0
         // SAFETY: see above.
         && unsafe { libc::setgid(gid) } == 0
         // SAFETY: see above.
@@ -261,7 +267,7 @@ fn drop_to(owner: &str) -> Result<(), &'static str> {
         // SAFETY: see above.
         && unsafe { libc::geteuid() } == uid
         // SAFETY: see above.
-        && unsafe { libc::getegid() } == gid
+        && (already || unsafe { libc::getegid() } == gid)
         // SAFETY: see above.
         && unsafe { libc::setuid(0) } != 0;
     if dropped && held {

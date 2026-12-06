@@ -142,3 +142,22 @@ fn an_order_names_its_external_server() {
     .unwrap();
     assert!(input.run.is_none() && input.external.is_some());
 }
+
+#[test]
+fn a_read_takes_the_gateways_database_names() {
+    for name in ["shop", "_shop", "shop$2", "a1_b$", "7"] {
+        assert!(database_name(name), "{name}");
+    }
+    for name in [
+        "",
+        "1shop",
+        "shop-1",
+        "shop name",
+        "shop;",
+        "$shop",
+        "1234",
+        &"a".repeat(65),
+    ] {
+        assert!(!database_name(name), "{name}");
+    }
+}

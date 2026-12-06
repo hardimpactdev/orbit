@@ -182,7 +182,7 @@ pub fn database_sql_read(order: &VerifiedOrder, key: &Path) -> Result<Value, Fai
     let database = input
         .database
         .clone()
-        .filter(|database| sql_create::identifier(database, 64))
+        .filter(|database| database_name(database))
         .ok_or_else(|| invalid("the database is not one identifier"))?;
     database_run::validate_password(login.password())?;
     let statement = statement(
@@ -343,6 +343,20 @@ fn statement(
             Ok(columns(driver, Some(table)))
         }
     }
+}
+
+/// The Gateway's database rule (`DATABASE_PATTERN`): a letter or underscore, then up to 63 letters, digits, underscores or
+/// `$`, or one to three digits (a Valkey index, never read here). The name is only a connection option; it never enters SQL.
+pub(crate) fn database_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let named = bytes
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && bytes.len() <= 64
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'));
+    named || ((1..=3).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit))
 }
 
 /// A letter or underscore, then letters, digits or underscores, at most `TABLE_MAX` bytes: the Gateway's table rule.
