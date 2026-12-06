@@ -2,41 +2,41 @@ sequenceDiagram
     %% status: implemented
     %% command: instance:sleep
     %% kind: instance.sleep
-    actor Caller as API, MCP, idle sweep, or Conn
-    participant GW as Gateway admission
-    participant DB as Operation store
+    participant Caller as Caller
+    participant GW as Gateway<br/>Sleep admission
+    participant DB as Operation DB<br/>SQLite
     participant R as Rust worker
     participant N as NATS
     participant E as Node executor
-    participant I as Incus and cgroups
+    participant I as Guest<br/>Incus and cgroups
 
-    Caller->>GW: Sleep a development Instance
-    GW->>GW: Check access, lifecycle and task state
-    GW->>GW: Give Conn one last thread read
-    GW->>DB: Reserve writer and recheck Instance
-    GW->>N: Check executor and read live Incus identity
+    Caller->>GW: Request sleep<br/>API, MCP, idle sweep, or Conn
+    GW->>GW: Check access and state<br/>Lifecycle and active tasks
+    GW->>N: Read the live guest<br/>Check executor capabilities
     N->>E: Signed instance read
-    E->>I: Read project, name and UUID
+    E->>I: Read Incus identity<br/>Project, name and UUID
     alt Executor unavailable
-        GW-->>Caller: 409 instance.executor_unavailable
+        GW-->>Caller: HTTP 409<br/>instance.executor_unavailable
     else Executor ready
-        GW->>DB: Bind Operation, guest and Instance hold
+        GW->>DB: Reserve the writer<br/>Recheck runtime and guards
+        GW->>DB: Record Operation<br/>Bind the guest and Instance hold
         GW-->>Caller: Operation handle
         DB->>N: Start after commit
         N->>R: Start sleep
         opt Container schedules
-            R->>E: Signed timer quiesce through NATS
+            R->>N: Sign timer quiesce
+            N->>E: Quiesce timers
         end
         R->>DB: Persist signed attempt
         R->>N: Publish sleep order
-        N->>E: Verify order and acquire target lock
-        E->>I: Recheck UUID, check published route, freeze and reclaim
-        I-->>E: Measurements and final state
-        E-->>N: Journal and publish receipt
+        N->>E: Verify and lock target
+        E->>I: Check UUID and route<br/>Freeze and reclaim memory
+        I-->>E: Report state and counters
+        E-->>N: Journal and send receipt
         opt Receipt unavailable
-            R->>N: Signed journal read for this order
-            N->>E: Read matching order outside target lock
-            E-->>R: Receipt, open, absent or unknown
+            R->>N: Sign exact journal read
+            N->>E: Read order journal<br/>Outside the target lock
+            E-->>R: Journal status<br/>Receipt, open, absent or unknown
         end
-        R->>DB: Settle confirmed result and release hold
+        R->>DB: Settle confirmed result<br/>Release the Instance hold
     end

@@ -89,7 +89,7 @@ cases:
     summary: A routed Instance refuses a missing loaded marker rule, then freezes with its own timer disabled.
     timeout: 1400
     setup:
-      - sleep_fixture: {repository: "https://github.com/laravel/laravel.git", branch: "12.x", web: true, save: {instance: instance}}
+      - sleep_fixture: {repository: "https://github.com/laravel/react-starter-kit.git", branch: main, web: true, save: {instance: instance}}
       - sleep_route: {}
       - sleep_timer: {save: {timer: timer}}
       - sleep_facts: {timer: "${timer}", save: {pid: pid}, expect: [{path: timer_enabled, equals: true}]}
@@ -229,7 +229,7 @@ cases:
     summary: Keep the Instance hold while the executor cannot be read, then settle proven absence without freezing.
     timeout: 1250
     setup:
-      - sleep_fixture: {repository: "https://github.com/laravel/folio.git", branch: "1.x", save: {instance: instance}}
+      - sleep_fixture: {repository: "https://github.com/laravel/folio.git", branch: master, save: {instance: instance}}
       - sleep_facts: {save: {pid: pid}}
       - events_listen: {}
     act:
@@ -255,11 +255,13 @@ cases:
   - id: swap-pressure
     batch: sleep-faults
     covers: [stopped]
-    summary: Stop an ordinary guest whose anonymous RAM cannot be reclaimed below 32 MiB.
+    summary: Apply the 32 MiB cutoff to the executor’s measured anonymous memory on an ordinary guest.
     timeout: 950
     setup:
       - sleep_fixture: {repository: "https://github.com/laravel/serializable-closure.git", branch: 2.x, save: {instance: instance}}
+      # Case input: try to keep guest anonymous RAM resident through reclaim. The Node measures what stays.
       - sleep_held_anon: {}
+      - sleep_facts: {save: {pid: pid}}
       - events_listen: {}
     act:
       - api:
@@ -271,15 +273,12 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.sleep, equals: stopped}
-              - {path: result.prepared_restore.status, equals: skipped}
     expect:
       - sleep_facts:
           operation: "${op}"
+          measured_pid: "${pid}"
           expect:
             - {path: operation.owner, equals: rust}
-            - {path: status, equals: Stopped}
-            - {path: pid, equals: 0}
             - {path: marker, equals: true}
             - {path: power_state, equals: stopped}
       - events: {has: [*sleep-created, *sleep-succeeded, *sleep-activity]}
