@@ -261,8 +261,9 @@ impl Run for Families {
             Action::SshAuthorizedKeyEnsure => host(order, orbit_executor_host::authorized_key_ensure, applied),
             Action::SymlinkDigestRead => host(order, orbit_executor_host::symlink_digest_read, json),
             Action::SymlinkPublishIfAbsent => host(order, orbit_executor_host::symlink_publish_if_absent, applied),
-            Action::SystemdGuestServiceRead => instance(order, orbit_executor_instance::guest_process_read, json),
-            Action::SystemdGuestServiceObserve => instance(order, orbit_executor_instance::guest_process_read, json),
+            Action::SystemdGuestServiceRead | Action::SystemdGuestServiceObserve => {
+                instance(order, orbit_executor_instance::guest_process_read, json)
+            }
             Action::SystemdGuestServiceStart => instance(order, orbit_executor_instance::guest_process_start, json),
             Action::SystemdGuestServiceStop => instance(order, orbit_executor_instance::guest_process_stop, json),
             Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),

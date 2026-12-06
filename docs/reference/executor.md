@@ -1553,7 +1553,7 @@ These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), t
 
 `task.check.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
 
-- The output holds whole redacted lines, at most 16 KiB.
+- The output holds whole redacted lines, at most 16 KiB. Redaction also removes every standalone run of exactly 64 hex digits, as a likely credential.
 - A first partial line is dropped.
 - An over-long line becomes `[a line of N bytes omitted]`.
 - A missing file answers `{"state": "absent"}`. No raw output leaves the Node.
