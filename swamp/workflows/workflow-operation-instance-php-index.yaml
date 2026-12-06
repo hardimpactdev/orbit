@@ -59,7 +59,7 @@ jobs:
           behaviorName: '${{ ("instance-php-index-" + string(inputs.node_id) + "-" + string(inputs.intent.container.instance_id)).split(".").join("-") }}'
           methodName: execute
           inputs:
-            run: timeout 750 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags php_index,seed -e phases=php_index,seed "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 750 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags php_index,seed -e phases=php_index,seed "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               ANSIBLE_DISPLAY_FAILED_STDERR: '1'
               ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'

@@ -102,7 +102,11 @@ Deno.test("the start's fleet step writes its milliseconds and keeps the exit cod
     for (const [playbook, success] of [["true", true], ["false", false]] as const) {
         const folder = Deno.makeTempDirSync();
         try {
-            const done = new Deno.Command("sh", { args: ["-c", run.replaceAll("/opt/orbit/ansible/venv/bin/ansible-playbook", playbook)],
+            // The step runs the play through the recorder, which ships with the playbooks in the folder that ORBIT_ANSIBLE names.
+            Deno.mkdirSync(`${folder}/files`);
+            Deno.copyFileSync(new URL("../ansible/files/play_record.py", import.meta.url), `${folder}/files/play_record.py`);
+            const done = new Deno.Command("sh", { args: ["-c", run.replaceAll("/opt/orbit/ansible/venv/bin/ansible-playbook", playbook)
+                .replaceAll("/opt/orbit/ansible/venv/bin/python", "python3")],
                 env: { ORBIT_RUN: folder, ORBIT_ANSIBLE: folder, PATH: Deno.env.get("PATH")! } }).outputSync();
             assertEquals(done.success, success);
             assert(/^\d+\n$/.test(Deno.readTextFileSync(`${folder}/fleet_ms`)));
