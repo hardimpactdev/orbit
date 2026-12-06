@@ -30,6 +30,10 @@ PHP writes and reads back the preference and admits a queued Operation in one tr
 The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
 
 
+## The Schedule cron's inputs
+
+PHP's `orbit:engine-consume` runs the native Schedule cron dispatcher whenever the Rust engine socket is set. At start it makes the [Schedule material key](/reference/gateway-recovery#the-schedule-material-key) in `ORBIT_HOME` if the Gateway never sealed a command, and logs a missing or refused key. A Node takes Schedule Runs only after its converge has enrolled its [transient recipient](/reference/executor#the-transient-recipient-key).
+
 ## Proving a started service stays up
 
 Plans prove that a started or restarted service keeps running with a pair of `systemd.unit.read` steps with `stability: true` (`UnitStability`): the first captures `n_restarts`, the second waits 10 s (`delay_after`, `delay_ms`) and must read `active` with the same count (`expect_from`). For example, a service that exits at once while `Restart=` is set reads `active` right after its start. Node agent rekey, Transfer, Migrate and Fleet Rollout use the pair. Complete's own engine gives `check-unit-stable` a `stable_after` read with the same rule.

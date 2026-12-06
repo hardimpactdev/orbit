@@ -1713,7 +1713,7 @@ def restore_executor_families(run):
     run.executor_families.clear()
 
 
-@registry.step('database_facts', ('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}, lock='read')
+@registry.step('database_facts', ('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'transient_recipient', 'expect'}, lock='read')
 def database_facts(run, args):
     """What a managed database server really holds, read over its WireGuard endpoint with the credentials the Gateway stores
     (tools/swamp-proof-guest/database-facts.php on the nested Gateway): with `slug`, the connection's owner, databases, grants and
@@ -1721,6 +1721,8 @@ def database_facts(run, args):
     of those facts. No credential leaves the guest."""
     if 'operation' in args:
         request = {'operation': args['operation']}
+    elif 'transient_recipient' in args:
+        request = {'transient_recipient': nodes_of(run, 'database_facts', args['transient_recipient'])[0]}
     elif 'tables' in args:
         request = {'tables': args['tables']}
     elif 'role_login' in args:
