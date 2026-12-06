@@ -230,5 +230,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
         // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.
         (9, "incus.acl.ensure", &["incus.acl.ensure_etag"]),
+        // `systemd.guest_service.start` takes `environment`: the service's variables, set as they are.
+        (9, "systemd.guest_service.start", &["systemd.guest_service.environment"]),
     ]
 }

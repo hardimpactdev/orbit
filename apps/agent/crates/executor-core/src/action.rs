@@ -334,6 +334,9 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Read the tree of one guest work tree as it stands, untracked paths included, through a private copy of its index,
+    /// as the instance's non-root user. It writes only Git objects and that private index. Its target is the Node.
+    GitWorktreeSnapshot = "git.worktree.snapshot", Git, Node, read_only;
     /// Rotate one Grafana administrator password on this machine over loopback, both generations sealed to its recipient key:
     /// a change only after a definite refusal of the pending one, then a confirming login. Its target is the Node.
     GrafanaAdminPasswordRotate = "grafana.admin_password.rotate", Host, Node, fenced, at_most_once;
@@ -541,6 +544,9 @@ actions! {
     SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
     /// Publish one symlink at a vacant name. Its target is the Node.
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
+    /// Observe the state and exit facts of one transient guest service, read only, so a plan can observe it again while it
+    /// runs (feature `systemd.guest_service.observe`).
+    SystemdGuestServiceObserve = "systemd.guest_service.observe", Incus, Node, read_only;
     /// Read the exit facts of one transient guest service.
     SystemdGuestServiceRead = "systemd.guest_service.read", Incus, Node, fenced, once_per_order;
     /// Start one bounded transient guest service as a non-privileged user.
@@ -572,6 +578,15 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Read the redacted tail of one task check command's output file, owned by the check's guest account. Its target is the
+    /// Node.
+    TaskCheckOutputRead = "task.check.output.read", Host, Node, read_only;
+    /// Clear one path of a task check inside a verified guest, as the check's account, never following a link, optionally
+    /// leaving a new private folder there. Its target is the Node.
+    TaskCheckPathClear = "task.check.path.clear", Host, Node, fenced;
+    /// Read the validated part table of one task check's delivery receipt, owned by the check's guest account. Its target is
+    /// the Node.
+    TaskCheckReceiptRead = "task.check.receipt.read", Host, Node, read_only;
     /// Observe one TCP handshake from a local source. Its target is the Node.
     TcpConnectRead = "tcp.connect.read", Host, Node, read_only;
     /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.

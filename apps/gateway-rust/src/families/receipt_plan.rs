@@ -1266,7 +1266,9 @@ async fn read(
     finalize_probe: Option<i64>,
     project_script: bool,
 ) -> laravel::Result<bool> {
-    let repeated = conn_restart && step.name == "label" || finalize_probe.is_some();
+    // A `poll_while` read observes again until its answer no longer matches, within the step's budget.
+    let polling = !spec["poll_while"].is_null();
+    let repeated = conn_restart && step.name == "label" || finalize_probe.is_some() || polling;
     let watchdog;
     let schedule = if repeated {
         watchdog = format!("{}-watchdog", step.name);
@@ -1302,6 +1304,19 @@ async fn read(
         )
         .await;
         match result {
+            Ok(Some(line))
+                if polling
+                    && line["status"] == "output"
+                    && line["stdout"]
+                        .as_str()
+                        .is_some_and(|stdout| evidence(&spec["poll_while"], stdout)) =>
+            {
+                step.first_sent_ms
+                    .is_some_and(|first| first + step.budget_ms <= engine::now_ms())
+                    .then(|| receipt_bound::Receipt::Failed {
+                        code: "engine.poll_timed_out".into(),
+                    })
+            }
             Ok(Some(line)) if schedule_probe.is_some() => {
                 let (closing, expired) = schedule_probe.unwrap_or_default();
                 schedule_run::observation(line, spec, closing, expired)
@@ -2123,6 +2138,14 @@ mod tests {
             json!({"try_restart": true, "unit": "app.service", "from_invocation": "before"})
         );
         assert!(prepare(&spec, &restart, &[step(1, "pin", Some("{}"))]).is_err());
+    }
+
+    #[test]
+    fn a_poll_while_rule_matches_only_a_running_service() {
+        let rule = json!({"expect": {}, "expect_one_of": {"state": ["running"]}});
+        assert!(evidence(&rule, r#"{"invocation":"a","state":"running","result":"success","exit_code":null}"#));
+        assert!(!evidence(&rule, r#"{"invocation":"a","state":"finished","result":"success","exit_code":0}"#));
+        assert!(!evidence(&rule, r#"{"invocation":"a","state":"failed","result":"timeout","exit_code":null}"#));
     }
 
     #[test]

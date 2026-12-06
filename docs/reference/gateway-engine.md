@@ -190,6 +190,19 @@ Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and r
 
 Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
 
+## Task checks
+
+PHP admits `tasks.check` and binds a receipt plan (`tasks.check.r1`) for a baseline check of a task copy. It does so only when the Node has the [task check actions](/reference/executor#task-check-reads). Any other check shape runs through Swamp. [Baseline check](/reference/tasks#baseline-check)
+
+The worker runs the steps in order:
+
+1. It clears the scratch and snapshots the handed-off tree.
+2. It clears the receipt, starts the Project command, observes it and stops it.
+3. It reads the receipt and snapshots the tree twice.
+4. It reads the output tail and clears the scratch.
+
+The observe step carries `poll_while`. While its answer still matches, the worker reads it again about every second. The step's own budget is 3,720 s; past it the step fails with `engine.poll_timed_out`. A cancel or failure after the start runs the stop and recovery steps. PHP projects the outcome from the step answers.
+
 ## Task pull request plans
 
 PHP authorizes Task pull requests that target the same repository and binds the Rust worker to the Operation and its group lock. Ready marks an eligible automatic draft ready after reading the admitted head. Merge sends a squash request with the exact admitted head. The worker claims the mutation once, checks the resulting pull request state, and revokes its scoped repository grant before terminal settlement.

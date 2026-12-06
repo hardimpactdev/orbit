@@ -78,7 +78,7 @@ function instanceCheckWorld(): array
     return [$group->refresh(), $subtask, $instance, $runtime];
 }
 
-it('projects a signed baseline only when both snapshots and the retired invocation match', function (bool $valid): void {
+it('projects a signed baseline only when its snapshots and the observed invocation match', function (bool $valid): void {
     [$group, $subtask, $instance] = instanceCheckWorld();
     $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Baseline), 'test', null);
     $operation->forceFill([
@@ -89,15 +89,16 @@ it('projects a signed baseline only when both snapshots and the retired invocati
                 'started_ms' => 1000, 'finished_ms' => 2000, 'receipt_outcome' => ['status' => 'succeeded']],
         ],
     ])->save();
-    $snapshot = ['state' => 'present', 'branch' => 'proof-branch', 'modified' => 0, 'untracked' => 0,
-        'head' => str_repeat('c', 40), 'head_tree' => str_repeat('d', 40), 'toplevel' => '/srv/workspace'];
+    $snapshot = ['head' => str_repeat('c', 40), 'tree' => str_repeat('d', 40), 'git_dir' => '/srv/workspace/.git'];
     $id = str_repeat('a', 32);
     foreach ([
-        'snapshot-before' => $snapshot,
-        'launch-check' => ['invocation' => $id],
-        'observe-check' => ['invocation' => $id, 'state' => 'finished', 'exit_code' => 0],
-        'remove-check' => ['invocation' => $valid ? $id : str_repeat('b', 32), 'state' => 'removed'],
-        'snapshot-after' => $snapshot,
+        'handed' => $snapshot,
+        'launch-project' => ['invocation' => $id, 'state' => 'running'],
+        'observe-project' => ['invocation' => $valid ? $id : str_repeat('b', 32), 'state' => 'finished', 'exit_code' => 0],
+        'receipt' => ['parts' => null],
+        'before' => $snapshot,
+        'after' => [...$snapshot, 'changed' => [], 'changed_count' => 0],
+        'output' => ['state' => 'present', 'output' => '', 'truncated' => false],
     ] as $name => $receipt) {
         OperationEngineStep::query()->create([
             'operation_id' => $operation->id, 'name' => $name, 'node_id' => $operation->node_id,
@@ -114,7 +115,7 @@ it('projects a signed baseline only when both snapshots and the retired invocati
     expect($check->status->value)->toBe($valid ? 'passed' : 'failed');
     if ($valid) {
         expect($check->head_after)->toBe($snapshot['head'])
-            ->and($check->tree_after)->toBe($snapshot['head_tree'])
+            ->and($check->tree_after)->toBe($snapshot['tree'])
             ->and($check->output)->toBe('Task check PASSED');
     }
 })->with([true, false]);

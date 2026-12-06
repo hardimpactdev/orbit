@@ -1,0 +1,157 @@
+command: task:check
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+cases:
+  - id: baseline-on-the-executor
+    batch: fresh-fleet
+    covers: [main, outcome-passed, outcome-failed, no-command, environment, receipt, redaction, replay, cancel, refusal]
+    summary: >-
+      A group started through task:start owns a task copy. Its baseline check runs the Project's check command on the Node's
+      executor (engine owner rust): the command runs as the copy's agent with the check environment, its delivery receipt's part
+      table is kept, and its output reaches the Gateway redacted. The same check with a command that exits 3 settles as a failed
+      check on a succeeded Operation; a Project without a check command passes on the snapshots alone; a replay with the same key
+      answers the same Operation; a long check cancelled while it runs ends cancelled and the next check runs; a wrong subtask or
+      phase is refused before any Operation.
+    timeout: 1800
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: check-proof-a, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router, body: {node_id: 3, cache_connection: check-proof-a, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: check-proof-inert-key}, expect: {status: 201}}
+      - api: {method: POST, path: ai-router/task-guard, body: {}, key: check-proof-a-guard, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200, json: [{path: data.enabled, equals: true}]}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      # The receipt is written by the planted check command itself; the token line proves the output is redacted.
+      - api:
+          method: PATCH
+          path: "projects/${project}"
+          body:
+            task_check: >-
+              echo check-ran processes=$ORBIT_CHECK_PROCESSES user=$USER home=$HOME; echo API_TOKEN=proofsecretvalue1234567;
+              mkdir -p .git/orbit-handoff && printf '{"parts":[{"name":"Proof part","result":"passed","seconds":1.5}]}' > .git/orbit-handoff/delivery.json
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${project}"
+            title: Check proof copy
+            status: todo
+            orchestration: external
+            brief: "**Problem:**\n- The check proof needs a group with its own task copy.\n\n**Expected outcome:**\n- The group's baseline check runs on the executor.\n\n**Guardrails:**\n- Decided: proof only; no change lands."
+            deliverables: [{id: check, type: command, description: Proof check., command: "true"}]
+          save: {data.id: group}
+          expect: {status: 201}
+      - api: {method: POST, path: "tasks/${group}/start", body: {}, key: check-copy-start, expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: kind, equals: instance.create}]}}
+      - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy, "data.subtasks[0].id": subtask}, expect: {status: 200}}
+      - api: {method: GET, path: "operations?kind=instance.complete&target_type=instance&target_id=${copy}", save: {"data[0].id": complete}, expect: {status: 200}}
+      - api: {method: GET, path: "operations/${complete}", expect: {status: 200, operation: [{path: status, equals: succeeded}]}}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {subtask: "${subtask}", phase: baseline}
+          key: check-pass
+          save: {data.id: passed}
+          expect:
+            status: 202
+            json: [{path: data.kind, equals: tasks.check}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: passed}
+              - {path: result.exit_code, equals: 0}
+              # The token's value never leaves the guest: the output is redacted before the Gateway stores it.
+              - {path: result.output, equals: "check-ran processes=1 user=agent home=/home/agent\nAPI_TOKEN=[REDACTED]\nTask check PASSED"}
+              - {path: "result.parts[0].name", equals: Proof part}
+              - {path: "result.parts[0].result", equals: passed}
+      - database_facts: {operation: "${passed}"}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {subtask: "${subtask}", phase: baseline}
+          key: check-pass
+          expect: {status: 202, json: [{path: data.id, equals: "${passed}"}]}
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo about to fail; exit 3"}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {subtask: "${subtask}", phase: baseline}
+          key: check-fail
+          save: {data.id: failed}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: failed}
+              - {path: result.exit_code, equals: 3}
+              - {path: result.output, equals: "about to fail\nTask check FAILED"}
+              - {path: result.parts, equals: null}
+      - database_facts: {operation: "${failed}"}
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: null}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {subtask: "${subtask}", phase: baseline}
+          key: check-none
+          save: {data.id: none}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.outcome, equals: passed}
+              - {path: result.output, equals: Task check PASSED}
+      - database_facts: {operation: "${none}"}
+      # A check whose command runs for minutes, cancelled while it runs; the next check on the copy runs, so the unit and the
+      # scratch went.
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "sleep 300"}, expect: {status: 200}}
+      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: "${subtask}", phase: baseline}, key: check-long, save: {data.id: long}, expect: {status: 202}}
+      - api: {method: POST, path: "operations/${long}/cancel", body: {}, expect: {status: 202}}
+      - api: {method: GET, path: "operations/${long}", expect: {status: 200, operation: [{path: status, equals: cancelled}]}}
+      - database_facts: {operation: "${long}"}
+      - api: {method: PATCH, path: "projects/${project}", body: {task_check: "echo after cancel"}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: "tasks/${group}/check"
+          body: {subtask: "${subtask}", phase: baseline}
+          key: check-after-cancel
+          expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: result.output, equals: "after cancel\nTask check PASSED"}]}
+      # A subtask that is not the group's own is refused before any Operation.
+      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: 999999, phase: baseline}, key: check-wrong-subtask, expect: {status: 404}}
+      - api: {method: POST, path: "tasks/${group}/check", body: {subtask: "${subtask}", phase: sideways}, key: check-bad-phase, expect: {status: 422}}
+    expect:
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${passed}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${failed}"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: refused-without-copy
+    batch: fresh-fleet
+    covers: [refusal]
+    summary: A group that never started has no task copy, so its check answers 409 tasks.no_workspace and admits no Operation.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, body: {}, expect: {status: 200}}
+      - api: {method: GET, path: projects, save: {"data[slug=webtest].id": project}, expect: {status: 200}}
+      - api:
+          method: POST
+          path: tasks
+          body:
+            project_id: "${project}"
+            title: Check proof without copy
+            status: todo
+            orchestration: external
+            brief: "**Problem:**\n- A group without a copy.\n\n**Expected outcome:**\n- Its check is refused.\n\n**Guardrails:**\n- Decided: proof only."
+            deliverables: [{id: check, type: command, description: Proof check., command: "true"}]
+          save: {data.id: bare, "data.subtasks[0].id": bare_subtask}
+          expect: {status: 201}
+    act:
+      - api: {method: POST, path: "tasks/${bare}/check", body: {subtask: "${bare_subtask}", phase: baseline}, key: check-no-copy, expect: {status: 409, code: tasks.no_workspace}}
+
+uncovered:
+  "path:changed": "A check is `changed` when the work moves between the two snapshots after the commands. Every command runs in its own unit, which is stopped with its whole control group before the snapshots, so no product path moves the work between them; RustTaskCheckTest covers the outcome."
+  "path:timeout": "A command that runs past 3600 s is killed by its unit's RuntimeMaxSec and ends without an exit code: tasks.workspace_phase_failed with the part table so far. An hour-long proof is not run; RustTaskCheckTest covers the outcome and the guest process tests the bound."
+  "path:handoff": "Handoff checks (the base merge, the commit, the merge facts and the pin), setup steps, command deliverables and fails_on_base still run through Swamp; they move to the executor in the next two parts of this operation (B and C), with their cases."
+  "path:long-command": "A Project check command over 1,024 bytes or with a line break still runs through Swamp until its script file is on this path (part B)."
+  "refusal:executor-unavailable": "409 tasks.executor_unavailable replaces the Swamp path when the Swamp dispatch goes (part C). Until then a Node without the actions runs the check through Swamp."

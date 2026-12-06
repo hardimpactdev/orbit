@@ -215,6 +215,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `git.worktree.snapshot` | The tree of one guest work tree as it stands, through a private index | Built ([contract](#task-check-reads)) | The snapshots of `tasks.check` |
 | `grafana.admin_password.rotate` | The administrator password of one Grafana on the Node, rotated over loopback with both generations sealed to the Node | Built ([contract](#grafana-administrator-password)) | The Swamp curl steps and the Gateway-side HTTP of `metrics.credentials_reset` |
 | `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
@@ -297,6 +298,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ssh.authorized_key.ensure` | One public key entry in an SSH authorized keys file | Built ([contract](#host-identity-and-network-checks)) | File update of `node.ssh_access_converge` |
 | `symlink.digest.read` | One symlink bound to the digest of its resolved file | Built ([contract](#host-identity-and-network-checks)) | CLI link check of `node.converge` |
 | `symlink.publish_if_absent` | Publish one symlink at a vacant name. | Built ([contract](#conditional-files-and-apt-observations)) | |
+| `systemd.guest_service.observe` | The same observation as `systemd.guest_service.read`, read only, so a plan observes it again while it runs | Built ([contract](#transient-services-in-incus-guests)) | Waiting on a `tasks.check` command |
 | `systemd.guest_service.read` | Observe the invocation and exit state of one transient systemd service in an identified Incus guest | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check observation for `tasks.check` |
 | `systemd.guest_service.start` | Submit one bounded transient guest service as a non-privileged account | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check start for `tasks.check` |
 | `systemd.guest_service.stop` | Stop and remove one matching transient guest service invocation | Built ([contract](#transient-services-in-incus-guests)) | Bounded guest check cancellation for `tasks.check` |
@@ -311,6 +313,9 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `task.check.output.read` | The redacted tail of one check command's output file | Built ([contract](#task-check-reads)) | `tasks.check` output |
+| `task.check.path.clear` | Clear one check path as the check's account, optionally leaving a private folder | Built ([contract](#task-check-reads)) | `tasks.check` scratch and receipt |
+| `task.check.receipt.read` | The validated part table of one check's delivery receipt | Built ([contract](#task-check-reads)) | `tasks.check` part table |
 | `tcp.connect.read` | One TCP handshake from an explicit local address | Built | Witness-side reachability of a single endpoint |
 | `tcp.listen.read` | The listeners on one address or one port, read only, at most 32 | Built | The listening socket a caller reads before it binds |
 | `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
@@ -1529,6 +1534,32 @@ Send all three guest service actions to the Node hosting the Incus guest. The sh
 Start also accepts numeric `uid` and `gid` of at least 1000, an absolute working `directory`, a bounded `argv` beginning with an absolute executable, and `seconds` from 1 to 3600. The order can submit the service at most once. Systemd bounds the service runtime and discards all three standard streams.
 
 Read accepts an optional `invocation` for recovery after an ambiguous start. It reports null for absence when the caller supplied no invocation. Start and read return the systemd invocation, service state, result and exit code when available. Stop requires the matching invocation and confirms the unit is gone.
+
+Start also takes `environment` (feature `systemd.guest_service.environment`): at most 32 variables. Each name is an upper-case shell identifier. Each value is one line of at most 1 KiB. Systemd sets them as they are: it expands no `$`, and the executor escapes `%`.
+
+`systemd.guest_service.observe` takes the read's input and answers the same. It is read only. A receipt plan with `poll_while` reads it again while the service runs. Past the step's budget the step fails with `engine.poll_timed_out`.
+
+#### Task check reads
+
+These actions serve `tasks.check` in a task copy. Each takes `at` (the guest), the check account's numeric `uid` and `gid`, and an absolute `path`:
+
+- The `uid` and `gid` are at least 1000 and never the overflow id.
+- The path has no `..` part.
+- The action reaches the path from the guest root with no link on the way.
+- The action touches only an entry that the check account owns. It never runs on the Node itself or as guest root.
+
+`task.check.output.read` reads the last 1 MiB of one command's output file. It answers `{"state": "present", "output", "truncated"}`:
+
+- The output holds whole redacted lines, at most 16 KiB.
+- A first partial line is dropped.
+- An over-long line becomes `[a line of N bytes omitted]`.
+- A missing file answers `{"state": "absent"}`. No raw output leaves the Node.
+
+`task.check.receipt.read` reads a delivery receipt of at most 64 KiB. It answers `{"parts": [...]}`, each part with its redacted `name`, its `result` and its `seconds`. A missing, oversized or malformed receipt answers `{"parts": null}`.
+
+`task.check.path.clear` removes what is at the path. A folder goes with its tree. Links are removed and never followed. With `then: "directory"`, a new 0700 folder that the check account owns stands there afterwards. It answers `{"removed": n}`.
+
+`git.worktree.snapshot` takes `worktree`, `at` with the user, and an optional `diff_from` tree. It copies the real index into a private one and adds every change and untracked path there. It answers `{"head", "tree", "git_dir"}`. The repository's own index never changes. With `diff_from` it also answers `changed` and `changed_count`. `changed` holds name-status rows, at most 1,000 paths and 48 KiB.
 
 #### The systemd manager
 

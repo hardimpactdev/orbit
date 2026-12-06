@@ -156,6 +156,7 @@ impl Run for Families {
             Action::GitRefPush => git(order, orbit_executor_git::ref_push),
             Action::GitTreeRead => git(order, orbit_executor_git::tree_read),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
+            Action::GitWorktreeSnapshot => git(order, orbit_executor_git::worktree_snapshot),
             Action::GrafanaAdminPasswordRotate => database(order, |key| orbit_executor_host::grafana_admin_password_rotate(order, key)),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
             Action::HttpLocalBearerRead => host(order, orbit_executor_host::local_bearer_read, json),
@@ -261,6 +262,7 @@ impl Run for Families {
             Action::SymlinkDigestRead => host(order, orbit_executor_host::symlink_digest_read, json),
             Action::SymlinkPublishIfAbsent => host(order, orbit_executor_host::symlink_publish_if_absent, applied),
             Action::SystemdGuestServiceRead => instance(order, orbit_executor_instance::guest_process_read, json),
+            Action::SystemdGuestServiceObserve => instance(order, orbit_executor_instance::guest_process_read, json),
             Action::SystemdGuestServiceStart => instance(order, orbit_executor_instance::guest_process_start, json),
             Action::SystemdGuestServiceStop => instance(order, orbit_executor_instance::guest_process_stop, json),
             Action::SystemdManagerEnsure => host(order, orbit_executor_host::manager_ensure, applied),
@@ -282,6 +284,9 @@ impl Run for Families {
                 orbit_executor_instance::t3_thread_send(&system, order, std::path::Path::new(&recipient))
                     .map_or_else(|failure| Outcome::failed(failure.code), json)
             }
+            Action::TaskCheckOutputRead => host(order, orbit_executor_host::check_output_read, json),
+            Action::TaskCheckPathClear => host(order, orbit_executor_host::check_path_clear, json),
+            Action::TaskCheckReceiptRead => host(order, orbit_executor_host::check_receipt_read, json),
             Action::TcpConnectRead => host(order, orbit_executor_host::tcp_connect_read, json),
             Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TcpSendQueueRead => host(order, orbit_executor_host::tcp_send_queue_read, json),
