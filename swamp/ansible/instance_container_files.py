@@ -35,6 +35,9 @@ completed entries (`t3_restart` mode, from instance-folder.yml). Right before ea
 thread, subagents and side chats included: a T3 with an open run, or whose runs cannot be read while its unit is active, does not
 restart and stays on the list until a converge finds it idle. A frozen or stopped container stays on the list; a vanished container leaves it. A run
 that fails between the reload and the restart leaves outstanding entries, so a later converge restarts them.
+A container whose Incus call fails while Incus confirms it is still in the listed state gets one more try after a short pause: a
+busy container's SFTP or exec answer can fail once (node:converge 55208 on beast failed this step on one such call, and the same
+input passed again later). Only a second failure fails the run.
 A stopped container reads the drop-in at its next boot, and a
 frozen one, which refuses `incus exec`, at the first converge that finds it running and its unit not reloaded (NeedDaemonReload). The agent-owned files of a create (T3's settings, `.claude.json`,
 Codex's configuration) are T3's and the agents' to change, so this mode never writes them.
@@ -49,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # The names the dynamic linker lists: a library's soname, with at most one version number after `.so`.
@@ -395,9 +399,14 @@ def names(projects, machine_names, code):
     return 0
 
 
-def t3_entry(entry, project, name, label, status, pending, state_file, summary):
+# The pause before the one retry of a container whose Incus call failed while it stayed in its listed state.
+T3_RETRY_SECONDS = 3
+
+
+def t3_entry(entry, project, name, label, status, pending, state_file, summary, retried=False):
     """One container's drop-ins in `status`. A container listed as running that Incus confirms has stopped or frozen since gets the
-    work of that state; a confirmed-gone one is skipped."""
+    work of that state; a confirmed-gone one is skipped. One that Incus confirms is still in `status` gets the whole entry once more
+    after T3_RETRY_SECONDS; every step of it rereads what it changes, so the retry repeats nothing that already took."""
     try:
         changed = False
         for file in entry["files"]:
@@ -425,7 +434,10 @@ def t3_entry(entry, project, name, label, status, pending, state_file, summary):
         if state == "gone":
             summary["gone"].append(label)
         elif status == "Running" and state in NOT_RUNNING:
-            t3_entry(entry, project, name, label, state, pending, state_file, summary)
+            t3_entry(entry, project, name, label, state, pending, state_file, summary, retried)
+        elif state == status and not retried:
+            time.sleep(T3_RETRY_SECONDS)
+            t3_entry(entry, project, name, label, status, pending, state_file, summary, retried=True)
         else:
             summary["failed"].append(f"{label}: {failure}")
 

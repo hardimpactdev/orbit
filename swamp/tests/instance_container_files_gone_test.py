@@ -24,10 +24,12 @@ PROJECT = "orbit-instances"
 class Incus:
     """Answers the Incus calls of the passes from a set of containers. `delete_at` deletes a container at its first per-container call,
     after the pass listed it, as a destroy admitted beside the converge does; `stop_at` stops it there, as the destroy's stop or an idle
-    sleep does: it still exists and refuses `incus exec`. `broken` containers exist but refuse every write."""
+    sleep does: it still exists and refuses `incus exec`. `broken` containers exist but refuse every write. `flaky` containers stay
+running and fail their first per-container call once, as a busy container's file API can, then answer as usual."""
 
-    def __init__(self, names, delete_at=(), broken=(), stop_at=(), runs=None):
+    def __init__(self, names, delete_at=(), broken=(), stop_at=(), runs=None, flaky=()):
         self.names, self.delete_at, self.broken, self.known = set(names), set(delete_at), set(broken), set(names)
+        self.flaky = set(flaky)
         self.stop_at, self.stopped = set(stop_at), set()
         # The open runs each container's server lists (T3_OPEN_RUNS); a container named here runs its T3.
         self.runs = runs or {}
@@ -58,6 +60,9 @@ class Incus:
             self.stopped.add(name)
         if name not in self.names:
             return self.missing(name)
+        if name in self.flaky:
+            self.flaky.discard(name)
+            return subprocess.CompletedProcess(argv, 1, "", "Error: Failed getting instance SFTP connection: EOF\n")
         if name in self.stopped and args[0] == "exec":
             return subprocess.CompletedProcess(argv, 1, "", "Error: Instance is not running\n")
         if name in self.broken and args[0] in ("file", "exec") and (args[1] in ("push", "create") or args[0] == "exec"):
@@ -80,6 +85,9 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         hashed = patch.object(FILES, "subject_hash", return_value="0a1b2c3d")
         hashed.start()
         self.addCleanup(hashed.stop)
+        pause = patch.object(FILES, "T3_RETRY_SECONDS", 0, create=True)
+        pause.start()
+        self.addCleanup(pause.stop)
 
     def run_pass(self, incus, call):
         out = io.StringIO()
@@ -122,6 +130,14 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         code, summary = self.t3(Incus(["a", "b", "c"], broken=["c"]))
         self.assertEqual((code, summary["error_code"]), (1, "instance.host_unavailable"))
         self.assertEqual(([line.split(":")[0] for line in summary["failed"]], summary["gone"]), ([f"{PROJECT}/c"], []))
+
+    def test_the_t3_pass_retries_a_container_whose_incus_call_fails_once_while_it_stays_running(self):
+        # node:converge 55208 on beast: one Incus call into a running container failed once, and the whole Node converge failed.
+        code, summary = self.t3(Incus(["a", "b", "c"], flaky=["b"]))
+        self.assertEqual(code, 0, summary)
+        self.assertEqual((summary["failed"], summary["gone"]), ([], []))
+        self.assertIn(f"{PROJECT}/b/etc/systemd/system/t3.service.d/orbit.conf", summary["written"])
+        self.assertIn({"project": PROJECT, "name": "b"}, summary["reload"])
 
     def test_the_t3_restart_drops_a_deleted_container_and_keeps_a_failed_one(self):
         state = self.root / "t3-restart.json"
