@@ -430,7 +430,9 @@ pub(crate) fn dotenv_names(bytes: &[u8]) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
     for line in bytes.split(|byte| *byte == b'\n') {
         let blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
-        let skip = |bytes: &[u8]| bytes.iter().position(|byte| !blank(byte)).map_or(&[][..], |start| &bytes[start..]);
+        fn skip(bytes: &[u8]) -> &[u8] {
+            bytes.iter().position(|byte| *byte != b' ' && *byte != b'\t').map_or(&[][..], |start| &bytes[start..])
+        }
         let mut rest = skip(line);
         if let Some(after) = rest.strip_prefix(b"export").filter(|after| after.first().is_some_and(blank)) {
             rest = skip(after);
