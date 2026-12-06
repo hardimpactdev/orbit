@@ -99,16 +99,19 @@ ROOT = plan.ROOT
 
 # Unconditional infrastructure and policy: explicit exceptions so new jobs cannot evade the table.
 NON_CHECKS = {'ci-policy', 'changes', 'gateway-release', 'required', 'cli-release', 'proof-run', 'proof-eligibility', 'delivery', 'main-required',
+              'standalone-proof-plan', 'standalone-proof-inert', 'standalone-proof',
               'main-release-inputs', 'gateway-test-caches', 'web-test-caches', 'agent-test-caches', 'agent-release-cache'}
 OTHER_DEPENDENCIES = {'required', 'cli-release', 'proof-run', 'delivery', 'main-required', 'main-release-inputs', 'gateway-test-caches', 'web-test-caches',
+                      'standalone-proof-inert', 'standalone-proof',
                       'agent-test-caches', 'agent-release-cache'}
 # Jobs that gate nothing and may pass the 4 minutes of a check: nobody waits for them.
-UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30}
+# The standalone proof in shadow (ADR 0277): it gates nothing while in shadow; a slot wait, the copy and at most 60 minutes of cases.
+UNGATED_LIMITS = {'proof-run': 275, 'agent-test-caches': 5, 'agent-release-cache': 30, 'standalone-proof': 120}
 PROOF_GATE_TIMEOUT = "${{ vars.ORBIT_PROOF_ENABLED == 'true' && github.event_name == 'pull_request' && needs.changes.outputs.proof_run == 'true' && 275 || 2 }}"
 RUST_GATEWAY_JOBS = {
     'rust-gateway', 'rust-gateway/fmt', 'rust-gateway/clippy', 'rust-gateway/archive',
     'rust-gateway/test', 'rust-gateway/release', 'rust-gateway/release/build',
-    'main-rust-gateway', 'main-rust-gateway/build',
+    'main-rust-gateway', 'main-rust-gateway/build', 'standalone-proof-binary', 'standalone-proof-binary/build',
 }
 FIXTURES_CONDITION = "${{ !inputs.changed-only && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}"
 
