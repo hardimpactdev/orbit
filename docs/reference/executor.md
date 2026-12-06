@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline, and agent `0.36.0` adds `host`: moving a Node's firewall to Orbit's nftables table composes host primitives on any Linux Node ([Migration](/reference/firewall-nftables#migration)). Roles add their own families. `app-dev` adds `docker`, `git`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns`. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |

@@ -14,7 +14,7 @@ it('enables proof on managed Linux Nodes and adds firewall from agent 0.16.0', f
 
     expect($intent('0.15.0'))->toMatchArray(['skip' => null, 'enabled' => "proof\n"])
         ->and($intent('0.16.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nproof\n"])
-        ->and($intent('0.56.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nproof\n"]);
+        ->and($intent('0.56.0'))->toMatchArray(['skip' => null, 'enabled' => "firewall\nhost\nproof\n"]);
 })->with([
     'production app' => [[RoleName::AppProd]],
     'production app and router' => [[RoleName::AppProd, RoleName::Router]],
@@ -105,9 +105,10 @@ it('enables the host primitives where Route steps run, app-dev and vpn, only onc
         ->toBe("firewall\nhost\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("dns\nfirewall\nproof\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("dns\nfirewall\nhost\nproof\n")
-        // The Gateway's own Node and app-prod run no Route step, so they get no host primitive.
-        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
-        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nproof\n");
+        // Every Linux Node gets the host primitives from 0.36.0: the firewall migration composes them on any Node.
+        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
+        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n");
 });
 
 it('enables the Incus primitives on app-dev, the role that runs Incus instances, only once the pinned delivery knows the incus family', function () use ($artifacts): void {
@@ -117,7 +118,7 @@ it('enables the Incus primitives on app-dev, the role that runs Incus instances,
         ->toBe("firewall\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         // A VPN Node and the Gateway's own Node hold no Incus instance.
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("dns\nfirewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nproof\n");
+        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.39.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n");
 });
 
 it('enables the Docker and Git primitives on app-dev only once the pinned delivery is agent 0.42.0, the first pin that carries them', function () use ($artifacts): void {
@@ -126,7 +127,7 @@ it('enables the Docker and Git primitives on app-dev only once the pinned delive
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)
         ->toBe("docker\nfirewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("dns\nfirewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("firewall\nproof\n");
+        ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n");
 });
 
 it('enables only families the agent executor knows, so strict systemd.unit.ensure rides the host family as a reported feature', function () use ($artifacts): void {
@@ -136,7 +137,7 @@ it('enables only families the agent executor knows, so strict systemd.unit.ensur
     $known = ['dns', 'docker', 'firewall', 'git', 'host', 'incus', 'instance', 'power', 'process', 'proof', 'route'];
     $families = array_merge(NodeExecutorInput::LinuxFamilies, array_keys(NodeExecutorInput::FamilySince), ...array_values(NodeExecutorInput::RoleFamilies));
 
-    expect(NodeExecutorInput::LinuxFamilies)->toBe(['firewall', 'proof'])
+    expect(NodeExecutorInput::LinuxFamilies)->toBe(['firewall', 'host', 'proof'])
         ->and(array_values(array_diff(array_unique($families), $known)))->toBe([])
         ->and(NodeExecutorInput::FamilySince)->not->toHaveKey('systemd.unit.strict')
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? '')

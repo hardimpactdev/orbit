@@ -58,11 +58,13 @@ final readonly class NodeExecutorInput
     /**
      * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
      * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
-     * firewall rule can name any Node, so the family does not depend on a role. `proof` lets every managed Node run signed proof orders.
+     * firewall rule can name any Node, so the family does not depend on a role. `host` holds the host primitives that move a Node's
+     * firewall to Orbit's nftables table (the boot unit, ufw's unit, Docker's daemon key and the backend flag;
+     * docs/reference/firewall-nftables.md#migration), which any Linux Node may need. `proof` lets every managed Node run signed proof orders.
      *
      * @var list<string>
      */
-    public const array LinuxFamilies = ['firewall', 'proof'];
+    public const array LinuxFamilies = ['firewall', 'host', 'proof'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
