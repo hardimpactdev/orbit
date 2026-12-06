@@ -154,7 +154,8 @@ jobs:
   - name: package_removed
     dependsOn: [{step: reload_units, condition: {type: succeeded}}, {step: caddy, condition: *done}]
     <<: *effect
-    guard: '${{ inputs.intent.enabled || steps.exists(k, steps[k].status in ["failed", "cancelled"]) }}'
+    # Only a package Orbit installed (the Gateway's ownership record, `package_owned`); an operator's own exporter stays.
+    guard: '${{ inputs.intent.enabled || !("package_owned" in inputs.intent && inputs.intent.package_owned == true) || steps.exists(k, steps[k].status in ["failed", "cancelled"]) }}'
     task:
       <<: *apply
       behaviorType: '@swamp/cfgmgmt/apt'

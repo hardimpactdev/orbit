@@ -1315,6 +1315,7 @@ def cleanup(run):
     restore_database_recipients(run)
     restore_agent_verifiers(run)
     restart_grafana(run)
+    restart_prometheus(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1994,16 +1995,21 @@ def restore_database_recipients(run):
     run.database_recipients.clear()
 
 
-@registry.step('metrics_fixture', ('setup',), {'on'}, {'enabled'}, lock='global')
+@registry.step('metrics_fixture', ('setup',), {'on'}, {'enabled', 'converge'}, lock='global')
 def metrics_fixture(run, args):
     """Batch setup only: the Metrics fixture through Orbit's own paths (fleet.metrics_fixture). `enabled: false` stops after the family
-    selection and the recipient enrollment, for the cases of a Gateway without a Metrics role."""
+    selection and the recipient enrollment, for the cases of a Gateway without a Metrics role. `converge` lists exporter members that
+    then get a base converge (fleet.base_converge)."""
     node = nodes_of(run, 'metrics_fixture', args['on'])[0]
     enabled = args.get('enabled', True)
     if type(enabled) is not bool:
         raise Infra('metrics_fixture enabled is true or false')
+    members = nodes_of(run, 'metrics_fixture', args.get('converge', []))
     try:
         fleet_module.metrics_fixture(run.fleet, node, enabled)
+        # The members' host family arrives only with a base converge; in the same step, so the batch setup deadline spans both.
+        for member in members:
+            fleet_module.base_converge(run.fleet, member)
     except fleet_module.FleetError as error:
         raise Infra(f'metrics_fixture {node}: {error}') from None
     return []
@@ -2106,6 +2112,138 @@ def start_grafana(run, node):
 def restart_grafana(run):
     for node in sorted(run.__dict__.get('grafana_stopped', set())):
         start_grafana(run, node)
+
+
+PROMETHEUS_CONTAINER = 'orbit-metrics-prometheus'
+SCRAPE_SECONDS = 120
+
+
+# The facts metrics_scrape waits for, checked on the Metrics Node: argv[1] is {"started", "up", "absent", "others_up"}.
+SCRAPE_CHECK = r"""
+import json, subprocess, sys, urllib.request
+wanted = json.loads(sys.argv[1])
+started = subprocess.run(['docker', 'inspect', '--format', '{{.State.StartedAt}}', 'orbit-metrics-prometheus'], capture_output=True, text=True).stdout.strip()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+targets = json.load(opener.open('http://127.0.0.1:9090/api/v1/targets?state=active', timeout=10))['data']['activeTargets']
+health = {(t.get('labels') or {}).get('instance'): t.get('health') for t in targets}
+ok = (wanted['started'] in (None, started) and all(health.get(t) == 'up' for t in wanted['up'])
+      and not any(t in health for t in wanted['absent'])
+      and (not wanted['others_up'] or all(h == 'up' for t, h in health.items() if t not in wanted['up'])))
+sys.exit(0 if ok else 1)
+"""
+SCRAPE_WAIT = 'until python3 -c "$2" "$1" 2>/dev/null; do sleep 5; done'
+
+
+@registry.step('prometheus_down', ('setup', 'act'), {'on'}, set(), lock='global')
+def prometheus_down(run, args):
+    """Case input, an outside fault: stop the Metrics Node's Prometheus container. The case's cleanup starts it again."""
+    node = nodes_of(run, 'prometheus_down', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['docker', 'stop', '--time', '5', PROMETHEUS_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'prometheus_down {node}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.setdefault('prometheus_stopped', set()).add(node)
+    return []
+
+
+@registry.step('prometheus_up', ('act',), {'on'}, set())
+def prometheus_up(run, args):
+    """Start the Metrics Node's Prometheus container again after prometheus_down, and wait until it answers its readiness check."""
+    start_prometheus(run, nodes_of(run, 'prometheus_up', args['on'])[0])
+    return []
+
+
+def start_prometheus(run, node):
+    done = run.fleet.sh(node, shlex.join(['docker', 'start', PROMETHEUS_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'cannot start Prometheus on {node} again: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.get('prometheus_stopped', set()).discard(node)
+    ready = run.fleet.sh(node, 'timeout 120 sh -c "until curl -fsS --noproxy \\* --max-time 5 http://127.0.0.1:9090/-/ready >/dev/null; do sleep 2; done"', timeout=130)
+    if ready.returncode:
+        raise Infra(f'Prometheus on {node} did not come back after prometheus_up')
+
+
+def restart_prometheus(run):
+    for node in sorted(run.__dict__.get('prometheus_stopped', set())):
+        start_prometheus(run, node)
+
+
+def node_address(run, node):
+    listed = run.fleet.api({'method': 'GET', 'path': f"/api/v1/nodes/{run.fleet.nodes[node]['node_id']}", 'body': None, 'headers': {},
+                            'follow': None, 'seconds': 30})
+    address = ((listed.get('body') or {}).get('data') or {}).get('wireguard_ip') if listed.get('status') == 200 else None
+    if not isinstance(address, str) or not re.fullmatch(r'[0-9.]+', address):
+        raise Infra(f"cannot read {node}'s WireGuard address: HTTP {listed.get('status')}")
+    return address
+
+
+def prometheus_facts(run, node):
+    """The Prometheus container's StartedAt and its active targets as {"<host>:<port>": health}, read on the Metrics Node."""
+    started = run.fleet.sh(node, shlex.join(['docker', 'inspect', '--format', '{{.State.StartedAt}}', PROMETHEUS_CONTAINER]), timeout=30)
+    if started.returncode or not started.stdout.strip():
+        raise Infra(f'metrics_scrape {node}: cannot inspect {PROMETHEUS_CONTAINER}: {started.stderr.strip()[-200:]}')
+    listed = run.fleet.sh(node, "curl -fsS --noproxy '*' --max-time 10 'http://127.0.0.1:9090/api/v1/targets?state=active'", timeout=20)
+    try:
+        targets = json.loads(listed.stdout)['data']['activeTargets'] if listed.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        targets = None
+    if not isinstance(targets, list):
+        raise Infra(f'metrics_scrape {node}: Prometheus answered no target list')
+    health = {}
+    for target in targets:
+        instance = (target.get('labels') or {}).get('instance') or (target.get('discoveredLabels') or {}).get('__address__')
+        if isinstance(instance, str):
+            health[instance] = target.get('health')
+    return {'started': started.stdout.strip(), 'targets': health}
+
+
+@registry.step('metrics_scrape', ('setup', 'act', 'expect'), {'on'}, {'save', 'expect'})
+def metrics_scrape(run, args):
+    """Prometheus on the Metrics Node `on`. `save: NAME` keeps its container's StartedAt and targets. `expect` waits up to
+    SCRAPE_SECONDS for: `started: NAME`, the same StartedAt as saved (no restart); `up: {node: [ports]}`, each target healthy;
+    `absent: {node: [ports]}`, no such target; `others_up: true`, every other target healthy."""
+    node = nodes_of(run, 'metrics_scrape', args['on'])[0]
+    if 'save' in args:
+        name = args['save']
+        if not isinstance(name, str) or not name.isidentifier():
+            raise Infra('metrics_scrape save is a name')
+        facts = prometheus_facts(run, node)
+        run.__dict__.setdefault('prometheus_saved', {})[name] = facts
+        run.evidence_text(f'prometheus-{name}.json', json.dumps(facts, indent=2, sort_keys=True))
+        return []
+    expect = args.get('expect')
+    if not isinstance(expect, dict) or not expect or set(expect) - {'started', 'up', 'absent', 'others_up'}:
+        raise Infra('metrics_scrape needs save, or expect with started, up, absent or others_up')
+    saved = None
+    if 'started' in expect:
+        saved = run.__dict__.get('prometheus_saved', {}).get(expect['started'])
+        if saved is None:
+            raise Infra(f"metrics_scrape: nothing saved as {expect['started']}")
+    named = {}
+    for key in ('up', 'absent'):
+        for member, ports in (expect.get(key) or {}).items():
+            address = node_address(run, nodes_of(run, 'metrics_scrape', member)[0])
+            named.setdefault(key, []).extend(f'{address}:{int(port)}' for port in ports)
+
+    def failures(facts):
+        found = []
+        if saved is not None and facts['started'] != saved['started']:
+            found.append(f"Prometheus restarted: StartedAt {saved['started']} -> {facts['started']}")
+        found += [f'{target} is {facts["targets"].get(target, "not a target")}, expected up' for target in named.get('up', [])
+                  if facts['targets'].get(target) != 'up']
+        found += [f'{target} is still a target' for target in named.get('absent', []) if target in facts['targets']]
+        if expect.get('others_up') is True:
+            found += [f'{target} is {health}' for target, health in sorted(facts['targets'].items())
+                      if target not in named.get('up', []) and health != 'up']
+        return found
+
+    # Wait on the Metrics Node, in one bounded shell loop, until the facts hold; then read them once more for the verdict.
+    wanted = {'started': saved['started'] if saved is not None else None, 'up': named.get('up', []), 'absent': named.get('absent', []),
+              'others_up': expect.get('others_up') is True}
+    run.fleet.sh(node, f'timeout {SCRAPE_SECONDS} sh -c {shlex.quote(SCRAPE_WAIT)} sh {shlex.quote(json.dumps(wanted))} {shlex.quote(SCRAPE_CHECK)}',
+                 timeout=SCRAPE_SECONDS + 15)
+    facts = prometheus_facts(run, node)
+    run.evidence_text(f'prometheus-{int(time.time())}.json', json.dumps(facts, indent=2, sort_keys=True))
+    return [f'metrics_scrape {node}: {line}' for line in failures(facts)]
 
 
 ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'

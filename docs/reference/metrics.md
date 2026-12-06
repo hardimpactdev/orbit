@@ -56,7 +56,17 @@ A Node can host an exporter only when it is an active managed Linux Node with a 
 | `disabled` | Any eligible Node except the Metrics Node | No |
 | any | Eligible Metrics Node | Yes |
 
-`orbit metrics:exporter:enable <node>` and `orbit metrics:exporter:disable <node>` (`PUT`/`DELETE /api/v1/metrics/exporters/{node}`) store the preference and return HTTP 202 with an Operation. Preferences survive role changes and a disabled Metrics role. Enable installs exporters, allows the Metrics Node on ports `9100` and `9102`, checks both endpoints (up to 30 seconds), reloads Prometheus via `SIGHUP` (keeping the mounted config inode intact), and waits up to 60 seconds for the target to appear active. Disable reloads Prometheus first so scraping stops before removing exporters.
+`orbit metrics:exporter:enable <node>` and `orbit metrics:exporter:disable <node>` (`PUT`/`DELETE /api/v1/metrics/exporters/{node}`) store the preference and return HTTP 202 with an Operation. Preferences survive role changes and a disabled Metrics role.
+
+Enable runs on the Rust Gateway through the agent executors of the member and the Metrics Node ([Gateway engine](/reference/gateway-engine)). It installs the exporters and allows the Metrics Node on ports `9100` and `9102`. With PHP pools and Caddy, it also writes their status pages and allows `9114` and `9103`. It checks the endpoints, then validates the new configuration with `promtool`. It rewrites `prometheus.yml` through its own inode and reloads Prometheus with `SIGHUP`, so the mounted file stays the same and Prometheus does not restart. It waits for the target to appear active.
+
+Enable changes a managed file only when it is absent or Orbit's: it begins with `# Managed by Orbit`, or holds a digest Orbit renders for that path, such as the pinned binaries. A PHP pool counts as Orbit's when its runtime's identity marker (`/etc/orbit/php-fpm/<user>/orbit.identity`) holds that runtime's identity. Anything else is refused with `metrics.exporter_footprint_foreign` (409) before anything is recorded.
+
+Orbit records that it installed `prometheus-node-exporter` only when an enable's own install step changed the Node. A disable, `metrics:disable` included, removes the package only while that record is set, so an operator's own exporter stays installed.
+
+The allow rules restrict no other Node: the `orbit:wireguard-members` rule already admits every WireGuard member to every port. Narrowing that is a firewall follow-up.
+
+A member or Metrics Node whose executor lacks the actions is refused with `metrics.executor_unavailable` (409); `details.converge` lists the Nodes to converge with `node:converge <node> --base`. Without a Metrics Node, enable records only the preference. Disable reloads Prometheus first so scraping stops before removing exporters.
 
 Each selected Node installs `/etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf` binding to its WireGuard address with `Restart=always`, `RestartSec=2`, `--collector.systemd --collector.systemd.unit-include=orbit-node-worker[.]service`, and textfile directory `/var/lib/prometheus/node-exporter` (used by [`ci-runner`](/reference/node-provisioning#runner-state-for-the-runner-view)).
 
@@ -101,7 +111,7 @@ The Gateway refuses the reset with `metrics.executor_unavailable` (409) before i
 
 - the Node has no WireGuard address;
 - the Node record holds no recipient key;
-- the Node's executor does not report the action. The `metrics` role enables the executor's `host` family, so a converge of the Metrics Node after enable (`orbit node:converge <node> --base`) makes it report the action.
+- the Node's executor does not report the action. Every managed Linux Node enables the executor's `host` family, so a converge of the Metrics Node (`orbit node:converge <node> --base`) makes it report the action.
 
 There is no Swamp path. PHP refuses a reset that does not reach the Rust `metrics` family in the same way.
 
@@ -132,7 +142,8 @@ Metrics endpoints return these error codes:
 | `metrics.node_ineligible`, `metrics.node_inactive` | 409 | Target Node is inactive or ineligible for Metrics. |
 | `metrics.exporter_node_inactive`, `metrics.exporter_node_ineligible` | 409 | Target exporter Node is inactive or ineligible. |
 | `metrics.credentials_missing` | 409 / 422 | Stored Grafana credentials are missing (422 on read, 409 on reset). |
-| `metrics.executor_unavailable` | 409 | The Metrics Node cannot run the credential reset on its executor: no WireGuard address, no recorded recipient key, or no report of `grafana.admin_password.rotate`. Nothing is recorded. |
+| `metrics.executor_unavailable` | 409 | A Node's executor cannot run the reset or the exporter enable. Nothing is recorded. [Credential reset](#credential-reset) and [Exporter selection](#exporter-selection) give the causes. |
+| `metrics.exporter_footprint_foreign` | 409 | An exporter enable found a PHP pool or managed path that Orbit did not render. Nothing is recorded. |
 | `node.role_conflict` | 409 / 422 | Metrics role is already assigned, or attempted to disable the Metrics Node's own exporter. |
 | `metrics.platform_unsupported` | 422 | Target Node is not Linux. |
 | `metrics.force_required` | 422 | `--force` was omitted on `metrics:disable`. |

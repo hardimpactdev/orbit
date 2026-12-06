@@ -51,6 +51,10 @@
 - name: Ensure the agent unit's supplementary group
   when: *manual_only
   ansible.builtin.group: { name: orbit-env, system: true, state: present }
+# The agent and the executor reach systemd only over the system bus, so the bus comes before the agent starts.
+- name: Reconcile the system bus
+  when: *manual_only
+  ansible.builtin.import_tasks: node-system-bus.yml
 - name: Start the agent and restart only for managed changes
   when: *manual_only
   ansible.builtin.systemd:

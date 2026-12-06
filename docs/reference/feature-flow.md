@@ -18,7 +18,7 @@ These two terms separate Orbit-owned files from user workloads on a Node:
 
 ## The proof CI
 
-`proof-run` in `.github/workflows/ci.yml` runs [`orbit proof:run`](/cli/proof/run) via `bin/ci-proof-run` on a self-hosted runner enrolled in the private network ([The proof run job](/reference/implementation-loop#the-proof-run-job)). When enabled (`ORBIT_PROOF_ENABLED=true`), a selected proof is part of `Required checks` and blocks merge; there is no report-only mode ([ADR 0262](/decisions/0262-prove-changed-operations-on-the-pull-request)). Execution on the Gateway is controlled separately by `proof.execution` ([the execution switch](/cli/proof/run#the-execution-switch)).
+No Gateway Operation runs a proof ([ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)): `POST /api/v1/proof/run` answers `410 proof.retired`, and CI moves to the standalone [proof job](/reference/verification-cases#the-proof-job) in its own copy of the base snapshot. Until that move, `proof-run` in `.github/workflows/ci.yml` runs `orbit proof:run` via `bin/ci-proof-run` on a self-hosted runner enrolled in the private network ([The proof run job](/reference/implementation-loop#the-proof-run-job)). When enabled (`ORBIT_PROOF_ENABLED=true`), a selected proof is part of `Required checks` and blocks merge; there is no report-only mode ([ADR 0262](/decisions/0262-prove-changed-operations-on-the-pull-request)). 
 
 ### How `proof-run` executes
 

@@ -52,6 +52,7 @@ tools/swamp-proof-guest/vault-seed.mjs                     vault:setup
 # the analytics replacement container shares.
 apps/agent/crates/docker/src/process*.rs                   analytics:update process:create
 apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update process:create
+
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove
 apps/cli/app/Support/CommandVocabulary/firewall.php        firewall:allow firewall:deny firewall:list firewall:remove

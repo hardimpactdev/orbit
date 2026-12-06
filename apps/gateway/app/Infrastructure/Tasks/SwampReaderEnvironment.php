@@ -6,6 +6,7 @@ namespace App\Infrastructure\Tasks;
 
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Tasks\SwampReaderCredential;
+use Closure;
 use Dotenv\Dotenv;
 use RuntimeException;
 use Throwable;
@@ -15,14 +16,24 @@ final readonly class SwampReaderEnvironment
 {
     private const array Keys = ['ORBIT_SWAMP_READ_TOKEN', 'ORBIT_SWAMP_READ_TOKEN_NAME', 'ORBIT_SWAMP_READ_TOKEN_EXPIRES_AT'];
 
+    /**
+     * `$path` names another env file than the layout's shared one: a plain checkout's own `.env` (ForgeSettings). `$rename` replaces
+     * rename(2) in tests; it returns null on success, 'busy' for EBUSY and 'failed' otherwise. `$backups` puts the private backup in
+     * that folder instead of next to the env file: a plain checkout's `apps/gateway/` is a Git workspace, so its backups go to storage.
+     *
+     * @param  (Closure(string, string): ?string)|null  $rename
+     */
     public function __construct(
         private GatewayReleaseLayout $layout,
         private string $guestProjection = '/opt/orbit-gateway-environment',
+        private ?string $path = null,
+        private ?Closure $rename = null,
+        private ?string $backups = null,
     ) {}
 
     public function contents(): string
     {
-        $path = $this->layout->environmentPath();
+        $path = $this->path ?? $this->layout->environmentPath();
         clearstatcache(true, $path);
         if (is_link($path) && readlink($path) === $this->guestProjection.'/gateway.env') {
             $this->privateDirectory($this->guestProjection);
@@ -101,17 +112,17 @@ final readonly class SwampReaderEnvironment
                 throw new RuntimeException('The edit would change another Gateway setting.');
             }
         }
-        $path = $this->layout->environmentPath();
+        $path = $this->path ?? $this->layout->environmentPath();
         if (is_link($path)) {
             throw new RuntimeException('Install Gateway credentials on the host.');
         }
         $suffix = now()->utc()->format('Ymd\THis\Z').'-'.bin2hex(random_bytes(8));
-        $backup = $path.'.before-swamp-'.$suffix;
+        $backup = $this->backups === null ? $path.'.before-swamp-'.$suffix : $this->backupFolder().'/'.basename($path).'.before-swamp-'.$suffix;
         $temporary = dirname($path).'/.gateway.env.swamp-'.$suffix;
         $this->writePrivate($backup, $original);
         try {
             $this->writePrivate($temporary, $updated);
-            $this->publish($temporary, $path, $original);
+            $this->publish($temporary, $path, $original, $backup);
         } finally {
             if (is_file($temporary)) {
                 @unlink($temporary);
@@ -130,12 +141,22 @@ final readonly class SwampReaderEnvironment
         }
     }
 
-    private function publish(string $temporary, string $path, #[\SensitiveParameter] string $original): void
+    private function publish(string $temporary, string $path, #[\SensitiveParameter] string $original, string $backup): void
     {
         $directory = dirname($path).'/.gateway-release-environment';
         clearstatcache(true, $directory);
         if (! file_exists($directory) && ! is_link($directory) && ! $this->layout->usesContainers()) {
-            if (! @rename($temporary, $path)) {
+            $failure = $this->move($temporary, $path);
+            if ($failure === 'busy') {
+                // A nested fleet's Gateway gets its `.env` as a bind mount, which rename(2) cannot replace (EBUSY). Rewrite the same
+                // inode instead, as gateway-swamp-remint.yml does; the private backup is already written.
+                $contents = @file_get_contents($temporary);
+                if ($contents === false) {
+                    throw new RuntimeException('Cannot publish the host settings.');
+                }
+                $this->rewrite($path, $contents, $backup);
+                @unlink($temporary);
+            } elseif ($failure !== null) {
                 throw new RuntimeException('Cannot publish the host settings.');
             }
 
@@ -173,6 +194,55 @@ final readonly class SwampReaderEnvironment
                 @unlink($staged);
             }
             fclose($lock);
+        }
+    }
+
+    /** rename(2): null on success, 'busy' when the target is a mount point (EBUSY), 'failed' otherwise. */
+    private function move(string $from, string $to): ?string
+    {
+        if ($this->rename !== null) {
+            return ($this->rename)($from, $to);
+        }
+        error_clear_last();
+        if (@rename($from, $to)) {
+            return null;
+        }
+
+        return str_contains(error_get_last()['message'] ?? '', 'Device or resource busy') ? 'busy' : 'failed';
+    }
+
+    /** The private backup folder, made 0700 when missing. */
+    private function backupFolder(): string
+    {
+        $folder = (string) $this->backups;
+        $mask = umask(0077);
+        try {
+            if (! is_dir($folder) && ! @mkdir($folder, 0700, true) && ! is_dir($folder)) {
+                throw new RuntimeException('Cannot create the private env backup folder.');
+            }
+        } finally {
+            umask($mask);
+        }
+        $this->privateDirectory($folder);
+
+        return $folder;
+    }
+
+    /** Replace the contents of the existing file, keeping its inode, owner and mode. A failure names the backup to restore. */
+    private function rewrite(string $path, #[\SensitiveParameter] string $contents, string $backup): void
+    {
+        $handle = @fopen($path, 'r+');
+        if ($handle === false) {
+            throw new RuntimeException("Cannot rewrite the host settings; the previous file is unchanged, its backup is {$backup}.");
+        }
+        try {
+            if (! flock($handle, LOCK_EX) || ! ftruncate($handle, 0) || ! rewind($handle)
+                || fwrite($handle, $contents) !== strlen($contents) || ! fflush($handle) || ! fsync($handle)) {
+                throw new RuntimeException("Cannot rewrite the host settings; restore {$path} from {$backup}.");
+            }
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
         }
     }
 

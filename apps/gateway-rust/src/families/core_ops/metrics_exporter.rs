@@ -8,6 +8,31 @@ pub fn for_kind(kind: &str) -> bool {
     matches!(kind, "metrics.exporter_enable" | "metrics.exporter_disable")
 }
 
+/// The receipt-bound plan of an exporter change: its member and Metrics Node steps.
+pub const RECEIPT_PLAN: &str = "metrics.exporter_enable.r1";
+
+/// Whether the Operation carries a receipt plan of its own kind, rather than the preference-only local plan.
+pub(super) async fn receipt_bound(id: i64) -> laravel::Result<bool> {
+    let state = crate::activity_http::gateway_db()?
+        .query("select state from operations where id = ?")
+        .bind(id)
+        .scalar::<String>()
+        .await?
+        .and_then(|state| serde_json::from_str::<Value>(&state).ok());
+    Ok(state.is_some_and(|state| state["engine"]["receipt_plan"].is_object()))
+}
+
+/// Receipts belong to receipt-bound exporter plans; the preference-only plan sends no order.
+pub(super) async fn on_receipt(node: i64, line: Value) -> laravel::Result<()> {
+    let Some((id, _)) = crate::engine::receipt_step(&line)? else {
+        return Ok(());
+    };
+    if receipt_bound(id).await? {
+        super::super::receipt_plan::on_receipt(node, line).await?;
+    }
+    Ok(())
+}
+
 #[derive(laravel::db::FromRow)]
 struct Operation {
     kind: String,
