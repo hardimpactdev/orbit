@@ -20,6 +20,7 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
+  "case:switch-during-read": "A release switch that lands between the import's before and after selection reads. production_release makes one release of one commit (a second use binds it), so no second release exists to switch to, and the release read takes under a second, so no product path can time a switch into it without fault injection. The Rust unit tests in instance_fleet/env_import.rs cover it: a switch in progress (an operation record neither retired nor cleaned) and a switch that ran and switched back (the same live link, changed records) both fail env.import_unconfirmed."
   "case:rewritten-mid-read": "Needs a .env rewritten between two 32 KiB range reads. Every range must name the first range's size and digest (instance_fleet/env_import.rs `File::matches`), or the import fails env.import_unconfirmed."
   "case:root-placement": "A placement whose execution user is root needs a Node whose SSH user is root. The Rust read guards uid 0 as any other owner; host_placement's unit test covers the admitted root placement."
 
