@@ -143,18 +143,17 @@ final readonly class StartInstanceCloneAction
             $rust = app(RustInstanceClone::class);
             if (($capture = $rust->capture($candidate, $target, $input)) !== null) {
                 $bound = [...$input, 'rust_clone' => $capture];
-                if (($steps = $rust->steps($bound)) !== null) {
-                    $operation = $this->operations->execute('instance.clone', 'instance', $target->id, $node->id,
-                        $bound, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $target->id), start: false);
-                    if ($operation->wasRecentlyCreated) {
-                        RouteWriteNodes::refuseBesideEngine($operation);
-                        if (app(RoutePublicationHolds::class)->admit($operation)) {
-                            $rust->bind($operation, $steps);
-                        }
+                $steps = $rust->steps($bound);
+                $operation = $this->operations->execute('instance.clone', 'instance', $target->id, $node->id,
+                    $bound, $caller, $requestId, lockKey: OperationStore::lockKey('instance', $target->id), start: false);
+                if ($operation->wasRecentlyCreated) {
+                    RouteWriteNodes::refuseBesideEngine($operation);
+                    if (app(RoutePublicationHolds::class)->admit($operation)) {
+                        $rust->bind($operation, $steps);
                     }
-
-                    return $operation;
                 }
+
+                return $operation;
             }
 
             return $this->operations->execute('instance.clone', 'instance', $target->id, $node->id, $input, $caller, $requestId);

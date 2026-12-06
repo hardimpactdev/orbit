@@ -76,9 +76,9 @@ final readonly class RustInstanceClone
     }
 
     /** @param array<string,mixed> $input
-     * @return array<string,array<string,mixed>>|null
+     * @return array<string,array<string,mixed>>
      */
-    public function steps(array $input): ?array
+    public function steps(array $input): array
     {
         try {
             $reply = Http::withoutRedirecting()->connectTimeout(1)->timeout(5)
@@ -143,7 +143,7 @@ final readonly class RustInstanceClone
             if ($current->status !== OperationStatus::Queued || isset($current->state['swamp_run_id'])) {
                 return;
             }
-            $steps = $this->steps($current->input) ?? throw self::unavailable();
+            $steps = $this->steps($current->input);
             $this->bind($current, $steps, promoted: true);
         });
     }
