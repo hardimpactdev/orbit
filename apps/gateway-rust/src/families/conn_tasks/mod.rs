@@ -10,7 +10,6 @@ mod environment_renew;
 pub(crate) mod environment_restart;
 pub(crate) mod executor;
 pub(crate) mod project;
-pub(crate) mod proof;
 mod task_copy_completion;
 pub(crate) mod tasks_check;
 pub(crate) mod tasks_copy_turn;

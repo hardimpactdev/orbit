@@ -42,9 +42,9 @@ final readonly class MetricsExporterOperationProjection implements DirectOperati
                 throw new RuntimeException('metrics.receipt_outcome_invalid');
             }
 
-            // Orbit owns the package only when its own install step ran and changed the Node.
+            // Orbit owns the package only when its own install step ran: admission plans that step only for an absent package.
             $install = OperationEngineStep::query()->where('operation_id', $current->id)->where('name', 'install-exporter-package')->first();
-            if ($install !== null && $install->status === 'done' && $install->output !== null && $install->output !== '0') {
+            if ($install !== null && $install->status === 'done') {
                 $this->ownership->record(ValidatedData::integer($current->input['exporter_node_id']));
             }
             $this->apply($current, [
