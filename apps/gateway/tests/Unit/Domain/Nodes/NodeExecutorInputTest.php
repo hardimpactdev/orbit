@@ -94,7 +94,7 @@ it('installs the executor on the Gateway\'s own Node, so it joins the bus and re
 it('enables the host family on a Metrics Node, for the Grafana credential reset, once the pinned delivery knows it', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.35.0')['enabled'] ?? null)->toBe("firewall\nproof\n")
         ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::Metrics], $artifacts, ['k'], '0.36.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
-        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("firewall\nhost\nproof\n");
+        ->and(NodeExecutorInput::intent('4', 'orbit', 'executor-linux-x86_64', [RoleName::AppProd, RoleName::Metrics], $artifacts, ['k'], '0.56.0')['enabled'] ?? null)->toBe("firewall\ngit\nhost\nproof\nroute\n");
 });
 
 it('installs the executor on a VPN Node for the private DNS records once the pinned delivery knows the dns family', function () use ($artifacts): void {
