@@ -229,6 +229,19 @@ class StandaloneProofTest(unittest.TestCase):
         self.assertEqual(incus.copies, {})
         self.assertEqual(sorted(incus.volumes), ['inner-ci-proof-3-1-in-flight', 'inner-other'])
 
+    def test_the_sweep_ages_an_unlabelled_copy_by_its_incus_creation_time(self):
+        # A run cancelled during `incus copy` leaves a copy without the user.ci-proof.created label.
+        incus = FakeIncus()
+        now = datetime.datetime(2026, 12, 6, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+        incus.copies = {
+            'ci-proof-1-1-old': {'name': 'ci-proof-1-1-old', 'created_at': '2026-12-06T05:00:00Z', 'config': {}},
+            'ci-proof-2-1-young': {'name': 'ci-proof-2-1-young', 'created_at': '2026-12-06T11:30:00Z', 'config': {}},
+            'ci-proof-3-1-unknown': {'name': 'ci-proof-3-1-unknown', 'config': {}},
+        }
+        removed = ci_proof.sweep(incus, None, 3, now)
+        self.assertEqual(removed, ['ci-proof-1-1-old'])
+        self.assertEqual(sorted(incus.copies), ['ci-proof-2-1-young', 'ci-proof-3-1-unknown'])
+
     def test_copy_names_are_unique_per_run_and_fit_incus(self):
         name = ci_proof.copy_name('123456789012', '3', 'websocket:app:rotate:' + 'x' * 80)
         self.assertTrue(name.startswith('ci-proof-123456789012-3-websocket-app-rotate'))

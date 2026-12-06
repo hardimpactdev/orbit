@@ -2,3 +2,4 @@
 swamp/proof/process/create.cases.yaml                    process:create
 apps/gateway/app/Domain/Processes/RustProcessLifecycle.php process:create
 apps/agent/crates/host/src/file.rs                       process:create
+apps/agent/crates/docker/src/pull.rs                     process:create
