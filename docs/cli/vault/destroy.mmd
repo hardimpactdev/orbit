@@ -32,7 +32,7 @@ sequenceDiagram
     %%> What you get:
     %%> - the final result at once; the command ends here without the flow below
   end
-  Note over GW: Check the worker, seal the setup
+  Note over GW: Check, seal the setup
   %%> Requirements:
   %%> - the engine worker advertises `vault.teardown.r1` and runs the pinned CLI; otherwise `vault.worker_unavailable` (409, `details.reason`) before anything is recorded
   %%> What it does:
@@ -42,7 +42,7 @@ sequenceDiagram
   %%> - the task, at once
   %%> Next:
   %%> - the CLI follows the task with `operation:show`
-  GW->>VW: Log in, read the collection<br/>pinned CLI
+  GW->>VW: Log in, read items<br/>pinned CLI
   %%> What it checks:
   %%> - an item Orbit published that also sits in another collection stops the teardown before anything changes (`vault.item_shared`)
   %%> - an item at a recorded ID with another source or another installation's mark is not Orbit's: it stays and is listed
