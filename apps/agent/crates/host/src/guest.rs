@@ -306,6 +306,19 @@ impl Guest {
         Ok((unmap_id(&uid_map, uid, "uid_map")?, unmap_id(&gid_map, gid, "gid_map")?))
     }
 
+    /// As [`Guest::guest_ids`], except that a host id with no mapping reads as the kernel's default overflow id, 65534, the
+    /// way `stat` inside the instance shows it, such as for a device that the runtime bind-mounts from the Node.
+    pub(crate) fn seen_ids(&self, uid: u32, gid: u32) -> Result<(u32, u32), String> {
+        const OVERFLOW_ID: u32 = 65534;
+        let seen = |text: &[u8], id: u32, name: &str| match unmap_id(text, id, name) {
+            Err(error) if error.ends_with(" is not mapped") => Ok(OVERFLOW_ID),
+            other => other,
+        };
+        let uid_map = bounded_read(&self.process, "uid_map", ID_MAP_BOUND)?;
+        let gid_map = bounded_read(&self.process, "gid_map", ID_MAP_BOUND)?;
+        Ok((seen(&uid_map, uid, "uid_map")?, seen(&gid_map, gid, "gid_map")?))
+    }
+
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
     /// included, and no mount crossed. `None` when a component is missing.
     pub(crate) fn folder(&self, path: &str) -> Result<Option<OwnedFd>, String> {
