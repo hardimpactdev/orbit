@@ -213,7 +213,7 @@ fn closure(
             stdin.extend_from_slice(project.strip_prefix(&format!("{root}/")).unwrap_or(".").as_bytes());
             stdin.push(0);
         }
-        let ignore = exec(root, &git(root, &["check-ignore", "--stdin", "-z", "--no-literal-pathspecs"]), Some(&stdin))?;
+        let ignore = exec(root, &check_ignore(root), Some(&stdin))?;
         if !matches!(ignore.code, Some(0 | 1)) {
             return Err(failed(format!("check-ignore: exit {:?}", ignore.code)));
         }
@@ -280,6 +280,12 @@ fn closure(
 
 /// Git as the account, with the fixed settings: no hook, no filesystem monitor, no configured program, and only this work tree
 /// trusted.
+/// One `git check-ignore` of NUL-separated paths on stdin. `--no-literal-pathspecs` is a global option, so it comes before the
+/// subcommand: after it, Git refuses the call (exit 129).
+fn check_ignore(root: &str) -> Vec<String> {
+    git(root, &["--no-literal-pathspecs", "check-ignore", "--stdin", "-z"])
+}
+
 fn git(root: &str, subcommand: &[&str]) -> Vec<String> {
     let mut argv = crate::strings(&[
         "/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
@@ -406,6 +412,22 @@ mod tests {
         }
         assert!(relative(".") && relative("app/Models") && !relative("../x") && !relative("/x") && !relative("a/../b"));
         assert!(account(0, 1000).is_err() && account(65534, 1000).is_err() && account(1000, 1000).is_ok());
+    }
+
+    #[test]
+    fn the_check_ignore_call_is_one_git_accepts() {
+        let repo = tempfile::tempdir().expect("repo");
+        let root = repo.path().to_str().expect("utf-8").to_owned();
+        assert!(std::process::Command::new("git").args(["init", "-q", &root]).status().expect("git init").success());
+        std::fs::write(repo.path().join(".gitignore"), "vendor/\n").expect("gitignore");
+        std::fs::create_dir_all(repo.path().join("vendor")).expect("vendor");
+        std::fs::create_dir_all(repo.path().join("web")).expect("web");
+        let argv = check_ignore(&root);
+        let mut child = std::process::Command::new("git").args(&argv[1..]).stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).spawn().expect("git check-ignore");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"vendor\0.\0web\0").expect("stdin");
+        let done = child.wait_with_output().expect("output");
+        assert_eq!((done.status.code(), done.stdout), (Some(0), b"vendor\0".to_vec()));
     }
 
     #[test]
