@@ -1,112 +1,67 @@
 sequenceDiagram
-  %% Target design: ADR 0244 task, rule 5 (merge into node.role_converge: a version pin is a role setting), DECISIONS R1-R4. docs/reference/analytics.md.
-  %% Tightened: flow-tighten 2026-11-02, rule 22 (env file via cfgmgmt file, docker run argv, cfgmgmt docker_container, curl check).
-  %% Decided: Nick 2026-11-02, a Docker Process runs as one plain docker run through @swamp/ssh exec; its check is the docker_container check.
+  %% Target design: ADR 0244 task, ADR 0271 (executor), docs/reference/analytics.md and docs/reference/gateway-engine.md#analyticsupdate.
+  %% Engine flow (phase 1): Rust admission pins the version's index digest and the Gateway's state machine runs the update on the analytics Node's executor. No Swamp path: a Node whose executor cannot run it is refused with 409 analytics.executor_unavailable before anything is recorded.
   %% status: draft
   %% command: analytics:update
   %% kind: analytics.update
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
-  participant GW as Gateway<br/>Laravel API
-  participant SW as Swamp<br/>serve on Node 209
-  participant N as Node 21<br/>analytics role
-  CLI->>GW: analytics:update
+  participant GW as Gateway<br/>state machine
+  participant N as Node 21<br/>agent executor
+  CLI->>GW: analytics:update 3.2.2
   %%> Command:
   %%> - `orbit analytics:update`
   %%> - syntax: `[version] [--json]`
   %%> Input:
-  %%> - the Plausible Community Edition version as three numbers; the image tag is `v` plus the version
-  %%> - the optional version argument supplies the version directly, for example `orbit analytics:update 3.2.1`
-  %%> - `--json` returns machine-readable output
+  %%> - the Plausible Community Edition version as three numbers, for example `3.2.2`
   %%> - in a terminal the CLI asks for a missing version; with `--json` it refuses (`analytics.version_invalid`)
-  %%> What it does:
-  %%> - changes the `analytics` role's version setting and converges the role
-  Note over GW: Validate the version<br/>role setting · role lock
+  Note over GW: Admit the update<br/>Process fence · pinned digest
   %%> Requirements:
-  %%> - your Node has an access grant to the Gateway Node
-  %%> - a Node has the active `analytics` role (`analytics.role_missing`)
-  %%> - no other change runs for that role; the Gateway holds one lock
+  %%> - an active `analytics` role with a running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`)
+  %%> - no other Operation holds the Process or the role (`operation.target_busy`)
+  %%> - not older than the pinned version (`analytics.version_downgrade`): migrations are not reversed
+  %%> - the Node's executor reports the docker actions and has an enrolled recipient (`analytics.executor_unavailable`, nothing recorded)
   %%> Decides:
-  %%> - whether the version differs from the one that runs
-  alt same version
-    Note over GW: Nothing to change<br/>R1: no run
+  %%> - the version's index digest from the registry, before the writer lock (`analytics.version_unknown`; `analytics.registry_unavailable` when it cannot be reached or answers an error)
+  %%> - no `createdb` or `migrate` of another Operation still runs on the Node (`analytics.migration_running`, nothing recorded)
+  GW-->>CLI: 202 Accepted<br/>task #5128
+  %%> What you get:
+  %%> - the task number at once; the CLI follows it with `operation:show`
+  GW->>N: Read the containers<br/>docker.container.read
+  %%> What it does:
+  %%> - reads `plausible` and `plausible-previous` with their labels
+  %%> - settles what an earlier run left: restores a parked previous container, or keeps the healthy one of two and removes the other by its ID
+  %%> - a container already on the new spec only gets its health checked
+  GW->>N: Run createdb and migrate<br/>docker.container.oneshot
+  %%> How:
+  %%> - removes stopped one-shots of earlier Operations, pulls the pinned digest, then one container each, the environment in a sealed box
+  %%> - answers only the exit code; a migrate past its budget is left running and nothing moves
+  %%> If it fails:
+  %%> - the running container is untouched (`analytics.migration_failed`, `analytics.migration_unknown`)
+  GW->>N: Replace the container<br/>container.rename · process.create
+  %%> What it does:
+  %%> - stages the rollback as engine cleanup, moves the running container aside, creates the new one from the pinned digest with the sealed environment
+  GW->>N: Check Plausible is healthy<br/>http.probe
+  %%> What it does:
+  %%> - reads `/api/health` natively on the Node, up to two 60-second reads while Plausible starts
+  alt healthy
+    GW->>N: Remove the old container<br/>docker.container.ensure
+    Note over GW: Record the version<br/>Process image · version pin
     %%> Result:
-    %%> - nothing changes; no Swamp run starts (R1)
-    GW-->>CLI: Version unchanged<br/>3.2.1 on Node 21
-    %%> What you get:
-    %%> - the final result at once
-  else another version
-    GW->>SW: Start role converge<br/>operation-node-role · analytics
+    %%> - the Process stores the pinned `repository@digest` image and the version pin becomes 3.2.2; task #5128 succeeds
+  else the new container or its health fails
+    GW->>N: Roll back<br/>remove by ID · rename back · probe
     %%> What it does:
-    %%> - records task #5128 as `node.role_converge` for Node 21's `analytics` role, with the new version as its setting
-    %%> - pushes the Plausible environment to the Swamp vault after commit (R3) and starts one run on serve (Node 209)
-    %%> Inputs:
-    %%> - the new and the current `plausible` Process definitions, and the vault key name of the environment
-    %%> - Node 21's address and SSH host keys; the SSH identity comes from the `swamp` role
-    %%> Why no own kind:
-    %%> - a version pin is a role setting; the role converge already replaces the Process (rule 5)
-    GW-->>CLI: 202 Accepted<br/>task #5128
-    %%> What you get:
-    %%> - the task number, at once
-    %%> Next:
-    %%> - the CLI follows the task with `operation:show`
-    SW->>N: Prepare the database<br/>docker run --rm · --env-file
-    %%> How:
-    %%> - over SSH from 209 with `@swamp/ssh`; the environment comes from `vault.get` into a root-only 0600 env file written with `@swamp/cfgmgmt/file`
-    %%> - one `docker run --rm --env-file` argv each for `createdb` and `migrate`; nothing is copied to the Node
-    %%> What it does:
-    %%> - runs the new image's `createdb` and `migrate` as one-off containers; the running Process keeps serving
-    %%> If it fails:
-    %%> - the old container keeps running unchanged
-    SW->>N: Replace the Process<br/>@swamp/ssh exec · docker run
-    %%> What it does:
-    %%> - one `docker rm -f plausible` argv, then one plain `docker run -d --name plausible --env-file … <image> <cmd>` argv from the new image, with the same environment and mounts
-    %%> - the same `docker run` as every Docker Process (`process:create`)
-    %%> Why it is safe:
-    %%> - Plausible keeps no data in its container
-    SW->>N: Check Plausible is healthy<br/>@swamp/ssh exec · curl -fsS
-    %%> What it does:
-    %%> - the `docker_container` check: the container runs the new image
-    %%> - one bounded wait (`timeout 60`): `curl` retries Plausible's health URL until the new container answers
-    alt the check passes
-      N-->>SW: Plausible ready
-      %%> Returns:
-      %%> - Plausible runs the new version
-      SW-->>GW: Run succeeded<br/>terminal event
-      %%> How the Gateway learns it:
-      %%> - its shared run reader sees the terminal event; Swamp never calls the Gateway
-      Note over GW: Record the version<br/>3.2.1 · task succeeded
-      %%> Result:
-      %%> - the role's version becomes 3.2.1 and the Process definition is updated
-      %%> - task #5128 succeeds
-    else replacing or the check fails
-      N--xSW: exit ≠ 0 or no answer
-      %%> When:
-      %%> - the new container does not start or Plausible does not answer
-      SW->>N: Restore the old Process<br/>previous image and spec
-      %%> What it does:
-      %%> - removes the failed container and creates it again from the captured previous definition, then checks it answers
-      %%> Not reversed:
-      %%> - the database migrations
-      SW--xGW: Run failed<br/>error_code, failed step
-      %%> The Gateway reads:
-      %%> - which step failed, its error code, and whether the restore passed
-      Note over GW: Keep the old version<br/>task failed · rerun after a fix
-      %%> Result:
-      %%> - the role keeps its previous version; task #5128 fails
-      %%> Retry:
-      %%> - run the same command again after fixing the cause
-    end
-    loop every 2 s until terminal
-      CLI->>GW: operation:show #5128
-      %%> What it does:
-      %%> - asks for the task's status every 2 seconds until it has ended
-      GW-->>CLI: status + result
-      %%> Returns:
-      %%> - the current status, and the result once the task has ended
-    end
+    %%> - removes only the container the create answered, renames the previous one back and starts it, then checks its health
+    %%> - runs on a failure, a timeout or a cancellation alike
+    Note over GW: Keep the old version<br/>task failed · rolled_back
+    %%> Result:
+    %%> - the version pin stays; a restore that is not healthy marks the Process failed
+  end
+  loop every 2 s until terminal
+    CLI->>GW: operation:show #5128
+    GW-->>CLI: status + result
   end
