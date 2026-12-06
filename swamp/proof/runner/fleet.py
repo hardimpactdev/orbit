@@ -681,9 +681,10 @@ DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
 # The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
 DATABASE_FAMILIES = ('database', 'database_import')
-# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families and websocket
-# (websocket:app:create, whose Operations Reverb's registry reports close).
-RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket')
+# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families, websocket
+# (websocket:app:create, whose Operations Reverb's registry reports close) and analytics (analytics:update on the executor,
+# swamp/proof/analytics/update.cases.yaml).
+RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket', 'analytics')
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'

@@ -170,6 +170,28 @@ pub(crate) fn secret<T: DeserializeOwned>(
     open_bound(key, ciphertext.as_str().unwrap_or_default(), &binding)
 }
 
+/// The environment of a Docker Process container from the order's sealed box, `{"environment": {"KEY": "value"}}`, opened
+/// as [`secret`] opens a database credential: bound to the exact signed order, with the Node's recipient key. Answers
+/// `KEY=value` lines in key order. The values never reach a log, an error or the receipt.
+///
+/// # Errors
+///
+/// `database.recipient_unavailable` when the key is unusable; `database.credential_invalid` when the box does not open for
+/// this order; `host.input_invalid` when the order has no box.
+pub fn sealed_environment(order: &VerifiedOrder, path: &Path) -> Result<Vec<String>, Failure> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Environment {
+        environment: std::collections::BTreeMap<String, String>,
+    }
+    let opened: Environment = secret(order, path)?;
+    Ok(opened
+        .environment
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect())
+}
+
 fn open_bound<T: DeserializeOwned>(
     key: [u8; 32],
     ciphertext: &str,

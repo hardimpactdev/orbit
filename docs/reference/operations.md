@@ -26,6 +26,17 @@ Operations execute on one of these backends depending on kind and configuration:
 
 Analytics enable takes an exclusive [Route publication hold](/reference/routes#coordinate-publication) for all Nodes whose Caddyfiles it will render. Admission rolls back if any Node is busy. Terminal settlement releases the hold under the same rules as other Route publishers.
 
+A whole-Node Caddy publication (`route.caddy_converge`) holds its one Node the same way and records it in `write_nodes`. A Node Caddy build admits one and waits for it. App-dev and app-prod Caddy, websocket publication, ai-router setup and `orbit:caddy-build` all build this way. When another write holds the Node, the publication waits as `waiting` and the build returns at once:
+
+- **The publication:** it starts once the Node is free and renders the Caddyfile then, so it includes the write it waited for.
+- **Role converge and removal (app-dev, app-prod, ingress, router):** the role goes on to its next steps. The queued publication renders the stored state.
+- **Websocket role:** the role step fails with `node_role.convergence_failed` and `error.details.error_code` `caddy.publication_pending`. Private DNS names a Node only once its site serves. The new Reverb keeps running for the queued site. Run `node:converge` once the Node is free.
+- **Websocket attach and detach, Vite start:** the command goes on. The queued publication renders the attachment or the port.
+- **Route steps (Route converge and removal, project update):** HTTP 409 `caddy.publication_pending`.
+  - The Operation is in `error.details.operation_id`.
+  - The steps after the build do not run. Retry once the Operation ends.
+- **ai-router setup:** private DNS, the takeover Route removal and the collector run anyway. Setup then answers HTTP 409 `ai_router.caddy_publication_pending`, with the same detail.
+
 When any Operation (including `instance.deploy`, `instance.start`, and Swamp recovery sleep/wake runs) ends `interrupted` with `executor.result_unknown` under a signed-order fence, the reconcile pass re-reads the Node's executor journal (least-recently-read first, up to 50 per pass). A recorded result or late receipt frees the lock once the Swamp run's native terminal is recorded. An absent record frees the lock only when the Gateway recorded signing time and expiry, its clock is 1 minute past expiry, and the journal proves coverage from 1 minute before signing. The Operation keeps `interrupted`, `executor.result_unknown`, and `finished_at`, recording what settled the fence under `executor_fence_settled`.
 
 Signed `instance.destroy` uses its own engine step fence. Its first potentially published order establishes the replay limit. A removal with no terminal receipt remains running and locked, even after the [Gateway stops sending orders](/reference/gateway-engine#instancedestroy). A failed receipt records its redacted diagnostic on the step and in the Operation's error.

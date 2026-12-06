@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\AiRouter\Actions;
 
+use App\Domain\Shared\ResourceOperationException;
 use Orbit\Extensions\AiRouter\Data\AiRouterStatusData;
 use Orbit\Extensions\AiRouter\Data\EnableAiRouterData;
 use Orbit\Extensions\AiRouter\Domain\AiRouterCollectorEnvironment;
@@ -20,6 +21,13 @@ use SensitiveParameter;
 
 final readonly class EnableAiRouterAction
 {
+    /**
+     * Publication failures that come before or at the Caddy publication, which changed nothing on the Node. A pending
+     * publication (`ai_router.caddy_publication_pending`) may still land, so it keeps the new state.
+     */
+    private const array UnpublishedCodes = ['ai_router.node_invalid', 'ai_router.caddy_publication_failed',
+        'ai_router.certificate_read_failed', 'ai_router.certificate_publication_failed'];
+
     public function __construct(
         private AiRouterLifecycleLock $lifecycle,
         private AiRouterRenameCutover $cutover,
@@ -46,6 +54,9 @@ final readonly class EnableAiRouterAction
         $takeover = $this->hostnameRoute->takeoverCandidate($node);
         $readToken = $this->state->readToken() ?? bin2hex(random_bytes(24));
         $controlToken = $this->state->controlToken() ?? bin2hex(random_bytes(24));
+        // The collector site renders from the stored state, so it is written before the publish and put back when the
+        // publish did not happen: setup never leaves ai-router enabled without its route.
+        $previous = $this->state->capture();
         $this->state->enable(
             $node->id,
             $data->cacheConnection,
@@ -57,14 +68,31 @@ final readonly class EnableAiRouterAction
         );
         // Publish first: a takeover moves the name onto the collector site, which waits for the collector while
         // the runtime converge restarts it. The Route's site would fail those requests instead.
-        $this->publication->converge($node, takeover: $takeover);
+        // A pending publication lands from the stored state, so the collector converges regardless and the pending answer
+        // comes last.
+        $pending = null;
+        try {
+            $this->publication->converge($node, takeover: $takeover);
+        } catch (ResourceOperationException $exception) {
+            if (in_array($exception->errorCode, self::UnpublishedCodes, true)) {
+                $this->state->restore($previous);
+            }
+            if ($exception->errorCode !== AiRouterPublicationManager::PendingCode) {
+                throw $exception;
+            }
+            $pending = $exception;
+        }
         $this->runtime->converge($node, $this->environment->build($connection));
+
+        if ($pending !== null) {
+            throw $pending;
+        }
 
         return new AiRouterStatusData(
             true,
             $node->id,
             $data->cacheConnection,
-            $this->snapshots->snapshot()?->collectedAt,
+            $this->snapshots->lastCollectedAt(),
             AiRouterHostname::Value,
         );
     }

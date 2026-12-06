@@ -16,6 +16,11 @@ use SensitiveParameter;
 
 final readonly class AiRouterState
 {
+    private const array Keys = [AiRouterSettings::Enabled, AiRouterSettings::NodeId, AiRouterSettings::CacheConnection, AiRouterSettings::RouterUrl,
+        AiRouterSettings::ManagementKey, AiRouterSettings::ReadToken, AiRouterSettings::ControlToken, AiRouterSettings::ClientKey];
+
+    private const array Secrets = [AiRouterSettings::ManagementKey, AiRouterSettings::ReadToken, AiRouterSettings::ControlToken, AiRouterSettings::ClientKey];
+
     public function __construct(
         private SettingRepository $settings,
     ) {}
@@ -114,6 +119,34 @@ final readonly class AiRouterState
             // A setup without it keeps the one it stored before.
             if ($clientKey !== null) {
                 $this->settings->put($scope, AiRouterSettings::ClientKey, $clientKey, SettingValueProtection::Secret);
+            }
+        });
+    }
+
+    /**
+     * Every stored setting, for {@see self::restore()} after a setup whose publication did not happen.
+     *
+     * @return array<string, ?string>
+     */
+    public function capture(): array
+    {
+        $scope = $this->scope();
+
+        return array_combine(self::Keys, array_map(fn (string $key): ?string => $this->settings->get($scope, $key), self::Keys));
+    }
+
+    /** @param array<string, ?string> $captured What {@see self::capture()} read. */
+    public function restore(#[SensitiveParameter] array $captured): void
+    {
+        DB::transaction(function () use ($captured): void {
+            $scope = $this->scope();
+            foreach (self::Keys as $key) {
+                $value = $captured[$key] ?? null;
+                if ($value === null) {
+                    $this->settings->delete($scope, $key);
+                } else {
+                    $this->settings->put($scope, $key, $value, in_array($key, self::Secrets, true) ? SettingValueProtection::Secret : SettingValueProtection::Plain);
+                }
             }
         });
     }
