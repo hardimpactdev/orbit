@@ -188,9 +188,10 @@ final readonly class RustProcessLifecycle
      */
     public static function createContainer(string $name, int $id, string $spec, array $definition, bool $running, bool $environment): array
     {
+        // Both writes answer JSON rather than a change count: an empty receipt expectation takes that answer as the step's output.
         $plan = ['pull-image' => ['action' => 'docker.image.pull', 'input' => [
             'image' => ValidatedData::string($definition['image']), 'timeout_seconds' => self::PullSeconds,
-        ]]];
+        ], 'receipt_expect' => (object) []]];
         $create = [
             'name' => $name,
             'command' => array_values(array_map(ValidatedData::string(...), (array) $definition['command'])),
@@ -203,7 +204,7 @@ final readonly class RustProcessLifecycle
         if (is_string($definition['working_directory'] ?? null)) {
             $create['working_directory'] = $definition['working_directory'];
         }
-        $plan['create-container'] = ['action' => 'docker.container.process.create', 'input' => $create,
+        $plan['create-container'] = ['action' => 'docker.container.process.create', 'input' => $create, 'receipt_expect' => (object) [],
             'input_from' => ['step' => 'pull-image', 'field' => 'reference', 'target' => 'image'],
             ...($environment ? ['seal_environment' => true] : [])];
         $read = ['action' => 'docker.container.read', 'input' => ['name' => $name, 'timeout_seconds' => self::DockerSeconds]];

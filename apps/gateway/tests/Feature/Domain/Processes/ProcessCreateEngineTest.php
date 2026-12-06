@@ -21,6 +21,7 @@ use App\Models\OperationEngineStep;
 use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\RustExecutorFixture;
 
@@ -199,7 +200,12 @@ it('admits a Node container create: pull by tag, a labelled create from the pull
         ->and($spec('create-container')['input']['name'])->toBe('orbit-process-'.$process->id.'-cache')
         ->and($spec('create-container')['input']['restart'])->toBe('always')
         ->and($spec('create-container')['input']['working_directory'])->toBe('/data')
-        ->and($spec('create-container'))->not->toHaveKey('seal_environment');
+        ->and($spec('create-container'))->not->toHaveKey('seal_environment')
+        // The worker takes a JSON answer only from a write with a receipt expectation, and it must stay a JSON object.
+        ->and(json_decode((string) DB::table('operations')->where('id', $operation->id)->value('state'))->engine->receipt_plan->steps->{'pull-image'}->receipt_expect)->toEqual(new stdClass)
+        ->and(json_decode((string) DB::table('operations')->where('id', $operation->id)->value('state'))->engine->receipt_plan->steps->{'create-container'}->receipt_expect)->toEqual(new stdClass)
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('success', 'name')->only(['pull-image', 'create-container'])->all())
+        ->toEqual(['pull-image' => 'output', 'create-container' => 'output']);
     if ($start) {
         expect($spec('second-container-read')['expect_from'])->toBe(['step' => 'first-container-read', 'field' => 'started_at'])
             ->and($spec('second-container-read')['delay_ms'])->toBe(UnitStability::DelayMs);
