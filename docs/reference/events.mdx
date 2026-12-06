@@ -38,7 +38,7 @@ API requests dispatch broadcasts after sending the HTTP response, in commit orde
 
 For firewall work running in Rust, the Gateway writes event snapshots in the same SQLite transaction as the record change. The Rust publisher sends the committed snapshots in order. The PHP ingress stages its Activity notices in that queue so Activity creation, Operation admission, and the Activity outcome arrive in order. For database query and import Operations admitted by Rust, the native Swamp progress enters the same queue. The HTTP response boundary applies to the admission and Activity notices.
 
-Broadcasts time out after 2 seconds to connect and 5 seconds total. Failures are logged and never fail the triggering request. During a `websocket` role move, the Gateway publishes to both servers, giving the old server 0.3 seconds to connect, 0.5 seconds total, and a 30-second skip after any failure.
+Broadcasts time out after 2 seconds to connect and 5 seconds total. Failures are logged and never fail the triggering request. A record that Rust committed waits in its durable notice table until the serving Reverb takes it, so a failed broadcast is sent again on the next tick ([Gateway engine](/reference/gateway-engine)). During a `websocket` role move, the Gateway publishes to both servers, giving the old server 0.3 seconds to connect, 0.5 seconds total, and a 30-second skip after any failure.
 
 ## Channel and authorization
 
