@@ -341,7 +341,7 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
                 "user": "orbit", "timeout_seconds": 120}}));
         }
         if step("restart-web").is_none() {
-            return emit("restart-web".into(), json!({"action": "systemd.unit.restart", "budget_ms": 150_000,
+            return emit("restart-web".into(), json!({"action": "systemd.unit.restart", "budget_ms": 150_000, "receipt_expect": {},
                 "input": {"unit": "orbit-frankenphp.service", "at": at, "budget_ms": 120_000}}));
         }
     }
@@ -354,7 +354,7 @@ pub(in crate::families) fn next(input: &Value, steps: &[StepRow]) -> laravel::Re
         if output(&read).is_some_and(|found| found["active_state"] == "active") {
             let name = format!("restart-{id}");
             if step(&name).is_none() {
-                return emit(name, json!({"action": "systemd.unit.restart", "budget_ms": 210_000,
+                return emit(name, json!({"action": "systemd.unit.restart", "budget_ms": 210_000, "receipt_expect": {},
                     "input": {"unit": unit, "at": at, "budget_ms": 180_000}}));
             }
             restarted.push(*id);

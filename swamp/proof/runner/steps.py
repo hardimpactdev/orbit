@@ -1524,7 +1524,7 @@ def capabilities_wait(run, node, has, action=None):
 
 ACTION = 'ufw.ensure_rule'
 # The action whose report a family's removal must take away, so the Gateway refuses before it records anything.
-FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
+FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot', 'git': 'git.worktree.read'}
 
 
 def unit_facts(run, args):
