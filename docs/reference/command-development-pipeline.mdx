@@ -40,26 +40,26 @@ Define the intended behavior before writing code: draw the chart, write the CLI 
 
 ## 3. Proof
 
-Run the proof end to end in the same task copy before opening a PR: `orbit proof COMMAND --group=GROUP` ([`orbit proof`](/cli/proof/proof)). It tests the copy's current checkout (committed or uncommitted), plans cases, resets the nested fleet to `base` before each batch, applies the checkout, checks readiness, and runs the cases under the runner's locks. No reset runs after the final batch so you can inspect receipts and fleet state.
+Run the proof end to end in a copy with a nested fleet before opening a PR: `python3 swamp/proof/runner/runner.py job FAMILY:COMMAND` ([the proof job](/reference/verification-cases#the-proof-job)). It builds the copy's current checkout (committed or uncommitted), plans cases, resets the nested fleet to `base` before each batch, sets up and runs the cases, and writes the verdict JSON. No reset runs after the final batch so you can inspect receipts and fleet state. No orbit command and no Gateway Operation runs a proof ([ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)).
 
 **Merge-base replay is unavailable in copies.** `fails_on_base` stays as case metadata rather than an executed check ([ProofMergeBaseReplay](https://github.com/hardimpactdev/orbit/blob/main/apps/gateway/app/Domain/Proof/ProofMergeBaseReplay.php), [old paths](/reference/old-paths#the-task-vm-proof-run)).
 
 <div className="flow-at" data-chart="reference/pipeline/3-proof"></div>
 
-- **Contracts:** [`orbit proof`](/cli/proof/proof), [Verification cases](/reference/verification-cases#the-run)
+- **Contracts:** [The proof job](/reference/verification-cases#the-proof-job), [Verification cases](/reference/verification-cases#the-run)
 - **Skill:** [verifying-commands](https://github.com/hardimpactdev/orbit/blob/main/.agents/skills/verifying-commands/SKILL.md)
 
 ## 4. PR and CI
 
 Run an independent review on the complete diff (including the [plug-in point checklist](/reference/extensions#add-a-plug-in-point) when relevant), fix findings, re-run affected checks and proofs, and open one complete PR against `main` with proof evidence in the body.
 
-CI selects checks by changed paths and aggregates them in `Required checks`. CI proof (`proof-run` and `proof-outside.yml`) requires `ORBIT_PROOF_ENABLED=true`; while unset or `false`, green CI does not substitute for author proof. When enabled and selected by `swamp/proof/selection.txt`, `bin/ci-proof-run` calls [`proof:run COMMIT`](/cli/proof/run) on separate copies of the proof Project's default Instance (requiring maintainer approval and the `run-proofs` label on fork PRs) and destroys those copies when the run ends. Keep `ORBIT_PROOF_ENABLED` separate from the Gateway's `proof.execution` switch ([the execution switch](/cli/proof/run#the-execution-switch)). Pull requests into `feat/gateway-rust-migration` select no CI proof: phase 1 proves each operation in its own fresh-clone proof job.
+CI selects checks by changed paths and aggregates them in `Required checks`. The Gateway's proof Operations are retired ([ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)): their routes answer `410 proof.retired`. CI moves to the standalone proof job: a self-hosted runner copies the base snapshot and runs [the proof job](/reference/verification-cases#the-proof-job) once for each command that `swamp/proof/selection.txt` selects (maintainer approval and the `run-proofs` label still gate fork PRs). Until that job blocks, green CI does not substitute for author proof. Pull requests into `feat/gateway-rust-migration` select no `proof:run` CI proof: phase 1 proves each operation in its own fresh-clone proof job.
 
 After CI and review pass, PRs merge through the [merge queue](/reference/implementation-loop#merge-queue). Main verifies the queue's commit and promotes its delivery inputs.
 
 <div className="flow-at" data-chart="reference/pipeline/4-pr-and-ci"></div>
 
-- **Contracts:** [CI](/reference/implementation-loop#ci), [The proof CI](/reference/feature-flow#the-proof-ci), [`proof:run`](/cli/proof/run)
+- **Contracts:** [CI](/reference/implementation-loop#ci), [The proof CI](/reference/feature-flow#the-proof-ci), [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)
 - **Files:** [ci.yml](https://github.com/hardimpactdev/orbit/blob/main/.github/workflows/ci.yml), [selection.txt](https://github.com/hardimpactdev/orbit/blob/main/swamp/proof/selection.txt)
 
 ## 5. Automatic Swamp release
@@ -80,7 +80,7 @@ When `ORBIT_INSTANCES_NESTED_FLEET_REFRESH` is enabled, a verified Gateway relea
 
 ## Capacity model
 
-Task copies do not consume CI places. `proof:run` shares CI places with runner jobs, balances batches across available warm or newly cloned copies, waits up to 120 minutes from Operation creation for capacity, and destroys every proof copy at run end ([`proof:run`](/cli/proof/run#the-run)).
+Task copies do not consume CI places. The standalone CI proof job makes one copy of the base snapshot per selected command on its runner's host and destroys it when the job ends; it takes no CI place and waits in no Gateway queue ([ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)).
 
 <div className="flow-at" data-chart="reference/pipeline/capacity-model"></div>
 
