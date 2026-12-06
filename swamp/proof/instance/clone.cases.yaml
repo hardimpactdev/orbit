@@ -20,7 +20,7 @@ cases:
 
   # The production clone fixture (tools/swamp-proof-guest/production_clone.py) adopts the copy's bus and turns instance.clone on in
   # ORBIT_RUST_RECEIPT_PLANS. Its candidate is a fixture row for a host checkout of laravel/prompts on app-dev (case input): a
-  # laravel-app with web root `public`, so every clone gets a private preview Route on app-prod.
+  # laravel-app served from the checkout root, so every clone gets a private preview Route on app-prod.
   - id: host-candidate-on-the-rust-plan
     batch: prod-clone
     covers: []

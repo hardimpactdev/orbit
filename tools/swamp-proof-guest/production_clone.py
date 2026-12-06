@@ -69,11 +69,11 @@ class ProductionCloneLane(CloneLane):
         require(self.prod_address.count('.') == 3, f'{PROD}: no orbit address')
         self.repository = anonymous_origin(repository)
         self.branch = branch
-        # A laravel-app with web root `public`: a web-serving type, so the clone gets a preview Route, whose application directory is
-        # the checkout root, where composer.json is. laravel/prompts declares no laravel/framework and has no artisan, which that
+        # A laravel-app served from the checkout root (`.`): a web-serving type, so the clone gets a preview Route, and its web root and
+        # application directory are the checkout root, where composer.json is. laravel/prompts declares no laravel/framework and has no artisan, which that
         # type's Composer rules take as a non-Laravel source.
         code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-app', 'repository_url': self.repository,
-                                                              'default_branch': branch, 'root': 'public'})
+                                                              'default_branch': branch, 'root': '.'})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.candidate('main')
@@ -269,9 +269,13 @@ class ProductionCloneLane(CloneLane):
     def block_probe(self, blocked):
         """Fault: app-prod drops the Gateway's TLS connections, so the preview probe fails after the site is written."""
         if blocked:
-            rule = (f'table inet {PROBE_TABLE} {{ chain input {{ type filter hook input priority -10; '
-                    f'ip saddr {self.gateway_address} tcp dport 443 drop; }} }}')
-            self.guest(PROD, 'nft', '-f', '-', stdin=rule + '\n')
+            self.guest(PROD, 'nft', '-f', '-', stdin=f'''table inet {PROBE_TABLE} {{
+    chain input {{
+        type filter hook input priority -10;
+        ip saddr {self.gateway_address} tcp dport 443 drop
+    }}
+}}
+''')
         else:
             self.guest(PROD, 'sh', '-c', 'nft delete table inet "$1" 2>/dev/null || :', 'sh', PROBE_TABLE)
         self.probe_blocked = blocked
