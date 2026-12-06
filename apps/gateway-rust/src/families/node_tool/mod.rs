@@ -24,9 +24,9 @@ pub(crate) mod converge;
 pub(crate) mod inventory;
 mod inventory_receipt;
 pub(crate) mod remove;
-pub(crate) mod role_remove;
 pub(crate) mod role_relocate;
 mod role_relocate_dns;
+pub(crate) mod role_remove;
 mod roles;
 mod scope;
 #[cfg(test)]

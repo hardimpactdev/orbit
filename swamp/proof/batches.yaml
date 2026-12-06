@@ -54,6 +54,8 @@ batches:
     summary: >-
       As fresh-fleet. A case removes the websocket role from the nested Gateway Node through its executor, so the role is gone for
       every later case of the batch.
+  role-remove-retry:
+    summary: As role-remove. A case makes `caddy validate` fail on the Gateway Node until it clears the fault, so no other case may share it.
   role-remove-refusal:
     summary: As role-remove. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   metrics:

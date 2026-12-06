@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RustNodeRoleRemoval;
+use App\Domain\Routes\RouteHostSteps;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\EngineBus;
 use App\Models\Node;
@@ -194,3 +195,28 @@ it('confirms the Node with one firewall read when the role left nothing on any N
     expect($plan)->toBe(['steps' => ['confirm-node' => ['node' => $this->departing->id, 'action' => 'ufw.rule.list',
         'input' => ['comment_prefix' => 'orbit-role-remove']]], 'participants' => [$this->departing->id]]);
 });
+
+it('publishes from what the Node holds, so a retry still withdraws a site the record already left out', function (string $live, bool $publishes): void {
+    roleRemoveExecutor();
+    $file = static fn (string $content): array => ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $content), 'uid' => 0, 'gid' => 0, 'mode' => '0644'];
+    roleRemoveReads([
+        'file.read /etc/caddy/Caddyfile' => $file($live),
+        'file.read '.RouteHostSteps::Records => $file($live === "after\n" ? "records\n" : "old records\n"),
+        'file.read '.RouteHostSteps::Catalog => $file("catalog\n"),
+    ]);
+    // A failed first removal: the record already leaves the role out, so the prior publication equals the new one.
+    $same = ['caddy' => ['content' => "after\n"], 'dns' => ['records' => "records\n", 'catalog' => "catalog\n"]];
+    $intent = roleRemoveIntent('websocket', ['publications' => [['node_id' => $this->router->id, 'before' => $same, 'after' => $same]]]);
+
+    $plan = app(RustNodeRoleRemoval::class)->plan($this->departing, $intent, purge: false);
+
+    expect(array_keys($plan['steps']))->toBe($publishes
+        ? ['publish-caddy-'.$this->router->id, 'publish-dns-'.$this->router->id]
+        : ['confirm-node']);
+    if ($publishes) {
+        expect($plan['steps']['publish-caddy-'.$this->router->id]['input']['files'][0]['from_sha256'])->toBe(hash('sha256', "before, with the site\n"));
+    }
+})->with([
+    'the Node still serves the role' => ["before, with the site\n", true],
+    'the Node already holds the new files' => ["after\n", false],
+]);

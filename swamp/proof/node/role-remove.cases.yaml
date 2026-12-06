@@ -41,6 +41,32 @@ cases:
             - {path: swamp_run, equals: false}
             - {path: lock_key, equals: null}
 
+  - id: retry-withdraws-site
+    batch: role-remove-retry
+    covers: [main, failed, succeeded]
+    summary: >-
+      A removal that fails at the Caddy publication leaves the role failed and the old Caddyfile live; the retry, whose record
+      already leaves the role out, still withdraws the websocket site because it compares with the Node's Caddyfile.
+    setup:
+      - file_text: {on: gateway, path: /etc/caddy/Caddyfile, has: ["reverb.orbit:8443"]}
+      - caddy_validate_fault: {on: gateway}
+    stages:
+      - act:
+          - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: first}, expect: {exit: 1, status: failed}}
+          - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket].status", equals: failed}]}}
+        expect:
+          # config.apply put the old Caddyfile back when validation failed: the Node still serves the site.
+          - file_text: {on: gateway, path: /etc/caddy/Caddyfile, has: ["reverb.orbit:8443"]}
+          - database_facts: {operation: "${first}", expect: [{path: engine_owner, equals: rust}, {path: lock_key, equals: null}]}
+      - act:
+          - caddy_validate_fault: {on: gateway, clear: true}
+          - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: retry}, expect: {exit: 0, status: succeeded}}
+          - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket]", absent: true}]}}
+        expect:
+          - file_text: {on: gateway, path: /etc/caddy/Caddyfile, lacks: ["reverb.orbit"]}
+          - service: {on: gateway, name: orbit-websocket.service, state: inactive}
+          - database_facts: {operation: "${retry}", expect: [{path: engine_owner, equals: rust}, {path: swamp_run, equals: false}]}
+
   - id: role-not-held
     batch: role-remove
     read_only: true

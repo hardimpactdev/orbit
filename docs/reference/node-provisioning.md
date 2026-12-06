@@ -9,8 +9,7 @@ covers:
   - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_08_000000_add_node_untouched_to_node_roles_table,2027_03_01_000000_add_ci_hold_digest_to_nodes,2027_03_01_000001_add_ci_nested_hosting_to_nodes,2027_03_04_000000_add_converge_digests_to_nodes,2027_03_11_000000_add_converge_digests_full_to_nodes}.php,app/{Infrastructure/MachineSoftware/NodeRecipe*.php,Domain/Nodes/RoleRegistry.php,Models/NodeRole.php}}
   - apps/gateway/app/Infrastructure/{Swamp/SwampSshExecutionInput,Firewall/NodeFirewallRuleCatalog,Ssh/NativeSshExecutor,Ssh/SshConnection,Ssh/SshHostKeyScanner,Ssh/HostKeyScanner}.php
   - apps/gateway/app/{Infrastructure/Nodes/*Cli*.php,Domain/Fleet/NodeFootprint*.php,Domain/Fleet/CliConverge*.php,Infrastructure/Fleet/Footprint/**,Http/Controllers/Api/NodeFootprintsController.php}
-  - apps/agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**}
-  - apps/gateway-rust/src/families/node_tool/role_remove.rs
+  - apps/{agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**},gateway-rust/src/families/node_tool/role_remove.rs}
 ---
 
 # Node provisioning
@@ -368,12 +367,16 @@ Each role assignment tracks `node_roles.node_untouched`: if an initial `node:rol
 
 `node:role:remove` runs on the Gateway's Rust engine ([chart](/cli/node/role-remove)). Admission reads each Node the removal touches through signed executor reads, then records the ordered steps:
 
-1. Keep public SSH (`ufw.ensure_rule`), when the last role leaves.
-2. Withdraw the role's Caddy sites, PHP pools and private DNS records on the publishing Nodes (`config.apply`), each guarded by the digest read at admission.
-3. For `ci-runner`, retire the seed listener (`incus.listener.ensure` absent).
-4. Stop and disable the role's units, remove its containers by ID, and remove its files and folders by exact path (`systemd.unit.ensure`, `docker.container.ensure`, `file.ensure`, `directory.discard`).
-5. Reload systemd, then withdraw the role's firewall rules.
-6. With `--purge-data`, remove the role's volumes and Incus resources. For `gateway`, revert the `orbit` link's DNS unless the WireGuard hook owns it (`resolved.link.ensure`).
+1. Keep public SSH (`ufw.ensure_rule`). This step runs only when the last role leaves.
+2. Withdraw the role's Caddy sites, PHP pools and private DNS records on the publishing Nodes (`config.apply`).
+3. Retire the seed listener of a `ci-runner` (`incus.listener.ensure` absent).
+4. Stop and disable the role's units, and remove its containers by ID (`systemd.unit.ensure`, `docker.container.ensure`).
+5. Remove the role's files and folders by exact path (`file.ensure`, `directory.discard`).
+6. Reload systemd, then withdraw the role's firewall rules.
+7. Remove the role's volumes and Incus resources. This step runs only with `--purge-data`.
+8. Revert the `orbit` link's DNS of a `gateway` (`resolved.link.ensure`).
+
+The Node skips the DNS revert when the WireGuard hook owns the link (`/etc/wireguard/orbit.dns-link`). Each publication write is guarded by the digest that admission read. Admission writes a file only when that digest differs from the bytes the Node should hold. So a retry after a failed removal still withdraws a site that the record already leaves out.
 
 A step whose target is already gone is left out, so a rerun after a failure plans only what is left. A Node that can't answer a read, or whose executor lacks an action or feature of its steps, refuses the removal with `node.executor_unavailable` before anything is recorded. Each removable role enables the executor families its steps need ([where it runs](/reference/executor#where-it-runs)). A `node:remove` child still runs the `node-role-remove` Swamp workflow until `node:remove` migrates.
 

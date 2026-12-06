@@ -67,33 +67,15 @@ final readonly class NodeExecutorInput
             'docker',
             'host',
         ],
-        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate); its removal
-        // also removes the Metrics containers (`docker`).
+        // The Metrics Node runs Prometheus and Grafana in Docker and validates their configuration with promtool. Its host actions
+        // (the Grafana credential reset, the in-place prometheus.yml write) come from the Linux baseline.
         RoleName::Metrics->value => [
             'docker',
-            'host',
         ],
-        // node.role_remove withdraws a role's units, files and publications with host actions (`host`); a CI runner's removal
-        // also reads and, with purge_data, removes its Incus project, network and ACL (`incus`). A Router also publishes for
-        // other roles' removals. The record-only `agent` role needs none: its removal reads one firewall listing.
-        RoleName::Gateway->value => [
-            'host',
-        ],
-        RoleName::Router->value => [
-            'host',
-        ],
-        RoleName::Ingress->value => [
-            'host',
-        ],
-        RoleName::AppProd->value => [
-            'host',
-        ],
+        // A CI runner's removal reads its Incus project and, with purge_data, removes it with its network and ACL; its host actions
+        // come from the Linux baseline.
         RoleName::CiRunner->value => [
-            'host',
             'incus',
-        ],
-        RoleName::Swamp->value => [
-            'host',
         ],
     ];
 
@@ -101,10 +83,13 @@ final readonly class NodeExecutorInput
      * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
      * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
      * firewall rule can name any Node, so the family does not depend on a role. `proof` lets every managed Node run signed proof orders.
+     * `host` holds the host-resource primitives: every eligible managed Linux Node can be a Metrics exporter member (its package,
+     * units, files and pools), and the Metrics Node itself runs the Grafana credential reset, whatever their roles. node.role_remove
+     * reads and withdraws a role's units, files and publications with them, on the departing Node and on every exporter member.
      *
      * @var list<string>
      */
-    public const array LinuxFamilies = ['firewall', 'proof'];
+    public const array LinuxFamilies = ['firewall', 'host', 'proof'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,

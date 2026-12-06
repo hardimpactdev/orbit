@@ -175,8 +175,10 @@ final readonly class RustNodeRoleRemoval implements NodeRoleRemovalPlanner
     }
 
     /**
-     * One publisher's Caddyfile, shared pools and DNS files, each written only when it changes and guarded by the digest the
-     * Node holds now. A pool whose version leaves is removed and its service restarted.
+     * One publisher's Caddyfile, shared pools and DNS files, each written unless the Node already holds the bytes it should
+     * hold after the removal, and guarded by the digest it holds now. The Node, not the recorded prior publication, decides:
+     * after a failed removal the record already leaves the role out, while the Node may still serve it. A pool whose version
+     * leaves is removed and its service restarted.
      *
      * @param  array<string,mixed>  $publication
      * @param  callable(string,int,string,array<string,mixed>,array<string,mixed>|null=):void  $add
@@ -188,50 +190,61 @@ final readonly class RustNodeRoleRemoval implements NodeRoleRemovalPlanner
         $after = ValidatedData::object($publication['after']);
 
         $caddy = is_array($after['caddy'] ?? null) ? ValidatedData::object($after['caddy']) : null;
-        $prior = is_array($before['caddy'] ?? null) ? ValidatedData::object($before['caddy']) : null;
-        if ($caddy !== null && ($prior['content'] ?? null) !== $caddy['content']) {
-            $live = $this->read($on, ['caddy' => ['file.read', ['path' => RouteHostSteps::Caddyfile]]])['caddy'];
-            $add("publish-caddy-{$on}", $on, 'config.apply', RouteHostSteps::caddy(ValidatedData::string($caddy['content']), self::digest($live)));
+        if ($caddy !== null) {
+            $content = ValidatedData::string($caddy['content']);
+            $live = self::digest($this->read($on, ['caddy' => ['file.read', ['path' => RouteHostSteps::Caddyfile]]])['caddy']);
+            if ($live !== hash('sha256', $content)) {
+                $add("publish-caddy-{$on}", $on, 'config.apply', RouteHostSteps::caddy($content, $live));
+            }
         }
 
         $php = is_array($after['php'] ?? null) ? ValidatedData::object($after['php']) : null;
         $priorPhp = is_array($before['php'] ?? null) ? ValidatedData::object($before['php']) : null;
-        if ($php !== null || $priorPhp !== null) {
-            $want = ValidatedData::stringMap((array) ($php['configurations'] ?? []));
-            $had = ValidatedData::stringMap((array) ($priorPhp['configurations'] ?? []));
-            if ($want !== $had) {
-                $user = ValidatedData::string($php['account_user'] ?? $priorPhp['account_user'] ?? '');
-                $account = $this->read($on, ['account' => ['account.read', ['user' => $user]]])['account'];
-                if (($account['state'] ?? null) !== 'present') {
-                    throw self::unavailable();
-                }
-                $group = ValidatedData::string($account['group']);
-                $home = ValidatedData::string($account['home']);
-                foreach ($want as $version => $content) {
-                    if (($had[$version] ?? null) === $content) {
-                        continue;
-                    }
-                    $path = "/etc/php/{$version}/fpm/pool.d/orbit-scopes.conf";
-                    $live = $this->read($on, ['pool' => ['file.read', ['path' => $path]]])['pool'];
-                    $pools = RouteHostSteps::pools([['version' => $version, 'user' => null, 'content' => ['blob' => ['content' => $content]]]], $group, $home,
-                        static fn (): ?string => self::digest($live));
-                    $add("publish-pool-{$on}-{$version}", $on, 'config.apply', RouteHostSteps::apply(RouteHostSteps::CaddyLock, 'pool-'.$version,
-                        $pools['files'], $pools['validators'], array_map(static fn (string $unit): array => ['unit' => $unit, 'load' => 'reload'], $pools['units'])));
-                }
-                foreach (array_diff_key($had, $want) as $version => $_) {
-                    $add("remove-pool-{$on}-{$version}", $on, 'file.ensure', RouteHostSteps::absent("/etc/php/{$version}/fpm/pool.d/orbit-scopes.conf"));
-                    $add("restart-pool-{$on}-{$version}", $on, 'systemd.unit.restart', ['unit' => "php{$version}-fpm.service", 'budget_ms' => self::UnitBudgetMs]);
-                }
+        $want = ValidatedData::stringMap((array) ($php['configurations'] ?? []));
+        $had = ValidatedData::stringMap((array) ($priorPhp['configurations'] ?? []));
+        if ($want !== []) {
+            $user = ValidatedData::string($php['account_user'] ?? $priorPhp['account_user'] ?? '');
+            $account = $this->read($on, ['account' => ['account.read', ['user' => $user]]])['account'];
+            if (($account['state'] ?? null) !== 'present') {
+                throw self::unavailable();
             }
+            $group = ValidatedData::string($account['group']);
+            $home = ValidatedData::string($account['home']);
+            foreach ($want as $version => $content) {
+                $live = self::digest($this->read($on, ['pool' => ['file.read', ['path' => self::pool($version)]]])['pool']);
+                if ($live === hash('sha256', RouteHostSteps::render($content, $group, $home))) {
+                    continue;
+                }
+                $pools = RouteHostSteps::pools([['version' => $version, 'user' => null, 'content' => ['blob' => ['content' => $content]]]], $group, $home,
+                    static fn (): ?string => $live);
+                $add("publish-pool-{$on}-{$version}", $on, 'config.apply', RouteHostSteps::apply(RouteHostSteps::CaddyLock, 'pool-'.$version,
+                    $pools['files'], $pools['validators'], array_map(static fn (string $unit): array => ['unit' => $unit, 'load' => 'reload'], $pools['units'])));
+            }
+        }
+        foreach (array_keys(array_diff_key($had, $want)) as $version) {
+            if (($this->read($on, ['pool' => ['file.read', ['path' => self::pool((string) $version)]]])['pool']['state'] ?? null) === 'absent') {
+                continue;
+            }
+            $add("remove-pool-{$on}-{$version}", $on, 'file.ensure', RouteHostSteps::absent(self::pool((string) $version)));
+            $add("restart-pool-{$on}-{$version}", $on, 'systemd.unit.restart', ['unit' => "php{$version}-fpm.service", 'budget_ms' => self::UnitBudgetMs]);
         }
 
         $dns = is_array($after['dns'] ?? null) ? ValidatedData::object($after['dns']) : null;
-        $priorDns = is_array($before['dns'] ?? null) ? ValidatedData::object($before['dns']) : null;
-        if ($dns !== null && ($priorDns === null || $priorDns['records'] !== $dns['records'] || $priorDns['catalog'] !== $dns['catalog'])) {
+        if ($dns !== null) {
+            $records = ValidatedData::string($dns['records']);
+            $catalog = ValidatedData::string($dns['catalog']);
             $live = $this->read($on, ['records' => ['file.read', ['path' => RouteHostSteps::Records]], 'catalog' => ['file.read', ['path' => RouteHostSteps::Catalog]]]);
-            $add("publish-dns-{$on}", $on, 'config.apply', RouteHostSteps::dns(ValidatedData::string($dns['records']), ValidatedData::string($dns['catalog']),
-                self::digest($live['records']), self::digest($live['catalog'])));
+            $liveRecords = self::digest($live['records']);
+            $liveCatalog = self::digest($live['catalog']);
+            if ($liveRecords !== hash('sha256', $records) || $liveCatalog !== hash('sha256', $catalog)) {
+                $add("publish-dns-{$on}", $on, 'config.apply', RouteHostSteps::dns($records, $catalog, $liveRecords, $liveCatalog));
+            }
         }
+    }
+
+    private static function pool(string $version): string
+    {
+        return "/etc/php/{$version}/fpm/pool.d/orbit-scopes.conf";
     }
 
     /**
