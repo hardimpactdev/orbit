@@ -82,7 +82,7 @@ Each sync runs on the Gateway's own Rust engine worker with the pinned CLI, like
 | Wanted item content changed or edited manually | Rewrite it. |
 | Recorded item missing, or put in the trash by a person | Leave it, and create a new item. |
 | One unrecorded live item in Orbit's collection with this installation's mark and a wanted source | Adopt it, and rewrite it if it differs. This covers a create whose reply was lost and items kept by `vault:destroy --keep-items`. |
-| Source record removed (the connection or user no longer exists) | Move the recorded item to the trash and drop its ledger row. Orbit never purges it. |
+| Source record removed (a person deleted the connection or user) | Move the recorded item to the trash and drop its ledger row. Orbit never purges it. |
 | Source still exists but is incomplete (no password, no host, another driver) | Keep the item and its ledger row. |
 | Recorded or adoptable item that is also in another collection | Skip that source (`vault.item_shared`); the other sources still sync. |
 | Two or more marked items for one source, or a recorded item that is not Orbit's | Skip that source (`vault.effect_ambiguous`). |
