@@ -348,7 +348,9 @@ it('renders ordered guest service inputs with the required manager and unit fiel
         ->and($graph['check-unit']['input'])->toBe(['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'diagnostics' => true])
         ->and($graph['check-unit']['expect'])->toBe(['active_state' => 'active'])
         ->and($graph['check-unit']['process_id'])->toBe(1)
-        ->and($graph['check-unit-stable'])->toBe([...$graph['check-unit'], 'stable_after' => 'check-unit', 'delay_ms' => 10_000]);
+        ->and($graph['check-unit-stable'])->toBe(['action' => 'systemd.unit.read',
+            'input' => ['at' => $at, 'unit' => $unit, 'budget_ms' => 2000, 'stability' => true], 'expect' => ['active_state' => 'active'],
+            'process_id' => 1, 'stable_after' => 'check-unit', 'delay_ms' => 10_000]);
 });
 
 /** @param array<string, mixed> $result */

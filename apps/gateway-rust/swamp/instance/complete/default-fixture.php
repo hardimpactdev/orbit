@@ -113,6 +113,7 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
     $composedRust = $composed && is_file($base.'/composed-rust');
     $composedRuntime = $composed && is_file($base.'/composed-runtime');
     $composedFailure = $composed && is_file($base.'/composed-failure');
+    $composedCrashLoop = $composedFailure && is_file($base.'/composed-crashloop');
     $terminal = $composedFailure ? 'failed' : 'succeeded';
     $cloneStates = $settled ? [$composedFailure ? 'source_resolved' : 'active'] : ($composedRust ? ['source_resolved', 'active'] : ['source_resolved']);
     if ($create->kind !== 'instance.create' || $create->status->value !== 'succeeded'
@@ -180,8 +181,12 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         if ($settled && $composedFailure && ($child->error_code !== 'instance.container_process_inactive'
             || ($child->result['failed_step'] ?? null) !== 'check' || ($child->result['ready'] ?? null) !== false
             || ($failure['process_id'] ?? null) !== $id || ($failure['unit'] ?? null) !== $unit
-            || ($failure['ExecMainStatus'] ?? null) !== 42 || ($failure['Result'] ?? null) !== 'exit-code'
-            || ! is_int($failure['NRestarts'] ?? null) || $process->status->value !== 'failed'
+            || ($composedCrashLoop
+                // check-unit saw the unit run; check-unit-stable saw systemd restart it since.
+                ? ! is_int($failure['NRestarts'] ?? null) || $failure['NRestarts'] < 1
+                : ($failure['ExecMainStatus'] ?? null) !== 42 || ($failure['Result'] ?? null) !== 'exit-code'
+                    || ! is_int($failure['NRestarts'] ?? null))
+            || $process->status->value !== 'failed'
             || data_get($child->result, 'recovery.retry.requires') !== 'project_process_definition')) {
             fwrite(STDERR, "Complete fixture member-refused\n");
             exit(3);
@@ -194,6 +199,9 @@ if (in_array($action, ['queued-completion', 'cancelled-completion', 'composed-re
         }
         if ($composedRust && $settled && $composedFailure
             && ($steps->firstWhere('name', 'check-unit')?->status !== 'done'
+                || ($composedCrashLoop && ($steps->firstWhere('name', 'check-unit')?->output !== '0'
+                    || $steps->firstWhere('name', 'check-unit-stable')?->status !== 'done'
+                    || data_get($child->state, 'engine.receipt_outcome.failed_step') !== 'check-unit-stable'))
                 || data_get($child->state, 'engine.receipt_outcome.process_failure') !== $failure)) {
             fwrite(STDERR, "Complete fixture runtime-refused\n");
             exit(3);

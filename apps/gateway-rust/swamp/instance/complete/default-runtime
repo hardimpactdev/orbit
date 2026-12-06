@@ -190,6 +190,10 @@ if [[ $phase == composed-definition ]]; then
     if [[ -f $base/composed-failure ]]; then
         definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","command":["/opt/orbit-runtime/current/bin/node","-e","process.exit(42)"]}}'
     fi
+    if [[ -f $base/composed-crashloop ]]; then
+        # Runs 6 s, exits 1, and systemd starts it again 2 s later: it reads active right after its start.
+        definition='{"name":"complete-proof","environments":["development"],"spec":{"runtime":"systemd","restart_policy":"always","command":["/opt/orbit-runtime/current/bin/node","-e","setTimeout(()=>process.exit(1),6000)"]}}'
+    fi
     response=$(api -H 'Content-Type: application/json' -w '%{http_code}' -o "$base/composed-definition.json" \
         -d "$definition" \
         "http://127.0.0.1:18431/api/v1/projects/$project/process-definitions")

@@ -4,7 +4,7 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 mode=${1:-check}
-[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|composed-runtime-failure-php|composed-runtime-failure-rust|finalize-php|finalize-rust)$ ]]
+[[ $# -le 1 && $mode =~ ^(check|default|clone|r5-php|r5-rust|composed-php|composed-rust|composed-runtime-php|composed-runtime-rust|composed-runtime-fetch-php|composed-runtime-fetch-rust|composed-runtime-failure-php|composed-runtime-failure-rust|composed-runtime-crashloop-rust|finalize-php|finalize-rust)$ ]]
 revision=$(git -C "$here" rev-parse --verify "${MIG_GATEWAY_REVISION:-HEAD}^{commit}")
 exec 9>/run/lock/mig-instance-fleet-proof.lock
 flock -w 60 9
@@ -194,6 +194,10 @@ if [[ $mode != check ]]; then
         fi
         [[ $node_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         if [[ $mode == composed-runtime-failure-* ]]; then orbit touch "$gateway_base/composed-failure"; fi
+        if [[ $mode == composed-runtime-crashloop-* ]]; then
+            orbit touch "$gateway_base/composed-failure"
+            orbit touch "$gateway_base/composed-crashloop"
+        fi
         pin=(--node-version "$node_version")
         orbit touch "$gateway_base/composed-runtime"
         printf '%s\n' "$node_version" | orbit tee "$gateway_base/node-version" >/dev/null
@@ -537,12 +541,17 @@ assert line.split()[1:] == [label, "finalize-proof", guest]
             if [[ $expected_owner == php ]]; then assert_pinned_version_absent "$guest"; fi
         fi
         outcome=succeeded
-        if [[ $mode == composed-runtime-failure-* ]]; then outcome=failed; fi
+        if [[ $mode == composed-runtime-failure-* || $mode == composed-runtime-crashloop-* ]]; then outcome=failed; fi
         native_run=$(native_case await-composed "$expected_owner" instance-complete-prepared-services proof-composed-paired.yaml "$outcome")
         composed=$(orbit cat "$gateway_base/native-composed.json")
         [[ $(node_facts) == "$before" ]]
         process_unit=$(jq -er '.unit | select(test("^orbit-process-[1-9][0-9]*-[a-z0-9-]+[.]service$"))' <<<"$composed")
-        if [[ $outcome == failed ]]; then
+        if [[ $mode == composed-runtime-crashloop-* ]]; then
+            # A crash loop may read active at any moment; systemd's own restart count shows the loop.
+            restarts=$(node incus exec "$guest" --project orbit-instances -- systemctl show "$process_unit" -p NRestarts --value)
+            [[ $restarts =~ ^[1-9][0-9]*$ ]]
+            node incus exec "$guest" --project orbit-instances -- systemctl stop "$process_unit"
+        elif [[ $outcome == failed ]]; then
             ! node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit" || exit 1
         else
             node incus exec "$guest" --project orbit-instances -- systemctl is-active --quiet "$process_unit"
