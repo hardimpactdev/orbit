@@ -176,7 +176,7 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes with its [database](/reference/executor#the-database-recipient-key) and [transient](/reference/executor#the-transient-recipient-key) recipient keys and the transient exec catalogue, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor with its [recipient keys](/reference/executor#the-transient-recipient-key) and catalogue, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
