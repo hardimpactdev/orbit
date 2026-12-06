@@ -515,6 +515,13 @@ class NodeBackground(Background):
         self.stop()
         super().finish(min(seconds, 5))
 
+    def ended(self):
+        """What the program printed once it has ended on its own, or None while it runs. Its output goes to an unread pipe, so it is
+        read only here, after the end."""
+        if self.process.poll() is None:
+            return None
+        return (self.process.stdout.read() or '').strip()[-400:] if self.process.stdout and not self.process.stdout.closed else ''
+
 
 def incus_guests():
     listed = subprocess.run(['incus', 'list', '--format', 'json'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -674,6 +681,9 @@ DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
 # The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
 DATABASE_FAMILIES = ('database', 'database_import')
+# Every family the proof jobs prove through the Rust Gateway, selected with the database fixture: the database families and websocket
+# (websocket:app:create, whose Operations Reverb's registry reports close).
+RUST_FAMILIES = (*DATABASE_FAMILIES, 'websocket')
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'
@@ -713,8 +723,8 @@ def database_enroll(fleet):
         raise FleetError(f'{DATABASE_NODE}: the converge succeeded but the Gateway records no database recipient')
 
 
-def database_environment(families=DATABASE_FAMILIES):
-    """The nested Gateway's `.env` with `families` (by default the database ones) on the Rust Gateway. True when it changed."""
+def database_environment(families=RUST_FAMILIES):
+    """The nested Gateway's `.env` with `families` (by default `RUST_FAMILIES`) on the Rust Gateway. True when it changed."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     script = r"""set -eu
 env=$1; shift
@@ -760,6 +770,17 @@ def database_servers(fleet):
                              f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
 
 
+def rust_families_ready():
+    """Whether the nested Gateway's `.env` selects every family of `RUST_FAMILIES`. A base prepared before a family joined the list
+    lacks it, and its stamps still hold, so this is read on its own."""
+    env = NODE_CHECKOUT + '/apps/gateway/.env'
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sed', '-n', 's/^ORBIT_RUST_FAMILIES=//p', env],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    lines = done.stdout.strip().splitlines()
+    selected = set(lines[-1].split(',')) if done.returncode == 0 and lines else set()
+    return set(RUST_FAMILIES) <= selected
+
+
 def database_fixture_ready(fleet):
     """Whether the base holds app-dev's recorded database recipient and both fixture servers, active on app-dev (the stamps cover the
     `.env`)."""
@@ -784,10 +805,10 @@ def database_fixture(fleet, phases=None):
         phases.lap('database_recipient')
     if database_environment():
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
-                   'cannot restart the nested Gateway after selecting the database family')
+                   'cannot restart the nested Gateway after selecting the Rust families')
         # systemctl restart returns once the units report started; one read confirms both run.
         Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
-                   'the nested Rust Gateway did not come back after selecting the database family')
+                   'the nested Rust Gateway did not come back after selecting the Rust families')
     if phases:
         phases.lap('database_family')
     database_servers(fleet)
@@ -1029,6 +1050,8 @@ def verify_base(phases, batch=True):
         raise BaseMiss('the nested Gateway has no report of the pinned observers')
     if not database_fixture_ready(fleet):
         raise BaseMiss('the nested Gateway has no active database fixture servers on app-dev')
+    if not rust_families_ready():
+        raise BaseMiss(f'the nested Gateway does not select every Rust family of {", ".join(RUST_FAMILIES)}')
     if batch and sync_revision():
         phases.lap('revision')
     executor = built['artifacts'][EXECUTOR_KEY]

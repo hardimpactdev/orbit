@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn requires_node_target_capability() {
-        let required = [Action::DockerContainerRead, Action::PostgresRoleEnsure];
+        let required = [Action::DockerContainerRead, Action::DatabaseOwnerCreate];
         let actions = required
             .iter()
             .map(|action| action.name().to_owned())

@@ -428,12 +428,14 @@ it('allows app-dev role convergence on a distinct Node during Node convergence',
 });
 
 it('keeps convergence excluded while agent rekey holds the Node', function (): void {
-    $this->artisan('orbit:node-agent-rekey', ['node' => $this->node->id])->assertSuccessful();
+    app(OperationStore::class)->create('node.agent_rekey', 'node', $this->node->id, $this->node->id,
+        ['_agent_rekey' => ['node_id' => $this->node->id, 'verifier_hash' => str_repeat('b', 64)]], 'operator-recovery', null,
+        OperationStore::lockKey('node', $this->node->id), prepareNativeStart: false);
 
     $this->postJson($this->url, ['base' => true])->assertConflict()->assertJsonPath('error.code', 'operation.target_busy');
 
     expect(Operation::query()->sole()->kind)->toBe('node.agent_rekey');
-    Queue::assertPushed(StartAdmittedSwampRun::class, 1);
+    Queue::assertNothingPushed();
 });
 
 it('keeps agent rekey excluded while convergence holds the Node', function (): void {
@@ -444,6 +446,17 @@ it('keeps agent rekey excluded while convergence holds the Node', function (): v
     expect(Operation::query()->sole()->kind)->toBe('node.converge');
     Queue::assertPushed(StartAdmittedSwampRun::class, 1);
 });
+
+it('lets the converge accept the current or a pending agent key', function (bool $pending): void {
+    if ($pending) {
+        $this->node->forceFill(['agent_secret_pending_hash' => hash('sha256', 'pending-agent-secret')])->save();
+    }
+    $this->postJson($this->url, ['base' => true])->assertAccepted();
+
+    $put = collect($this->frames)->firstWhere('type', 'vault.put');
+    $expected = hash('sha256', 'private-test-agent-secret').($pending ? ','.hash('sha256', 'pending-agent-secret') : '');
+    expect($put['payload']['value'])->toBe($expected);
+})->with(['nothing pending' => false, 'a pending key' => true]);
 
 it('admits a fresh attempt after failure without trusting an earlier footprint digest', function (): void {
     $this->postJson($this->url, ['base' => true])->assertAccepted();

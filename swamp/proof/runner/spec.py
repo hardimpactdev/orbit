@@ -32,6 +32,8 @@ STEPS = {
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
     'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
+    'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'expect', 'save'}),
+    'websocket_hold': (('setup',), {'app', 'as'}, set()),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
@@ -40,6 +42,9 @@ STEPS = {
     'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
     'vault_items': (('setup', 'expect'), set(), {'passwords', 'expect', 'save'}),
     'vault_plant': (('setup', 'act'), set(), {'collection', 'item', 'share', 'edit', 'trash'}),
+    'artisan': (('setup', 'act'), {'run'}, {'expect', 'save'}),
+    'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
+    'agent_plant': (('setup',), {'on', 'kind'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -130,12 +135,12 @@ FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtu
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
 GLOBAL_STEPS = {'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
-READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts'}
+READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 
@@ -344,7 +349,7 @@ def bound_names(steps, extra):
     for step in steps:
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
-        if step.name in ('cli', 'api', 'mcp', 'vault_items'):
+        if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key', 'vault_items'):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])

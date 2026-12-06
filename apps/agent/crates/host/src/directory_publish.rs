@@ -94,14 +94,14 @@ pub(super) fn publish(
     {
         return Err(invalid("distinct directory names"));
     }
-    let from = Entry::open(system, &source).map_err(|_| failed())?;
-    let to = Entry::open(system, &path).map_err(|_| failed())?;
+    let mut from = Entry::open(system, &source).map_err(|_| failed())?;
+    let mut to = Entry::open(system, &path).map_err(|_| failed())?;
     let from_parent = from.folder.metadata().map_err(|_| failed())?;
     let to_parent = to.folder.metadata().map_err(|_| failed())?;
     let same_parent = Identity::from(&from_parent) == Identity::from(&to_parent);
-    from.folder.try_lock().map_err(|_| failed())?;
+    from.lock_folder().map_err(|_| failed())?;
     if !same_parent {
-        to.folder.try_lock().map_err(|_| failed())?;
+        to.lock_folder().map_err(|_| failed())?;
     }
     let live_source = directory(&from.path)?;
     let live_destination = directory(&to.path)?;

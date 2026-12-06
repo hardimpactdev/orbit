@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::conditional::{cleanup, conflict, object, regular, same_revision, Entry};
+use crate::lock::FileLock;
 use crate::{bounded, invalid, sha256, Failure, Ids, Owner, System, DIGEST};
 
 const MAX_KEYS: usize = 1024 * 1024;
 const MAX_PRIVATE: usize = 1024;
+/// The padded standard base64 length of a 32-byte recipient key.
+const RECIPIENT_TEXT: usize = 44;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,7 +221,8 @@ fn ssh_fields(mut bytes: &[u8], count: usize) -> bool {
     bytes.is_empty()
 }
 
-/// Opens signed ciphertext with a root-owned, mode-0600 raw `X25519` recipient file.
+/// Opens signed ciphertext with a root-owned, mode-0600 `X25519` recipient file: the 32 raw bytes, or
+/// the same bytes in standard base64 with at most one trailing newline.
 /// Publishes the plaintext as a root-owned mode-0600 file or a mode-0400 file for one numeric owner.
 ///
 /// # Errors
@@ -255,15 +259,14 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
         }
         SealedOwner::Numeric(owner) => owner.ids()?,
     };
-    let entry = Entry::open(system, &path).map_err(|_| failed())?;
+    let mut entry = Entry::open(system, &path).map_err(|_| failed())?;
     // A guarded replacement can lock the expected inode even when a service
     // uses the parent directory for its own singleton lock.
     let locked_file = if from_sha256.is_some() {
         let (file, meta) = regular(&entry.path).map_err(|_| failed())?.ok_or_else(conflict)?;
-        file.try_lock().map_err(|_| failed())?;
-        Some((file, meta))
+        Some((FileLock::try_new(file).map_err(|_| failed())?, meta))
     } else {
-        entry.folder.try_lock().map_err(|_| failed())?;
+        entry.lock_folder().map_err(|_| failed())?;
         None
     };
     let recipient = Entry::open(system, &recipient_path).map_err(|_| failed())?;
@@ -273,13 +276,13 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
             return Err(failed());
         }
     }
-    let key = snapshot(system, &recipient, 32)
+    let key = snapshot(system, &recipient, RECIPIENT_TEXT + 1)
         .map_err(|_| failed())?
         .ok_or_else(failed)?;
     if attributes(&key.meta) != root_ids {
         return Err(failed());
     }
-    let key = Zeroizing::new(<[u8; 32]>::try_from(key.bytes.as_slice()).map_err(|_| failed())?);
+    let key = recipient_secret(&key.bytes).ok_or_else(failed)?;
     let sealed = STANDARD.decode(sealed).map_err(|_| failed())?;
     let secret = SecretKey::from(*key);
     let bytes = Zeroizing::new(secret.unseal(&sealed).map_err(|_| failed())?);
@@ -312,6 +315,20 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
         MAX_PRIVATE,
         failed,
     )
+}
+
+/// The recipient's 32 secret bytes, from the raw bytes or their padded standard base64 with at most one
+/// trailing newline. Anything else answers `None`, so no part of the file reaches an error.
+fn recipient_secret(file: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+    if let Ok(raw) = <[u8; 32]>::try_from(file) {
+        return Some(Zeroizing::new(raw));
+    }
+    let text = file.strip_suffix(b"\n").unwrap_or(file);
+    if text.len() != RECIPIENT_TEXT {
+        return None;
+    }
+    let decoded = Zeroizing::new(STANDARD.decode(text).ok()?);
+    <[u8; 32]>::try_from(decoded.as_slice()).ok().map(Zeroizing::new)
 }
 
 /// Answers only whether the expected protected contents, owner and mode match.
@@ -368,8 +385,8 @@ fn locked(
     path: &str,
     failed: impl Fn() -> Failure,
 ) -> Result<Entry, Failure> {
-    let entry = Entry::open(system, path).map_err(|_| failed())?;
-    entry.folder.try_lock().map_err(|_| failed())?;
+    let mut entry = Entry::open(system, path).map_err(|_| failed())?;
+    entry.lock_folder().map_err(|_| failed())?;
     Ok(entry)
 }
 

@@ -197,7 +197,7 @@ jobs:
       inputs:
         hosts: name:target
         sudo: true
-        argv: '${{ ["timeout","900","apt-get","-o","DPkg::Lock::Timeout=300","install","--yes"] + inputs.intent.packages.filter(p, p != "caddy") }}'
+        argv: '${{ ["timeout","900","apt-get","-o","DPkg::Lock::Timeout=300","install","--yes","--no-upgrade","--"] + inputs.intent.packages.filter(p, p != "caddy") }}'
         timeoutSec: 905
   - name: Create Ansible venv
     labels: {role: swamp}
