@@ -9,6 +9,7 @@ use App\Domain\Certificates\GatewayCertificateIssuer;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\AgentCaddyPackage;
 use App\Models\Node;
@@ -72,6 +73,14 @@ final readonly class NativeAiRouterPublicationManager implements AiRouterPublica
     {
         try {
             $this->builds->build($node);
+        } catch (NodeCaddyBuildPending $pending) {
+            throw new ResourceOperationException(
+                'ai_router.caddy_publication_pending',
+                $pending->getMessage(),
+                409,
+                $pending,
+                ['operation_id' => $pending->operationId],
+            );
         } catch (NodeCaddyBuildException $exception) {
             throw new ResourceOperationException(
                 'ai_router.caddy_publication_failed',

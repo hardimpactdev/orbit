@@ -13,7 +13,7 @@ covers:
 
 # Caddy configuration
 
-Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it over pinned SSH with validation before replacement. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it through the Gateway engine and the Node's executor (`route.caddy_converge`: `config.apply` with its staged Caddy publication), with validation before replacement. Every whole-Node build (Route projection, app-dev and app-prod Caddy, websocket and ai-router publication) admits that Operation and waits for it; a build that is refused (`route.executor_unavailable` when the Node does not report `config.caddy_staged_publication`) or fails changed nothing on the Node, and one still running when the wait ends is pending. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
 
 ## Native publication
 
@@ -87,7 +87,7 @@ When relocating `websocket`, the old Node keeps serving `reverb.orbit` (with dua
 
 ### When Caddy is absent
 
-Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. On a Node without `/usr/bin/caddy` and without a running `caddy` service, a build skips cleanly when no site renders or no Caddy role is active or converging, moving any stale `/etc/caddy/Caddyfile` aside into `/etc/caddy/orbit-backups/<UTC timestamp>/` so a later start cannot fail on removed certificates.
+Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. A build publishes the rendered file even when no site renders. On a Node without Caddy (no `caddy` account) the publication fails with `route.account_invalid`; the agent publish that skipped such a Node is gone with the frozen agent.
 
 ### When a build fails
 
