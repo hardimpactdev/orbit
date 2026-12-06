@@ -1,4 +1,5 @@
 //! PHP is the machine bus subscriber. These routes exist only on the private worker socket.
+use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
 
 use laravel::axum::{
@@ -60,6 +61,33 @@ fn settled(result: laravel::Result<()>) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
+}
+
+pub(crate) fn report_projection_failure(
+    operation: i64,
+    step: &str,
+    code: &str,
+    error: &laravel::Error,
+    failure_error: Option<&laravel::Error>,
+) {
+    let diagnostic = |error: &laravel::Error| {
+        serde_json::json!({
+            "type": error.type_name(),
+            "origin": error.location().map(ToString::to_string),
+            "chain": error.chain().map(crate::public_http::diagnostic_cause).collect::<Vec<_>>(),
+        })
+    };
+    let record = serde_json::json!({
+        "message": "engine receipt projection failed",
+        "level": "error",
+        "operation": operation,
+        "step": step,
+        "code": code,
+        "error": diagnostic(error),
+        "failure_projection_error": failure_error.map(diagnostic),
+    });
+    // The private listener writes to the journal via stderr. Error messages may contain receipt values.
+    let _ = writeln!(std::io::stderr().lock(), "<3>{record}");
 }
 
 /// Qualify the key-holding worker against this listener's Gateway file.
