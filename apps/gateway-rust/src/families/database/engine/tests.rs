@@ -275,7 +275,7 @@ async fn projection_error_settles_after_one_receipt() {
         let definition = Definition {
             project: |tx, _, proof| Box::pin(async move {
                 tx.query("delete from resource where id=1").statement().await?;
-                Err(laravel::fail(format!("fixture projection rejected {proof}")))
+                Err(bus::fail(format!("fixture projection rejected {proof}")))
             }),
             ..DEFINITION
         };
