@@ -347,7 +347,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `tcp.send_queue.read` | Queued send bytes on one local guest TCP port | Built ([contract](#reading-a-guest-tcp-send-queue)) | The former live response drain of `instance.rollback` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`); with a deny, a CIDR and a position (feature `ufw.ensure_rule_placed`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
-| `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
+| `ufw.rule.list` | The ufw rules whose comment starts with one prefix, or which carry no comment when the prefix is empty. Results are typed or flagged unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `user.tty.read` | Whether one session or one tty is active, read only | Built | The session and tty a restart reads on a service's processes |
 | `valkey.acl_file.create` | Exclusively publish a sealed initial Valkey ACL in an empty dedicated volume | Built | |
 | `valkey.acl_user.ensure` | One Valkey default ACL user and its persisted entry | Built | |
@@ -682,7 +682,7 @@ A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each famil
 
 #### Listing the rules under a prefix
 
-`ufw.rule.list` takes `comment_prefix`, in a comment's shape. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It is read-only: no journal record and no target lock. It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule.
+`ufw.rule.list` takes `comment_prefix`, in a comment's shape. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It is read-only: no journal record and no target lock. It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule. The `ufw.rule.list_untagged` feature accepts an empty prefix to read only rules that have no comment.
 
 | Rule under the prefix | Entry |
 | --- | --- |
@@ -2116,6 +2116,8 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 `program.version.read` runs `--version` on `conn-server` or `t3` and returns one line in `version`. `php.extensions.read` runs the pinned `php -m` and returns the loaded module names in `extensions`. Names are lowercase, sorted and unique. An unverified answer fails with `program.version_unreadable` or `php.extensions_unreadable`, respectively.
 
+For a host service or timer, the `systemd.unit.ensure_expected_identity` feature admits `expected_identity: {fragment_path, drop_in_paths}` on a stop-and-disable or an invocation-pinned restart. The executor checks both effective paths and applies the change through the systemd bus.
+
 #### systemd.unit.read and restart parity
 
 `systemd.unit.exec_start.read` takes `unit`, `address_option` such as `--host`, and `budget_ms` up to 20,000. It reads the loaded systemd service's typed `ExecStart` property over the system bus and requires one command with exactly one numeric IP argument matching that option. It returns `{"program", "address"}` and keeps other arguments private.
@@ -2310,7 +2312,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
-| `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service or socket's loaded paths, listener, running state and invocation |
+| `systemd.unit.read_effective` | `systemd.unit.read` | `effective: true` reads one service, socket or timer's loaded paths, listener, running state and invocation |
 | `tcp.listen.read_at` | `tcp.listen.read` | `at` reads matching TCP listeners inside one running local guest |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
 | `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |

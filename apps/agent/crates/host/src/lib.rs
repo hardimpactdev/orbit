@@ -1085,7 +1085,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_activity_at"]),
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_preserve_enabled"]),
         // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
-        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed", "systemd.unit.ensure_expected_identity"]),
         // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: the read immediately before `try-restart` must still be
         // that invocation. The command itself is not conditional on it, and a stopped unit stays stopped.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart", "systemd.unit.ensure_try_restart_at"]),
