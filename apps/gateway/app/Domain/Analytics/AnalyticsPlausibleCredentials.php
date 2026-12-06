@@ -12,16 +12,22 @@ use App\Domain\Shared\ResourceOperationException;
 /** Admission-only source for the shared Swamp execution copy. */
 final readonly class AnalyticsPlausibleCredentials
 {
+    public const string ManagementEmail = 'analytics.management_email';
+
+    public const string ManagementPassword = 'analytics.management_password';
+
+    public const string PluginsPrefix = 'analytics.plugins.';
+
     public function __construct(private SettingRepository $settings, private AnalyticsStatsKeyStore $keys) {}
 
     /** @return array{email:string,password:string,apiKey:string,plugins?:array{domain:string,token:string}} */
     public function forSite(string $domain, bool $goals): array
     {
         $scope = new SettingScope(SettingScopeType::Gateway);
-        $email = $this->settings->get($scope, 'analytics.management_email');
-        $password = $this->settings->get($scope, 'analytics.management_password');
+        $email = $this->settings->get($scope, self::ManagementEmail);
+        $password = $this->settings->get($scope, self::ManagementPassword);
         $apiKey = $this->keys->get();
-        $token = $this->settings->get($scope, 'analytics.plugins.'.$domain);
+        $token = $this->settings->get($scope, self::PluginsPrefix.$domain);
         if (! is_string($email) || $email === '' || ! is_string($password) || $password === '' || $apiKey === null) {
             throw new ResourceOperationException('analytics.credentials_missing', 'Protected Plausible management credentials are required.', 409);
         }
