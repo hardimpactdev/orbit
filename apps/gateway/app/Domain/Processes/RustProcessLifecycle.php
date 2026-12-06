@@ -12,12 +12,10 @@ use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Engine\UnitStability;
 use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Models\DatabaseServer;
-use App\Models\InstanceNodeServiceTarget;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Process;
-use App\Models\RouteCustomProxy;
 use App\Support\ValidatedData;
 use LogicException;
 use SensitiveParameter;
@@ -196,14 +194,15 @@ final readonly class RustProcessLifecycle
      */
     private function controlSteps(string $kind, Process $process, array $input): array
     {
-        $restart = $kind === 'process.restart';
-        // A restart of a Process that backs a published route or Node service keeps its route publication hold, which the
-        // existing path admits (StartOperationAction); it moves with that hold.
-        if (! self::engineControl($process, $input) || ($restart && (InstanceNodeServiceTarget::query()->where('process_id', $process->id)->exists()
-            || RouteCustomProxy::query()->where('process_id', $process->id)->exists()))) {
+        if (! self::engineControl($process, $input)) {
             return [];
         }
+        // Plain Node restarts change the run only. Existing Node Service and custom proxy attachments keep their endpoint.
+        $restart = $kind === 'process.restart';
         $node = Node::query()->findOrFail(ValidatedData::integer($input['node_id']));
+        if ($node->placementEnvironment() === 'production') {
+            return [];
+        }
         $unit = $input['runtime'] === 'systemd';
         [$actions, $features] = match (true) {
             $restart && $unit => [[ProcessControlEngineFlow::UnitReadAction, ProcessControlEngineFlow::UnitRestartAction],

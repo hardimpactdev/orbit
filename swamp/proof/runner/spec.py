@@ -69,7 +69,8 @@ STEPS = {
     # `container_plant` replaces it with an unlabelled one (a labelled case input). `path_facts` reads one path's type, mode and owner.
     'container_facts': (('setup', 'expect'), {'on', 'name'}, {'expect', 'env_name'}),
     'container_plant': (('setup', 'act'), {'on', 'name', 'kind'}, set()),
-    'path_facts': (('setup', 'expect'), {'on', 'path'}, {'expect'}),
+    'path_facts': (('setup', 'expect'), {'on', 'path'}, {'expect', 'save'}),
+    'http_probe': (('setup', 'expect'), {'from', 'url', 'contains'}, set()),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),
@@ -161,7 +162,7 @@ FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtu
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
 GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'env_host_fixture', 'env_prod_fixture', 'executor_key', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
-READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_values', 'file_text', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
+READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_values', 'file_text', 'http_probe', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}

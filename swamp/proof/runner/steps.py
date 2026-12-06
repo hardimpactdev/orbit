@@ -223,6 +223,22 @@ def probe(run, args):
     return [f"probe{' ' + args['id'] if args.get('id') else ''}: {args['from']} to {args['port']}/{args.get('proto', 'tcp')}{' (v6)' if family == 6 else ''} {observed}, expected {args['expect']}"]
 
 
+def http_probe(run, args):
+    """Read an HTTP endpoint from a fleet Node and check its response body."""
+    node = nodes_of(run, 'http_probe', args['from'])[0]
+    url = str(args['url'])
+    if not url.startswith(('http://', 'https://')):
+        raise Infra(f'http_probe: not an HTTP URL: {url}')
+    argv = ['curl', '--fail', '--silent', '--show-error', '--noproxy', '*',
+            '--max-time', '10', '--retry', '3', '--retry-connrefused', '--', url]
+    done = run.fleet.sh(node, shlex.join(argv), timeout=55)
+    if done.returncode:
+        return [f'http_probe {node} {url}: curl exit {done.returncode}']
+    if str(args['contains']) not in done.stdout:
+        return [f'http_probe {node} {url}: response did not contain the expected text']
+    return []
+
+
 def operation_ids(run, cli_args=None):
     """Audit the calls' actual write scopes. Unknown or cross-Node calls are exclusive and use an unfiltered audit."""
     calls = [cli_args] if cli_args is not None else [step.args for step in run.cli_steps]
@@ -1554,13 +1570,15 @@ def unit_facts(run, args):
 
 def unit_plant(run, args):
     """An outside change to a unit's file on a Node, a case input no product path makes: `kind: strip_marker` removes Orbit's
-    X-Orbit-Process-ID line, so the file is no longer the Process's own."""
+    X-Orbit-Process-ID line, and `kind: remove` removes the file and reloads the manager."""
     node = nodes_of(run, 'unit_plant', args['on'])[0]
     unit = str(args['unit'])
-    if args['kind'] != 'strip_marker' or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
-        raise Infra('unit_plant: kind strip_marker on a service unit')
+    edits = {'strip_marker': 'sed -i "/^X-Orbit-Process-ID=/d" "$1"', 'remove': 'rm -- "$1"'}
+    edit = edits.get(args['kind'])
+    if edit is None or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra('unit_plant: use kind strip_marker or remove on a service unit')
     path = '/etc/systemd/system/' + unit
-    done = run.fleet.sh(node, shlex.join(['sh', '-c', 'test -f "$1" && sed -i "/^X-Orbit-Process-ID=/d" "$1" && systemctl daemon-reload', 'sh', path]))
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', f'test -f "$1" && {edit} && systemctl daemon-reload', 'sh', path]))
     return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
 
 
@@ -1620,19 +1638,23 @@ def container_plant(run, args):
 
 def path_facts(run, args):
     """One path on a Node: `type` (file, directory or absent), and when present its octal `mode` and `owner` (user:group).
-    `expect` checks paths of those facts."""
+    For a file, `fingerprint` includes the digest, inode and modification time. `save` binds selected facts."""
     node = nodes_of(run, 'path_facts', args['on'])[0]
     path = str(args['path'])
     if not path.startswith('/') or '..' in path.split('/'):
         raise Infra(f'path_facts: not an absolute path: {path}')
     script = ('if [ -d "$1" ]; then echo Type=directory; elif [ -f "$1" ]; then echo Type=file; else echo Type=absent; exit 0; fi; '
-              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"')
+              'stat -c "Mode=%a" -- "$1"; stat -c "Owner=%U:%G" -- "$1"; '
+              'if [ -f "$1" ]; then digest=$(sha256sum < "$1") && file=$(stat -Lc "%i:%y" -- "$1") '
+              '&& printf "Fingerprint=%s:%s\\n" "${digest%% *}" "$file"; fi')
     done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path]))
     if done.returncode:
         raise Infra(f'path_facts {node} {path}: {done.stderr.strip()[-200:]}')
     raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
-    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner')}
-    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + '.json', json.dumps(facts, indent=2))
+    facts = {'type': raw.get('Type'), 'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'fingerprint': raw.get('Fingerprint')}
+    for key, name in (args.get('save') or {}).items():
+        run.names[name] = json_value(facts, key)
+    run.evidence_text('path-' + re.sub(r'[^A-Za-z0-9._-]', '_', path) + f'-{run.calls}.json', json.dumps(facts, indent=2))
     return [f'path_facts {path}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
 
 def executor_families(run, args):
@@ -2608,6 +2630,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
+FUNCTIONS['http_probe'] = http_probe
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
                   'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,

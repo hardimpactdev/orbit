@@ -13,6 +13,7 @@ use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstanceNodeServiceTargets;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NodeServiceTargetOperation;
+use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Processes\ProcessRemovalGuard;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessRuntimeManager;
@@ -38,6 +39,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Mcp\Request as McpRequest;
+use Tests\Support\RustExecutorFixture;
 
 uses(LazilyRefreshDatabase::class);
 require_once __DIR__.'/Domain/Instances/ContainerInstanceHelpers.php';
@@ -799,6 +801,10 @@ it('refuses to stop an attached service before recording any Operation for local
 })->with([false, true]);
 
 it('refuses changing an attached publication but permits unrelated intent and restart', function (bool $remoteTarget): void {
+    RustExecutorFixture::install(['process.restart.r1'],
+        [ProcessControlEngineFlow::ContainerReadAction, ProcessControlEngineFlow::ContainerRestartAction],
+        [...ProcessControlEngineFlow::ContainerReadFeatures, ...ProcessControlEngineFlow::ContainerRestartFeatures],
+        $this->beforeApplicationDestroyed(...));
     [$instance, $caller, $remote, $process, $input] = remoteNodeServiceFixture();
     $bind = $remoteTarget ? '10.44.0.11' : '0.0.0.0';
     if (! $remoteTarget) {
@@ -828,7 +834,9 @@ it('refuses changing an attached publication but permits unrelated intent and re
     expect($updated->runtime_config['image'])->toBe('fixture:next')
         ->and($updated->runtime_config['ports'])->toBe([$bind.':8094:8080/tcp']);
     $operation = app(RestartProcessAction::class)->admit($updated);
-    expect($operation->kind)->toBe('process.restart');
+    expect($operation->kind)->toBe('process.restart')
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and($instance->nodeServiceTargets()->sole()->process_id)->toBe($updated->id);
 })->with([false, true]);
 
 it('reserves the service Nodes registered Database server port even for a different Process', function (): void {
