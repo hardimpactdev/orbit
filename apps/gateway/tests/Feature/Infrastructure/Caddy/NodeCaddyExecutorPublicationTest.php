@@ -7,6 +7,7 @@ use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\Nodes\NodeRoleOperationException;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Routes\RoutePublicationSites;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSite;
@@ -29,6 +30,7 @@ use App\Models\RouteCustomProxy;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 use Orbit\Extensions\AiRouter\Actions\EnableAiRouterAction;
@@ -97,6 +99,37 @@ it('publishes through the native route.caddy_converge when the Route family is n
         ->toBe(['node_route_projection', $this->node->id, $this->node->id, 'Node Caddy build']);
     Bus::assertDispatched(StartAdmittedSwampRun::class);
     Http::assertNothingSent();
+});
+
+it('waits behind a Route write that holds the Node, and starts once the Node is free', function (): void {
+    // Another whole-file writer (a Route write) holds Node N from its admission to its end.
+    $holder = Operation::query()->create(['kind' => 'route.create', 'target_type' => 'route', 'target_id' => 1, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Running, 'input' => [], 'state' => []]);
+    DB::table('route_publication_holds')->insert(['node_id' => $this->node->id, 'operation_id' => $holder->id]);
+    $seen = [];
+    Sleep::fake(syncWithCarbon: true);
+    Sleep::whenFakingSleep(function () use ($holder, &$seen): void {
+        $build = Operation::query()->where('kind', 'route.caddy_converge')->sole();
+        $seen[] = $build->status->value;
+        if ($build->status === OperationStatus::Waiting) {
+            // The Route write ends: its Nodes go back and the waiting build is promoted and started.
+            $holder->update(['status' => OperationStatus::Succeeded, 'finished_at' => now()]);
+            $holds = app(RoutePublicationHolds::class);
+            $holds->release($holder->id);
+            $holds->promoteAndStart();
+        } elseif (! $build->status->terminal()) {
+            $build->update(['status' => OperationStatus::Succeeded, 'finished_at' => now()]);
+        }
+    });
+
+    expect(app(NodeCaddyBuilder::class)->build($this->node))->toBe(NodeCaddyBuildResult::Published);
+
+    $build = Operation::query()->where('kind', 'route.caddy_converge')->sole();
+    expect($seen[0])->toBe('waiting')
+        ->and($seen[1] ?? null)->not->toBe('waiting')
+        ->and($build->state['hold_wait_reason'] ?? null)->not->toBeNull()
+        ->and(DB::table('route_publication_holds')->where('node_id', $this->node->id)->pluck('operation_id')->all())->not->toContain($holder->id);
+    Bus::assertDispatched(StartAdmittedSwampRun::class, static fn (StartAdmittedSwampRun $job): bool => true);
 });
 
 it('runs the native publication while the Rust worker has no Caddy capture, even with the Route family in Rust', function (): void {
