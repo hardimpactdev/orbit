@@ -1,5 +1,10 @@
-//! Read a development checkout's environment through owner-guarded sealed ranges.
+//! Read an Instance's `.env` through owner-guarded sealed ranges: on the Node for a host placement (a development checkout or
+//! its application folder, or a production home), or inside the serving production release container. The projection, which
+//! opens the ranges, parses and stores the values, stays in PHP (`NativeInstanceEnvironmentImportProjection`).
 use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
 
 use orbit_nats::machine::Outcome;
 use serde::Deserialize;
@@ -25,6 +30,79 @@ struct Checkout {
     user: String,
 }
 
+/// The serving production release an import reads inside: its container, commit and Instance.
+#[derive(Debug, PartialEq, Eq)]
+struct Release {
+    instance: i64,
+    name: String,
+    commit: String,
+}
+
+/// Where an admitted import reads: on the Node, or inside the serving release container.
+enum Placement {
+    Host(Checkout),
+    Release(Checkout, Release),
+}
+
+/// The folder inside a release container that holds the application, as the release layout places it.
+const RELEASE_ROOT: &str = "/srv/workspace/current";
+
+fn path_ok(base: &str) -> bool {
+    base.len() <= 4096
+        && base.starts_with('/')
+        && base != "/"
+        && !base.chars().any(char::is_control)
+        && base
+            .split('/')
+            .skip(1)
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The admitted serving release: `production_control` names this Instance and Node, the `orbit-releases` project, a
+/// commit and the container `instance-<id>-<commit's first 12>`; `direct_import` names the application folder under
+/// `/srv/workspace/current` and the `orbit` account. `None` for anything else.
+fn release_placement(input: &Value, node: i64, instance: i64) -> Option<Placement> {
+    let control = &input["production_control"];
+    let plan = &input["direct_import"];
+    let commit = control["release"].as_str()?;
+    let name = control["name"].as_str()?;
+    let base = plan["base"].as_str()?;
+    let commit_ok = commit.len() == 40
+        && commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    let base_ok =
+        path_ok(base) && (base == RELEASE_ROOT || base.starts_with(&format!("{RELEASE_ROOT}/")));
+    (input["replace"].is_boolean()
+        && control["instance_id"] == instance
+        && control["node_id"] == node
+        && control["project"] == "orbit-releases"
+        && commit_ok
+        && name == format!("instance-{instance}-{}", &commit[..12])
+        && plan["node_id"] == node
+        && plan["user"] == "orbit"
+        && base_ok)
+        .then(|| {
+            Placement::Release(
+                Checkout {
+                    checkout_path: base.to_owned(),
+                    user: "orbit".to_owned(),
+                },
+                Release {
+                    instance,
+                    name: name.to_owned(),
+                    commit: commit.to_owned(),
+                },
+            )
+        })
+}
+
+fn placement(input: &Value, node: i64, instance: i64) -> Option<Placement> {
+    host_placement(input, node)
+        .map(Placement::Host)
+        .or_else(|| release_placement(input, node, instance))
+}
+
 /// The admitted host placement: `direct_import` names this Node, an absolute folder with no empty, `.` or `..` part and
 /// no control character, and a Linux account name; `production_control` is absent. `None` for anything else.
 fn host_placement(input: &Value, node: i64) -> Option<Checkout> {
@@ -34,14 +112,7 @@ fn host_placement(input: &Value, node: i64) -> Option<Checkout> {
     let plan = &input["direct_import"];
     let base = plan["base"].as_str()?;
     let user = plan["user"].as_str()?;
-    let path_ok = base.len() <= 4096
-        && base.starts_with('/')
-        && base != "/"
-        && !base.chars().any(char::is_control)
-        && base
-            .split('/')
-            .skip(1)
-            .all(|part| !part.is_empty() && part != "." && part != "..");
+    let path_ok = path_ok(base);
     let user_ok = (1..=32).contains(&user.len())
         && user
             .as_bytes()
@@ -97,18 +168,25 @@ fn failure(code: &str) -> Value {
     json!({"status": "failed", "error_code": code})
 }
 
+/// The sealed ranges of `<path>/.env` owned by `user`: on the Node with the executor's owner guard, or with `at` inside a
+/// container, where the answer's type, owner and size are checked here. Every range must name the same size and digest.
 async fn read(
     id: i64,
     node: i64,
     path: &str,
     user: &str,
     recipient: &str,
+    at: Option<&Value>,
 ) -> laravel::Result<Value> {
-    if !environment_import_available(node).await? {
+    if at.is_none() && !environment_import_available(node).await? {
         return Ok(failure("operation.execution_forbidden"));
     }
+    let mut account = json!({"user": user});
+    if let Some(at) = at {
+        account["at"] = at.clone();
+    }
     let Some(Outcome::Output { stdout }) =
-        point(id, node, "account", "account.read", json!({"user": user})).await?
+        point(id, node, "account", "account.read", account).await?
     else {
         return Ok(failure("env.import_source_missing"));
     };
@@ -124,19 +202,16 @@ async fn read(
     let mut identity = None;
     let mut ranges = Vec::new();
     loop {
-        let receipt = point(
-            id,
-            node,
-            &format!("read-{offset}"),
-            "file.read",
-            json!({
-                "path": format!("{path}/.env"),
-                "content": {"offset": offset, "length": RANGE},
-                "seal_to": recipient,
-                "guard": {"uid": uid, "max_size": LIMIT}
-            }),
-        )
-        .await?;
+        let mut order = json!({
+            "path": format!("{path}/.env"),
+            "content": {"offset": offset, "length": RANGE},
+            "seal_to": recipient,
+        });
+        match at {
+            Some(at) => order["at"] = at.clone(),
+            None => order["guard"] = json!({"uid": uid, "max_size": LIMIT}),
+        }
+        let receipt = point(id, node, &format!("read-{offset}"), "file.read", order).await?;
         let answer: Value = match receipt {
             Some(Outcome::Output { stdout }) => {
                 serde_json::from_str(&stdout).map_err(|_| incompatible())?
@@ -147,6 +222,16 @@ async fn read(
             _ => return Ok(failure("operation.native_failed")),
         };
         if identity.is_none() && answer["state"] == "absent" {
+            return Ok(failure("env.import_source_missing"));
+        }
+        // Inside a container no executor guard applies: a first range that is not a plain file of the owner within the
+        // limit is a missing source, as the Node's guard answers it.
+        if identity.is_none()
+            && at.is_some()
+            && (answer["type"] != "file"
+                || answer["uid"].as_u64() != Some(u64::from(uid))
+                || answer["size"].as_u64().is_none_or(|size| size > LIMIT))
+        {
             return Ok(failure("env.import_source_missing"));
         }
         let Ok(file) = serde_json::from_value::<File>(answer) else {
@@ -163,6 +248,191 @@ async fn read(
             );
         }
         identity.get_or_insert((file.size, file.sha256));
+    }
+}
+
+/// What decides which release serves: the `live` link's target digest, the inventory's live commit, and whether a switch
+/// holds the release's operation record (one that is neither retired nor cleaned).
+#[derive(Debug, PartialEq, Eq)]
+struct Selection {
+    link_sha256: String,
+    live: Option<String>,
+    switching: bool,
+}
+
+fn file_json(answer: &Value) -> Option<Value> {
+    if answer["state"] == "absent" {
+        return Some(Value::Null);
+    }
+    let bytes = STANDARD
+        .decode(answer["content"]["base64"].as_str()?)
+        .ok()?;
+    (answer["type"] == "file" && answer["size"].as_u64() == u64::try_from(bytes.len()).ok())
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten()
+}
+
+/// Python's truth of a JSON value, as the release control helper tests `retired` and `cleaned`.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+fn selection(link: &Value, inventory: &Value, operation: &Value) -> Option<Selection> {
+    if link["type"] != "symlink" {
+        return None;
+    }
+    let inventory = file_json(inventory)?;
+    let operation = file_json(operation)?;
+    let settled = operation.is_null()
+        || operation.as_object().is_some_and(serde_json::Map::is_empty)
+        || truthy(&operation["retired"])
+        || truthy(&operation["cleaned"]);
+    Some(Selection {
+        link_sha256: link["link_sha256"].as_str()?.to_owned(),
+        live: inventory["live"].as_str().map(str::to_owned),
+        switching: !settled,
+    })
+}
+
+/// Whether `selection` serves `release`: the `live` link names its container, the inventory's live commit is its commit,
+/// and no switch is under way.
+fn serves(selection: &Selection, release: &Release) -> bool {
+    selection.link_sha256 == hex::encode(Sha256::digest(release.name.as_bytes()))
+        && selection.live.as_deref() == Some(release.commit.as_str())
+        && !selection.switching
+}
+
+/// Whether the container is the release's own: present, running, and labelled with its Instance and commit.
+fn release_identity(read: &Value, release: &Release) -> bool {
+    let config = &read["config"];
+    read["state"] == "present"
+        && read["status"] == "Running"
+        && config["user.orbit.release.target"] == format!("instance-{}", release.instance)
+        && config["user.orbit.release.commit"] == release.commit.as_str()
+}
+
+/// Every folder from `/srv` down to `base`: each must be a folder, not a link, so the read stays in the release layout.
+fn ancestors(base: &str) -> Vec<String> {
+    let mut path = String::new();
+    base.split('/')
+        .skip(1)
+        .map(|part| {
+            path.push('/');
+            path.push_str(part);
+            path.clone()
+        })
+        .collect()
+}
+
+async fn release_selection(
+    id: i64,
+    node: i64,
+    release: &Release,
+    phase: &str,
+) -> laravel::Result<Option<Selection>> {
+    let root = format!("/var/lib/orbit/production/{}", release.instance);
+    let mut answers = Vec::new();
+    for (name, input) in [
+        (
+            "live",
+            json!({"path": format!("{root}/live"), "link_revision": true}),
+        ),
+        (
+            "inventory",
+            json!({"path": format!("{root}/.release/inventory.json"), "content": {"offset": 0, "length": 8192}}),
+        ),
+        (
+            "operation",
+            json!({"path": format!("{root}/.release/operation.json"), "content": {"offset": 0, "length": 8192}}),
+        ),
+    ] {
+        let Some(Outcome::Output { stdout }) =
+            point(id, node, &format!("{phase}-{name}"), "file.read", input).await?
+        else {
+            return Ok(None);
+        };
+        answers.push(serde_json::from_str::<Value>(&stdout).map_err(|_| incompatible())?);
+    }
+    Ok(selection(&answers[0], &answers[1], &answers[2]))
+}
+
+/// The optimistic release read. The selection is read before and after; it must serve the admitted release both times and
+/// not change, as the release control helper checks it under the release's switch lock. The container's identity and every
+/// folder down to the application are checked before the guarded `.env` read inside the container. The ranges' own size
+/// and digest check still catches a `.env` rewritten during the read.
+async fn read_release(
+    id: i64,
+    node: i64,
+    checkout: &Checkout,
+    release: &Release,
+    recipient: &str,
+) -> laravel::Result<Value> {
+    if !crate::families::instance::admission::release_environment_import_available(node).await? {
+        return Ok(failure("operation.execution_forbidden"));
+    }
+    let Some(before) = release_selection(id, node, release, "before").await? else {
+        return Ok(failure("env.import_unconfirmed"));
+    };
+    if !serves(&before, release) {
+        return Ok(failure("env.import_unconfirmed"));
+    }
+    let Some(Outcome::Output { stdout }) = point(
+        id,
+        node,
+        "identity",
+        "incus.instance.read",
+        json!({"project": "orbit-releases", "name": release.name, "timeout_seconds": 5}),
+    )
+    .await?
+    else {
+        return Ok(failure("env.import_unconfirmed"));
+    };
+    if !release_identity(
+        &serde_json::from_str(&stdout).map_err(|_| incompatible())?,
+        release,
+    ) {
+        return Ok(failure("env.import_unconfirmed"));
+    }
+    let at = json!({"instance": {"project": "orbit-releases", "name": release.name}});
+    for (index, folder) in ancestors(&checkout.checkout_path).into_iter().enumerate() {
+        let Some(Outcome::Output { stdout }) = point(
+            id,
+            node,
+            &format!("folder-{index}"),
+            "file.read",
+            json!({"path": folder, "at": at}),
+        )
+        .await?
+        else {
+            return Ok(failure("env.import_source_missing"));
+        };
+        let found: Value = serde_json::from_str(&stdout).map_err(|_| incompatible())?;
+        if found["state"] != "present" || found["type"] != "directory" {
+            return Ok(failure("env.import_source_missing"));
+        }
+    }
+    let outcome = read(
+        id,
+        node,
+        &checkout.checkout_path,
+        &checkout.user,
+        recipient,
+        Some(&at),
+    )
+    .await?;
+    if outcome["status"] != "succeeded" {
+        return Ok(outcome);
+    }
+    match release_selection(id, node, release, "after").await? {
+        Some(after) if after == before => Ok(outcome),
+        _ => Ok(failure("env.import_unconfirmed")),
     }
 }
 
@@ -206,7 +476,7 @@ async fn advance(id: i64) -> laravel::Result<()> {
         .scalar::<i64>()
         .await?
         .is_some();
-    let checkout = host_placement(&input, row.node_id).filter(|_| active);
+    let checkout = placement(&input, row.node_id, row.target_id).filter(|_| active);
     let outcome = if row.cancel_requested_at.is_some() {
         Some(json!({"status": "cancelled", "error_code": null}))
     } else if now_ms() >= deadline {
@@ -229,21 +499,36 @@ async fn advance(id: i64) -> laravel::Result<()> {
     claim(&mut tx, id, &row, &mut state).await?;
     tx.commit().await?;
 
-    // Point reads are read-only and can be repeated after an interrupted HTTP delivery.
+    // Point reads are read-only and can be repeated after an interrupted HTTP delivery. A read inside a container takes one
+    // `incus` copy per range and several checks around it, so it gets a longer bound.
+    let bound = if matches!(checkout, Placement::Release(..)) {
+        60_000
+    } else {
+        7_000
+    };
     let budget =
-        u64::try_from((deadline - now_ms()).clamp(1, 7_000)).map_err(|_| incompatible())?;
-    let outcome = tokio::time::timeout(
-        Duration::from_millis(budget),
-        read(
-            id,
-            row.node_id,
-            &checkout.checkout_path,
-            &checkout.user,
-            &recipient,
-        ),
-    )
-    .await
-    .map_err(|_| incompatible())??;
+        u64::try_from((deadline - now_ms()).clamp(1, bound)).map_err(|_| incompatible())?;
+    let reading = async {
+        match &checkout {
+            Placement::Host(host) => {
+                read(
+                    id,
+                    row.node_id,
+                    &host.checkout_path,
+                    &host.user,
+                    &recipient,
+                    None,
+                )
+                .await
+            }
+            Placement::Release(release_checkout, release) => {
+                read_release(id, row.node_id, release_checkout, release, &recipient).await
+            }
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_millis(budget), reading)
+        .await
+        .map_err(|_| incompatible())??;
     let mut tx = db.begin().await?;
     if let Some((current, _, state)) = load(&mut tx, id, KIND, PLAN).await?
         && state["engine"]["finished_ms"].is_null()
@@ -325,5 +610,130 @@ mod tests {
             .as_object_mut()
             .map(|fields| fields.remove("replace"));
         assert!(host_placement(&missing, 7).is_none());
+    }
+    const COMMIT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    fn release_input() -> Value {
+        json!({"instance_id": 3, "replace": true, "node_id": 7,
+            "direct_import": {"node_id": 7, "base": "/srv/workspace/current/apps/web", "user": "orbit"},
+            "production_control": {"instance_id": 3, "node_id": 7, "project": "orbit-releases",
+                "name": "instance-3-cccccccccccc", "release": COMMIT}})
+    }
+
+    fn release() -> Release {
+        Release {
+            instance: 3,
+            name: "instance-3-cccccccccccc".into(),
+            commit: COMMIT.into(),
+        }
+    }
+
+    fn file(json: &Value) -> Value {
+        let bytes = json.to_string().into_bytes();
+        json!({"state": "present", "type": "file", "size": bytes.len(),
+            "content": {"offset": 0, "base64": STANDARD.encode(bytes)}})
+    }
+
+    fn link() -> Value {
+        json!({"state": "present", "type": "symlink",
+            "link_sha256": hex::encode(Sha256::digest(b"instance-3-cccccccccccc"))})
+    }
+
+    #[test]
+    fn the_serving_release_is_admitted_only_with_its_exact_identity() {
+        let Some(Placement::Release(checkout, found)) = placement(&release_input(), 7, 3) else {
+            panic!("a release placement");
+        };
+        assert_eq!(found, release());
+        assert_eq!(
+            (checkout.checkout_path.as_str(), checkout.user.as_str()),
+            ("/srv/workspace/current/apps/web", "orbit")
+        );
+        for (pointer, value) in [
+            ("/production_control/instance_id", json!(4)),
+            ("/production_control/node_id", json!(8)),
+            ("/production_control/project", json!("orbit-instances")),
+            ("/production_control/name", json!("instance-3-dddddddddddd")),
+            ("/production_control/release", json!("C".repeat(40))),
+            ("/direct_import/user", json!("root")),
+            ("/direct_import/base", json!("/srv/workspace/other")),
+            (
+                "/direct_import/base",
+                json!("/srv/workspace/current/../etc"),
+            ),
+        ] {
+            let mut input = release_input();
+            *input.pointer_mut(pointer).expect(pointer) = value;
+            assert!(placement(&input, 7, 3).is_none(), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_release_serves_only_while_its_link_and_inventory_name_it_and_no_switch_runs() {
+        let none = json!({"state": "absent"});
+        let settled =
+            selection(&link(), &file(&json!({"live": COMMIT, "old": null})), &none).expect("read");
+        assert!(serves(&settled, &release()));
+        let retired = file(&json!({"retired": true}));
+        assert!(serves(
+            &selection(&link(), &file(&json!({"live": COMMIT})), &retired).expect("read"),
+            &release()
+        ));
+        let switching = file(&json!({"operation": 9, "sha": "d".repeat(40)}));
+        assert!(!serves(
+            &selection(&link(), &file(&json!({"live": COMMIT})), &switching).expect("read"),
+            &release()
+        ));
+        let other = file(&json!({"live": "d".repeat(40)}));
+        assert!(!serves(
+            &selection(&link(), &other, &none).expect("read"),
+            &release()
+        ));
+        let moved = json!({"state": "present", "type": "symlink", "link_sha256": "0".repeat(64)});
+        assert!(!serves(
+            &selection(&moved, &file(&json!({"live": COMMIT})), &none).expect("read"),
+            &release()
+        ));
+        let not_link = json!({"state": "present", "type": "directory"});
+        assert!(selection(&not_link, &file(&json!({"live": COMMIT})), &none).is_none());
+        // A switch that started and ended during the read changes what the second read finds.
+        let before = selection(&link(), &file(&json!({"live": COMMIT, "old": null})), &none);
+        let after = selection(
+            &link(),
+            &file(&json!({"live": COMMIT, "old": "e".repeat(40)})),
+            &none,
+        );
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn the_container_must_be_the_running_release_of_this_instance_and_commit() {
+        let good = json!({"state": "present", "status": "Running",
+            "config": {"user.orbit.release.target": "instance-3", "user.orbit.release.commit": COMMIT}});
+        assert!(release_identity(&good, &release()));
+        for (pointer, value) in [
+            ("/status", json!("Stopped")),
+            ("/state", json!("absent")),
+            ("/config/user.orbit.release.target", json!("instance-4")),
+            ("/config/user.orbit.release.commit", json!("d".repeat(40))),
+        ] {
+            let mut read = good.clone();
+            *read.pointer_mut(pointer).expect(pointer) = value;
+            assert!(!release_identity(&read, &release()), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn every_folder_down_to_the_application_is_checked() {
+        assert_eq!(
+            ancestors("/srv/workspace/current/apps/web"),
+            [
+                "/srv",
+                "/srv/workspace",
+                "/srv/workspace/current",
+                "/srv/workspace/current/apps",
+                "/srv/workspace/current/apps/web"
+            ]
+        );
     }
 }
