@@ -598,7 +598,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`, `existing` or `first_key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs; optionally `at` (feature `dotenv.ensure_at`) | Replaces each named key and copies a value as text. See below. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent`; optionally `at` (feature `json.ensure_at`) | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
-| `laravel.config.cache` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
+| `laravel.config.cache` | Guest `at`, or without `at` on the Node (feature `laravel.config.cache_node`), absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Refreshes an existing `bootstrap/cache/config.php` with `artisan config:cache --no-interaction` as that account. A missing cache returns zero changes. An unsuccessful refresh fails with `laravel.config_cache_failed`. |
 | `laravel.config.clear` | Guest `at`, absolute `application` and `php` paths, non-root `user`, and `timeout_seconds` from 1 to 30 | Runs `artisan config:clear` as that account with its supplementary groups. Skips missing executables or artisan files. Reports zero changes and omits command output. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.kernel.read` | No fields | Reads `/proc/sys/kernel/osrelease` and answers `{"release"}`. Changes nothing. |
@@ -639,6 +639,8 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `ipv4.route.ensure` | Owner, state, destination or gateway, and target interface | Adds or removes one owned IPv4 route. See [Network observation](#network-observation). |
 | `tcp.listen.read` | Exactly one of `{"port"}` and `{"address"}` | Reads listeners on that port or address. Answers `listening`, `idle` or `absent`. See below. |
 | `user.tty.read` | Exactly one of `{"session"}` and `{"tty"}` | Reads whether that session or tty is active. Answers `active`, `idle` or `absent`. See below. |
+
+`laravel.config.cache` without `at` (feature `laravel.config.cache_node`) refreshes a host release's cache on the Node as its account, in its application folder. `php` is `/usr/bin/php` or `/usr/bin/php<major>.<minor>`, and `timeout_seconds` is 1 to 120. A missing application folder or cache returns zero changes. The production environment sync uses it for a production home.
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
@@ -2065,6 +2067,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `account.ensure_assigned` | `account.ensure` | `assign` when a uid or gid is omitted, and `state: group` for one standalone group |
+| `laravel.config.cache_node` | `laravel.config.cache` | Without `at`: one host release's existing cache on the Node, as its non-root account |
 | `account.ensure_guest_member` | `account.ensure` | `state: member` adds one local guest user to a group. The executor pins both IDs against NSS and reads back the membership. |
 | `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
 | `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |

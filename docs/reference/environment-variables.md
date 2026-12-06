@@ -99,6 +99,8 @@ Synchronization takes a consistent snapshot of the Instance, its authoritative R
 
 Orbit renders every stored key in sorted order with double-quoted values, preserving literal whitespace, newlines, quotes, dollar signs, backslashes, and empty strings. The file is written as the Instance user with mode `0640` and group `orbit-env` (allowing the Node agent to observe key names without reading values), then verified by SHA-256. Stored configuration is the sole source: manual edits to stored keys are overwritten. An identical file stays untouched and reports `changed: false`.
 
+On a host checkout or production home, the Gateway's engine writes and checks the files through the Node's executor. A Node whose executor does not report the actions the sync needs refuses with `env.executor_unavailable` (409) before anything is recorded. An account that cannot be read, or a `.env` or `.env.testing` that is neither absent, a link nor a plain file of the account, refuses with `env.file_unsafe` (409).
+
 Only one operation can hold an Instance at a time; a competing request returns `operation.target_busy` (409). If stored values change between admission and execution, the Operation fails with `env.configuration_changed`. The owned-key list updates only after synchronization succeeds.
 
 ### Unmanaged keys and `--force`
@@ -124,7 +126,7 @@ On a development host checkout, synchronization writes files only. In a developm
 Production synchronization refreshes the runtime on every request, even when `.env` is unchanged:
 
 1. If the current release contains `bootstrap/cache/config.php`, Orbit runs `php artisan config:cache` as the Instance user. Uncached applications stay uncached, and a missing current release skips this step.
-2. Orbit reloads the Instance's PHP runtime (resetting OPcache).
+2. Orbit sends `SIGUSR2` to the Instance's PHP-FPM service, the reload its unit runs, which resets OPcache.
 3. Orbit restarts active Instance Processes whose desired state is `running` and whose `restart_on_deploy` setting is `true`.
 
 If any refresh step fails, the Operation fails with `env.runtime_refresh_failed` and the written `.env` files remain in place.
@@ -195,6 +197,8 @@ Update and the admission of import or synchronization return these codes with th
 | `env.configuration_invalid` | 422 | A key, value, placeholder, count, size, or Laravel `APP_URL` rule failed (recorded on the Operation for import). |
 | `env.configuration_missing` | 409 | Synchronization found no stored configuration. Import or store values first. |
 | `env.reference_unavailable` | 409 | A placeholder remained unresolved after rendering, or a required Route is missing or transitioning. |
+| `env.executor_unavailable` | 409 | The Instance Node's executor cannot run the import or sync. Nothing is recorded. Converge the Node and try again. |
+| `env.file_unsafe` | 409 | The Instance account cannot be read, or `.env` or `.env.testing` is not a plain file of the account. Nothing is recorded. |
 | `env.sync_would_drop_keys` | 409 | The live file has unmanaged keys (`details.keys` names them). Import them or pass `--force`. |
 | `env.keys_not_observed` | 409 | The Node agent has not observed the file's key names. Run `env:import` then `env:sync --force` (or `--force` alone for a missing file). |
 | `operation.target_busy` | 409 | Another operation holds the Instance. |
