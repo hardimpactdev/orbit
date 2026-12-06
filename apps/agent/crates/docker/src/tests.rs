@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_ensure, container_read, container_restart, image_ensure, image_pull, promtool_validate,
+    container_ensure, container_read, container_restart, image_ensure, promtool_validate,
     volume_ensure, volume_read, Attempt,
 };
 
@@ -1121,7 +1121,7 @@ fn a_fenced_stop_stops_only_the_expected_run_and_retries_without_changes() {
     let order = fake.order(&json!({"state": "stopped", "expected_id": id}));
     assert_eq!(container_ensure(&order), Ok(1));
     assert_eq!(container_ensure(&order), Ok(0));
-    assert_eq!(fake.changing(), [format!("POST /containers/{id}/stop?t=10")]);
+    assert_eq!(fake.changing(), [format!("POST /containers/{id}/stop?t=1")]);
 }
 
 #[test]
@@ -3454,6 +3454,12 @@ fn an_image_without_create_or_parity_is_still_refused() {
 
 fn pull_order(fake: &Fake, image: &str) -> Value {
     json!({"socket": fake.socket, "image": image, "timeout_seconds": 3})
+}
+
+/// A pull with no Docker config file, so an anonymous one: the tests never read the host's own `/root/.docker`.
+fn image_pull(order: &Value) -> Result<Value, crate::Failure> {
+    let folder = tempfile::tempdir().expect("temp dir");
+    crate::pull::pull_with_config(order, &folder.path().join("config.json"))
 }
 
 fn publish_tag(fake: &Fake, tag: &str, digest: &str) {
