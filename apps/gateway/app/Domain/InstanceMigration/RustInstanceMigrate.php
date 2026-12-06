@@ -15,6 +15,7 @@ use App\Domain\Routes\RoutePublication;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustEngineWorker;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
@@ -142,6 +143,7 @@ final readonly class RustInstanceMigrate
             'ca.trust.ensure_guest_nss', 'hostname.ensure_at', 'systemd.unit.ensure_at', 'systemd.manager.ensure_force',
             'archive.pack.source_identity',
             'archive.unpack.new.at', 'archive.unpack.new.replace_empty', 'git.at_safe_directory',
+            UnitStability::Feature, UnitStability::GuestFeature,
         ])) {
             return false;
         }

@@ -21,13 +21,18 @@ The managed public Rust listener delegates signed executor traffic and PHP provi
 
 ## Preference-only Metrics exporter Operations in the development spike
 
-For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement.
+For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement. After `live-after`, the worker reads the agent unit's restart count (`live-restarts`) and reads it again 10 s later (`live-stable`); a Node converges only when `live-stable` is done, so an agent that systemd keeps restarting fails with `agent.observer_unhealthy`.
 
 Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
 
 PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
 
 The worker settles the stored readback. A cancel recorded before the deadline wins. At or after the deadline, an unsettled start times out. An early deadline wake leaves the start pending. Rust records the terminal state, next sequence and both private-channel notices in one transaction. The PHP subscriber acknowledges the delivery after the worker confirms it.
+
+
+## Proving a started service stays up
+
+Plans prove that a started or restarted service keeps running with a pair of `systemd.unit.read` steps with `stability: true` (`UnitStability`): the first captures `n_restarts`, the second waits 10 s (`delay_after`, `delay_ms`) and must read `active` with the same count (`expect_from`). For example, a service that exits at once while `Restart=` is set reads `active` right after its start. Node agent rekey, Transfer, Migrate and Fleet Rollout use the pair. Complete's own engine gives `check-unit-stable` a `stable_after` read with the same rule.
 
 ## Read-only macOS enrollment candidate
 
@@ -71,7 +76,9 @@ The opt-in `ai_router.model_forwarder.r1` plan uses the same Router fence. First
 
 A temporary namespace attached to the admitted bridge observes the relayed HTTP response and the direct connection refusal. The worker checks increases in the exact firewall counters and removes the probe resources before settling. The withdrawal plan applies with the guard off and retains the shared fence until the forwarder resources are absent. [Network observation](/reference/executor#network-observation)
 
-With the `metrics` family selected, the local `metrics.credentials_reset` plan holds the Metrics role fence and promotes the protected credential generation after confirming the new Grafana login. The worker uses the guest’s network route so the Gateway host can translate the source address on WireGuard. The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them. For `vault.setup` it writes the terminal and its projection itself (the encrypted configuration, the cleared verification time or the last error, and the deleted snapshot); for `vault.sync`, PHP projects the result.
+With the `metrics` family selected, `metrics.credentials_reset` holds the Metrics role fence and runs one step, `rotate`, on the Metrics Node's executor (`grafana.admin_password.rotate`). The worker seals the active and the pending password to the Node's recorded recipient key at each send and promotes the pending generation only when the receipt answers `{"verified": true}`. Cancellation and the deadline end the Operation and keep the pending generation for the next reset ([Metrics credentials](/reference/metrics#authorization-and-credentials)).
+
+The `vault.setup.r1` and `vault.sync.r1` plans require a configured `ORBIT_RUST_VAULT_CLI` and keep the admitted credentials in an encrypted Gateway snapshot. The Vault worker records effect claims before remote writes and settles them. For `vault.setup` it writes the terminal and its projection itself (the encrypted configuration, the cleared verification time or the last error, and the deleted snapshot); for `vault.sync`, PHP projects the result.
 
 With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit setup, sync and teardown through the private worker. Setup is Rust-owned (`vault.setup.r1`): the worker refuses it with `vault.worker_unavailable` (409, `details.reason` `plan_unavailable` or `cli_unavailable`) before recording anything, and otherwise records the Operation with its sealed snapshot and publishes its start, with no Swamp run ([How setup keeps the secrets](/reference/vaultwarden#how-setup-keeps-the-secrets)). An accepted sync or teardown records an encrypted execution snapshot and remains queued until the worker confirms its copy in Swamp; the existing native workflow then performs the remote changes. Keep-items teardown clears the local Vault configuration and ledger without contacting Vaultwarden.
 
@@ -192,6 +199,10 @@ A changed head can produce `tasks_pr.head_moved`. A deadline before the mutation
 Dependency merges run the existing dependency policy through a read-only provider. Its scoped read grant is revoked before the worker gets a write grant.
 
 The worker checks the exact base commit again before asking GitHub to squash the admitted head. GitHub enforces the head SHA on the merge request. The worker verifies the result and revokes the write grant before settlement. If GitHub already merged the pull request, the worker settles from its verified receipt without a write grant.
+
+## Task cancel writer
+
+The `engine:worker` also serves the private Task cancel writer on `task-cancel.sock` in its runtime directory. PHP admits `task:cancel` and sends only a group whose cancel ends records ([Cancel a stuck task](/reference/tasks#cancel-a-stuck-task)). The writer checks the SQLite pin, the Project and the gateway-role Node, then commits the cancel with engine owner `rust`. When nothing accepts the socket, PHP records the cancel itself. A writer whose write failed opens a new database connection for the next request. [Gateway settings](/reference/gateway-environment#task-cancel-writer)
 
 ## Conn held-session admission
 

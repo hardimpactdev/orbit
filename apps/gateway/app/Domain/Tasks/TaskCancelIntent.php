@@ -6,12 +6,15 @@ namespace App\Domain\Tasks;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Actions\Tasks\RequireTasksExtensionAction;
-use App\Domain\Nodes\SwampNode;
+use App\Domain\Gateway\GatewayServingHost;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
+use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Tasks\RustTaskCancel;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Task;
 use Illuminate\Support\Facades\DB;
@@ -92,7 +95,7 @@ final readonly class TaskCancelIntent
             // succeeds with no run (R1). The task VMs and their release are removed (docs/reference/old-paths.md).
             return DB::transaction(function () use ($group, $caller, $request, $kind): Operation {
                 $input = $this->capture($group, $kind);
-                $operation = $this->start->record($kind, 'task_group', $group->id, SwampNode::id(), $input,
+                $operation = $this->start->record($kind, 'task_group', $group->id, self::recordingNode(), $input,
                     ['group_id' => $group->id, 'instance_id' => null, 'released' => true], $caller, $request, OperationStore::lockKey('task_group', $group->id));
                 if ($operation->wasRecentlyCreated) {
                     app(TaskGroupEnding::class)->settle(Task::topLevel()->lockForUpdate()->findOrFail($group->id), $kind);
@@ -125,6 +128,29 @@ final readonly class TaskCancelIntent
             throw new ResourceOperationException('tasks.workspace_ownership_refused',
                 'This cancel cannot end the group\'s workspace: a task copy ends with task:cancel, and task VM workspaces are removed.', 409);
         }
+    }
+
+    /**
+     * A cancel without a copy records on the serving Gateway's Node; no Swamp Node takes part. The recorded serving host names it;
+     * a Gateway that recorded none has exactly one Node with an active `gateway` role.
+     */
+    public static function gatewayNode(): ?int
+    {
+        $recorded = app(GatewayServingHost::class)->nodeId();
+        if ($recorded !== null) {
+            return $recorded;
+        }
+        $nodes = Node::query()->where('status', LifecycleStatus::Active)
+            ->whereHas('roles', static fn ($query) => $query->where('role', RoleName::Gateway)->where('status', LifecycleStatus::Active))
+            ->limit(2)->get(['id'])->map(static fn (Node $node): int => $node->id)->all();
+
+        return count($nodes) === 1 ? $nodes[0] : null;
+    }
+
+    private static function recordingNode(): int
+    {
+        return self::gatewayNode()
+            ?? throw new ResourceOperationException('tasks.gateway_node_missing', 'The serving Gateway has no recorded Node.', 409);
     }
 
     public static function eligible(Task $group, string $kind = 'tasks.cancel'): void

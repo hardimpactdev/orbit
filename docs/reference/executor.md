@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -215,6 +215,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.push` | Fast-forward one HTTPS remote branch under an expected-head lease | Built ([contract](#push-one-remote-git-branch)) | |
 | `git.tree.read` | One commit’s directory paths as paginated hex-encoded bytes | Built ([contract](#the-git-family)) | The target tree read of `instance.deploy` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `grafana.admin_password.rotate` | The administrator password of one Grafana on the Node, rotated over loopback with both generations sealed to the Node | Built ([contract](#grafana-administrator-password)) | The Swamp curl steps and the Gateway-side HTTP of `metrics.credentials_reset` |
 | `guest.thread.read` | Read one guest thread and the run attributed to a selected message | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.run.stop` | Interrupt one run attributed to an exact thread message in an identified guest | Built ([contract](#guest-t3-thread-actions)) | |
 | `guest.thread.send` | Dispatch one identified message to an idle guest thread at the admitted settings | Built ([contract](#guest-t3-thread-actions)) | |
@@ -621,6 +622,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.signal_at`) | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
+| `grafana.admin_password.rotate` | `address` (one of the Node's own), `port`, `user`, `pending_sha256` and `sealed` | Rotates that Grafana administrator's password over loopback and answers `{"verified"}`. See [Grafana administrator password](#grafana-administrator-password). |
 | `http.local_bearer.read` | Local IPv4 destination, path, credential path and budget | Sends one credential-backed loopback POST and returns its status. See [Network observation](#network-observation). |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}`, `at` (feature `file.read_at`), `filesystem: true` (feature `file.read_filesystem`) and `seal_to` (feature `file.read_sealed`, [Row 2 options](#row-2-options)) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
@@ -1908,7 +1910,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. With `at` (feature `systemd.unit.read_stability_at`), it reads one service inside a running guest; a guest that is not running fails the read with `unit.read_failed`, and the read never starts it. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
@@ -2035,6 +2037,22 @@ The `http.probe.status_mode` capability extends `status` with `"any"` for final 
 | `http.probe_too_large` | A request's body passes `--max-filesize` (curl's exit 63), on that read and without another; or with `answer: "body"`, the encoded body does not fit 61,440 bytes |
 | `http.probe_body_invalid` | With `answer: "body"`, the body is not UTF-8; it is never converted |
 
+#### Grafana administrator password
+
+`grafana.admin_password.rotate` changes one Grafana administrator password on the Node, from the active generation to the pending one. The resource is that administrator's password in the Grafana that serves on `address` and `port`.
+
+The input names `address`, `port`, `user` and `pending_sha256`. The `address` must be one of the Node's own interface addresses. The field `sealed` holds the active and pending passwords, sealed to the Node's recipient key (`/etc/orbit/executor/database.key`). The seal binds them to the order's action, operation, Node, nonce and input, as the database actions bind theirs.
+
+The action refuses a pair that does not open for this order with `grafana.credential_invalid`. It also refuses a pending password that does not match `pending_sha256` with that code. A missing or unsafe key file fails with `grafana.recipient_unavailable`.
+
+First the action logs in with the active password (`GET /api/user`). Only when that login shows the administrator does it change the password (`PUT /api/user/password`). The change uses the active password as the credential and as Grafana's old-password guard. Then the action logs in with the pending password. Every request leaves from the loopback address on the loopback interface, takes no proxy and follows no redirect.
+
+The normal path makes no failed login. Grafana locks a user after a few failed logins in a short time, so a failed login on every reset could lock the administrator out. When the active password is refused, an earlier reset may have changed it without confirming. The action then only tries the pending password and changes nothing. An answer the action cannot read never leads to a change. The action never sends the change twice.
+
+The answer is `{"verified": true}` only when the pending password logs in as `user` with Grafana administrator rights. Otherwise it is `{"verified": false}`. No password appears in the answer or the log.
+
+The action runs at most once per order. Its open journal record leaves out `sealed`, so the journal never holds the ciphertext beside the key that opens it. A recovery answers `executor.run_interrupted`, and the Gateway's next reset settles the outcome from the pending login.
+
 #### Features of the host family
 
 An executor with the `host` family reports these features (`orbit_executor_host::features`; [Features](#features)). One row per feature, in the report's order.
@@ -2054,6 +2072,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.read_template` | `systemd.unit.read` | `template: true`: one concrete host template instance |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
 | `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
+| `systemd.unit.read_stability_at` | `systemd.unit.read` | `stability: true` with `at` reads one guest service's activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |

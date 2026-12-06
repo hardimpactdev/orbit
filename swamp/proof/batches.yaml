@@ -44,6 +44,17 @@ batches:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
     summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
+  metrics:
+    summary: >-
+      As fresh-fleet, with the Metrics fixture made through Orbit's own paths: the metrics family on the nested Rust Gateway, app-prod's
+      executor enrolled as the recipient by a base converge, the Metrics role enabled on app-prod through POST /api/v1/metrics,
+      and a base converge of app-prod after it, which installs the host family the role enables.
+    setup:
+      - metrics_fixture: {on: app-prod}
+  metrics-family:
+    summary: As fresh-fleet, with the metrics family on the nested Rust Gateway and app-prod's recipient enrolled, but no Metrics role.
+    setup:
+      - metrics_fixture: {on: app-prod, enabled: false}
   analytics:
     summary: >-
       As database. The cases' own setup (analytics_fixture) assigns the analytics role on app-dev through the product API: the database

@@ -67,6 +67,10 @@ final readonly class NodeExecutorInput
             'docker',
             'host',
         ],
+        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate).
+        RoleName::Metrics->value => [
+            'host',
+        ],
     ];
 
     /**

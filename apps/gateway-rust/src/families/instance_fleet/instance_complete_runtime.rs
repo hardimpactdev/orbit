@@ -123,6 +123,7 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                 !interrupted
                     && failure.is_some_and(|failed| failed.name == "start-unit")
                     && spec(&plan, step)["process_id"].is_i64()
+                    && spec(&plan, step)["stable_after"].is_null()
             };
             let cleanup = |step: &StepRow| {
                 spec(&plan, step)["cleanup_after"]
@@ -164,6 +165,26 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     return Err(incompatible());
                 }
                 bind_capture(&mut admitted, &steps)?;
+                match stability(&mut admitted, &step, &steps, now)? {
+                    Stability::Ready => {}
+                    Stability::Due(due) => {
+                        tx.commit().await?;
+                        drop(_writer);
+                        return engine::schedule_deadline(id, &step.name, 0, due).await;
+                    }
+                    Stability::Settled => {
+                        // The first read already reported a member failure: nothing is left to prove.
+                        engine::step_update(
+                            &mut tx,
+                            step.id,
+                            "status='done', done_ms=?, output=''",
+                            vec![json!(now)],
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        continue;
+                    }
+                }
                 if !receipt_bound::within_replay_window(
                     step.first_order_expires_ms,
                     now + engine::EXPIRES_AFTER_MS as i64,
@@ -191,16 +212,24 @@ pub(super) async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     state["engine"]["finished_ms"] = json!(now);
                     let process_failure = steps
                         .iter()
-                        .find(|step| step.name == "check-unit" && step.status == "done")
-                        .and_then(|step| {
-                            serde_json::from_str::<Value>(step.output.as_deref()?).ok()
+                        .filter(|step| {
+                            step.status == "done" && spec(&plan, step)["process_id"].is_i64()
+                        })
+                        .find_map(|step| {
+                            serde_json::from_str::<Value>(step.output.as_deref()?)
+                                .ok()
+                                .filter(Value::is_object)
+                                .map(|failure| (step.name.clone(), failure))
                         });
                     state["engine"]["receipt_outcome"] = json!({
                         "status": if timed_out { "failed" } else if row.cancel_requested_at.is_some() { "cancelled" }
                             else if failure.is_some() || process_failure.is_some() { "failed" } else { "succeeded" },
                         "timed_out": timed_out,
-                        "failed_step": if process_failure.is_some() { Some("check-unit") } else { failure.map(|step| step.name.as_str()) },
-                        "process_failure": process_failure,
+                        "failed_step": match &process_failure {
+                            Some((name, _)) => Some(name.as_str()),
+                            None => failure.map(|step| step.name.as_str()),
+                        },
+                        "process_failure": process_failure.as_ref().map(|(_, failure)| failure),
                         "published": steps.iter().any(|step| step.first_order_expires_ms.is_some())
                     });
                     engine::change(
@@ -272,10 +301,7 @@ fn observed(spec: &Value, line: &Value) -> receipt_bound::Receipt {
             .and_then(|stdout| serde_json::from_str::<Value>(stdout).ok())
             .filter(|value| value["active_state"].is_string())
     {
-        if output["active_state"] == "active" {
-            return receipt_bound::Receipt::Done(String::new());
-        }
-        return receipt_bound::Receipt::Done(process_failure(spec, &output).to_string());
+        return receipt_bound::Receipt::Done(member(spec, &output));
     }
     let accepted = line["stdout"]
         .as_str()
@@ -304,6 +330,62 @@ fn observed(spec: &Value, line: &Value) -> receipt_bound::Receipt {
         None => receipt_bound::Receipt::Failed {
             code: "engine.evidence_mismatch".into(),
         },
+    }
+}
+
+enum Stability {
+    Ready,
+    Due(i64),
+    Settled,
+}
+
+/// A read with `stable_after` proves that the unit kept running: it waits `delay_ms` after its first read and must see the restart
+/// count that read recorded. A service that exits at once while `Restart=` is set reads `active` right after its start.
+fn stability(
+    spec: &mut Value,
+    step: &StepRow,
+    steps: &[StepRow],
+    now: i64,
+) -> laravel::Result<Stability> {
+    let Some(first) = spec["stable_after"].as_str() else {
+        return Ok(Stability::Ready);
+    };
+    let delay = spec["delay_ms"]
+        .as_i64()
+        .filter(|ms| (1..=300_000).contains(ms))
+        .ok_or_else(incompatible)?;
+    let first = steps
+        .iter()
+        .find(|other| other.id < step.id && other.name == first && other.status == "done")
+        .ok_or_else(incompatible)?;
+    let output = first.output.as_deref().unwrap_or_default();
+    let Ok(restarts) = output.parse::<u64>() else {
+        return if output.starts_with('{') {
+            Ok(Stability::Settled)
+        } else {
+            Err(incompatible())
+        };
+    };
+    let due = first
+        .done_ms
+        .ok_or_else(incompatible)?
+        .saturating_add(delay);
+    if now < due {
+        return Ok(Stability::Due(due));
+    }
+    spec["restarts"] = json!(restarts);
+    Ok(Stability::Ready)
+}
+
+/// What a member read records: its restart count while the unit is active (and, on a second read, still at the first read's
+/// count), or else the member failure.
+fn member(spec: &Value, output: &Value) -> String {
+    let restarts = output["n_restarts"].as_u64();
+    let active = output["active_state"] == "active";
+    match (&spec["restarts"], restarts) {
+        (Value::Null, Some(count)) if active => count.to_string(),
+        (pinned, Some(count)) if active && pinned.as_u64() == Some(count) => String::new(),
+        _ => process_failure(spec, output).to_string(),
     }
 }
 
@@ -369,6 +451,31 @@ mod tests {
                 "NRestarts": null,
             })
         );
+    }
+
+    #[test]
+    fn member_reads_record_the_restart_count_and_fail_a_crash_loop() {
+        use serde_json::json;
+        let first = json!({"process_id": 45, "input": {"unit": "orbit-process-45.service"}});
+        let running = json!({"active_state": "active", "sub_state": "running", "result": "success",
+            "exec_main_status": 0, "n_restarts": 2});
+        assert_eq!(super::member(&first, &running), "2");
+        let second =
+            json!({"process_id": 45, "input": {"unit": "orbit-process-45.service"}, "restarts": 2});
+        assert_eq!(super::member(&second, &running), "");
+        // Restarted between the reads, or waiting to restart: both are member failures.
+        for later in [
+            json!({"active_state": "active", "sub_state": "running", "result": "success", "exec_main_status": 0, "n_restarts": 4}),
+            json!({"active_state": "activating", "sub_state": "auto-restart", "result": "exit-code", "exec_main_status": 1, "n_restarts": 3}),
+        ] {
+            let failure: serde_json::Value =
+                serde_json::from_str(&super::member(&second, &later)).unwrap();
+            assert_eq!(failure["process_id"], 45);
+            assert_eq!(failure["NRestarts"], later["n_restarts"]);
+        }
+        let failed = json!({"active_state": "failed", "sub_state": "failed", "result": "exit-code",
+            "exec_main_status": 42, "n_restarts": 0});
+        assert!(super::member(&first, &failed).starts_with('{'));
     }
 
     #[test]

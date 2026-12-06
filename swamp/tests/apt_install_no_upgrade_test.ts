@@ -101,3 +101,49 @@ Deno.test("the Metrics package installs name their packages and no upgrade", asy
         assert(argv.includes("--no-upgrade"));
     }
 });
+
+Deno.test("no workflow reads package state with the official apt model's check, which reads a held package as missing", async () => {
+    const offenders: string[] = [];
+    for (const [file, workflow] of await workflows()) {
+        for (const step of steps(workflow)) {
+            const task = step.task ?? {};
+            if (task.behaviorType === "@swamp/cfgmgmt/apt" && task.methodName === "check") {
+                offenders.push(`${file}: ${step.name}`);
+            }
+        }
+    }
+    assertEquals(offenders, []);
+});
+
+Deno.test("the Tool workflows read apt state with dpkg's own status, held or not", async () => {
+    const all = new Map(await workflows());
+    const manager = steps(all.get("workflow-operation-tool-manager-setup.yaml")!);
+    for (const name of ["Read pinned APT state", "Check pinned APT packages"]) {
+        const step = manager.find((candidate) => candidate.name === name);
+        assert(step, name);
+        assertEquals(step.task?.behaviorType, "@swamp/ssh");
+        const argv = String(step.task?.inputs?.argv);
+        assert(argv.includes('"dpkg-query"') && argv.includes("${db:Status-Status} ${Version}"), name);
+        assertEquals(step.task?.inputs?.okExitCodes, [0, 1]);
+    }
+    // Tool install, update and removal end with the manager's inventory read for apt too: no apt-only check step.
+    for (const [file, check] of [
+        ["workflow-operation-tool-write-209.yaml", "Check the package"],
+        ["workflow-operation-tool-remove-209.yaml", "Check it is gone"],
+    ] as const) {
+        const names = steps(all.get(file)!).map((step) => step.name);
+        assert(names.includes(check), `${file}: ${check}`);
+        assert(!names.some((name) => /^Check apt /.test(name)), `${file} keeps an apt-only check`);
+    }
+});
+
+Deno.test("no expression reads the apt model's status from the dpkg reads that replaced it", async () => {
+    // An @swamp/ssh step has no `status` output: CEL fails with "No such key: status" and the whole run fails.
+    const text = await Deno.readTextFile(new URL("workflow-operation-tool-manager-setup.yaml", folder));
+    const reads = ["Read pinned APT state", "Check pinned APT packages"];
+    const offenders = text.split("\n").filter((line) =>
+        reads.some((name) => line.includes(name)) && /outputs\.status\b/.test(line)
+    );
+    assertEquals(offenders.map((line) => line.trim().slice(0, 120)), []);
+    assert(/Read pinned APT state-"\+string\(a\.index\)\]\.outputs\.stdout\.trim\(\) != "installed "/.test(text));
+});
