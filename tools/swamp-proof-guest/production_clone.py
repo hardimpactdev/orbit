@@ -22,6 +22,7 @@ from clone_lifecycle import (
     ENGINE_UNIT,
     EXECUTOR_UNIT,
     CloneLane,
+    ProofFailure,
     ProofInfrastructure,
     anonymous_origin,
     require,
@@ -30,6 +31,7 @@ from clone_lifecycle import (
 
 PROD = 'app-prod'
 PLAN = 'instance.clone'
+FAMILY = 'instance'
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 CADDYFILE = '/etc/caddy/Caddyfile'
 PROBE_TABLE = 'orbit_proof_clone_probe'
@@ -78,19 +80,26 @@ class ProductionCloneLane(CloneLane):
                                                'candidate': self.candidates['main'], 'prod_node': self.prod_id})
 
     def set_receipt_plan(self):
-        env = self.gateway_app + '/.env'
-        current = self.guest('gateway', 'sh', '-c', 'sed -n "s/^ORBIT_RUST_RECEIPT_PLANS=//p" "$1" | tail -n 1', 'sh', env)
-        plans = [plan for plan in current.split(',') if plan]
-        if PLAN not in plans:
-            self.guest('gateway', 'sh', '-eu', '-c', '''
-                next=$(mktemp "$1.XXXXXX")
-                grep -vE '^ORBIT_RUST_RECEIPT_PLANS=' "$1" > "$next" || :
-                printf 'ORBIT_RUST_RECEIPT_PLANS=%s\\n' "$2" >> "$next"
-                cat "$next" > "$1"
-                rm -f "$next"
-            ''', 'sh', env, ','.join([*plans, PLAN]))
+        """The clone's admission on the Rust plan: the `instance` family routed to the Rust Gateway (whose middleware selects the Rust
+        admission) and `instance.clone` among the receipt plans. Both lists keep what the fleet had; cleanup puts the .env back."""
+        for key, value in (('ORBIT_RUST_FAMILIES', FAMILY), ('ORBIT_RUST_RECEIPT_PLANS', PLAN)):
+            self.env_list_add(key, value)
         self.gateway_php('config:clear')
         self.systemctl('gateway', 'restart', ENGINE_UNIT, *RUST_UNITS, *APP_SERVICES)
+
+    def env_list_add(self, key, value):
+        env = self.gateway_app + '/.env'
+        current = self.guest('gateway', 'sh', '-c', 'sed -n "s/^$2=//p" "$1" | tail -n 1', 'sh', env, key)
+        items = [item for item in current.split(',') if item]
+        if value in items:
+            return
+        self.guest('gateway', 'sh', '-eu', '-c', '''
+            next=$(mktemp "$1.XXXXXX")
+            grep -vE "^$2=" "$1" > "$next" || :
+            printf '%s=%s\\n' "$2" "$3" >> "$next"
+            cat "$next" > "$1"
+            rm -f "$next"
+        ''', 'sh', env, key, ','.join([*items, value]))
 
     def candidate(self, name, branch=None):
         """A host checkout of the Project on app-dev, unpacked from a fresh clone made in the copy, and its fixture row. `branch` names a
@@ -140,13 +149,15 @@ class ProductionCloneLane(CloneLane):
             if fault == 'probe':
                 self.block_probe(False)
         facts = self.db(f"SELECT target_id, error_code, json_extract(state,'$.engine.owner') AS owner, result FROM operations WHERE id={operation}")[0]
-        require(facts['owner'] == 'rust', f'{name}: the clone ran on {facts["owner"]}, not the Rust plan')
         target = int(facts['target_id'])
         domain = f'{preview}.nested-prod'
-        state = {'operation': operation, 'instance': target, 'domain': domain, 'status': done['status'], 'error_code': facts['error_code'],
+        # The target is the fixture's to remove from here on, whatever the assertions below find.
+        self.targets[name] = {'operation': operation, 'instance': target, 'domain': domain}
+        state = {**self.targets[name], 'status': done['status'], 'error_code': facts['error_code'], 'owner': facts['owner'],
                  'result': json.loads(facts['result']) if facts['result'] else None, 'node': self.facts(target, domain)}
         self.targets[name] = state
         self.record(name + '-clone', state | {'steps': self.steps(operation)})
+        require(facts['owner'] == 'rust', f'{name}: the clone ran on {facts["owner"]}, not the Rust plan')
         if expect == 'succeeded':
             result = state['result'] or {}
             same = branch is None or branch == source['branch']
@@ -282,24 +293,40 @@ class ProductionCloneLane(CloneLane):
     def cleanup(self):
         if not self.installed or self.closed:
             return
-        if self.probe_blocked:
-            self.block_probe(False)
-        if self.family_off is not None:
-            self.set_family(self.family_off, True)
-        for name, state in self.targets.items():
-            if not state.get('destroyed') and self.db(f"SELECT id FROM instances WHERE id={state['instance']}"):
-                row = self.admitted('DELETE', f"instances/{state['instance']}", {'force': True}, name + '-cleanup')
+        # Each removal is tried on its own; the Gateway settings and executors go back whatever failed, and the first failure is raised.
+        failures = []
+
+        def attempt(label, work):
+            try:
+                work()
+            except ProofFailure as error:
+                failures.append(f'{label}: {error}')
+
+        def destroy(instance, key):
+            if self.db(f'SELECT id FROM instances WHERE id={instance}'):
+                row = self.admitted('DELETE', f'instances/{instance}', {'force': True}, key)
                 self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
-        for name, source in self.candidates.items():
-            if self.db(f"SELECT id FROM instances WHERE id={source['instance']}"):
-                row = self.admitted('DELETE', f"instances/{source['instance']}", {'force': True}, name + '-candidate-cleanup')
-                self.terminal(int(row['id']), seconds=DESTROY_SECONDS)
-        if self.project is not None:
+
+        def project():
             code, _data, error = self.api('DELETE', f'projects/{self.project}')
             require(code in (200, 204), f'disposable project cleanup: HTTP {code} {error}')
+
+        if self.probe_blocked:
+            attempt('probe fault', lambda: self.block_probe(False))
+        if self.family_off is not None:
+            attempt('executor family', lambda: self.set_family(self.family_off, True))
+        for name, state in self.targets.items():
+            if not state.get('destroyed'):
+                attempt(f'target {name}', lambda state=state, name=name: destroy(state['instance'], name + '-cleanup'))
+        for name, source in self.candidates.items():
+            attempt(f'candidate {name}', lambda source=source, name=name: destroy(source['instance'], name + '-candidate-cleanup'))
+        if self.project is not None:
+            attempt('project', project)
         for user in self.foreign:
-            self.guest(PROD, 'sh', '-c', 'userdel -r "$1" 2>/dev/null || :', 'sh', user)
+            attempt(f'account {user}', lambda user=user: self.guest(PROD, 'sh', '-c', 'userdel -r "$1" 2>/dev/null || :', 'sh', user))
         self.uninstall()
         self.systemctl('gateway', 'restart', *RUST_UNITS)
         self.closed = True
-        self.record('cleanup', {'project_deleted': self.project, 'targets': sorted(self.targets), 'candidates': sorted(self.candidates)})
+        self.record('cleanup', {'project_deleted': self.project, 'targets': sorted(self.targets), 'candidates': sorted(self.candidates),
+                                'failures': failures})
+        require(not failures, '; '.join(failures))
