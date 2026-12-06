@@ -505,7 +505,18 @@ it('renews the recorded host approval only when the converge that captured it su
     'successful role converge' => [false, null],
 ]);
 
-it('retains the deferred T3 receipt without crediting its role, then credits an idle retry', function (): void {
+it('reads a stored t3_restart_deferred list as conn_server_restart_deferred', function (): void {
+    $deferred = ['orbit-instances/instance-7'];
+    $stored = NodeConvergeResult::parse(converge_receipt() + ['t3_restart_deferred' => $deferred]);
+
+    expect($stored['conn_server_restart_deferred'])->toBe($deferred)
+        ->and($stored)->not->toHaveKey('t3_restart_deferred')
+        ->and(NodeConvergeResult::parse(converge_receipt() + ['conn_server_restart_deferred' => $deferred])['conn_server_restart_deferred'])->toBe($deferred)
+        ->and(fn () => NodeConvergeResult::parse(converge_receipt() + ['conn_server_restart_deferred' => $deferred, 't3_restart_deferred' => ['orbit-instances/instance-8']]))
+        ->toThrow(ResourceOperationException::class, 'terminal result is invalid');
+});
+
+it('retains the deferred Conn Server receipt without crediting its role, then credits an idle retry', function (): void {
     $role = $this->node->roles()->create(['role' => 'app-dev', 'status' => 'active']);
     $snapshot = $this->operation->input['_converge'] + ['release_inputs' => ['roles' => [$role->id => str_repeat('a', 64)], 'host' => null]];
     $this->operation->update(['input' => ['_converge' => $snapshot]]);
@@ -516,13 +527,14 @@ it('retains the deferred T3 receipt without crediting its role, then credits an 
 
     $operation = $projection->apply($this->operation, [...$this->native, 'result' => $result + ['t3_restart_deferred' => $deferred]]);
     expect($operation->status)->toBe(OperationStatus::Succeeded)
-        ->and($operation->result['t3_restart_deferred'])->toBe($deferred)
+        ->and($operation->result['conn_server_restart_deferred'])->toBe($deferred)
+        ->and($operation->result)->not->toHaveKey('t3_restart_deferred')
         ->and($this->node->refresh()->release_inputs)->toBeNull()
         ->and($this->node->converge_digests)->toBeNull();
 
     $retry = $this->operation->replicate(['result', 'finished_at'])->forceFill(['status' => OperationStatus::Running]);
     $retry->save();
-    $projection->apply($retry, [...$this->native, 'result' => $result + ['t3_restart_deferred' => []]]);
+    $projection->apply($retry, [...$this->native, 'result' => $result + ['conn_server_restart_deferred' => []]]);
     expect($this->node->refresh()->release_inputs)->toBe(['roles' => [$role->id => str_repeat('a', 64)]])
         ->and($this->node->converge_digests)->toBe(['roles' => str_repeat('b', 64)]);
 });

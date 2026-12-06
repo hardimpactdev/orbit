@@ -106,7 +106,7 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
 
         return [
             'outcome' => $status, 'changed' => 0, 'elapsed_seconds' => $input + $check,
-            'cleanup_complete' => true, 'tools' => [], 'repositories' => [], 'browser_trust' => [], 't3_restart_deferred' => [],
+            'cleanup_complete' => true, 'tools' => [], 'repositories' => [], 'browser_trust' => [], 'conn_server_restart_deferred' => [],
             'digests' => array_intersect_key($digests, array_flip(NodeConvergeResult::Skippable)),
             'phases' => [
                 $row('input', $failed === 'input' ? 'failed' : 'succeeded', $input),
@@ -166,7 +166,7 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
                     ? app(NodeConvergePhaseDigest::class)->held(array_map(ValidatedData::string(...), ValidatedData::object($snapshot['held_digests'])),
                         array_map(ValidatedData::object(...), is_array($phases) ? $phases : []), ($intent['network'] ?? null) !== null)
                     : ValidatedData::object($result['digests']);
-                $restartDeferred = ($result['t3_restart_deferred'] ?? []) !== [];
+                $restartDeferred = ($result['conn_server_restart_deferred'] ?? []) !== [];
                 if ($restartDeferred) {
                     unset($digests['roles']);
                 }

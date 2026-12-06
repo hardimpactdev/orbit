@@ -808,12 +808,12 @@ it('serializes automatic role admission with participating work in both admissio
     expect($admit($participants)->status)->toBe(OperationStatus::Queued);
 })->with(['instance.deploy', 'instance.destroy']);
 
-it('keeps the release pending on a deferred T3 receipt and schedules a new role Operation after the retry interval', function (): void {
+it('keeps the release pending on a deferred Conn Server receipt and schedules a new role Operation after the retry interval', function (string $field): void {
     $this->node->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
     $this->node->forceFill(['release_inputs' => ['host' => app(ReleaseNodeInputs::class)->host(), 'agent' => app(AgentDelivery::class)->pin($this->node)]])->save();
     $operation = app(StartNodeConvergeAction::class)->execute($this->node, roles: ['app-prod'], release: true);
     app(OperationStore::class)->change($operation, ['status' => OperationStatus::Succeeded, 'lock_key' => null, 'finished_at' => now(),
-        'result' => ['t3_restart_deferred' => ['orbit-instances/instance-7']]]);
+        'result' => [$field => ['orbit-instances/instance-7']]]);
     $commit = str_repeat('a', 40);
     config(['app.version' => $commit, 'orbit.gateway_checkout' => servingReleaseCheckout($commit)]);
     $release = GatewayRelease::query()->create(['sha' => $commit, 'trigger' => 'auto', 'outcome' => 'verified', 'duration_ms' => 0,
@@ -830,7 +830,10 @@ it('keeps the release pending on a deferred T3 receipt and schedules a new role 
     expect($retry->id)->not->toBe($operation->id)
         ->and($retry->kind)->toBe('node.converge')
         ->and($retry->input['_converge']['intent']['selected_roles'])->toBe(['app-prod']);
-});
+})->with([
+    'current field' => 'conn_server_restart_deferred',
+    'stored field from the previous release' => 't3_restart_deferred',
+]);
 
 /** A verified release whose fleet pass started now and holds one row for the target Node. */
 function releaseWithRow(array $row): GatewayRelease

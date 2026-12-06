@@ -669,7 +669,8 @@ final readonly class ContinueReleaseFleetAction
             if ($row['host'] === 'unchanged') {
                 $row['host'] = 'converged';
             }
-            if (($roleOperation->result['t3_restart_deferred'] ?? []) !== []) {
+            $restartDeferred = $roleOperation->result['conn_server_restart_deferred'] ?? $roleOperation->result['t3_restart_deferred'] ?? [];
+            if ($restartDeferred !== []) {
                 $row['status'] = 'pending';
                 if ($roleOperation->finished_at?->gt(now()->subSeconds(FleetReleaseLag::RetryAfterSeconds))) {
                     return FleetReleaseLag::RetryAfterSeconds;
