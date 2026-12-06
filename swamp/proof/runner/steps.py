@@ -1686,7 +1686,7 @@ def mcp_list(run, args):
             + [f'mcp tools/list: {name} is still listed' for name in args['none'] if name in names])
 
 
-@registry.step('events_listen', ('setup',), set(), set())
+@registry.step('events_listen', ('setup',), set(), {'operation_kind'})
 def events_listen(run, args):
     """Join the nested fleet's Reverb as the Gateway's own Node and keep every private-orbit event from here to the case's `events` steps
     (tools/swamp-proof-guest/reverb-capture.php, in the background on the nested Gateway until the case ends)."""
@@ -1694,7 +1694,8 @@ def events_listen(run, args):
     peer = fleet_module.NESTED_GATEWAY
     command = (f'mkdir -p {CAPTURE} && chown orbit {CAPTURE} && cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/reverb-capture.php', capture, f'https://{peer}', peer, peer,
-                             fleet_module.NODE_HOME + '/.orbit/ca/root.pem']))
+                             fleet_module.NODE_HOME + '/.orbit/ca/root.pem',
+                             *([args['operation_kind']] if args.get('operation_kind') else [])]))
     listener = run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready {shlex.quote(capture)}.closed')
     run.background.append(listener)
     run.event_listener = listener
