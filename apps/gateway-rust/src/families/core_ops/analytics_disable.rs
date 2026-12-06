@@ -356,7 +356,8 @@ pub(crate) async fn commit(
          request_id,idempotency_key,idempotency_fingerprint,lock_key,created_at,updated_at)
         values (1,?,'instance',?,?,?,'[]','queued',1,0,'operator',?,?,?,?,?,?) returning id")
         .bind(KIND).bind(instance).bind(operation_node).bind(input.to_string()).bind(request)
-        .bind(key).bind(fingerprint.as_deref()).bind(&fence).bind(&now).bind(&now)
+        .bind(identity.map(|(key, _)| key)).bind(identity.map(|(_, fingerprint)| fingerprint))
+        .bind(&fence).bind(&now).bind(&now)
         .insert_returning_id().await?.ok_or_else(|| engine::fail("analytics.operation_missing"))?;
     input["analytics_disable"]["operation"] = json!(id);
     tx.query("update operations set input=? where id=?")
