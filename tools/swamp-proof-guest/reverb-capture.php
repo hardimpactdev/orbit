@@ -73,7 +73,7 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
             } elseif (isset($frame['channel']) && ! str_starts_with($event, 'pusher')) {
                 $data = is_string($frame['data']) ? json_decode($frame['data'], true) : $frame['data'];
                 if ($follow !== null && isset($socket) && $event === 'operation.created'
-                    && ($data['kind'] ?? null) === $follow && is_int($data['id'] ?? null)) {
+                    && ($data['data']['kind'] ?? null) === $follow && is_int($data['id'] ?? null)) {
                     subscribe($ws, $gateway, $peer, $ca, $socket, 'private-operation.'.$data['id']);
                 }
                 file_put_contents($capture, json_encode([
