@@ -74,6 +74,10 @@ impl Script {
 }
 
 impl System for Script {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
+    }
+
     fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
         crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
     }
@@ -741,7 +745,9 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
         "--property=InvocationID",
         "--property=MainPID",
     ][..];
-    let pid = std::process::id();
+    // A small running process to hash: the test binary itself can outgrow the 256 MiB an order may read.
+    let mut child = std::process::Command::new("/usr/bin/sleep").arg("60").spawn().expect("a child to read");
+    let pid = child.id();
     let observation = |id| Answer::Out(format!("ActiveState=active\nInvocationID={id}\nMainPID={pid}\n"));
     let input = json!({
         "unit": UNIT, "budget_ms": 10_000, "max_bytes": 268_435_456, "expect_invocation": A
@@ -750,7 +756,7 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
     let output: Value = serde_json::from_str(
         &crate::unit_executable_read(&stable, &input).expect("stable executable"),
     ).unwrap();
-    let expected = crate::sha256(&std::fs::read("/proc/self/exe").unwrap());
+    let expected = crate::sha256(&std::fs::read(format!("/proc/{pid}/exe")).unwrap());
     assert_eq!(output, json!({"active_state":"active","invocation_id":A,"main_pid":pid,"sha256":expected}));
 
     let replaced = Script::new(vec![(properties, observation(A)), (properties, observation(B))]);
@@ -758,4 +764,6 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
 
     let stale = Script::new(vec![(properties, observation(B))]);
     assert_eq!(crate::unit_executable_read(&stale, &input).unwrap_err().code, "unit.executable_unreadable");
+    let _ = child.kill();
+    let _ = child.wait();
 }

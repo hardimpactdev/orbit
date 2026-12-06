@@ -1063,5 +1063,50 @@
             "\"}"
         ],
         "expected": "{\"password\":\"[REDACTED]\"}"
+    },
+    {
+        "name": "bare GitHub app installation token",
+        "input": "fatal: ghs_16C7e42F292c6912E7710c838347Ae178B4a.abc-def rejected",
+        "expected": "fatal: [REDACTED] rejected"
+    },
+    {
+        "name": "bare GitHub personal token",
+        "input": "remote: Invalid ghp_abcdefghijklmnopqrstuvwxyz0123456789 for push",
+        "expected": "remote: Invalid [REDACTED] for push"
+    },
+    {
+        "name": "fine-grained GitHub token",
+        "input": "using github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
+        "expected": "using [REDACTED]"
+    },
+    {
+        "name": "GitHub token prefix inside a word stays",
+        "input": "myghp_abcdefghijklmnopqrstuvwxyz0123",
+        "expected": "myghp_abcdefghijklmnopqrstuvwxyz0123"
+    },
+    {
+        "name": "short gh_ word stays",
+        "input": "ghp_short",
+        "expected": "ghp_short"
+    },
+    {
+        "name": "bare JWT",
+        "input": "Got eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U from server",
+        "expected": "Got [REDACTED] from server"
+    },
+    {
+        "name": "JWT at line start",
+        "input": "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJvcmJpdCJ9.",
+        "expected": "[REDACTED]"
+    },
+    {
+        "name": "GitHub token wrapped in a console error box",
+        "input": "In BaseIO.php line 143:\n                                                                               \n  Your github oauth token for github.com contains invalid characters: \"ghs_ABCDEFGHIJKLMNOPQRSTUVWX_eyJhbGciOiJSUzI1NiJ9.eyJpYXQiOjE3NjIzMzQ2NjV9.sig-na  \n  ture_ok\"                                                                     \n",
+        "expected": "In BaseIO.php line 143:\n                                                                               \n  Your github oauth token for github.com contains invalid characters: \"[REDACTED]\"                                                                     \n"
+    },
+    {
+        "name": "plain lines after a GitHub token stay",
+        "input": "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\nDone\nvendor",
+        "expected": "token [REDACTED]\nDone\nvendor"
     }
 ]

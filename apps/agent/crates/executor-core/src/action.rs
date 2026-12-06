@@ -269,6 +269,8 @@ actions! {
     DockerContainerSweep = "docker.container.sweep", Docker, Node, fenced;
     /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
     DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
+    /// Pull one Docker image by tag or digest and answer its pinned repository digest. Its target is the Node.
+    DockerImagePull = "docker.image.pull", Docker, Node, fenced;
     /// Validate one staged Prometheus configuration in a container from a pinned image. Its target is the Node.
     DockerPromtoolValidate = "docker.promtool.validate", Docker, Node, fenced;
     /// Ensure one dedicated unused local Docker volume with exact ownership labels.
@@ -304,6 +306,16 @@ actions! {
     FileSealedEnsure = "file.sealed.ensure", Host, Node, fenced;
     /// Read one regular file’s modification time or authoritative absence.
     FileStat = "file.stat", Host, Node, read_only;
+    /// Load a Node's whole firewall policy as Orbit's `inet orbit_firewall` nftables table, in one atomic netlink batch
+    /// (docs/reference/executor.md#the-firewall-family). Its target is the Node, so the Node's firewall changes run one at a
+    /// time. With `confirm_seconds` it stays pending until `firewall.policy.confirm`, else the executor restores the
+    /// previous one.
+    FirewallPolicyApply = "firewall.policy.apply", Firewall, Node, fenced;
+    /// Promote a pending firewall policy generation to applied. Its target is the Node.
+    FirewallPolicyConfirm = "firewall.policy.confirm", Firewall, Node, fenced;
+    /// Read Orbit's nftables table back: its identity, rule comments, would-drop flows and lifecycle state. Read-only.
+    /// Its target is the Node.
+    FirewallPolicyRead = "firewall.policy.read", Firewall, Node, read_only;
     /// Read one regular text blob at a full commit ID in a local repository. Its target is the Node.
     GitBlobRead = "git.blob.read", Git, Node, read_only;
     /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
@@ -334,9 +346,21 @@ actions! {
     GitTreeRead = "git.tree.read", Git, Node, read_only;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Read the tree of one guest work tree as it stands, untracked paths included, through a private copy of its index,
+    /// as the instance's non-root user. It writes only Git objects and that private index. Its target is the Node.
+    GitWorktreeSnapshot = "git.worktree.snapshot", Git, Node, read_only;
     /// Rotate one Grafana administrator password on this machine over loopback, both generations sealed to its recipient key:
     /// a change only after a definite refusal of the pending one, then a confirming login. Its target is the Node.
     GrafanaAdminPasswordRotate = "grafana.admin_password.rotate", Host, Node, fenced, at_most_once;
+    /// Read the redacted tail of one task check command's output file, owned by the check's guest account. Its target is the
+    /// Node.
+    GuestOutputRead = "guest.output.read", Host, Node, read_only;
+    /// Clear one path of a task check inside a verified guest, as the check's account, never following a link, optionally
+    /// leaving a new private folder there. Its target is the Node.
+    GuestPathClear = "guest.path.clear", Host, Node, fenced;
+    /// Read the validated part table of one task check's delivery receipt, owned by the check's guest account. Its target is
+    /// the Node.
+    GuestReceiptRead = "guest.receipt.read", Host, Node, read_only;
     /// Read one guest thread and the run attributed to a selected message.
     T3ThreadRead = "guest.thread.read", Incus, Node, read_only;
     /// Interrupt the run attributed to one exact guest thread message.
@@ -373,6 +397,9 @@ actions! {
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
+    /// Retire one proof seed listener: unset `core.https_address` only while it is the admitted address, and remove only the
+    /// trust entries of the admitted name. Its target is the Node.
+    IncusListenerEnsure = "incus.listener.ensure", Incus, Node, fenced;
     /// One Incus listener's configured address and public TLS identity. Its target is the Node.
     IncusListenerRead = "incus.listener.read", Incus, Node, read_only;
     /// One managed bridge in one Incus project, or its absence, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -541,6 +568,9 @@ actions! {
     SymlinkDigestRead = "symlink.digest.read", Host, Node, read_only;
     /// Publish one symlink at a vacant name. Its target is the Node.
     SymlinkPublishIfAbsent = "symlink.publish_if_absent", Host, Node, fenced;
+    /// Observe the state and exit facts of one transient guest service, read only, so a plan can observe it again while it
+    /// runs (feature `systemd.guest_service.observe`).
+    SystemdGuestServiceObserve = "systemd.guest_service.observe", Incus, Node, read_only;
     /// Read the exit facts of one transient guest service.
     SystemdGuestServiceRead = "systemd.guest_service.read", Incus, Node, fenced, once_per_order;
     /// Start one bounded transient guest service as a non-privileged user.
@@ -847,6 +877,9 @@ mod tests {
         assert_eq!("ufw.rule.list".parse(), Ok(Action::UfwRuleList));
         assert!(Enabled::parse("firewall\n").expect("valid file").allows(Action::UfwRuleList));
         assert!(Action::UfwEnsureRule.receipt_fenced() && Action::UfwRuleList.read_only());
+        assert_eq!("firewall.policy.apply".parse(), Ok(Action::FirewallPolicyApply));
+        assert!(Enabled::parse("firewall\n").expect("valid file").allows(Action::FirewallPolicyConfirm));
+        assert!(Action::FirewallPolicyApply.receipt_fenced() && Action::FirewallPolicyRead.read_only());
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));

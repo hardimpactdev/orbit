@@ -1,35 +1,36 @@
 sequenceDiagram
+  %% Engine flow (phase 1): the Gateway's Rust engine reads the `.env` on the Node's executor through owner-guarded, sealed file reads; no Swamp path and no vault key. Admission stays in PHP in phase 1 (it moves to Rust in phase 2) and refuses a Node whose executor lacks the reads with 409 env.executor_unavailable before anything is recorded. Parsing, the validator, the Laravel rules and the encrypted store stay in the PHP projection.
   %% status: migrated
   %% command: env:import
   %% kind: instance.env_import
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
-  %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
+  %% lane GW icon=gateway pill=executes tone=blue
   %% lane N icon=server pill=target tone=amber
   participant CLI as CLI / MCP
   participant GW as Gateway
-  participant SW as Swamp
-  participant N as Instance Node
+  participant N as Instance Node<br/>agent executor
   CLI->>GW: env:import --instance=42
-  Note over GW: Validate, lock Instance
-  GW->>SW: Start run, full intent
+  Note over GW: Validate, record import<br/>lock the Instance
+  %%> Refused before anything is recorded:
+  %%> - a development container Instance (`operation.kind_unavailable`, HTTP 503)
+  %%> - a Node whose executor lacks the sealed file reads (`env.executor_unavailable`, HTTP 409), with no Swamp fallback
   GW-->>CLI: 202 Task accepted
-  SW->>N: Stage .env for the copy
-  %%> Refuse a missing, linked, foreign-owned or oversized file.
-  SW->>N: Copy .env to 209
-  SW->>N: Remove the staged copy
-  Note over SW: Read .env into the vault
-  Note over SW: Remove the local copy
-  %%> Also after a failed copy or vault write.
-  alt read and stored
-    SW-->>GW: Run succeeded<br/>size · sha256
-    GW->>SW: Read the vault key once
-    Note over GW: Parse, check, store
-    GW->>SW: Delete the vault key
+  opt production release serves the Instance
+    GW->>N: Read the live release<br/>file.read · incus.instance.read
+    %%> Reads `live`, `inventory.json` and `operation.json`, then checks the release container's identity: present, running, its target and commit.
+  end
+  GW->>N: Read .env in sealed ranges<br/>file.read
+  %%> - owner-guarded: a regular file of the Instance user, at most 1 MiB; anything else fails `env.import_source_missing`
+  %%> - each range is sealed to the Gateway and names the first range's size and digest; a change fails `env.import_unconfirmed`
+  opt production release
+    GW->>N: Read the release again
+    %%> Any change, or a switch in progress, fails `env.import_unconfirmed`.
+  end
+  alt read
+    Note over GW: Open, parse, check, store
     GW-->>CLI: Operation succeeded
   else read or import fails
-    SW--xGW: Run failed
-    Note over GW: Store nothing<br/>delete the vault key
+    Note over GW: Store nothing
     GW--xCLI: Operation failed
   end

@@ -12,6 +12,7 @@ zeroize = "1"
 base64 = "0.22"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
+orbit-agent-contract = { path = "../contract" }
 orbit-executor-docker = { path = "../docker" }
 orbit-executor-core = { path = "../executor-core" }
 orbit-executor-incus = { path = "../incus" }

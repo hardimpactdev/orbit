@@ -168,9 +168,9 @@ During convergence, the agent stages a new release, activates it, waits up to 30
 
 ### Change an app without Reverb
 
-A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create`, `websocket.app_destroy` and `websocket.app_rotate` return HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
+A Reverb process serves the registry when the `websocket` role exists and a required runtime reported in the last 15 seconds. Without one, `websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate` and `websocket.sync` return HTTP 409 `websocket.runtime_unavailable`. Its `error.details.reason` is `no_runtime`.
 
-The refused change stores nothing: no app change, no registry revision and no Operation. The check runs after validation, the access checks and the idempotency replay. For a destroy or a rotation it also runs after the guards. A refused rotation leaves every attached Instance's stored environment as it was. So a wrong request still gets its own 422, 404 or 409, and a retry with an earlier key gets its first Operation. Repeat a refused change when Reverb runs.
+The refused request stores nothing: no app change, no registry revision and no Operation. A sync changes nothing anyway, but without Reverb its Operation could only fail after five minutes. The check runs after validation, the access checks and the idempotency replay. For a destroy or a rotation it also runs after the guards. A refused rotation leaves every attached Instance's stored environment as it was. So a wrong request still gets its own 422, 404 or 409, and a retry with an earlier key gets its first Operation. Repeat a refused change when Reverb runs.
 
 ## Deploy and recover
 

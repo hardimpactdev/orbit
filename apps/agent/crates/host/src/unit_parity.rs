@@ -97,12 +97,13 @@ fn systemctl(
 ) -> Result<String, Failure> {
     let limit = Duration::from_millis(limit_ms);
     let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat();
-    let exit = system
-        .run_for(
-            limit,
-            &at.map_or_else(|| call.clone(), |at| at.exec(limit, &call)),
-        )
-        .map_err(|error| Failure::new(code, error))?;
+    // On the host a read goes through systemd's D-Bus API; inside a guest `systemctl` runs there.
+    let exit = match at {
+        None if args.first() == Some(&"show") => system.unit_bus().systemctl(&call, limit),
+        None => system.run_for(limit, &call),
+        Some(at) => system.run_for(limit, &at.exec(limit, &call)),
+    }
+    .map_err(|error| Failure::new(code, error))?;
     match exit.code {
         Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
         // `timeout` exits 124 when the limit ended the call, and 137 when it had to kill it.
@@ -421,17 +422,20 @@ fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) 
         "--property=LoadState,ActiveState,SubState,UnitFileState,InvocationID,Job,Result,FragmentPath,DropInPaths,Listen",
         "--", &input.unit,
     ]);
-    let command_args = if let Some(at) = at {
+    let output = if let Some(at) = at {
         at.running(&At::query_local(system, limit, &at.state()).map_err(|_| failed())?)
             .map_err(|_| failed())?;
-        at.exec_local(limit, &args)
+        let seconds = u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?;
+        system
+            .exec_bounded(seconds, &at.exec_local(limit, &args), 8192)
+            .map_err(|_| failed())?
     } else {
-        args
+        let output = system.unit_bus().systemctl(&args, limit).map_err(|_| failed())?;
+        if output.stdout.len() > 8192 {
+            return Err(failed());
+        }
+        output
     };
-    let seconds = u32::try_from(input.budget_ms.div_ceil(1000)).map_err(|_| failed())?;
-    let output = system
-        .exec_bounded(seconds, &command_args, 8192)
-        .map_err(|_| failed())?;
     if output.code != Some(0) {
         return Err(failed());
     }

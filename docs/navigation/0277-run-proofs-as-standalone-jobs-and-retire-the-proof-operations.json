@@ -1,0 +1,12 @@
+{
+  "navigation": [
+    {
+      "tab": "Decisions",
+      "group": "Records",
+      "order": 277,
+      "pages": [
+        "decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations"
+      ]
+    }
+  ]
+}
