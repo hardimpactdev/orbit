@@ -3,7 +3,6 @@ import { assert } from "jsr:@std/assert@1.0.19";
 Deno.test("exporter workflows stay within their requested line budget", async () => {
     for (
         const name of [
-            "operation-metrics-exporter-disable",
             "metrics-exporter-node",
             "metrics-exporter-allows",
             "metrics-prometheus-publish",

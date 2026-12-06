@@ -799,6 +799,7 @@ mod tests {
             "ufw.ensure_rule_placed",
             "ufw.ensure_rule_untagged_input",
             "ufw.ensure_rule_interface_ipv4_any",
+            "ufw.rule.list_untagged",
         ]),
         ("host", &[
             "account.ensure_assigned",
@@ -884,6 +885,7 @@ mod tests {
             "systemd.unit.ensure_activity_at",
             "systemd.unit.ensure_preserve_enabled",
             "systemd.unit.ensure_reset_failed",
+            "systemd.unit.ensure_expected_identity",
             "systemd.unit.ensure_try_restart",
             "systemd.unit.ensure_try_restart_at",
             "file.read_filesystem",
@@ -922,6 +924,7 @@ mod tests {
             "systemd.manager.ensure_force_at",
             "systemd.manager.ensure_environment_at",
             "resolved.link.ensure_revert",
+            "ssh.authorized_key.ensure_absent",
         ]),
         ("git", &[
             "git.host_account",

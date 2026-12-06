@@ -50,6 +50,7 @@ final readonly class ExecutorOrderSigner
         'database.removal.drop',
         'database.removal.read',
         'database.schema.create',
+        'database.sql.read',
         'directory.publish_if_absent',
         'directory.discard',
         'directory.create.private',
