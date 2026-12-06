@@ -10,7 +10,6 @@ use App\Domain\Metrics\MetricsCredentialManager;
 use App\Domain\NodeFacts\NodeFactKind;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Proof\ProofCopyHosts;
-use App\Domain\Proof\ProofGroup;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
@@ -123,7 +122,7 @@ describe('GET /api/v1/ci/runners', function (): void {
             'source_access' => 'gh_cli']);
         $proof = ciRunnersCopy($this->ci, $project, 'task-proof');
         ciRunnersCopy($this->ci, $project, 'task-work');
-        Operation::query()->create(['kind' => ProofGroup::OwnerKind, 'target_type' => 'task_group', 'target_id' => $proof->id, 'node_id' => $this->gateway->id,
+        Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $proof->id, 'node_id' => $this->gateway->id,
             'status' => 'running', 'input' => [], 'triggered_by' => 'test']);
         NodeFact::query()->create(['node_id' => $this->ci->id, 'kind' => NodeFactKind::Metrics, 'observed_at' => now()->subSeconds(30), 'digest' => str_repeat('d', 64), 'received_at' => now(), 'data' => [
             'memory' => ['used' => 4_000, 'total' => 16_000], 'pressure' => ['cpu' => ['some_avg10' => 12.5], 'memory' => ['some_avg10' => 0.5]],
@@ -170,7 +169,7 @@ describe('GET /api/v1/ci/runners', function (): void {
         $project = Project::query()->create(['slug' => 'orbit', 'name' => 'orbit', 'repository_url' => 'https://github.com/acme/orbit.git', 'default_branch' => 'main', 'root' => '.',
             'source_access' => 'gh_cli']);
         $proof = ciRunnersCopy($this->ci, $project, 'task-proof');
-        Operation::query()->create(['kind' => ProofGroup::OwnerKind, 'target_type' => 'task_group', 'target_id' => $proof->id, 'node_id' => $this->gateway->id,
+        Operation::query()->create(['kind' => 'proof.command', 'target_type' => 'task_group', 'target_id' => $proof->id, 'node_id' => $this->gateway->id,
             'status' => 'running', 'input' => [], 'triggered_by' => 'test']);
 
         $node = $this->withServerVariables(['REMOTE_ADDR' => $this->gateway->wireguard_ip])->getJson('/api/v1/ci/runners')->assertOk()->json('data.nodes.1');

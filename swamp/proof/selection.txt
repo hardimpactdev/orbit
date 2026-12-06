@@ -269,9 +269,10 @@ swamp/extensions/behaviors/operations/routes/mutation-command/manifest.yaml  ins
 swamp/extensions/behaviors/operations/routes/publication-command/manifest.yaml  instance:create instance:destroy instance:migrate
 swamp/extensions/behaviors/operations/routes/update-command/manifest.yaml  instance:create instance:destroy instance:migrate
 
-# The process family on the signed executor: process:start's cases also prove process:stop and the Node-timer schedule:enable.
+# The Process control workflows and their shared Gateway code.
 swamp/workflows/workflow-operation-process-start.yaml  instance:create process:start
-apps/gateway/app/Domain/Processes/ProcessControl*.php  process:start process:restart
+apps/gateway/app/Domain/Processes/ProcessControl*.php  process:start process:stop process:restart
+apps/gateway/app/Domain/Processes/RustProcessLifecycle.php process:create process:start process:stop process:restart
 
 # The proof tooling is shared code of every case; its own tests are not a proof.
 swamp/proof/selection.txt                        none: shared code; a proof runs only when a command's own code or cases change

@@ -998,7 +998,8 @@ pub(crate) fn load(system: &impl System, unit: &Unit) -> Result<String, String> 
         Load::Reload => "reload",
         Load::Restart => "restart",
     };
-    system.run(60, &strings(&["/usr/bin/systemctl", verb, &unit.unit]))
+    // The reload or restart waits for its job, as `systemctl` does, through systemd's D-Bus API.
+    crate::systemd_bus::text(system, &strings(&["/usr/bin/systemctl", verb, &unit.unit]), std::time::Duration::from_secs(60))
 }
 
 fn validate(input: &Input) -> Result<(), Failure> {
