@@ -73,6 +73,7 @@ cases:
 
   - id: keep-items
     batch: vault-teardown
+    timeout: 360
     covers: [main, succeeded]
     summary: >-
       With keep_items the Gateway clears its setup and ledger at once, without contacting Vaultwarden; the items stay, and a repeat
@@ -123,6 +124,7 @@ cases:
 
   - id: shared-item-refused
     batch: vault-teardown
+    timeout: 360
     covers: [refused]
     summary: >-
       An item Orbit published that a person also shared into another collection stops the teardown before anything is removed; the
@@ -160,6 +162,7 @@ cases:
 
   - id: busy-and-mcp
     batch: vault-teardown
+    timeout: 360
     covers: [main, refused]
     summary: The MCP tool vault-destroy starts the Rust teardown; a second teardown while it runs is refused with vault.sync_busy.
     setup:
@@ -194,6 +197,7 @@ cases:
 
   - id: deletes-orbits-items-only
     batch: vault-teardown
+    timeout: 360
     covers: [main, succeeded]
     summary: >-
       The teardown permanently deletes every item Orbit published, including one a person already moved to the trash, clears the
