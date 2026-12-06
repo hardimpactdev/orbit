@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Nodes;
 
 use App\Domain\Analytics\PlausibleProcess;
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GatewayReleases\GatewayReleaseHost;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Instances\InstanceEgress;
@@ -71,6 +72,9 @@ final readonly class NativeNodeRoleRuntimeInput
             $gateway = app(GatewayRuntimeFiles::class)->render($node);
             $runtime['gateway'] = ['pool' => GatewayRuntimeFiles::Pool, 'release_units' => GatewayRuntimeFiles::ReleaseUnits, 'account' => $node->user,
                 'environment' => GatewayReleaseLayout::fromConfig()->sharedPath().'/gateway.env', 'retired_settings' => GatewayRuntimeFiles::RetiredSettings,
+                // Settings with a public default: the converge adds a missing one and never changes a present one.
+                'default_settings' => array_map(static fn (string $name): array => ['name' => ForgeUrls::Settings[$name], 'default' => ForgeUrls::Defaults[$name]],
+                    array_keys(ForgeUrls::Settings)),
                 'tmpfiles' => GatewayRuntimeFiles::RuntimeTmpfiles,
                 'retired_host_units' => array_map(static fn (string $unit): string => '/etc/systemd/system/'.$unit, GatewayRuntimeFiles::RetiredHostUnits),
                 // The machine bus's server binary, pinned by its tarball's SHA-256, only on a Gateway that runs the bus (ADR 0271).

@@ -226,18 +226,27 @@ final readonly class RustEngineWorker
         return true;
     }
 
+    /**
+     * How long a delivery waits for the worker's answer. The worker runs the transition inside the request, Gateway-local steps
+     * included, and a request this side stops waiting for is dropped mid-run: its step's result is never recorded, the event comes
+     * again and the step runs again until the run budget. So the limit outlasts the slowest local step, a preview probe that fails
+     * after three 5 s attempts (about 17 s), and stays below the engine consumer's 30 s ack wait, so a delivery never outlives
+     * its message.
+     */
+    public const int DeliverySeconds = 25;
+
     private function deliveryTimeout(Operation $operation): int
     {
         return match (true) {
             RustNodeSshPlan::owns($operation) && $operation->kind === RustNodeSshPlan::Enrollment => 125,
             RustNodeSshPlan::owns($operation) => 105,
             $operation->kind === RustNodeRoleRelocateAdmission::Kind => 55,
-            default => 10,
+            default => self::DeliverySeconds,
         };
     }
 
     /** @param array<string, mixed> $payload */
-    private function deliver(string $socket, string $endpoint, array $payload, int $timeout = 10): void
+    private function deliver(string $socket, string $endpoint, array $payload, int $timeout = self::DeliverySeconds): void
     {
         try {
             $reply = $this->client($socket)->timeout($timeout)

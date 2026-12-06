@@ -74,9 +74,15 @@ final readonly class NodeExecutorInput
             'docker',
             'host',
         ],
-        // The Grafana credential reset runs as a host action on the Metrics Node (grafana.admin_password.rotate).
+        // The Metrics Node runs Prometheus and Grafana in Docker and validates their configuration with promtool. Its host actions
+        // (the Grafana credential reset, the in-place prometheus.yml write) come from the Linux baseline.
         RoleName::Metrics->value => [
-            'host',
+            'docker',
+        ],
+        // A CI runner's removal reads its Incus project and, with purge_data, removes it with its network and ACL; its host actions
+        // come from the Linux baseline.
+        RoleName::CiRunner->value => [
+            'incus',
         ],
     ];
 
@@ -84,10 +90,13 @@ final readonly class NodeExecutorInput
      * The families every managed Linux Node enables, whatever its roles. `firewall` holds the ufw primitives (`ufw.ensure_rule`,
      * `ufw.rule.list`): `node:add` installs and enables ufw on every Linux Node (`NodeBootstrapPackageCatalog::forNode`), and a
      * firewall rule can name any Node, so the family does not depend on a role. `proof` lets every managed Node run signed proof orders.
+     * `host` holds the host-resource primitives: every eligible managed Linux Node can be a Metrics exporter member (its package,
+     * units, files and pools), and the Metrics Node itself runs the Grafana credential reset, whatever their roles. node.role_remove
+     * reads and withdraws a role's units, files and publications with them, on the departing Node and on every exporter member.
      *
      * @var list<string>
      */
-    public const array LinuxFamilies = ['firewall', 'proof'];
+    public const array LinuxFamilies = ['firewall', 'host', 'proof'];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
@@ -131,7 +140,24 @@ final readonly class NodeExecutorInput
         // of the agent phase's digest, so a converge of a Node without a recorded key never skips the phase that makes and reports it.
         return [...$intent, 'unit' => self::unit($guard !== null), 'bus_url' => NodeBusAccess::url(),
             'bus_path' => NodeBusAccess::Path, 'bus_guard' => $guard, 'bus_guard_path' => NodeBusAccess::GuardPath,
-            'database_recipient' => $node->executor_database_recipient];
+            'database_recipient' => $node->executor_database_recipient,
+            // The transient exec catalogue and the recorded transient recipient (docs/reference/executor.md#the-transient-recipient-key).
+            // Both are in the agent phase's digest: a release that changes the catalogue, or a Node without a recorded recipient,
+            // never skips the phase that installs the catalogue and makes and reports the key.
+            ...self::transient($node)];
+    }
+
+    /** @return array{transient_catalogue:string,transient_catalogue_sha256:string,transient_recipient:string|null} */
+    public static function transient(Node $node): array
+    {
+        // The fixed profiles every Node installs as /etc/orbit/executor/transient-profiles.json; RustScheduleRun certifies its digest.
+        $catalogue = file_get_contents(resource_path('agent/schedule-transient-profiles.json'));
+        if ($catalogue === false) {
+            throw new \RuntimeException('The transient exec catalogue is unreadable.');
+        }
+
+        return ['transient_catalogue' => base64_encode($catalogue), 'transient_catalogue_sha256' => hash('sha256', $catalogue),
+            'transient_recipient' => $node->executor_transient_recipient];
     }
 
     /**

@@ -14,12 +14,14 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\CacheAgentStateView;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\Engine\UnitStability;
+use App\Models\DatabaseServer;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Tests\Support\RustExecutorFixture;
 
@@ -41,10 +43,23 @@ beforeEach(function (): void {
     $view->putNode($this->node->id, [], 'absent', 1, CacheAgentStateView::now(), null);
 });
 
-function processCreateData(Node $node, bool $start = false): AddProcessData
+function processCreateData(Node $node, bool $start = false, array $environment = []): AddProcessData
 {
     return new AddProcessData(ProcessTargetType::Node, $node->id, 'worker', ProcessRuntime::Systemd,
-        ['/usr/bin/sleep', 'infinity'], null, null, [], [], [], 'never', $start);
+        ['/usr/bin/sleep', 'infinity'], null, null, $environment, [], [], 'never', $start);
+}
+
+function processContainerData(Node $node, bool $start = false, array $environment = []): AddProcessData
+{
+    return new AddProcessData(ProcessTargetType::Node, $node->id, 'cache', ProcessRuntime::Docker,
+        ['redis-server'], 'redis:7', '/data', $environment, ['127.0.0.1:6390:6379'], [['source' => 'cache-data', 'target' => '/data', 'read_only' => false]], 'always', $start);
+}
+
+/** The executor of a Node that can create Process containers. */
+function processContainerExecutor(RustExecutorFixture $executor): void
+{
+    $executor->actions = [...ProcessCreateActions, ...RustProcessLifecycle::ContainerActions];
+    $executor->features = [...ProcessCreateFeatures, ...RustProcessLifecycle::ContainerFeatures];
 }
 
 it('routes only a Node-owned plain systemd create to the executor', function (array $process, array $input, bool $engine): void {
@@ -58,7 +73,8 @@ it('routes only a Node-owned plain systemd create to the executor', function (ar
 })->with([
     'Node systemd, stopped' => [[], [], true],
     'Node systemd, started' => [[], ['desired' => 'running'], true],
-    'docker (slice A2)' => [[], ['runtime' => 'docker', 'variant' => 'docker'], false],
+    'Node docker' => [[], ['runtime' => 'docker', 'variant' => 'docker'], true],
+    'docker with a mismatched variant' => [[], ['runtime' => 'docker', 'variant' => 'systemd'], false],
     'Instance owner (slices B, C)' => [['owner_type' => 'instance'], [], false],
     'Gateway release host unit' => [[], ['container' => ['release' => 'r1']], false],
     'Instance container' => [[], ['container' => ['instance_id' => 3]], false],
@@ -66,7 +82,7 @@ it('routes only a Node-owned plain systemd create to the executor', function (ar
     'host Vite' => [[], ['variant' => 'vite', 'vite' => ['path' => '/x']], false],
     'preset' => [['runtime_config' => ['command' => ['/bin/true'], 'preset' => 'vp-dev']], [], false],
     'Project definition' => [['source_definition_id' => 4], [], false],
-    'managed environment (AI Router collector)' => [['runtime_config' => ['command' => ['/bin/true'], 'environment' => ['TOKEN' => 'x']]], [], false],
+    'managed environment (AI Router collector)' => [['runtime_config' => ['command' => ['/bin/true'], 'environment' => ['TOKEN' => 'x']]], [], true],
     'on demand' => [[], ['on_demand' => true], false],
     'retired runtime' => [[], ['retired_runtime' => 'docker'], false],
     'another Node' => [[], ['node_id' => 8], false],
@@ -146,4 +162,139 @@ it('names any other failed step operation.native_failed', function (): void {
 
     expect($operation->error_code)->toBe('operation.native_failed')
         ->and(Process::query()->sole()->status)->toBe(LifecycleStatus::Failed);
+});
+
+it('keeps a Database Server container off the executor create', function (): void {
+    $process = Process::withoutEvents(fn (): Process => Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->node->id, 'name' => 'pg', 'runtime' => 'docker',
+        'runtime_config' => ['image' => 'postgres:17', 'command' => ['postgres']], 'restart_policy' => 'always', 'desired_state' => 'running',
+        'status' => 'provisioning',
+    ]));
+    $input = ['node_id' => $this->node->id, 'runtime' => 'docker', 'variant' => 'docker', 'on_demand' => false, 'desired' => 'running', 'vite' => null];
+    expect(RustProcessLifecycle::engineCreate($process, $input))->toBeTrue();
+
+    DatabaseServer::withoutEvents(fn () => DatabaseServer::query()->create(['slug' => 'fixture-postgres', 'driver' => 'pgsql',
+        'node_id' => $this->node->id, 'process_id' => $process->id, 'tag' => '18', 'port' => 5434, 'root_password' => 'fixture-only', 'status' => 'active']));
+    expect(RustProcessLifecycle::engineCreate($process, $input))->toBeFalse();
+});
+
+it('admits a Node container create: pull by tag, a labelled create from the pulled digest, then the desired state', function (bool $start): void {
+    processContainerExecutor($this->executor);
+    $operation = app(CreateProcessAction::class)->admit(processContainerData($this->node, $start));
+    $process = Process::query()->sole();
+    $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()->keyBy('name');
+    $spec = fn (string $name): array => $operation->state['engine']['receipt_plan']['steps'][$name];
+
+    expect($operation->state['engine']['owner'])->toBe('rust')
+        ->and($operation->state)->not->toHaveKey('swamp_start')
+        ->and($steps->keys()->all())->toBe($start
+            ? ['pull-image', 'create-container', 'first-container-read', 'second-container-read']
+            : ['pull-image', 'create-container', 'stop-container', 'verify-container'])
+        ->and($spec('pull-image')['input']['image'])->toBe('redis:7')
+        ->and($spec('create-container')['input_from'])->toBe(['step' => 'pull-image', 'field' => 'reference', 'target' => 'image'])
+        ->and($spec('create-container')['input'])->not->toHaveKey('image')
+        ->and($spec('create-container')['input']['labels'])->toBe([
+            'orbit.managed' => 'true', 'orbit.container.kind' => 'process', 'orbit.process.id' => (string) $process->id,
+            'orbit.process.spec' => $operation->input['spec'],
+        ])
+        ->and($spec('create-container')['input']['name'])->toBe('orbit-process-'.$process->id.'-cache')
+        ->and($spec('create-container')['input']['restart'])->toBe('always')
+        ->and($spec('create-container')['input']['working_directory'])->toBe('/data')
+        ->and($spec('create-container'))->not->toHaveKey('seal_environment')
+        // The worker takes a JSON answer only from a write with a receipt expectation, and it must stay a JSON object.
+        ->and(json_decode((string) DB::table('operations')->where('id', $operation->id)->value('state'))->engine->receipt_plan->steps->{'pull-image'}->receipt_expect)->toEqual(new stdClass)
+        ->and(json_decode((string) DB::table('operations')->where('id', $operation->id)->value('state'))->engine->receipt_plan->steps->{'create-container'}->receipt_expect)->toEqual(new stdClass)
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('success', 'name')->only(['pull-image', 'create-container'])->all())
+        ->toEqual(['pull-image' => 'output', 'create-container' => 'output']);
+    if ($start) {
+        expect($spec('second-container-read')['expect_from'])->toBe(['step' => 'create-container', 'field' => 'started_at'])
+            ->and($spec('first-container-read')['expect_from'])->toBe(['step' => 'create-container', 'field' => 'started_at'])
+            ->and($spec('second-container-read')['delay_ms'])->toBe(UnitStability::DelayMs);
+    } else {
+        expect($spec('stop-container')['input_from'])->toBe(['step' => 'create-container', 'field' => 'id', 'target' => 'expected_id'])
+            ->and($spec('verify-container')['expect'])->toBe(['status' => 'exited']);
+    }
+    Queue::assertNothingPushed();
+})->with(['stopped' => [false], 'started' => [true]]);
+
+it('seals a container environment into the create order and never into the Operation', function (): void {
+    processContainerExecutor($this->executor);
+    $this->node->forceFill(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey(sodium_crypto_box_keypair()))])->saveQuietly();
+    $operation = app(CreateProcessAction::class)->admit(processContainerData($this->node, environment: ['REDIS_PASSWORD' => 'synthetic-secret']));
+    $create = $operation->state['engine']['receipt_plan']['steps']['create-container'];
+
+    expect($create['seal_environment'])->toBeTrue()
+        ->and(json_encode([$operation->state, $operation->input, OperationEngineStep::query()->where('operation_id', $operation->id)->get()->toArray()]))
+        ->not->toContain('synthetic-secret');
+});
+
+it('refuses a container create with process.executor_unavailable when the Node cannot pull by tag', function (): void {
+    processContainerExecutor($this->executor);
+    $this->executor->actions = array_values(array_diff($this->executor->actions, ['docker.image.pull']));
+
+    try {
+        app(CreateProcessAction::class)->admit(processContainerData($this->node));
+        $this->fail('The create was admitted.');
+    } catch (ResourceOperationException $error) {
+        expect([$error->errorCode, $error->status])->toBe(['process.executor_unavailable', 409]);
+    }
+    expect(Process::query()->count())->toBe(0)->and(Operation::query()->count())->toBe(0);
+});
+
+it('names a container at the Process name that is not its own process.container_foreign', function (): void {
+    processContainerExecutor($this->executor);
+    $operation = processCreateSettle(app(CreateProcessAction::class)->admit(processContainerData($this->node)), 'failed', 'create-container', 'docker.container_exists');
+
+    expect($operation->error_code)->toBe('process.container_foreign')
+        ->and(Process::query()->sole()->error_code)->toBe('process.container_foreign');
+});
+
+it('settles a stopped container create as exited', function (): void {
+    processContainerExecutor($this->executor);
+    $operation = processCreateSettle(app(CreateProcessAction::class)->admit(processContainerData($this->node)), 'succeeded');
+
+    expect($operation->result)->toBe(['ready' => true, 'state' => 'exited'])
+        ->and(Process::query()->sole()->status)->toBe(LifecycleStatus::Active);
+});
+
+it('writes a managed systemd environment sealed into a root-only folder it removes only when it was absent before', function (): void {
+    $keys = sodium_crypto_box_keypair();
+    $this->node->forceFill(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey($keys))])->saveQuietly();
+    $environment = "# Orbit Process 7\nTOKEN=\"synthetic-secret\"\n";
+    $sealed = (new ReflectionMethod(RustProcessLifecycle::class, 'sealEnvironment'))->invoke(null, 7, $environment, sodium_crypto_box_publickey($keys));
+    $plan = RustProcessLifecycle::create('orbit-process-7-collector.service', 7, "[Unit]\nX-Orbit-Process-ID=7\n", true, [], 'orbit', $sealed);
+
+    expect(array_keys($plan))->toBe(['check-account', 'check-mount', 'read-environment-folder', 'ensure-environment-folder', 'write-environment', 'remove-environment-folder',
+        'publish-unit', 'load-unit-file', 'apply-unit', 'activate-unit-file', 'first-stability-read', 'second-stability-read', 'verify-unit', 'clear-reload-marker'])
+        ->and($plan['ensure-environment-folder']['input'])->toBe(['path' => '/etc/orbit/processes/7', 'state' => 'directory', 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700']])
+        ->and($plan['write-environment']['action'])->toBe('file.sealed.ensure')
+        ->and($plan['write-environment']['input']['path'])->toBe('/etc/orbit/processes/7/'.hash('sha256', $environment).'.env')
+        ->and($plan['write-environment']['input']['owner'])->toBe(['user' => 'root', 'group' => 'root', 'mode' => '0600'])
+        ->and(sodium_crypto_box_seal_open(base64_decode($plan['write-environment']['input']['sealed']), $keys))->toBe($environment)
+        ->and(json_encode($plan))->not->toContain('synthetic-secret')
+        ->and($plan['remove-environment-folder'])->toMatchArray(['cleanup_only' => true, 'cleanup_after' => 'ensure-environment-folder',
+            'when' => ['step' => 'read-environment-folder', 'expect' => ['state' => 'absent']]])
+        ->and($plan['read-environment-folder'])->toBe(['action' => 'file.read', 'input' => ['path' => '/etc/orbit/processes/7'], 'observe' => true]);
+});
+
+it('refuses a managed systemd environment with process.executor_unavailable when the Node has no recipient key', function (): void {
+    $process = Process::withoutEvents(fn (): Process => Process::query()->create([
+        'owner_type' => Node::class, 'owner_id' => $this->node->id, 'name' => 'collector', 'runtime' => 'systemd',
+        'runtime_config' => ['command' => ['/bin/true'], 'environment' => ['TOKEN' => 'x']], 'restart_policy' => 'never', 'desired_state' => 'stopped',
+        'status' => 'provisioning',
+    ]));
+    $this->executor->actions = [...ProcessCreateActions, RustProcessLifecycle::EnvironmentAction];
+    $input = ['process_id' => $process->id, 'node_id' => $this->node->id, 'name' => 'orbit-process-'.$process->id.'-collector.service', 'runtime' => 'systemd',
+        'variant' => 'systemd', 'on_demand' => false, 'desired' => 'stopped', 'vite' => null];
+
+    expect(fn () => app(RustProcessLifecycle::class)->steps('process.create', $process, $input, false))
+        ->toThrow(ResourceOperationException::class, 'cannot run the Process create');
+});
+
+it('refuses a container environment with process.executor_unavailable when the Node has no recipient key', function (): void {
+    processContainerExecutor($this->executor);
+
+    expect(fn () => app(CreateProcessAction::class)->admit(processContainerData($this->node, environment: ['REDIS_PASSWORD' => 'x'])))
+        ->toThrow(ResourceOperationException::class, 'cannot run the Process create');
+    expect(Process::query()->count())->toBe(0);
 });
