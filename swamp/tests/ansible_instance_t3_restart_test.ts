@@ -189,3 +189,36 @@ Deno.test({
         }
     },
 });
+
+Deno.test({
+    name: "a container whose exec fails once while it stays running gets its drop-in on the step's second pass, and the converge goes on",
+    ignore: !hasAnsible,
+    async fn() {
+        // node:converge 55208 on beast: one Incus call into one running container failed once, and the whole Node converge failed at
+        // "Write the changed T3 unit drop-ins into each existing container". The same input passed when replayed later.
+        const f = await fixture();
+        try {
+            hostTasks(f.folder, ["Bring the T3 unit drop-ins of the existing containers to their text"]);
+            Deno.writeTextFileSync(`${f.folder}/bin/incus`,
+                `#!/bin/sh\nexec '${Deno.execPath()}' run -A '${new URL("fixtures/instance-host-t3-incus.ts", import.meta.url).pathname}' "$@"\n`);
+            const ready = await f.run();
+            assert(ready.ok, ready.output);
+            const server = "/etc/systemd/system/t3.service.d/20-orbit-server.conf";
+            const state = f.state();
+            state.instances.push({ project: "orbit-instances", name: "app-busy", status: "Running" });
+            // The drop-in already has its text, so the pass asks systemd whether the unit needs a reload; that one exec fails once.
+            state.files = { [`app-busy${server}`]: { content: "# same\n", mode: "0644", uid: "0", gid: "0" } };
+            state.need_reload = ["app-busy"];
+            state.fail_show_once = ["app-busy"];
+            Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify(state));
+            f.write({ ...f.instances, t3_files: [{ project: "orbit-instances", container: "app-busy", program, files: [{ path: server, content: "# same\n", mode: "0644" }] }] });
+            const run = await f.run();
+            assert(run.ok, run.output);
+            assertEquals(f.state().fail_show_once, []);
+            assertEquals(f.state().need_reload, []);
+            assertEquals(JSON.parse(Deno.readTextFileSync(`${f.folder}/t3-restart.json`)), [{ project: "orbit-instances", name: "app-busy" }]);
+        } finally {
+            f.cleanup();
+        }
+    },
+});
