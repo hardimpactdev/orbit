@@ -6,6 +6,8 @@ use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Instances\StartInstanceRestoreAction;
 use App\Actions\Instances\StartInstanceUnregisterAction;
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\NodeReadBus;
+use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Instances\InstanceRemovalKind;
 use App\Domain\Instances\InstanceRemovalStatus;
 use App\Domain\Instances\InstanceRemovalStep;
@@ -25,6 +27,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Http\Mcp\ApiDispatcher;
 use App\Http\Mcp\ApiOperationTool;
 use App\Http\Mcp\ToolManifest;
+use App\Infrastructure\Engine\EngineBus;
 use App\Models\Activity;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseServer;
@@ -36,6 +39,8 @@ use App\Models\Process;
 use App\Models\Project;
 use App\Models\Route;
 use App\Models\Schedule;
+use Basis\Nats\Client;
+use Basis\Nats\Message\Payload;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Request as HttpRequest;
@@ -178,7 +183,169 @@ function expectUnregisterRefusal(Closure $call, string $code): void
     }
 }
 
+    it('refuses a route-free request when the Rust worker cannot bind cleanup', function (): void {
+        config()->set('orbit.rust_families', 'instance');
+        config()->set('orbit.rust_socket', '/run/orbit-unregister-test.sock');
+        $this->route->targets()->delete();
+        $this->route->delete();
+        $this->node->accessibleNodes()->attach($this->node);
+
+        $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+            ->postJson("/api/v1/instances/{$this->instance->id}/unregister")
+            ->assertConflict()->assertJsonPath('error.code', 'instance.executor_unavailable');
+
+        expect(InstanceRemoval::query()->count())->toBe(0)
+            ->and(Operation::query()->count())->toBe(0)
+            ->and($this->scheduleCalls->count())->toBe(0);
+    });
+
 describe('a successful unregister', function (): void {
+    it('requires signed checkout evidence when a legacy Instance has no starting commit', function (bool $hasGit): void {
+        $this->route->targets()->delete();
+        $this->route->delete();
+        $this->process->delete();
+        $this->schedule->delete();
+        $this->sqlite->delete();
+        $this->instance->forceFill(['starting_commit' => null])->save();
+        if (! $hasGit) {
+            (new Filesystem)->deleteDirectory($this->checkout.'/.git');
+        }
+        $this->node->accessibleNodes()->attach($this->node);
+
+        // A private worker reports the identity of the same store. Keep the fixture PDO and its test transaction.
+        $db = DB::connection();
+        $original = $db->getDatabaseName();
+        $storePath = $this->root.'/worker.sqlite';
+        touch($storePath);
+        $db->setDatabaseName($storePath);
+        $store = stat($storePath);
+        config()->set([
+            'orbit.rust_families' => 'instance',
+            'orbit.rust_socket' => '/test/instance.sock',
+            'orbit.rust_engine_socket' => '/test/engine.sock',
+            'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair())),
+        ]);
+        Http::fake(['*/engine/local-plans' => Http::response([
+            'plans' => ['instance.unregister.r1'],
+            'store' => ['device' => $store['dev'], 'inode' => $store['ino']],
+        ])]);
+        $client = new class extends Client
+        {
+            public function ping(): bool
+            {
+                return true;
+            }
+
+            public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
+            {
+                $actions = ['file.read', 'file.ensure'];
+
+                return new Payload(json_encode(['actions' => $actions, 'node_targets' => $actions,
+                    'features' => ['file.read_root', 'file.read_resolve', 'file.ensure.path_guard']], JSON_THROW_ON_ERROR));
+            }
+        };
+        app()->instance(EngineBus::class, new EngineBus(static fn (): Client => $client));
+        $reads = $this->mock(NodeReadBus::class);
+        $checkout = $this->checkout;
+        $reads->shouldReceive('readAll')->andReturnUsing(static fn (int $node, array $orders): array => array_map(
+            static function (SignedExecutorOrder $order) use ($node, $checkout, $hasGit): array {
+                $body = json_decode(base64_decode(explode('.', $order->wire)[0]), true, flags: JSON_THROW_ON_ERROR);
+                $path = $body['input']['path'];
+                $facts = match (true) {
+                    $path === $checkout && ($body['input']['resolve'] ?? false) => ['state' => 'present', 'resolved_path' => $checkout],
+                    $path === '/' || $path === $checkout || ($hasGit && $path === $checkout.'/.git') => ['state' => 'present', 'type' => 'directory', 'uid' => 1000],
+                    default => ['state' => 'absent'],
+                };
+
+                return ['status' => 'output', 'action' => 'file.read', 'operation' => $order->operation,
+                    'target' => (string) $node, 'stdout' => json_encode($facts, JSON_THROW_ON_ERROR)];
+            }, $orders,
+        ));
+
+        try {
+            $response = $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+                ->postJson("/api/v1/instances/{$this->instance->id}/unregister");
+        } finally {
+            $db->setDatabaseName($original);
+        }
+
+        if (! $hasGit) {
+            $response->assertConflict()->assertJsonPath('error.code', 'instance.removal_conflict')
+                ->assertJsonPath('error.details.reason', 'checkout_ownership_unverified');
+            expect($this->instance->fresh()->status)->toBe(InstanceState::Active)
+                ->and(InstanceRemoval::query()->count())->toBe(0)
+                ->and(Operation::query()->count())->toBe(0)
+                ->and($this->scheduleCalls->count())->toBe(0);
+
+            return;
+        }
+
+        $response->assertStatus(202);
+        $operation = Operation::query()->findOrFail($response->json('data.id'));
+        $removal = InstanceRemoval::query()->findOrFail($operation->input['removal_id']);
+        expect($removal->members()->sole()->starting_commit)->toBeNull()
+            ->and(data_get($operation->state, 'engine.owner'))->toBe('rust')
+            ->and(data_get($removal->native_intent, 'rust_unregister.binding.commitless_checkout'))->toBe($checkout)
+            ->and($this->instance->fresh()->starting_commit)->toBeNull();
+
+        $intent = $removal->native_intent;
+        $now = now()->getTimestampMs();
+        $state = $operation->state;
+        $state['engine'] = [...$state['engine'], 'started_ms' => $now, 'finished_ms' => $now,
+            'receipt_outcome' => ['status' => 'succeeded']];
+        $operation->update(['state' => $state, 'status' => OperationStatus::Running, 'started_at' => now()]);
+        DB::table('operation_engine_steps')->where('operation_id', $operation->id)->update(['status' => 'done']);
+        app(InstanceUnregisterProjection::class)->applyReceipt($operation);
+        expect($operation->fresh()->status)->toBe(OperationStatus::Succeeded)
+            ->and($removal->fresh()->status)->toBe(InstanceRemovalStatus::Completed)
+            ->and($removal->fresh()->native_intent)->toBe($intent)
+            ->and($removal->fresh()->unregister_progress)->toBe(['complete' => ['hibernation']])
+            ->and($this->instance->fresh())->toBeNull()
+            ->and(is_dir($checkout))->toBeTrue();
+    })->with(['verified legacy checkout' => [true], 'empty directory with no checkout evidence' => [false]]);
+
+    it('refuses a routed checkout without a starting commit before removing its Schedule trigger', function (): void {
+        $this->instance->forceFill(['starting_commit' => null])->save();
+        $this->node->accessibleNodes()->attach($this->node);
+        $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+            ->postJson("/api/v1/instances/{$this->instance->id}/unregister")
+            ->assertConflict()->assertJsonPath('error.code', 'instance.removal_conflict')
+            ->assertJsonPath('error.details.reason', 'checkout_ownership_unverified');
+
+        expect(InstanceRemoval::query()->count())->toBe(0)
+            ->and(Operation::query()->count())->toBe(0)
+            ->and($this->scheduleCalls->count())->toBe(0);
+    });
+
+    it('admits a historical checkout whose recorded starting commit matches its repository', function (): void {
+        $this->route->targets()->delete();
+        $this->route->delete();
+        $this->process->delete();
+        $this->schedule->delete();
+        $this->sqlite->delete();
+
+        $git = fn (array $args): string => trim((new \Symfony\Component\Process\Process(
+            ['git', '-C', $this->checkout, ...$args],
+        ))->mustRun()->getOutput());
+        $git(['init', '--initial-branch=main']);
+        $git(['remote', 'add', 'origin', $this->project->repository_url]);
+        $git(['add', 'README.md']);
+        $git(['-c', 'user.name=Orbit Fixture', '-c', 'user.email=orbit@example.test', 'commit', '--no-gpg-sign', '-m', 'Initial checkout']);
+        $commit = $git(['rev-parse', 'HEAD']);
+        $this->instance->forceFill(['starting_commit' => $commit])->save();
+
+        $this->node->accessibleNodes()->attach($this->node);
+        $response = $this->withServerVariables(['REMOTE_ADDR' => $this->node->wireguard_ip])
+            ->postJson("/api/v1/instances/{$this->instance->id}/unregister");
+
+        $response->assertStatus(202);
+        $operation = Operation::query()->findOrFail($response->json('data.id'));
+        $removal = InstanceRemoval::query()->findOrFail($operation->input['removal_id']);
+        expect($removal->members()->sole()->starting_commit)->toBe($commit);
+        ($this->terminal)($operation, 'succeeded');
+        expect($this->instance->fresh())->toBeNull()->and($git(['rev-parse', 'HEAD']))->toBe($commit);
+    });
+
     it('deletes the Instance with its Route, Process, Schedule, auto-deploy and environment records, and keeps the checkout folder', function (): void {
         $operation = ($this->unregister)();
         expect($this->scheduleCalls->getArrayCopy())->toBe([[$this->instance->id]]);

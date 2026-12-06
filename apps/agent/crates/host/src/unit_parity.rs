@@ -225,6 +225,11 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         Some(Value::Bool(true)) => true,
         Some(_) => return Err(invalid("effective: true")),
     };
+    let wait_idle = match input.as_object_mut().and_then(|fields| fields.remove("wait_idle")) {
+        None => false,
+        Some(Value::Bool(true)) if effective && at.is_none() => true,
+        Some(_) => return Err(invalid("wait_idle requires an effective Node service read")),
+    };
     let stability = match input.as_object_mut().and_then(|fields| fields.remove("stability")) {
         None => false,
         Some(Value::Bool(true)) if !runtime => true,
@@ -246,8 +251,15 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         return Err(invalid("runtime and processes cannot combine"));
     }
     if effective {
-        if runtime || input.processes || !input.unit.ends_with(".service") && !input.unit.ends_with(".socket") {
-            return Err(invalid("effective service or socket read"));
+        let service = input.unit.ends_with(".service");
+        let node_timer = at.is_none() && matches!(input.unit.rsplit_once('.'), Some((_, "timer")));
+        if runtime || input.processes || wait_idle && !service
+            || !(service || node_timer || input.unit.ends_with(".socket"))
+        {
+            return Err(invalid("effective service, socket or Node timer read"));
+        }
+        if wait_idle {
+            return wait_for_idle(system, input);
         }
         return effective_snapshot(system, at.as_ref(), &input);
     }
@@ -410,6 +422,23 @@ fn active_services_requires_a_complete_loaded_active_service_listing() {
     assert!(parse_active_services(valid, "other-").is_none());
     assert!(parse_active_services(&valid[..valid.len() - 1], "app-").is_none());
     assert!(parse_active_services(b"app-web.service loaded failed failed Web\n", "app-").is_none());
+}
+
+fn wait_for_idle(system: &impl System, mut input: ReadInput) -> Result<String, Failure> {
+    let deadline = system.now() + Duration::from_millis(input.budget_ms);
+    loop {
+        let left = deadline.saturating_duration_since(system.now());
+        if left.is_zero() {
+            return Err(Failure::new("unit.still_running", "the service has an in-flight invocation"));
+        }
+        input.budget_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX).clamp(1, 2000);
+        let snapshot = effective_snapshot(system, None, &input)?;
+        let value: Value = serde_json::from_str(&snapshot).map_err(|_| invalid("unit snapshot"))?;
+        if value["job"] == "" && matches!(value["active_state"].as_str(), Some("inactive" | "failed")) {
+            return Ok(snapshot);
+        }
+        system.sleep(Duration::from_millis(250).min(left));
+    }
 }
 
 fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) -> Result<String, Failure> {

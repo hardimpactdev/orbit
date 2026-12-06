@@ -7,6 +7,7 @@ namespace App\Domain\Schedules;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\InstanceMigration\DeferredMigrationScheduleRuns;
+use App\Domain\Instances\RustInstanceUnregister;
 use App\Domain\Operations\OperationIdempotency;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -27,6 +28,9 @@ final readonly class ScheduleOperationAdmission
             if (Instance::isMorphType($schedule->target_type)) {
                 $instance = Instance::query()->whereKey($schedule->target_id)->lockForUpdate()->firstOrFail();
                 $schedule = Schedule::query()->lockForUpdate()->findOrFail($schedule->id);
+                if (RustInstanceUnregister::ownsInstance($instance->id)) {
+                    throw new ResourceOperationException('operation.target_busy', 'A checkout removal owns this Schedule.', 409);
+                }
                 if ($schedule->trigger === ScheduleTrigger::Container && ! $cascade && RustContainerSchedule::selected()) {
                     if (($replay = app(OperationIdempotency::class)->replay('schedule.'.$verb)) !== null) {
                         return $replay;

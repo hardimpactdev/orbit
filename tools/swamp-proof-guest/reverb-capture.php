@@ -5,7 +5,7 @@ declare(strict_types=1);
 // Test support of the proof runner (swamp/proof/runner/steps.py `events_listen` and `events`), never installed in a release. Runs inside
 // the nested Gateway, as its managed user, from the Gateway app:
 //
-//   php reverb-capture.php <capture file> <gateway url> <peer address> <Reverb address> <CA file>
+//   php reverb-capture.php <capture file> <gateway url> <peer address> <Reverb address> <CA file> [operation kind]
 //
 // It joins the nested fleet's Reverb as the Node at <peer address>, subscribes to private-orbit, touches <capture file>.ready once the
 // subscription holds, and appends one JSON line to <capture file> for every application event: {received_ms, channel, event, data}.
@@ -45,19 +45,20 @@ function gatewayRequest(string $base, string $peer, string $path, string $ca, ?a
 }
 
 try {
-    capture($capture, $gateway, $peer, $reverbAddress, $ca);
+    capture($capture, $gateway, $peer, $reverbAddress, $ca, $argv[6] ?? null);
 } catch (Throwable $exception) {
     file_put_contents($capture.'.closed', $exception::class.': '.$exception->getMessage()."\n");
 
     throw $exception;
 }
 
-function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca): never
+function capture(string $capture, string $gateway, string $peer, string $reverbAddress, string $ca, ?string $operationKind): never
 {
     $realtime = gatewayRequest($gateway, $peer, 'realtime', $ca)['data'];
     $host = (string) parse_url($realtime['url'], PHP_URL_HOST);
     $ws = new StreamWebSocketClient;
     $ws->connect(new WebSocketEndpoint($reverbAddress, 443, $host, '/app/'.rawurlencode($realtime['key']).'?protocol=7&client=orbit-proof&version=1', $ca), 10);
+    $socket = null;
     while ($ws->isConnected()) {
         foreach ($ws->receive(0.2) as $frame) {
             $event = $frame['event'];

@@ -765,6 +765,10 @@ With `state: "reverted"` and an absolute `unless_path` (feature `resolved.link.e
 
 On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
 
+`owner_line` (feature `file.read.owner_line`) reads a bounded Node file through a parent with no symlinks. It answers the file revision and whether exactly one line of the requested marker kind matches. No file bytes appear in the answer. Unregister uses it to establish the ownership of a scheduled unit, script or callback, or a Process unit and its managed environment files.
+
+An absence order with `from_link: {sha256, uid, gid}` (feature `file.ensure.absent_link_revision`) removes the symlink only if its stored target and numeric owner match the observation. It never follows the link. An already absent path succeeds, and a replaced link or a regular file refuses. Pass the digest of the stored target text, including any relative components, as read by `file.read`.
+
 `resolve: true` (feature `file.read_resolve`) reads one existing host path without other options. It follows each symlink component and returns `{"state":"present","resolved_path":"/absolute/path"}`. An unresolved component fails the read.
 
 `ipv4.route.ensure` takes the bridge's `interface`, IPv4 `address` and `ifindex` for `bridge`, or the peer's `interface`, `ifindex` and `namespace` pin for `namespace_veth`. The latter requires the same owner as the pin. The route has numeric protocol 242 and a 32-bit metric derived from the supplied 64-digit lowercase hexadecimal owner. The action refuses competing routes at the same destination or a mismatched route's properties. A retried order can observe its exact existing route or confirm its absence. Keep the namespace and peer in place until their route and address cleanup settles.

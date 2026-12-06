@@ -1014,6 +1014,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
         (5, "systemd.unit.read", &["systemd.unit.read_effective"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_effective_timer", "systemd.unit.wait_idle"]),
         (5, "tcp.listen.read", &["tcp.listen.read_at"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_runtime"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_active_services"]),
@@ -1039,7 +1040,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_guest_prefix"]),
         (5, "file.ensure", &["file.ensure_metadata"]),
         // `file.ensure` takes `expect_absent` for publication and `from_revision` for removal.
-        (5, "file.ensure", &["file.ensure.path_guard"]),
+        (5, "file.ensure", &["file.ensure.path_guard", "file.ensure.absent_link_revision"]),
+        (5, "file.read", &["file.read.owner_line"]),
         // `file.ensure` takes `owner_line`: a live file must hold that line (the order's own marker), a missing one is written.
         (5, "file.ensure", &["file.ensure.owner_line"]),
         (5, "file.sealed.ensure", &["file.sealed.ensure_numeric_owner"]),
