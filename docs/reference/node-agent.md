@@ -322,7 +322,7 @@ The command fails with exit code 1 and records nothing in these cases:
 
 | Code | When |
 | --- | --- |
-| `node.executor_unavailable` | The Node has no enrolled recipient, or its executor lacks one of the four actions or the `file.sealed.ensure_recipient_base64` feature. Run `orbit node:converge <node> --base`. |
+| `node.executor_unavailable` | The Node has no enrolled recipient, or its executor lacks one of the four actions or the `file.sealed.ensure_recipient_base64` or `systemd.unit.read_stability` feature. Run `orbit node:converge <node> --base`. |
 | `node.agent_rekey_ineligible` | The Node is not an active, managed Linux Node with a recorded verifier. |
 | `node.agent_rekey_transfer_unavailable` | A pending secret has no sealed transfer. Run `orbit node:converge <node>` to settle it. |
 | `operation.target_busy` | Another Node operation holds the Node's lock. |

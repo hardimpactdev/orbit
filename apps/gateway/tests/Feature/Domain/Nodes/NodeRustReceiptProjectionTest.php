@@ -87,6 +87,23 @@ it('leaves a key that settled elsewhere when a rekey succeeds later', function (
         ->and($operation->refresh()->status->value)->toBe('succeeded');
 })->with(['promoted by the agent login' => null, 'replaced by a newer pending key' => str_repeat('d', 64)]);
 
+it('keeps the key pending when the restarted agent crash-loops through its stability window', function (): void {
+    $node = nodeReceiptTarget();
+    $next = str_repeat('b', 64);
+    $node->forceFill(['agent_secret_pending_hash' => $next])->save();
+    DB::table(RustNodeAgentRekey::Transfers)->insert(['node_id' => $node->id, 'verifier_hash' => $next, 'sealed' => 'sealed-fixture']);
+    $operation = nodeReceiptOutcome($node, 'node.agent_rekey', ['_agent_rekey' => ['node_id' => $node->id, 'verifier_hash' => $next]],
+        'failed', 'verify-agent-stable');
+    app(RustReceiptSettlement::class)->apply($operation->id);
+
+    expect($node->refresh()->agent_secret_hash)->toBe(str_repeat('a', 64))
+        ->and($node->agent_secret_pending_hash)->toBe($next)
+        ->and(DB::table(RustNodeAgentRekey::Transfers)->count())->toBe(1)
+        ->and($operation->refresh()->status->value)->toBe('failed')
+        ->and($operation->result)->toBe(['rekeyed' => false, 'error_code' => 'operation.native_failed'])
+        ->and(json_encode($operation->state))->toContain('Check the Node agent');
+});
+
 it('uses the stock converge result and retains held digests only after the end checks pass', function (string $status, ?string $step): void {
     $node = nodeReceiptTarget();
     $digests = array_fill_keys(NodeConvergeResult::Skippable, str_repeat('c', 64));
