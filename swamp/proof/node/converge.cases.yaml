@@ -80,6 +80,22 @@ cases:
           - cli: {run: [node:converge, "${app-dev.id}", --base, --full], expect: {exit: 0, status: succeeded, steps: {name: Check the Node, count: 1}, json: [{path: result.changed, equals: 0}]}}
         expect: []
 
+  - id: transient-recipient-enrolled
+    batch: fresh-fleet
+    covers: [main, admitted, base-scope, succeeded]
+    summary: >-
+      A base converge makes the executor's transient recipient key and installs the Schedule profile catalogue. The Gateway records the
+      public half on the Node, and the executor reports the recorded recipient's digest and the Gateway's catalogue digest.
+    act:
+      - cli: {run: [node:converge, "${app-dev.id}", --base], expect: {exit: 0, status: succeeded, steps: {name: Check the Node, count: 1}}}
+    expect:
+      - database_facts:
+          transient_recipient: app-dev
+          expect:
+            - {path: recorded, equals: true}
+            - {path: reported_recipient, equals: true}
+            - {path: reported_catalogue, equals: true}
+
   - id: selected-roles
     batch: fresh-fleet
     covers: [main, admitted, selected-roles, succeeded]

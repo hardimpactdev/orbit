@@ -29,6 +29,8 @@ Convergence installs the executor on active Linux Nodes with a WireGuard address
 | `/etc/orbit/executor/nats.json` and `bus-guard.nft` | [Machine bus](#the-machine-bus) URL and root-only nftables guard (when NATS is enabled) |
 | `/etc/orbit/executor/restore-threads` | Restore pool thread count (`32`; executor requires `16`–`256`) |
 | `/etc/orbit/executor/database.key` | The [database recipient key](#the-database-recipient-key): an X25519 private key, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient.key` | The [transient recipient key](#the-transient-recipient-key): an X25519 private key for Schedule Run input, made on the Node, root `0600` |
+| `/etc/orbit/executor/transient-profiles.json` | The fixed transient exec profiles, byte for byte the Gateway's `resources/agent/schedule-transient-profiles.json`, root `0600` |
 | `/etc/systemd/system/orbit-executor.service` | Runs `orbit-executor serve` with `Restart=always` |
 | `/etc/sudoers.d/orbit-executor-relay` | Allows the Node user to run `orbit-executor relay` as `orbit-executor-relay` |
 
@@ -1150,6 +1152,14 @@ The fenced `valkey.acl_file.create` order takes a dedicated `volume` identity, a
 The fenced `valkey.endpoint.authenticate` order takes the same endpoint fields as `valkey.endpoint.read` in an `endpoint` object, plus a sealed default-user password. It checks the published binding before and after authentication and requires PONG on the authenticated socket. The receipt returns the exact run and address with `authenticated: true`.
 
 The durable `valkey.endpoint.read` order takes the full Docker `id`, exact `started_at`, container TCP `port` and the published socket address as `endpoint`. It checks the TCP binding before and after sending PING on a fresh socket without AUTH. The result repeats `id`, `started_at` and `endpoint` and reports `requires_password: true` only for NOAUTH. PONG reports `false`. Other replies or a changed run fail the order. The probe has a five-second budget.
+
+###### The transient recipient key
+
+The Gateway's native Schedule runs seal their command to this key, through `systemd.transient.exec.start`'s protected input. The executor install in the agent phase makes `/etc/orbit/executor/transient.key` exactly like the [database recipient key](#the-database-recipient-key): once, as 32 raw bytes in standard base64, root `0600`, made again only when it does not decode to 32 bytes. It also installs the profile catalogue `/etc/orbit/executor/transient-profiles.json` from the executor intent, root `0600`, and checks its SHA-256 against the Gateway's. A changed key or catalogue restarts the executor, which then reports `systemd.transient.exec.recipient.<sha256 of the public key>` and `systemd.transient.exec.catalogue.<sha256>`.
+
+The converge reports the public half, and the Gateway records it on the Node (`nodes.executor_transient_recipient`), out of the public Operation result. The executor intent carries the catalogue and the recorded key, so a release that changes the catalogue, or a Node without a record, never skips the agent phase by its digest.
+
+A Schedule Run goes to a Node only when the executor reports the recorded recipient's digest and the Gateway's catalogue digest. The Gateway reads the Node record first. `ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS` is only a fallback for a Node that has no record yet; a Node whose record and map disagree is not certified. Run `orbit node:converge <node> --base` to enroll a Node.
 
 ##### Managed database creation
 

@@ -9,6 +9,7 @@ use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Instance;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
 use App\Support\ValidatedData;
@@ -117,8 +118,7 @@ final readonly class RustScheduleRun
     /** @return array{public:string,digest:string,catalogue:string}|null */
     public function certified(int $node, bool $owned = false): ?array
     {
-        $map = json_decode(config()->string('orbit.schedule_transient_recipients'), true);
-        $encoded = is_array($map) ? ($map[$node] ?? null) : null;
+        $encoded = self::recipient($node);
         $public = is_string($encoded) ? base64_decode($encoded, true) : false;
         if ($public === false || strlen($public) !== SODIUM_CRYPTO_BOX_PUBLICKEYBYTES
             || base64_encode($public) !== $encoded || $public === str_repeat("\0", SODIUM_CRYPTO_BOX_PUBLICKEYBYTES)) {
@@ -135,6 +135,23 @@ final readonly class RustScheduleRun
         }
 
         return ['public' => $public, 'digest' => $digest, 'catalogue' => $catalogue];
+    }
+
+    /**
+     * The Node's transient recipient (docs/reference/executor.md#the-transient-recipient-key): the public half its converge reported and
+     * the Gateway recorded on the Node. ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS is only a fallback for Nodes not yet converged; when both
+     * name a key and they differ, the Node is not certified.
+     */
+    private static function recipient(int $node): ?string
+    {
+        $recorded = Node::query()->whereKey($node)->value('executor_transient_recipient');
+        $map = json_decode(config()->string('orbit.schedule_transient_recipients'), true);
+        $configured = is_array($map) && is_string($map[$node] ?? null) ? $map[$node] : null;
+        if (is_string($recorded) && $configured !== null && ! hash_equals($recorded, $configured)) {
+            return null;
+        }
+
+        return is_string($recorded) ? $recorded : $configured;
     }
 
     /** @param array<string,mixed> $input

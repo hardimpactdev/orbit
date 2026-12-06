@@ -61,6 +61,53 @@
     - name: Remember the database recipient's public key
       ansible.builtin.set_fact:
         executor_database_recipient: "{{ executor_database_key.stdout.split()[1] }}"
+    # The executor's transient recipient key (docs/reference/executor.md#the-transient-recipient-key): made and kept exactly like the
+    # database recipient key above, for the protected command input of the Gateway's Schedule runs. The converge reports its public half,
+    # which the Gateway records on the Node; a Run is sealed to that recorded key only.
+    - name: Ensure the executor's transient recipient key
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          umask 077
+          key=/etc/orbit/executor/transient.key
+          made=0
+          if [ ! -f "$key" ] || [ -L "$key" ] || [ "$(base64 -d "$key" 2>/dev/null | wc -c)" != 32 ]; then
+            openssl genpkey -algorithm X25519 -outform DER | tail -c 32 | base64 -w0 > "$key.next"
+            mv -f "$key.next" "$key"
+            made=1
+          fi
+          chown root:root "$key"
+          chmod 0600 "$key"
+          public=$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d "$key"; } \
+            | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 -w0)
+          printf '%s %s\n' "$made" "$public"
+      register: executor_transient_key
+      changed_when: executor_transient_key.stdout.split()[0] == '1'
+    - name: Require the transient recipient's public key
+      ansible.builtin.assert:
+        that: executor_transient_key.stdout.split() | length == 2 and executor_transient_key.stdout.split()[1] is match('^[A-Za-z0-9+/]{43}=$')
+        quiet: true
+    - name: Remember the transient recipient's public key
+      ansible.builtin.set_fact:
+        executor_transient_recipient: "{{ executor_transient_key.stdout.split()[1] }}"
+    # The fixed transient exec profiles, byte for byte as the Gateway ships them: the executor reports their SHA-256, and the Gateway
+    # sends a Schedule Run only to a Node whose digest matches its own catalogue. Private: root 0600, as the executor requires.
+    - name: Install the executor's transient exec catalogue
+      ansible.builtin.copy:
+        dest: /etc/orbit/executor/transient-profiles.json
+        content: "{{ intent.executor.transient_catalogue | b64decode }}"
+        owner: root
+        group: root
+        mode: "0600"
+      register: executor_transient_catalogue
+    - name: Read the installed transient exec catalogue
+      ansible.builtin.stat: { path: /etc/orbit/executor/transient-profiles.json, checksum_algorithm: sha256, follow: false }
+      register: executor_transient_catalogue_stat
+    - name: Require the shipped transient exec catalogue
+      ansible.builtin.assert:
+        that: executor_transient_catalogue_stat.stat.checksum == intent.executor.transient_catalogue_sha256
+        quiet: true
     - name: Reconcile the pinned executor binary
       ansible.builtin.import_tasks: node-converge-replace.yml
       vars:
@@ -121,4 +168,5 @@
         daemon_reload: "{{ executor_files is changed }}"
         state: >-
           {{ 'restarted' if executor_binary_changed or executor_files is changed
-          or executor_bus_present is changed or executor_bus_absent is changed else 'started' }}
+          or executor_bus_present is changed or executor_bus_absent is changed
+          or executor_transient_key is changed or executor_transient_catalogue is changed else 'started' }}
