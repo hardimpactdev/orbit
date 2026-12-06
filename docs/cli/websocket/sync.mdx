@@ -16,6 +16,8 @@ orbit websocket:sync [--wait=60] [--operation-key=<key>] [--json]
 
 The command exits unsuccessfully if the deadline passes while application is pending. It does not undo the saved change.
 
+Without a serving Reverb process (no required runtime reported in the last 15 seconds), the Gateway refuses with `websocket.runtime_unavailable` and records no Operation. Repeat the sync when Reverb runs.
+
 ## How it works
 
 <div className="flow-at" data-chart="websocket/sync"></div>
