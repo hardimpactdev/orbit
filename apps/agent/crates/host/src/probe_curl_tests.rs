@@ -361,3 +361,46 @@ fn max_filesize_ends_a_request_with_too_large_after_one_read() {
         );
     }
 }
+
+/// The Node's own system reads a plain-HTTP probe of main's shape natively: no curl process runs.
+#[test]
+fn the_node_reads_a_plain_http_probe_natively_and_retries_a_refused_connection() {
+    let node = NodeSystem::new("/nonexistent");
+    let port = serve(ok(b"{\"healthy\":true}"));
+    let url = format!("http://127.0.0.1:{port}/api/health");
+    assert!(probe(&node, &json!({"url": url, "budget_ms": 2000, "contains": ["healthy"]})).is_ok());
+    let failing = serve(b"HTTP/1.1 500 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno".to_vec());
+    let unmet = probe(&node, &json!({"url": format!("http://127.0.0.1:{failing}/"), "budget_ms": 600}))
+        .expect_err("a 500 is curl --fail's failure");
+    assert_eq!(unmet.code, "http.probe_unmet");
+    // A redirect is not followed: its own answer is the read, as curl without `-L` reads it.
+    let moved = serve(b"HTTP/1.1 302 X\r\nLocation: file:///etc/passwd\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved".to_vec());
+    assert!(probe(&node, &json!({"url": format!("http://127.0.0.1:{moved}/"), "budget_ms": 600, "contains": ["moved"]})).is_ok());
+    // A server that starts listening only after the first reads is still read within the budget.
+    let late = TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let late_port = late.local_addr().expect("an address").port();
+    drop(late);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        let listener = TcpListener::bind(("127.0.0.1", late_port)).expect("the same port");
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut chunk = [0_u8; 1024];
+            let _ = stream.read(&mut chunk);
+            let _ = stream.write_all(&ok(b"up"));
+        }
+    });
+    assert!(probe(&node, &json!({"url": format!("http://127.0.0.1:{late_port}/"), "budget_ms": 5000, "contains": ["up"]})).is_ok());
+}
+
+#[test]
+fn a_native_read_answers_status_and_body_and_refuses_a_body_past_its_cap() {
+    let port = serve(ok(b"body"));
+    assert_eq!(
+        probe::native_get(&format!("http://127.0.0.1:{port}/"), Duration::from_secs(2)),
+        Ok((200, b"body".to_vec()))
+    );
+    let huge = vec![b'x'; 8 * 1024 * 1024 + 1];
+    let big = serve(ok(&huge));
+    assert!(probe::native_get(&format!("http://127.0.0.1:{big}/"), Duration::from_secs(5)).is_err());
+}

@@ -182,6 +182,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use database_run::sealed_environment;
 pub use nft::{nft_chain_read, nft_counter_read, nft_table_ensure, Counter, Counters};
 pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl, Reason, Skipped};
@@ -583,6 +584,14 @@ pub trait System {
         std::fs::File::open(path)?.sync_all()
     }
 
+    /// One plain-HTTP `GET` read natively, with no proxy, no redirect and no shell, for an `http.probe` in main's shape.
+    /// Answers the final status and the body, or `None` when this system has no native read for the URL, so the probe runs
+    /// curl as before. Only [`NodeSystem`] reads natively, and only `http://` URLs.
+    fn http_get(&self, url: &str, limit: Duration) -> Option<Result<(u16, Vec<u8>), String>> {
+        let _ = (url, limit);
+        None
+    }
+
     /// The monotonic time a probe's budget is measured on.
     fn now(&self) -> Instant {
         Instant::now()
@@ -651,6 +660,10 @@ thread_local! {
 impl System for NodeSystem {
     fn root(&self) -> &Path {
         Path::new("/")
+    }
+
+    fn http_get(&self, url: &str, limit: Duration) -> Option<Result<(u16, Vec<u8>), String>> {
+        url.starts_with("http://").then(|| probe::native_get(url, limit))
     }
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {

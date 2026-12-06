@@ -1,0 +1,267 @@
+# The cases of analytics:update. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result and who ran it (the Rust engine, no Swamp run),
+# what the analytics Node really runs (its `plausible` container, any parked `-previous` container, one-shot leftovers and Plausible's
+# health, read with `docker inspect` there), the Process record over the API, and the Reverb events.
+#
+# Setup is product APIs only: `analytics_fixture` gives app-dev the database role, a canonical `plausible-db` connection on the managed
+# fixture server proof-pgsql, a ClickHouse Process and the analytics role, which runs Plausible at the default pin 3.2.1. The cases run
+# in file order on that one role: the update to 3.2.2, then the cases that start from it.
+#
+# Case inputs (labelled, never product setup): `plausible_fault park_main` leaves what an interrupted earlier update left (historical:
+# its stop-aside done, its create never run); `plausible_fault stop_clickhouse` is an outside fault that fails Plausible's health while
+# its container keeps running.
+command: analytics:update
+chart: analytics/update
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:registry-unreachable": "Needs the nested Gateway cut off from ghcr.io while its Node still reaches it. The Node-side resolution (docker.image.resolve) is covered by the planner tests in analytics_update.rs and the docker crate's fake-engine tests."
+  "case:registry-unavailable": "Needs a registry that answers 429 or 5xx. The classification is covered by the Rust unit tests."
+  "case:migration-outlives-budget": "Needs a migrate that runs past its 170 s budget. The one-shot that leaves its run and answers docker.oneshot_running is covered by the docker crate tests."
+  "case:replacement-fails-health": "Needs a new container that fails health after the move. The staged rollback (remove the created container by its ID, rename the previous back, probe it) is covered by the planner tests; the both-containers settle path covers the same primitives."
+  "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: executor-unavailable-refused
+    batch: analytics
+    covers: [refused]
+    timeout: 2400
+    summary: "A Node whose executor reports no docker actions answers 409 analytics.executor_unavailable; nothing is recorded, no Operation starts and Plausible keeps running its version."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - executor_families: {on: app-dev, without: [docker]}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.2"}
+          expect: {status: 409, code: analytics.executor_unavailable, request: none}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition:v3.2.1"}
+            - {path: main.status, equals: running}
+            - {path: previous, equals: null}
+
+  - id: version-unknown-refused
+    batch: analytics
+    covers: [refused]
+    summary: "A version the registry has no manifest for answers 422 analytics.version_unknown before anything is recorded."
+    setup:
+      - analytics_fixture: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "9.9.9"}
+          expect: {status: 422, code: analytics.version_unknown, request: none}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition:v3.2.1"}
+            - {path: previous, equals: null}
+
+  - id: downgrade-refused
+    batch: analytics
+    covers: [refused]
+    summary: "A version older than the pinned one answers 422 analytics.version_downgrade, because migrations are never reversed."
+    setup:
+      - analytics_fixture: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.0"}
+          expect: {status: 422, code: analytics.version_downgrade, request: none}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition:v3.2.1"}
+            - {path: previous, equals: null}
+
+  - id: update-replaces-plausible
+    batch: analytics
+    covers: [main, succeeded]
+    timeout: 1500
+    summary: "The update runs on the executor: it pins the version's index digest, runs createdb and migrate, replaces the plausible container and checks its health; the Process stores the pinned image and Rust ran the Operation without Swamp."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.2"}
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: analytics.update}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: node}
+              - {path: data.input.version, equals: "3.2.2"}
+              - {path: data.input.previous_version, equals: "3.2.1"}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.ready, equals: true}
+              - {path: result.version, equals: "3.2.2"}
+              - {path: result.previous_version, equals: "3.2.1"}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+            - {path: main.status, equals: running}
+            - {path: main.managed, equals: "true"}
+            - {path: previous, equals: null}
+            - {path: oneshots, equals: []}
+            - {path: health, equals: 200}
+      - api:
+          method: GET
+          path: "processes/${plausible}"
+          expect:
+            status: 200
+            json:
+              - {path: data.runtime_config.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+              - {path: data.status, equals: active}
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: analytics.update}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: lock_key, equals: null}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "analytics:update"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: leftover-previous-restored
+    batch: analytics
+    covers: [recovery, succeeded]
+    timeout: 900
+    summary: "An earlier update that moved the container aside and never made the new one leaves only plausible-previous; the next update restores that same container, checks it is the pinned version and healthy, and removes nothing."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - plausible_facts: {on: app-dev, save: {main.id: parked}}
+      - plausible_fault: {on: app-dev, do: park_main}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.2"}
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.version, equals: "3.2.2"}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.id, equals: "${parked}"}
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+            - {path: main.status, equals: running}
+            - {path: previous, equals: null}
+            - {path: health, equals: 200}
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+
+  - id: already-applied-unhealthy-removes-nothing
+    batch: analytics
+    covers: [failed]
+    timeout: 900
+    summary: "When the container already runs the pinned version but its health fails, the update fails with analytics.update_failed and removes or moves nothing; the Process stays active."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - plausible_facts: {on: app-dev, save: {main.id: kept}}
+      - plausible_fault: {on: app-dev, do: stop_clickhouse}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.2"}
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: analytics.update_failed}
+              - {path: result.error_code, equals: analytics.update_failed}
+              - {path: result.rolled_back, equals: true}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.id, equals: "${kept}"}
+            - {path: main.status, equals: running}
+            - {path: previous, equals: null}
+            - {path: oneshots, equals: []}
+      - api:
+          method: GET
+          path: "processes/${plausible}"
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.runtime_config.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+      - plausible_fault: {on: app-dev, do: start_clickhouse}
+
+  - id: mcp-already-applied
+    batch: analytics
+    covers: [main, succeeded]
+    timeout: 600
+    summary: "The MCP tool analytics-update starts the same Operation; on the pinned version it only checks health and succeeds."
+    setup:
+      - analytics_fixture: {on: app-dev}
+      - plausible_facts: {on: app-dev, save: {main.id: kept}}
+    act:
+      - mcp:
+          tool: analytics-update
+          arguments: {version: "3.2.2"}
+          is_error: false
+          expect:
+            json:
+              - {path: operation.kind, equals: analytics.update}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.ready, equals: true}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.id, equals: "${kept}"}
+            - {path: health, equals: 200}
+
+  - id: downgrade-after-update-refused
+    batch: analytics
+    covers: [refused]
+    summary: "After the update the pinned version is 3.2.2, so 3.2.1 is a downgrade and is refused before anything is recorded."
+    setup:
+      - analytics_fixture: {on: app-dev}
+    act:
+      - api:
+          method: POST
+          path: analytics/update
+          body: {version: "3.2.1"}
+          expect: {status: 422, code: analytics.version_downgrade, request: none}
+    expect:
+      - plausible_facts:
+          on: app-dev
+          expect:
+            - {path: main.image, equals: "ghcr.io/plausible/community-edition@sha256:f92a0d7f608187ae6163fb9a033281d0a0c1d4fcb895205676432eff82c9aec4"}
+            - {path: previous, equals: null}

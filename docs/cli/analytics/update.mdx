@@ -19,7 +19,7 @@ orbit analytics:update 3.2.1 --json
 
 In a terminal the command asks for the version you left out. With `--json` or `--no-interaction` it refuses a missing version.
 
-The Gateway stores the version and converges the role again, which replaces the `plausible` Process. Plausible keeps no data in its container, and it migrates its PostgreSQL database each time it starts, so the replaced Process continues with the same data. When the new version does not converge, the Gateway stores the earlier version again and returns the error. It does not converge the earlier version again, so the `plausible` Process can stay failed. Converge the role again with `orbit node:role:add NODE analytics --converge --postgres-process=ID --clickhouse-process=ID` to restore it. Naming the version that already runs changes nothing.
+The Gateway pins the version's image by its index digest and the analytics Node's executor replaces the `plausible` Process: it runs Plausible's `createdb` and `migrate` from the new image, moves the running container aside, starts the new one and checks `/api/health`, then removes the previous container. Plausible keeps no data in its container, so the new container continues with the same data. If the new container or its health fails, the executor removes the container it made and puts the previous one back; the version pin stays unchanged. Database migrations are not reversed, so an update never downgrades. Naming the version that already runs only checks its health. There is no Swamp path: a Node whose executor cannot run the update is refused before anything is recorded.
 
 Human output names the Node, the version, and the previous version. JSON returns `node_id`, `node_name`, `version`, `previous_version`, and the request ID.
 
@@ -34,3 +34,20 @@ Human output names the Node, the version, and the previous version. JSON returns
 | `analytics.version_invalid` | The version is missing or is not three numbers. The CLI refuses it before any request. |
 | `validation.failed` | The Gateway refused the version. |
 | `analytics.role_missing` | No Node has an active analytics role. |
+| `analytics.runtime_missing` | The analytics role has no `plausible` Process (409). |
+| `analytics.runtime_stopped` | The `plausible` Process is not desired running (409). |
+| `analytics.runtime_invalid` | The Process configuration cannot be rendered or its environment cannot be sealed (422). |
+| `analytics.version_downgrade` | The version is older than the pinned one; migrations are not reversed (422). |
+| `analytics.version_unknown` | The registry has no image for that version (422), or the Node could not pull it (Operation failure). |
+| `analytics.registry_unavailable` | The registry answered with a rate limit or an error; try again (503). |
+| `analytics.executor_unavailable` | The analytics Node has no enrolled executor recipient or does not report the docker actions the update needs; nothing is recorded (409). Converge it with `orbit node:converge <node> --base`. |
+| `operation.target_busy` | Another Operation holds the `plausible` Process or the analytics role (409). |
+
+When the Operation fails, its result has `error_code` and `rolled_back`, and after the container was moved aside also `restored_healthy`:
+
+| Operation error code | Meaning |
+| --- | --- |
+| `analytics.migration_failed` | `createdb` or `migrate` exited non-zero. Nothing was moved. |
+| `analytics.migration_unknown` | `migrate` still ran when its budget ended. It is left running and nothing was moved. |
+| `analytics.runtime_changed` | The `plausible` container or its `-previous` name holds a container the update does not own, or neither is present. Nothing was touched. |
+| `analytics.update_failed` | The new container or its health failed and the previous container was restored, or the container already on that version failed its health check. A restore that is not healthy marks the Process failed. |

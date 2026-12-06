@@ -36,6 +36,13 @@ batches:
     summary: >-
       As fresh-fleet, with the managed database fixture the base preparation makes: the database family on the Rust Gateway, app-dev's
       executor enrolled as the database recipient, and the servers proof-pgsql and proof-mysql on app-dev.
+  analytics:
+    summary: >-
+      As database. The cases' own setup (analytics_fixture) assigns the analytics role on app-dev through the product API: the database
+      role, a plausible-db connection on proof-pgsql, a ClickHouse Process, then the role, which runs Plausible at the default pin. The
+      cases run in file order on that one role.
+    # The role's first convergence pulls Plausible and ClickHouse and took about 4 minutes on Beast; each update pulls one more image.
+    budget_seconds: 6000
   database-foreign-owner:
     summary: >-
       As database, apart so that no case of the same run records an owner for the Instance on proof-pgsql first: a case plants

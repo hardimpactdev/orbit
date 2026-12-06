@@ -65,7 +65,9 @@ To prevent ClickHouse's default system log tables and background merges from exh
 
 ### Update Plausible
 
-`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`), requires an active role and running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409), runs `createdb` and `migrate`, replaces the container, and checks `/api/health`. If replacement or health fails, Orbit restores the previous container definition (database migrations are not reversed) and leaves the version pin unchanged.
+`orbit analytics:update <version>` validates `X.Y.Z` (`analytics.version_invalid`) and requires an active role and running `plausible` Process (`analytics.role_missing`, `analytics.runtime_missing`, `analytics.runtime_stopped`, 409). It never downgrades: a version older than the pinned one is refused (`analytics.version_downgrade`, 422), because migrations are not reversed. The Gateway pins the version's image by its index digest (`analytics.version_unknown` when the registry has no such version), and the analytics Node's executor runs `createdb` and `migrate`, moves the running container aside, starts the new one and checks `/api/health`. A Node whose executor cannot run the update is refused with `analytics.executor_unavailable` (409) before anything is recorded; converge it with `orbit node:converge <node> --base`.
+
+If the new container or its health fails, Orbit removes the container it made, puts the previous container back and checks it again; the version pin stays unchanged and database migrations are not reversed. On success the Process stores the pinned `repository@digest` image. An update to the version that already runs only checks health. A run interrupted after the move is settled by the next update, which restores or keeps the healthy container first. See [`analytics.update`](/reference/gateway-engine#analyticsupdate).
 
 ### Remove the role
 

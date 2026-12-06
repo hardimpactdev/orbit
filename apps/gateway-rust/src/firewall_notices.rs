@@ -23,7 +23,7 @@ pub(crate) fn activity_hooks() -> [SqlStr; 2] {
     .map(|(event, operation, changed)| {
         AssertSqlSafe(format!(
             "CREATE TEMP TRIGGER orbit_firewall_activity_{event} AFTER {operation} ON main.activity_log
-             WHEN NEW.log_name = 'commands' AND NEW.command IN ('firewall:allow','firewall:deny','firewall:remove','database:create','database:destroy','database:import') {changed}
+             WHEN NEW.log_name = 'commands' AND NEW.command IN ('firewall:allow','firewall:deny','firewall:remove','database:create','database:destroy','database:import','analytics:update') {changed}
              BEGIN
                  INSERT INTO rust_firewall_notices(type, fleet, notice)
                  VALUES ('activity.{event}', 1, json_object(

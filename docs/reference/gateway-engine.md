@@ -63,8 +63,6 @@ Set `ORBIT_RUST_RECEIPT_PLANS=node.remove` to qualify forced offline removal of 
 
 The private worker advertises Metrics role receipt plans as `metrics.enable.r1` and `metrics.disable.r1`. Enable requires a pinned Prometheus image and an enrolled recipient for protected Grafana file delivery. Retain-data removal checks the admitted container identities and observes the retained volumes after removal. The publication hold stays with the Operation through terminal projection. [Docker executor actions](/reference/executor#the-docker-family)
 
-The `analytics.update.r1` receipt plan covers an already-applied Plausible container. PHP takes the Process fence, and the worker verifies the container identity and health before PHP projects the Analytics version.
-
 The `analytics.enable.r1` plan covers one private tracking host on a stable Router with an existing Plausible site. The worker verifies the site and Stats access, signs the admitted certificate request, and applies the Route publication before checking private TLS. PHP projects the published tracking host while the Operation still owns the Route publication hold.
 
 The opt-in `ai_router.task_guard.r1` plan takes the existing Router fence for a first guard install or a removal without forwarders. It requires the managed WireGuard trust baseline, a distinct enrolled Swamp witness, and an executor recipient from `ORBIT_DATABASE_RECIPIENTS` for install. It binds the witness Node to the TCP observations and the Router to the protected credential, service and firewall steps. The worker checks the local refusal with the task credential and checks the outside source from the admitted witness, without placing the credential in public Operation input or observations.
@@ -83,6 +81,14 @@ With `vault` enabled in `ORBIT_RUST_FAMILIES`, the public Vault routes admit set
 | `engine.evidence_mismatch` | A signed read returned state that differed from the admitted expectation. |
 | `engine.prerequisite_failed` | The Tool step was skipped after an earlier step for the same package failed. |
 | `engine.order_not_run` | The executor journal proved the published order expired without running. |
+
+## analytics.update
+
+`analytics.update` runs on the executor with no Swamp path. Rust admission takes the `process:<id>` fence and refuses with `409 analytics.executor_unavailable`, before anything is recorded, when the analytics Node has no enrolled database recipient or does not report the docker actions it needs. Outside any transaction and before the writer lock, it pins the version's index digest from the registry (`422 analytics.version_unknown` for a missing manifest, `503 analytics.registry_unavailable` for a rate limit or an error); when the Gateway cannot connect to the registry, the Node resolves the tag with `docker.image.resolve` as the first step and the later steps bind to that digest.
+
+The worker plans one step at a time. It reads the `plausible` container and its `-previous` name and settles what an earlier run left: a parked `-previous` alone is renamed back and started; with both present, a healthy main stays and the other is removed by its ID, otherwise the main is removed by its ID and the previous restored. A container already on the new spec only gets its health checked. Otherwise it removes stopped one-shots of earlier Operations, pulls the digest, runs `createdb` and `migrate` as one-shots, moves the running container aside, creates the new one and checks its health, then removes the previous one. The rollback steps (remove the created container by the ID its create answered, rename the previous back, probe it) are engine cleanup steps staged before the move, so a failure, a timeout or a cancellation runs them alike, and each checks what it finds before it acts. A migrate that outlives its budget is left running and fails the run before anything moves. The environment travels only in each order's sealed box, read from the Process when the order is signed.
+
+The worker projects the terminal result: on success the Process's runtime configuration with the pinned `repository@digest` image, whose spec is the new container's label, and the Analytics version setting; on failure `rolled_back` and, after a move, `restored_healthy`. A failure whose restore did not leave a healthy previous container marks the Process failed.
 
 ## Record-only Router removal
 

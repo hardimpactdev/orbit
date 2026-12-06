@@ -672,8 +672,9 @@ def prepare_observers():
 # fixture changes nothing.
 DATABASE_NODE = 'app-dev'
 DATABASE_SERVERS = (('proof-pgsql', 'pgsql'), ('proof-mysql', 'mysql'))
-# The database families on the Rust Gateway: SQL and the managed database endpoints, and the import endpoint (its own family).
-DATABASE_FAMILIES = ('database', 'database_import')
+# The families the base routes to the Rust Gateway: SQL and the managed database endpoints, the import endpoint (its own family),
+# and analytics (analytics:update runs on the executor, swamp/proof/analytics/update.cases.yaml).
+DATABASE_FAMILIES = ('database', 'database_import', 'analytics')
 DATABASE_SECONDS = 420
 RUST_UNITS = ('orbit-gateway-rust-worker.service', 'orbit-gateway-rust.service')
 DATABASE_FACTS = NODE_CHECKOUT + '/tools/swamp-proof-guest/database-facts.php'

@@ -45,6 +45,8 @@ apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
+apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update
+apps/agent/crates/docker/src/process*.rs                      analytics:update
 apps/gateway-rust/src/families/database/create.rs  database:create
 apps/gateway-rust/src/families/database/create/**  database:create
 apps/gateway-rust/src/families/database/public_destroy.rs  database:destroy
@@ -64,6 +66,7 @@ swamp/proof/firewall/deny.cases.yaml                       firewall:deny
 swamp/proof/firewall/list.cases.yaml                       firewall:list
 swamp/proof/firewall/remove.cases.yaml                     firewall:remove
 swamp/proof/database/create.cases.yaml                     database:create
+swamp/proof/analytics/update.cases.yaml                    analytics:update
 swamp/proof/database/destroy.cases.yaml                    database:destroy
 # The Gateway and CLI code of the firewall commands. The cases of the other commands read firewall:list (`record`).
 apps/cli/app/Commands/Firewall/**                          firewall:allow firewall:deny firewall:list firewall:remove

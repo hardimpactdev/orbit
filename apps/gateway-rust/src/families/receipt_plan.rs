@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 use super::conn_tasks::environment_restart as restart;
 use super::core_ops::analytics_enable;
+use super::core_ops::analytics_update;
 use super::core_ops::schedule_run;
 use super::fleet::{cli_converge, conn_server_rollout, rollout};
 use super::gateway::release;
@@ -958,6 +959,12 @@ pub(super) async fn advance_plan(
                         if rollback && stop {
                             input["rollback_stopping"] = json!(true);
                         }
+                        if row.kind == analytics_update::KIND {
+                            analytics_update::bind_resolved(
+                                &mut tx, &row, &mut state, &steps, &mut input,
+                            )
+                            .await?;
+                        }
                         match planner(&input, &steps)? {
                             Next::Step { name, mut spec } => {
                                 if rollback && stop {
@@ -1041,6 +1048,7 @@ pub(super) async fn advance_plan(
                         state["engine"]["receipt_outcome"]["targets"] =
                             json!(seed_copy::reports(&row, &steps)?);
                     }
+                    let projected = (row.kind == analytics_update::KIND).then(|| state.clone());
                     engine::change(
                         &mut tx,
                         id,
@@ -1049,6 +1057,10 @@ pub(super) async fn advance_plan(
                         vec![state],
                     )
                     .await?;
+                    if let Some(state) = projected {
+                        analytics_update::project(&mut tx, &row, &state, &steps, &plan["intent"])
+                            .await?;
+                    }
                 }
                 None
             };
@@ -1141,9 +1153,20 @@ pub(super) async fn advance_plan(
             if step.name == "power-transition" && matches!(step.action.as_str(), "sleep" | "wake") {
                 input = json!({"power_check": spec["power_check"], "input": input});
             }
-            engine::put_content(step.node_id, &mut input).await?;
-            if !receipt_bound::publish_plan_step(id, &step, input, fence.as_deref()).await? {
-                return Ok(());
+            if spec["seal_environment"] == true {
+                // analytics.update: the Process environment travels only in the order's sealed box.
+                let signed = analytics_update::sign_sealed(id, &step, input).await;
+                let fence = fence
+                    .as_deref()
+                    .ok_or_else(|| engine::fail("engine.fence_missing"))?;
+                if !receipt_bound::publish_signed_step(id, &step, signed, fence, i64::MAX).await? {
+                    return Ok(());
+                }
+            } else {
+                engine::put_content(step.node_id, &mut input).await?;
+                if !receipt_bound::publish_plan_step(id, &step, input, fence.as_deref()).await? {
+                    return Ok(());
+                }
             }
         } else {
             if !read(
