@@ -34,6 +34,8 @@ For PostgreSQL reader creation, the host family also reports guarded role creati
 
 Managed PostgreSQL creation also needs the database read and create actions and the ACL restriction action. The executor verifies the inspected container run, cluster identity and resource OIDs before applying database and schema permissions. The Incus family reports the bounded guest service start, read and stop actions for an identified guest generation and systemd invocation. [Executor action contracts](/reference/executor#primitives)
 
+Managed MySQL and PostgreSQL reads (`database.read`) require `database.sql.read` from the host family and a Docker family report that supports journaled container inspection. The read itself runs outside the journal and keeps no answer on the Node. A Node without them answers `database.executor_unavailable`. [Database reads](/reference/executor#database-reads)
+
 Managed PostgreSQL create recovery requires both `postgres.role.create_attempt` and `postgres.database.create_attempt` in the Node capability report. The executor checks the attempt and exact ownership before accepting a prior write as part of the current Operation.
 
 A host executor reporting `config.caddy_staged_publication` can validate a staged Caddyfile, promote it under a revision guard, and reload the named service. [Staged Caddy publication](/reference/executor#staged-caddy-publication)
@@ -64,6 +66,8 @@ The Incus and Git families follow, each on app-dev Nodes only.
 
 - **Incus instance:** Agent `0.39.0` turns on the [incus family](/reference/executor#the-incus-family) on app-dev Nodes with `incus.instance.ensure`, one Incus instance through the Incus API over its unix socket.
 - **Git primitives:** Agent `0.42.0` turns on the [git family](/reference/executor#the-git-family) with `git.fetch`, `git.checkout`, `git.ref.ensure` and `git.worktree.read` on app-dev Nodes.
+- **Git fetch through the relay:** a first `git.fetch` of a new tracking-heads repository uses the service's HTTPS relay (`HTTPS_PROXY` on the executor unit), like every other HTTPS fetch.
+- **app-prod families:** converge enables `git`, `host` and `route` on app-prod for a production clone's signed plan, beside the `host` and `incus` of `env:import`.
 - **Docker primitives:** Agent `0.42.0` turns on the [docker family](/reference/executor#the-docker-family) with `docker.container.ensure` and `docker.container.restart` on app-dev Nodes.
 - **Strict units:** Agent `0.42.0` adds `strict` to `systemd.unit.ensure` in the [host family](/reference/executor#the-host-family) and reports the `systemd.unit.strict` feature.
 
@@ -107,6 +111,8 @@ Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instan
 
 Agent `0.56.0` makes every git family call with `at` trust the order's own path (`safe.directory=<path>`, never `*`), so `agent` reads a copy whose `.git` another account owns (feature `git.at_safe_directory`), and sets up `git.history.read`, `git.worktree.read` and `git.checkout` inside an instance with fewer `incus exec` calls. Both are in the known git family, so family gates are unchanged.
 
+The next agent delivery gives `laravel.config.cache` a Node form: without `at`, it refreshes a host release's existing cache on the Node as its account, for the production environment sync. The agent reports `laravel.config.cache_node` with the host family.
+
 The next agent pin adds the row 2 incus primitives in one batch: `incus.pool.read` and `incus.volume.read`, `config` on `incus.instance.ensure` (feature `incus.instance.ensure_config`), `devices` on `incus.instance.read` (feature `incus.instance.read_devices`) and `take_from` on `incus.volume.ensure` (feature `incus.volume.ensure_take`). All are in the known incus family, so family gates are unchanged.
 
 The same pin adds the row 2 host options: `at` on `systemd.unit.signal` (feature `systemd.unit.signal_at`) and on strict `systemd.unit.ensure` (feature `systemd.unit.ensure_at`), `filesystem` and `seal_to` on `file.read` (features `file.read_filesystem`, `file.read_sealed`), `at` on `hostname.ensure` (feature `hostname.ensure_at`), and a nested `at` on `systemd.unit.restart` (feature `systemd.unit.restart_at_nested`). All are in the known host family, so family gates are unchanged.
@@ -118,6 +124,8 @@ The pinned executor has the host catalogue primitives `config.apply`, `file.ensu
 An executor that supports the dedicated Ingress relocation inputs reports `http.probe.status_mode` for HTTP status modes, `ufw.ensure_rule_interface_ipv4_any` for the member trust rule and `apt.apply_local_archive` for a signed local Debian package pin. [Executor action contracts](/reference/executor#primitives)
 
 A Docker-enabled executor that supports guarded removal lists `docker.container.read_presence` and `docker.container.expected_id` in its capability report. The Gateway uses those capabilities to confirm absence and bind deletion to an immutable container ID. See [the Docker family](/reference/executor#the-docker-family).
+
+A Docker-enabled executor reports `docker.container.parity_expected_id` for start and stop by full container ID. It reports `docker.container.restart_by_id` for a restart fenced by the full ID and the observed start time. See [the Docker family](/reference/executor#the-docker-family).
 
 A Node reports `directory.publish_if_absent` when its executor can publish a prepared directory without replacing an occupied destination. [Conditional file contracts](/reference/executor#conditional-files-and-apt-observations)
 

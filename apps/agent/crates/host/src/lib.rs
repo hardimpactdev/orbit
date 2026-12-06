@@ -133,6 +133,7 @@ mod postgres_removal;
 mod sql_create;
 mod sql_dump;
 mod sql_load;
+mod sql_read;
 mod valkey;
 mod snapshot;
 mod systemd_bus;
@@ -264,6 +265,7 @@ pub use sql_create::{
     database_schema_create,
 };
 pub use sql_load::{database_dump_load_read, database_dump_load_start};
+pub use sql_read::database_sql_read;
 pub use postgres_managed::{postgres_catalog_read, postgres_row_update};
 pub use postgres_removal::{postgres_database_drop, postgres_database_guard, postgres_role_drop, postgres_role_read};
 pub use valkey::{valkey_acl_file_create, valkey_acl_user_ensure, valkey_config_read, valkey_endpoint_authenticate, valkey_endpoint_read};
@@ -989,6 +991,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "account.ensure", &["account.ensure_assigned"]),
         (5, "account.ensure", &["account.ensure_guest_member"]),
         (5, "account.read", &["account.read_group"]),
+        // `laravel.config.cache` without `at`: one host release's existing cache on the Node, as its non-root account.
+        (5, "laravel.config.cache", &["laravel.config.cache_node"]),
         (5, "archive.pack", &["archive.pack.checkout", "archive.pack.source_identity"]),
         (5, "archive.unpack.new", &["archive.unpack.new.at", "archive.unpack.new.replace_empty"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
@@ -1126,5 +1130,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
         // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
         (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
+        // `ssh.authorized_key.ensure` takes `state: "absent"`: every line holding the key goes, every other byte stays.
+        (5, "ssh.authorized_key.ensure", &["ssh.authorized_key.ensure_absent"]),
     ]
 }

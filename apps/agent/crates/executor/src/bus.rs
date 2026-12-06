@@ -804,6 +804,7 @@ mod tests {
             "account.ensure_assigned",
             "account.ensure_guest_member",
             "account.read_group",
+            "laravel.config.cache_node",
             "archive.pack.checkout",
             "archive.pack.source_identity",
             "archive.unpack.new.at",
@@ -921,6 +922,7 @@ mod tests {
             "systemd.manager.ensure_force_at",
             "systemd.manager.ensure_environment_at",
             "resolved.link.ensure_revert",
+            "ssh.authorized_key.ensure_absent",
         ]),
         ("git", &[
             "git.host_account",
@@ -939,7 +941,9 @@ mod tests {
         ("docker", &[
             "docker.promtool.validate_rules",
             "docker.container.parity",
+            "docker.container.parity_expected_id",
             "docker.container.restart_parity",
+            "docker.container.restart_by_id",
             "docker.container.read_replay",
             "docker.container.create",
             "docker.container.expected_id",
