@@ -5,7 +5,8 @@
 #
 # app-dev's executor is enrolled as the database recipient by the base preparation's converge, the product path that makes the key
 # a rekey seals to. `agent_plant` steps are case inputs, not setup shortcuts: `broken_unit` stands for an outside change to the agent
-# unit and `foreign_key` for someone else's key on the Node. `database_recipient_clear` stands for a Node no converge enrolled. Each
+# unit, `crash_loop` for an outside change that makes systemd restart the agent every few seconds, and `foreign_key` for someone
+# else's key on the Node. `database_recipient_clear` stands for a Node no converge enrolled. Each
 # case that leaves the agent broken or its key foreign has its own batch.
 command: node:agent-rekey
 chart: node/agent-rekey
@@ -69,6 +70,7 @@ cases:
                 - {path: engine_owner, equals: rust}
                 - {path: swamp_run, equals: false}
                 - {path: actions, equals: [file.sealed.ensure, systemd.unit.restart, systemd.unit.read, file.private.match]}
+                - {path: steps, equals: 5}
                 - {path: lock_key, equals: null}
           - agent_key:
               on: app-dev
@@ -131,6 +133,52 @@ cases:
                   - {path: result.rekeyed, equals: false}
         expect:
           - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: lock_key, equals: null}]}
+          - agent_key:
+              on: app-dev
+              expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: transfer, equals: true}, {path: leaked, equals: false}]
+      - act:
+          - cli: {run: [node:converge, "${app-dev.id}", --base, --full], expect: {exit: 0, status: succeeded}}
+        expect:
+          - agent_key:
+              on: app-dev
+              seconds: 90
+              expect:
+                - {path: agent, equals: active}
+                - {path: disk, equals: current}
+                - {path: pending, equals: false}
+                - {path: transfer, equals: false}
+                - {path: leaked, equals: false}
+
+  - id: crash-looping-agent
+    batch: agent-rekey-crashloop
+    covers: [failed]
+    summary: >-
+      An agent unit that systemd keeps restarting reads `active` right after the rekey's restart. The second agent check, 10 s later,
+      sees a higher restart count and fails the rekey after the key was written. The key stays pending with its sealed transfer, and a
+      base converge writes the unit again and settles the key.
+    timeout: 1500
+    setup:
+      - agent_plant: {on: app-dev, kind: crash_loop}
+    stages:
+      - act:
+          - artisan:
+              run: [orbit:node-agent-rekey, "${app-dev.id}", --attempt=1]
+              save: {operation: op}
+              expect:
+                exit: 0
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: operation.native_failed}
+                  - {path: failed_step, equals: Check the Node agent}
+                  - {path: result.rekeyed, equals: false}
+        expect:
+          - database_facts:
+              operation: "${op}"
+              expect:
+                - {path: engine_owner, equals: rust}
+                - {path: failed_step, equals: verify-agent-stable}
+                - {path: steps, equals: 5}
+                - {path: lock_key, equals: null}
           - agent_key:
               on: app-dev
               expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: transfer, equals: true}, {path: leaked, equals: false}]

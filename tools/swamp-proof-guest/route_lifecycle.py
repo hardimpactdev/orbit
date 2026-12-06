@@ -181,11 +181,15 @@ class RouteLane(CloneLane):
         self.take_executor('gateway')
         settings = self.helper('configuration')
         self.gateway_executor = True
-        self.put('gateway', '/etc/systemd/system/' + EXECUTOR_UNIT, settings['executor_unit'])
-        for name, content in {'gateway.pub': settings['executor_keys'], 'node': f'{VPN_NODE}\n', 'nats.json': settings['executor_bus'],
-                              'bus-guard.nft': settings['executor_guard_gateway'], 'restore-threads': '32\n'}.items():
-            self.put('gateway', '/etc/orbit/executor/' + name, content)
-        self.systemctl('gateway', 'daemon-reload')
+        if self.adopted:
+            # The fleet's VPN Node executor is already on the bus: it must agree with the Gateway, and is not rewritten.
+            self.check_executor('gateway', VPN_NODE, settings)
+        else:
+            self.put('gateway', '/etc/systemd/system/' + EXECUTOR_UNIT, settings['executor_unit'])
+            for name, content in {'gateway.pub': settings['executor_keys'], 'node': f'{VPN_NODE}\n', 'nats.json': settings['executor_bus'],
+                                  'bus-guard.nft': settings['executor_guard_gateway'], 'restore-threads': '32\n'}.items():
+                self.put('gateway', '/etc/orbit/executor/' + name, content)
+            self.systemctl('gateway', 'daemon-reload')
         self.set_dns(True)
 
     def helper(self, *args):

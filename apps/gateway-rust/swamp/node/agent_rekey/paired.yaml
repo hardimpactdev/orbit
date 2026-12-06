@@ -70,7 +70,7 @@ jobs:
               assert 'Prove the new key' in php["native_steps"]
               assert php["signed_orders"] == php["signed_receipts"] == php["signed_reads"] == 0
               assert rust["native_steps"] == [] and rust["native_run_id"] is None
-              assert (rust["signed_orders"], rust["signed_receipts"], rust["signed_reads"]) == (2, 2, 2)
+              assert (rust["signed_orders"], rust["signed_receipts"], rust["signed_reads"]) == (2, 2, 3)
               print("paired observations verified")
               PYTHON
       - name: parity
