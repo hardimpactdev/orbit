@@ -461,10 +461,11 @@ fn others_running(observed: &Value, operation: Option<i64>) -> Option<bool> {
 }
 
 async fn oneshots_running(node: i64) -> Option<bool> {
+    let name = format!("analytics-oneshots-{}", uuid::Uuid::new_v4());
     let read = engine::request_read(
         node,
         node,
-        &format!("analytics-oneshots-{}", uuid::Uuid::new_v4()),
+        &name,
         "docker.container.owned.read",
         owned_read(),
     );
