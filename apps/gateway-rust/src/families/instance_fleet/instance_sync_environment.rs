@@ -162,7 +162,8 @@ fn relative(folder: &str, leaf: &str) -> String {
 
 /// The orbit-sql proxy devices the container holds, which must be exactly the admitted ones.
 fn sql_devices(read: &Value) -> Option<Value> {
-    let devices = read["devices"]["expanded_devices"].as_object()?;
+    // `incus.instance.read` with `devices` answers `expanded_config` and `expanded_devices` beside the instance fields.
+    let devices = read["expanded_devices"].as_object()?;
     Some(Value::Object(devices.iter().filter(|(name, _)| name.starts_with("orbit-sql-")).map(|(k, v)| (k.clone(), v.clone())).collect()))
 }
 
@@ -427,7 +428,7 @@ mod tests {
         let mut rows = selection_rows("before");
         rows.push(row("identity", "done", Some(json!({"state": "present", "status": "Running",
             "config": {"user.orbit.release.target": "instance-4", "user.orbit.release.commit": "f32d7019cbd0ab0c378b3154c551d0c60c553ebc"},
-            "devices": {"expanded_devices": {"eth0": {"type": "nic"}}}}))));
+            "expanded_config": {}, "expanded_devices": {"eth0": {"type": "nic"}}}))));
         rows.push(row("record", "done", Some(file(&json!({"php_version": "8.4", "routes": [{"web_root": "public"}, {"web_root": "admin/public"}]})))));
         rows.push(row("account", "done", Some(json!({"state": "present", "user": "orbit", "uid": 1000, "gid": 1001}))));
         for (index, _) in ancestors("/srv/workspace/current/admin").iter().enumerate() {
