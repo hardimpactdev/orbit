@@ -56,6 +56,9 @@ struct ReadInput {
     mode: Mode,
     #[serde(default)]
     table: Option<String>,
+    /// The sealed secret: the password and, for a query, the SQL. Read with `database_run::secret`.
+    #[serde(rename = "sealed")]
+    _sealed: String,
 }
 
 /// The connection's own password and, for a query, the caller's SQL, from the sealed order secret: SQL is a protected input

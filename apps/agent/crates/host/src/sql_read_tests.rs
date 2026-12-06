@@ -90,3 +90,18 @@ fn values_that_are_not_utf8_are_replaced() {
     assert_eq!(text(b"plain"), "plain");
     assert_eq!(text(&[0x61, 0xff, 0x62]), "a\u{fffd}b");
 }
+
+#[test]
+fn an_order_input_with_its_sealed_secret_deserializes() {
+    let input: ReadInput = serde_json::from_value(serde_json::json!({
+        "run": {"id": "c", "started_at": "t", "container_port": 3306, "host": "10.45.0.2", "port": 3306, "user": "shop"},
+        "driver": "mysql", "database": "shop", "mode": "query", "table": null, "sealed": "box"
+    }))
+    .unwrap();
+    assert_eq!((input.mode, input.table), (Mode::Query, None));
+    assert!(serde_json::from_value::<ReadInput>(serde_json::json!({
+        "run": {"id": "c", "started_at": "t", "container_port": 3306, "host": "10.45.0.2", "port": 3306, "user": "shop"},
+        "driver": "mysql", "database": "shop", "mode": "query", "sealed": "box", "sql": "select 1"
+    }))
+    .is_err(), "SQL never rides the order input");
+}
