@@ -7,6 +7,7 @@ namespace App\Console\Commands;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
 use App\Domain\Schedules\RustScheduleDue;
+use App\Domain\Schedules\SchedulePrivateMaterial;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Engine\RustFirewallNotices;
@@ -51,7 +52,12 @@ final class EngineConsumeCommand extends Command
         };
         $maintainClientConsumers();
         $rustEngine = config()->string('orbit.rust_engine_socket') !== '';
-        $cron = $rustEngine && config()->string('orbit.schedule_material_key_file') !== '' ? app(RustScheduleDue::class) : null;
+        // The cron dispatcher runs with the default material key path. The key is made here once when nothing was ever sealed; a
+        // missing or refused key is reported, and each due fire then records the Schedule runtime as unavailable.
+        $cron = $rustEngine ? app(RustScheduleDue::class) : null;
+        if ($cron !== null && ($problem = app(SchedulePrivateMaterial::class)->ensure()) !== null) {
+            $this->warn("orbit:engine-consume: the Schedule material key is {$problem}");
+        }
         $relayTasks = config()->string('task_cancel.rust_socket') !== '';
         $nextRustTick = 0;
         $this->line('orbit:engine-consume: consuming receipts and engine events');

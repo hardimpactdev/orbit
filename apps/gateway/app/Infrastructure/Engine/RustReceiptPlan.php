@@ -37,9 +37,10 @@ final readonly class RustReceiptPlan
     }
 
     /** @param array<string, array{0: string, 1: array<string, mixed>}> $requests
+     * @param  list<string>  $absent  the requests whose JSON `null` answer means nothing is there (a presence read); each answers []
      * @return array<string, array<string, mixed>>|null
      */
-    public function read(int $node, array $requests, ?float $deadline = null): ?array
+    public function read(int $node, array $requests, ?float $deadline = null, array $absent = []): ?array
     {
         $now = hrtime(true) / 1e9;
         if ($deadline !== null && $now >= $deadline) {
@@ -57,7 +58,14 @@ final readonly class RustReceiptPlan
             $line = $replies[$index] ?? [];
             if (($line['status'] ?? null) !== 'output' || ($line['action'] ?? null) !== $requests[$key][0]
                 || ($line['operation'] ?? null) !== $orders[$index]->operation || ($line['target'] ?? null) !== (string) $node
-                || ! is_string($line['stdout'] ?? null) || ! is_array($value = json_decode($line['stdout'], true))) {
+                || ! is_string($line['stdout'] ?? null)) {
+                return null;
+            }
+            $value = json_decode($line['stdout'], true);
+            if ($value === null && trim($line['stdout']) === 'null' && in_array($key, $absent, true)) {
+                $value = [];
+            }
+            if (! is_array($value)) {
                 return null;
             }
             $result[$key] = ValidatedData::object($value);

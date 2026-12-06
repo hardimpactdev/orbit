@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Current capacity flow: task copies take no CI place. proof:run shares CI places with runner jobs and uses copies of the proof default, including available warm copies. The capacity and cleanup contract belongs to docs/cli/proof/run.mdx.
+  %% Current capacity flow: task copies take no CI place. proof:run shares CI places with runner jobs and uses copies of the proof default, including available warm copies. ADR 0277 retires proof:run; CI moves to the standalone proof job, which takes no CI place.
   %% status: draft
   %% command: development pipeline · copy capacity
   %% kind: pipeline.capacity

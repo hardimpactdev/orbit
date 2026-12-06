@@ -14,10 +14,10 @@ import yaml
 NODES = ('gateway', 'app-dev', 'app-prod')
 SECTIONS = ('setup', 'act', 'expect', 'negative')
 PLACEHOLDER = re.compile(r'\$\{([^}]+)\}')
-NODE_VALUE = re.compile(r'(%s)\.(id|src|src6)$' % '|'.join(NODES))
+NODE_VALUE = re.compile(r'(%s)\.(id|src|src6|wg)$' % '|'.join(NODES))
 # Step keys whose value is a Node name, or a list of them.
 NODE_KEYS = {'on', 'from', 'to', 'node', 'nodes', 'consumer', 'serving', 'choose'}
-NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6)\}' % '|'.join(NODES))
+NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6|wg)\}' % '|'.join(NODES))
 # step -> (sections it may stand in, required keys, optional keys)
 STEPS = {
     'listener': (('setup',), {'on'}, {'proto', 'family', 'ports', 'block'}),
@@ -31,7 +31,7 @@ STEPS = {
     'events_listen': (('setup',), set(), set()),
     'events': (('expect',), {'has'}, {'none', 'seconds'}),
     'executor_families': (('setup',), {'on', 'without'}, set()),
-    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'expect'}),
+    'database_facts': (('setup', 'expect'), set(), {'slug', 'server', 'names', 'role_login', 'tables', 'operation', 'transient_recipient', 'expect'}),
     'websocket_facts': (('setup', 'expect'), set(), {'registry', 'app', 'operation', 'serving', 'seconds', 'reverb', 'reverb_key', 'held', 'env', 'within', 'since', 'expect', 'save'}),
     'websocket_hold': (('setup',), {'app', 'as'}, set()),
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
@@ -40,11 +40,14 @@ STEPS = {
     'env_host_fixture': (('setup',), {'name', 'save'}, {'env', 'owner', 'laravel'}),
     'env_prod_fixture': (('setup',), {'save'}, set()),
     'env_values': (('expect',), {'instance'}, {'expect'}),
-    'metrics_fixture': (('setup',), {'on'}, {'enabled'}),
+    'metrics_fixture': (('setup',), {'on'}, {'enabled', 'converge'}),
     'grafana_credential': (('setup',), {'save'}, set()),
     'grafana_login': (('setup', 'expect'), {'on', 'password', 'expect'}, set()),
     'grafana_down': (('setup',), {'on'}, set()),
     'grafana_up': (('act',), {'on'}, set()),
+    'prometheus_down': (('setup', 'act'), {'on'}, set()),
+    'prometheus_up': (('act',), {'on'}, set()),
+    'metrics_scrape': (('setup', 'act', 'expect'), {'on'}, {'save', 'expect'}),
     'analytics_fixture': (('setup',), {'on'}, set()),
     'plausible_facts': (('setup', 'expect'), {'on'}, {'expect', 'save'}),
     'plausible_fault': (('setup', 'act', 'expect'), {'on', 'do'}, set()),
@@ -57,6 +60,8 @@ STEPS = {
     'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
     'agent_verifier_plant': (('setup',), {'on'}, set()),
+    'caddy_validate_fault': (('setup', 'act'), {'on'}, {'clear'}),
+    'file_text': (('setup', 'expect'), {'on', 'path'}, {'has', 'lacks'}),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -65,6 +70,11 @@ STEPS = {
     # X-Orbit-Process-ID marker; `unit_plant` is an outside change to that file (a labelled case input).
     'unit_facts': (('setup', 'expect'), {'on', 'unit'}, {'expect', 'marker'}),
     'unit_plant': (('setup', 'act'), {'on', 'unit', 'kind'}, set()),
+    # process:create's Process containers: `container_facts` reads one by name (labels and environment names only, never a value);
+    # `container_plant` replaces it with an unlabelled one (a labelled case input). `path_facts` reads one path's type, mode and owner.
+    'container_facts': (('setup', 'expect'), {'on', 'name'}, {'expect', 'env_name'}),
+    'container_plant': (('setup', 'act'), {'on', 'name', 'kind'}, set()),
+    'path_facts': (('setup', 'expect'), {'on', 'path'}, {'expect'}),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),
@@ -155,13 +165,13 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'executor_key', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency', 'env_host_fixture', 'env_prod_fixture'}
-READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts', 'env_values'}
+GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'env_host_fixture', 'env_prod_fixture', 'executor_key', 'grafana_down', 'prometheus_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
+READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_values', 'file_text', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant', 'caddy_validate_fault', 'file_text'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 

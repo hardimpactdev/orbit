@@ -175,7 +175,8 @@ with (root / 'calls').open('a') as calls:
         self.driver = self.root / 'driver.py'
         self.driver.write_text("import runpy, sys\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
                                f"main = runpy.run_path({str(WRAPPER)!r})['main']\n"
-                               f"main.__globals__.update(UFW={str(package)!r}, STATE=Path({str(self.root / 'run')!r}))\n"
+                               f"main.__globals__.update(UFW={str(package)!r}, STATE=Path({str(self.root / 'run')!r}), "
+                               f"BACKEND=Path({str(self.root / 'backend')!r}))\n"
                                "with patch('os.getuid', return_value=0): sys.exit(main(sys.argv[1:]))")
 
     def invoke(self, *args, **env):
@@ -191,6 +192,21 @@ with (root / 'calls').open('a') as calls:
         calls = (self.root / 'calls').read_text().splitlines()
         for call in ['--dry-run route allow 22', '--dry-run deny 22', '--dry-run reject 23']:
             self.assertIn(call, calls)
+
+    def test_an_nft_node_refuses_every_change_and_allows_reads(self):
+        (self.root / 'backend').write_text('nft\n')
+        for args in [['allow', '22'], ['--force', 'enable'], ['enable'], ['reload'], ['route', 'allow', '22'],
+                     ['--force', 'delete', '1'], ['--if-comment', 'sibling', '--force', 'delete', '1'], ['disable']]:
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('firewall.backend_nft', result.stderr)
+        self.assertFalse((self.root / 'calls').exists(), 'the package never ran')
+        for args in [['status', 'numbered'], ['show', 'added']]:
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke(*args).returncode, 0)
+        (self.root / 'backend').write_text('ufw\n')
+        self.assertEqual(self.invoke('allow', '22').returncode, 0)
 
     def test_pinned_agent_requires_its_own_observation(self):
         agent = {'ORBIT_AGENT_SUPERVISED': '1', 'INVOCATION_ID': 'first-service'}

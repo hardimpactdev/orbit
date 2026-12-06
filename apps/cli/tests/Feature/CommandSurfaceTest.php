@@ -1113,8 +1113,6 @@ it('keeps the exact approved arguments options and defaults', function (): void 
             'instance:node-service:attach', 'instance:node-service:list', 'instance:unregister' => ['instance'],
             'instance:node-service:detach' => ['instance', 'target'],
             'firewall:allow' => ['port'],
-            'proof' => ['orbit-command'],
-            'proof:run' => ['commit'],
             'project:document:list' => ['project'],
             'project:document:search' => ['project', 'query'],
             'project:document:create' => ['project', 'name'],

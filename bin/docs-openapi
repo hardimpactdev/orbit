@@ -72,6 +72,9 @@ def load_routes():
     for r in rows:
         if not r['uri'].startswith('api/'):
             continue
+        # A retired route only answers 410 for old clients (ADR 0277): it is no API operation and no MCP tool.
+        if r['action'].split('\\')[-1].split('@')[0] in {'RetiredProofController'}:
+            continue
         methods = r['method'].split('|')
         method = 'POST' if r.get('name') == 'realtime:auth' and 'POST' in methods else methods[0]
         routes.append({
@@ -743,7 +746,6 @@ TAGS = [
     ('process', 'Processes', 'systemd services and Docker containers owned by an Instance, a Node, or a Project definition.'),
     ('schedule', 'Schedules', 'Recurring commands run by native systemd timers.'),
     ('task', 'Tasks', 'Tasks and ordered subtasks.'),
-    ('proof', 'Proofs', 'The proof cases of a commit, run in a disposable test fleet on a VM.'),
     ('ci', 'CI runners', 'What the CI places of each CI Node and their runners are doing, and the self-hosted jobs of the last 48 hours.'),
     ('extension', 'Extensions', 'Gateway-owned extension switches.'),
     ('doctor', 'Doctor', 'Verify-only drift checks across the fleet.'),
@@ -778,9 +780,7 @@ DESTRUCTIVE_POSTS = {'instance:unregister', 'ai-router:task-guard'}
 
 SUMMARIES = {
     'instance:node-service:list': 'List an Instance\'s Node service attachments',
-    'proof:run': 'Prove the cases of a commit',
     'ci:runners': 'Show the CI runner view',
-    'proof': 'Prove a command on the task VM',
     'instance:transfer': 'Transfer an Instance',
     'instance:migrate': 'Move a checkout Instance into a container',
     'instance:unregister': 'Unregister an Instance and keep its folder',
@@ -893,7 +893,6 @@ DESCRIPTIONS = {
     'instance:node-service:attach': 'Records an explicit standalone Node Process target for an Instance checkout. Does not provision network access or change environment values or runtime. See /reference/processes-and-schedules#node-service-target-records.',
     'instance:node-service:list': 'Lists the selected Instance\'s recorded Node service attachments in attachment ID order, with identities and environment key names only. Requires authority for the Instance\'s owning Node. Contacts no Node and performs no mutation.',
     'instance:node-service:detach': 'Deletes only the attachment record and returns an immediately succeeded Operation receipt, including after a successful migration. Performs no network, environment or runtime change. Refuses active lifecycle operations and an unfinished failed migration with a retained runtime. See /reference/processes-and-schedules#node-service-target-records.',
-    'proof': 'Starts keyed proof.verify for one command in the task copy of the task group that `group` names, with the nested fleet that copy already has and no new copy. Requires Gateway access, an Idempotency-Key and a body with `command`, for example firewall:allow, and `group`. The workflow reads the cases file of the command, `swamp/proof/<family>/<action>.cases.yaml`, and resets the copy\'s inner fleet to its base snapshot before every batch. A body without `group` gets proof.group_required (422), a named group that does not exist tasks.group_missing (404), a copy of a Project without a nested fleet proof.wrong_project (409) and a group without its task copy tasks.no_workspace (409). The result holds command, file, outcome and one row for each case (program, command, case, verdict, seconds, and cause and failed for a failed case). The operation ends failed with proof.cases_failed when a case failed and proof.run_failed when no case ran. Retry a lost reply with the same key. See /cli/proof/proof.',
     'task:park': 'Starts keyed tasks.park for an idle external group with an open published PR. Requires Gateway access, an empty body, and Idempotency-Key. Refuses preview, assistance, open children or mismatched workspace ownership with tasks.park_refused (409). Moves the group to waiting_for_review and preserves its workspace. Succeeds only after the provider confirms stopped power; missing, transitional or still-running guests fail. Result contains group_id, task_vm_id, instance_id, status and power. Retry a lost reply with the same key. See /reference/tasks#park-an-external-group-for-review.',
     'instance:update': 'Update a production Instance deployment branch or shared paths. shared_paths replaces the list; null restores the Project-type default and an empty list disables sharing. Applies to the next deployment.',
     'gateway:trust': 'Returns the PEM-encoded Orbit root certificate and its SHA-256 fingerprint so a client can pin it before it trusts the Gateway. This endpoint needs no WireGuard identity.',

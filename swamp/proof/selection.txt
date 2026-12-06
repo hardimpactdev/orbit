@@ -94,6 +94,15 @@ swamp/proof/websocket/sync.cases.yaml                      websocket:sync
 swamp/proof/process/create.cases.yaml                      process:create
 apps/gateway/app/Domain/Processes/RustProcessLifecycle.php  process:create
 apps/agent/crates/host/src/file.rs                         process:create
+# process:create of a Node Docker Process and a managed systemd environment (slice A2): the tag pull, and the sealed environment
+# the analytics replacement container shares.
+apps/agent/crates/docker/src/pull.rs                       process:create
+apps/agent/crates/docker/src/process*.rs                   analytics:update process:create
+apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update process:create
+# The retired proof routes answer 410 proof.retired (ADR 0277).
+apps/gateway/app/Http/Controllers/Api/RetiredProofController.php  proof:retired
+swamp/proof/proof/retired.cases.yaml                       proof:retired
+
 # conn:environment:renew on the signed executor (docs/cli/conn/environment-renew.mmd): its admission, plan, settlement and the guest
 # session primitive with the native Incus calls it uses.
 swamp/proof/conn/environment-renew.cases.yaml              conn:environment:renew
@@ -160,6 +169,8 @@ swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
 swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
 swamp/proof/node/base-inventory.cases.yaml                node:base-inventory
+swamp/proof/node/role-remove.cases.yaml                   node:role:remove
+apps/gateway-rust/src/families/node_tool/role_remove.rs  node:role:remove
 apps/gateway-rust/src/families/node_tool/inventory.rs  node:base-inventory
 apps/gateway/app/Actions/Nodes/AdmitNodeBaseInventoryAction.php  node:base-inventory
 swamp/proof/node/list.cases.yaml                          node:list
