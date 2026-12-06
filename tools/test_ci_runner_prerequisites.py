@@ -54,7 +54,8 @@ if mode == 'restart-hooks' and operation == 'install' and os.environ.get('NEEDRE
     # The disposable runner must not spend its bounded install restarting unrelated services.
     sys.exit(100)
 if operation == 'install' and mode != 'no-tools':
-    for name in (['valkey-server', 'valkey-cli'] if args[-1] == 'valkey-server' else ['nft']):
+    tools = {'nftables': ['nft'], 'valkey-server': ['valkey-server', 'valkey-cli'], 'wireguard-tools': ['wg']}
+    for name in tools[args[-1]]:
         path = pathlib.Path(os.environ['FIXTURE_BIN']) / name
         path.write_text('#!/bin/bash\\necho fixture-version\\n')
         path.chmod(0o755)
@@ -84,7 +85,8 @@ if operation == 'install' and mode != 'no-tools':
         print(f'nftables present: {self.elapsed:.3f}s')
 
     def test_missing_tools_are_installed_and_verified(self):
-        for package, names in (('nftables', ('nft',)), ('valkey-server', ('valkey-server', 'valkey-cli'))):
+        for package, names in (('nftables', ('nft',)), ('valkey-server', ('valkey-server', 'valkey-cli')),
+                               ('wireguard-tools', ('wg',))):
             with self.subTest(package=package):
                 self.log.unlink(missing_ok=True)
                 result = self.run_helper(package)
@@ -276,7 +278,7 @@ if operation == 'install':
     def test_an_unknown_prerequisite_is_refused_without_running_commands(self):
         result = self.run_helper('unknown')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('Usage: ci-runner-prerequisites {nftables|valkey-server|dpkg-dev}', result.stderr)
+        self.assertIn('Usage: ci-runner-prerequisites {nftables|wireguard-tools|valkey-server|dpkg-dev}', result.stderr)
         self.assertEqual(self.calls, [])
 
 

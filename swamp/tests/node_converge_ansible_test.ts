@@ -481,6 +481,42 @@ Deno.test("node.add and node.converge reconcile the system bus before the agent 
     assert(plays.findIndex((play) => play.tasks.includes(machine)) < plays.findIndex((play) => play.name === "Install the Node agent"));
 });
 
+Deno.test("the agent phase clears the agent's start limit before it starts the agent, and fails only on a real reset failure", async () => {
+    const base = parse(await Deno.readTextFile(taskPath("node-converge-base"))) as Array<Record<string, unknown>>;
+    const names = base.map((task) => task.name);
+    const reset = "Clear the agent's failed state and start limit";
+    assert(names.indexOf("Reconcile the agent configuration and trust") < names.indexOf(reset));
+    assertEquals(names.indexOf(reset) + 1, names.indexOf("Start the agent and restart only for managed changes"));
+    const task = structuredClone(base.find((task) => task.name === reset)!);
+    assertEquals(task["ansible.builtin.command"], { argv: ["systemctl", "reset-failed", "orbit-agent.service"] });
+    delete task.when;
+    const folder = await Deno.makeTempDir();
+    try {
+        // A fake systemctl that records its arguments and answers as systemd would for each case.
+        const systemctl = `${folder}/systemctl`;
+        const calls = `${folder}/calls`;
+        const answer = `${folder}/answer`;
+        await Deno.writeTextFile(systemctl, `#!/bin/sh\necho "$*" >> '${calls}'\n. '${answer}'\n`);
+        await Deno.chmod(systemctl, 0o755);
+        (task["ansible.builtin.command"] as { argv: string[] }).argv[0] = systemctl;
+        // A crash-looping or failed agent: reset, never reported as a change.
+        await Deno.writeTextFile(answer, "exit 0\n");
+        await localPlay({}, [task]);
+        assertEquals(await Deno.readTextFile(calls), "reset-failed orbit-agent.service\n");
+        // A first install whose unit systemd has not loaded yet has nothing to reset.
+        await Deno.writeTextFile(answer, "echo 'Failed to reset failed state of unit orbit-agent.service: Unit orbit-agent.service not loaded.' >&2\nexit 1\n");
+        await localPlay({}, [task]);
+        // Any other failure stops the converge.
+        await Deno.writeTextFile(answer, "echo 'Failed to connect to system scope bus via local transport: No such file or directory' >&2\nexit 1\n");
+        const play = `${folder}/play.json`;
+        await Deno.writeTextFile(play, JSON.stringify([{ hosts: "localhost", connection: "local", gather_facts: false, tasks: [task] }]));
+        const failed = await new Deno.Command("ansible-playbook", {
+            args: ["-i", "localhost,", play], stdout: "piped", stderr: "piped", env: { ANSIBLE_NOCOLOR: "1" },
+        }).output();
+        assertEquals(failed.code, 2, new TextDecoder().decode(failed.stdout));
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
+
 Deno.test("the system bus check passes on a socket and names the unreachable bus otherwise", async () => {
     const folder = await Deno.makeTempDir();
     const socket = `${folder}/system_bus_socket`;

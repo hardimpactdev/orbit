@@ -329,6 +329,9 @@ actions! {
     GitCheckout = "git.checkout", Git, Node, fenced;
     /// One untracked worktree entry: remove it or make its directory writable while holding the worktree lock.
     GitCleanupEntry = "git.cleanup_entry", Git, Node, fenced;
+    /// Record one guest work tree as one commit with the order's identity and message, as its non-root user, and answer the
+    /// facts that carry an approval to it. Its target is the Node.
+    GitCommit = "git.commit", Git, Node, fenced, at_most_once;
     /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
     /// Node.
     GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
@@ -342,6 +345,9 @@ actions! {
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
     /// Node.
     GitHistoryRead = "git.history.read", Git, Node, read_only;
+    /// Merge one fetched default head into one guest work tree when Git merges it cleanly, through a private index, as its
+    /// non-root user; a conflict or refusal changes nothing. Its target is the Node.
+    GitMerge = "git.merge", Git, Node, fenced;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Fast-forward one remote Git branch under an expected-head lease.
