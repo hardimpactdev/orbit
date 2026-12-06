@@ -105,6 +105,8 @@ Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instan
 
 Agent `0.56.0` makes every git family call with `at` trust the order's own path (`safe.directory=<path>`, never `*`), so `agent` reads a copy whose `.git` another account owns (feature `git.at_safe_directory`), and sets up `git.history.read`, `git.worktree.read` and `git.checkout` inside an instance with fewer `incus exec` calls. Both are in the known git family, so family gates are unchanged.
 
+The next agent delivery gives `laravel.config.cache` a Node form: without `at`, it refreshes a host release's existing cache on the Node as its account, for the production environment sync. The agent reports `laravel.config.cache_node` with the host family.
+
 The next agent pin adds the row 2 incus primitives in one batch: `incus.pool.read` and `incus.volume.read`, `config` on `incus.instance.ensure` (feature `incus.instance.ensure_config`), `devices` on `incus.instance.read` (feature `incus.instance.read_devices`) and `take_from` on `incus.volume.ensure` (feature `incus.volume.ensure_take`). All are in the known incus family, so family gates are unchanged.
 
 The same pin adds the row 2 host options: `at` on `systemd.unit.signal` (feature `systemd.unit.signal_at`) and on strict `systemd.unit.ensure` (feature `systemd.unit.ensure_at`), `filesystem` and `seal_to` on `file.read` (features `file.read_filesystem`, `file.read_sealed`), `at` on `hostname.ensure` (feature `hostname.ensure_at`), and a nested `at` on `systemd.unit.restart` (feature `systemd.unit.restart_at_nested`). All are in the known host family, so family gates are unchanged.

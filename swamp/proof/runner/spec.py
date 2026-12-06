@@ -239,6 +239,10 @@ def bound_names(steps, extra):
             names.update(saved.values())
         if step.name in ('env_host_fixture', 'env_prod_fixture'):
             names.add(step.args['save'])
+        if step.name == 'env_host_fixture':
+            names.add(step.args['save'] + '.path')
+        if step.name == 'env_prod_fixture':
+            names.add(step.args['save'] + '.home')
         if step.name == 'renew_fixture':
             names.update(('env', 'instance'))
         if step.name == 'dump_file' and step.args.get('save'):

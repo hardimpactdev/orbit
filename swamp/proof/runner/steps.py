@@ -2590,6 +2590,7 @@ def env_host_fixture(run, args):
     planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
                         'env_host_fixture')
     run.names[args['save']] = int(planted['instance'])
+    run.names[args['save'] + '.path'] = path
     run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
     return []
 
@@ -2607,9 +2608,32 @@ def env_prod_fixture(run, args):
     instance = (cloned.get('result') or {}).get('instance_id')
     if not isinstance(instance, int):
         raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
-    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id')}))
+    home = cli_document(run, ['instance:show', instance], 'instance:show').get('production_home')
+    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id'), 'home': home}))
     run.names[args['save']] = instance
+    run.names[args['save'] + '.home'] = home
     return []
+
+
+@registry.step('env_file', ('expect',), {'path'}, {'on', 'expect'}, lock='read', names_node=True)
+def env_file(run, args):
+    """What a Node holds at one file, never its values: its owner, group and mode, the SHA-256 of its bytes and its dotenv key
+    names, sorted, and as `has.<KEY>`. A missing file answers `{"state": "absent"}`. `on` is the Node (default app-dev)."""
+    node = args.get('on', 'app-dev')
+    script = ('[ -e "$1" ] || { echo absent; exit 0; }; stat -c "%U %G %a %F" -- "$1"; sha256sum -- "$1" | cut -d" " -f1; '
+              'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', str(args['path'])]))
+    lines = done.stdout.splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'env_file {node}: {done.stderr.strip()[-200:]}')
+    if lines[0] == 'absent':
+        facts = {'state': 'absent'}
+    else:
+        owner, group, mode, kind = lines[0].split(' ', 3)
+        facts = {'state': 'present', 'type': kind, 'owner': owner, 'group': group, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
+    run.calls += 1
+    run.evidence_text(f'env-file-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
 
 
 @registry.step('env_values', ('expect',), {'instance'}, {'expect'}, lock='read')
