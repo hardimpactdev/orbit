@@ -197,7 +197,7 @@ A pass also reads the [receipt-only kinds](/reference/operations#swamp-execution
 
 Each pass also ends a [task copy's cancel](/reference/tasks#cancel-a-stuck-task) that waits for a copy destroy which has ended, when the worker that recorded that end did not end the cancel, as during a release's worker handover. A succeeded destroy then also cancels the task.
 
-Each pass also keeps the warm proof copy pool (retired with the proof Operations, [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)): it replaces the warm copies of an older seed and refills the pool. A warm copy uses no command step of its own.
+Each pass also keeps the warm proof copy pool (it goes with the proof Operations, [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations)): it replaces the warm copies of an older seed and refills the pool. A warm copy uses no command step of its own.
 
 Each pass checks every open Operation of a direct kind, held timeouts, unsettled migrate timeouts and recent unconfirmed timeout cancels.
 
