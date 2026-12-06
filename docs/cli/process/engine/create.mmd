@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% process.create on the Node's executor (phase 1 slice A1; RustProcessLifecycle::create): a Node-owned systemd Process with no container, Vite plan, preset, Project definition, on-demand start, retired runtime or managed environment. Every other create keeps the Swamp flow of process/create.mmd until its slice moves (Docker: A2; Instance owners: B and C). Proved on a nested fleet by swamp/proof/process/create.cases.yaml.
+  %% process.create on the Node's executor (phase 1 slice A1; RustProcessLifecycle::create): a Node-owned systemd Process with no container, Vite plan, preset, Project definition, on-demand start, earlier runtime or managed environment. Every other create keeps the Swamp flow of process/create.mmd until its slice moves (Docker: A2; Instance owners: B and C). Proved on a nested fleet by swamp/proof/process/create.cases.yaml.
   %% status: built
   %% command: process:create
   %% kind: process.create

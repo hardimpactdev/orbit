@@ -764,7 +764,7 @@ The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Bot
 | State | Guard | Result |
 | --- | --- | --- |
 | `file` | `expect_absent: true`, with blob `content` and `owner` | Publishes without replacing an existing entry and returns 1. An existing single-link regular file with the exact digest, owner and mode returns 0. |
-| `file` | `owner_line`, one plain line the content also holds, such as `X-Orbit-Process-ID=<id>` | Writes a missing file, and replaces a live file only when it holds that line as one whole line (the order's own marker). Any other file fails `file.owner_mismatch` and nothing changes. It excludes `expect_absent` and `from_sha256`. |
+| `file` | `owner_line`, one plain line the content also holds, such as `X-Orbit-Process-ID=<id>` | Writes a missing file, or replaces a live file that holds that whole line. Any other file fails `file.owner_mismatch` unchanged. Excludes `expect_absent` and `from_sha256`. |
 | `absent` | `from_revision: {sha256, uid, gid, mode}`, with numeric UID and GID and an octal mode string | Unlinks only a single-link regular file matching the revision and returns 1. A path already absent returns 0. |
 
 Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combine neither form with another file guard. Guarded absence requires a nonrecursive unlink.

@@ -1016,7 +1016,9 @@ The optional task copy publication uses the native read provider for the stock c
 
 #### Process lifecycle receipt plans
 
-`process.create` of a Node-owned systemd Process (no container, Vite plan, preset, Project definition, on-demand start, retired runtime or managed environment) always runs its plan, on any active Linux Node, with no flag; a Node whose executor cannot run it refuses with `process.executor_unavailable` (409) before anything is recorded ([process:create](/cli/process/create)). Select `process.update` and `process.destroy` through `ORBIT_RUST_RECEIPT_PLANS`. PHP admits eligible Node-owned development systemd Processes under their existing Process lock and records the worker's plan before publishing the start. The worker checks the signed executor receipts and queues the next step from that evidence. PHP applies the existing completion projection once the worker records its outcome.
+`process.create` of a plain Node-owned systemd Process always runs its plan on any active Linux Node, with no flag. A plain Process has no container, Vite plan, preset, Project definition, on-demand start, earlier runtime or managed environment. A Node whose executor cannot run it refuses with `process.executor_unavailable` (409), and nothing is recorded ([process:create](/cli/process/create)).
+
+Select `process.update` and `process.destroy` through `ORBIT_RUST_RECEIPT_PLANS`. PHP admits eligible Node-owned development systemd Processes under their existing Process lock and records the worker's plan before publishing the start. The worker checks the signed executor receipts and queues the next step from that evidence. PHP applies the existing completion projection once the worker records its outcome.
 
 A stopped create publishes the unit only at a vacant name. Create and update refresh the manager after a changed publication, apply the desired state, and issue an explicit reload for pending activation. Update stats the host root before publication and pins the running unit's invocation before apply. A guarded try-restart acts on that pinned invocation while it remains current.
 

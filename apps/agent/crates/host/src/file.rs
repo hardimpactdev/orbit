@@ -778,6 +778,16 @@ fn guarded_link(system: &impl System, dest: &Path, target: &str, uid: u32, gid: 
     result
 }
 
+/// One plain line of at most 256 bytes, with no control character.
+fn owner_line_ok(line: &str) -> bool {
+    !line.is_empty() && line.len() <= 256 && !line.chars().any(char::is_control)
+}
+
+/// Whether `bytes` holds `line` as one whole line.
+fn holds_line(bytes: &[u8], line: &str) -> bool {
+    bytes.split(|byte| *byte == b'\n').any(|candidate| candidate.strip_suffix(b"\r").unwrap_or(candidate) == line.as_bytes())
+}
+
 #[cfg(test)]
 mod guarded_link_tests {
     use super::*;
@@ -804,14 +814,4 @@ mod guarded_link_tests {
         assert_eq!(stdfs::read_to_string(&dest).unwrap(), "foreign entry");
         assert_eq!(stdfs::read_dir(temp.path()).unwrap().count(), 1);
     }
-}
-
-/// One plain line of at most 256 bytes, with no control character.
-fn owner_line_ok(line: &str) -> bool {
-    !line.is_empty() && line.len() <= 256 && !line.chars().any(char::is_control)
-}
-
-/// Whether `bytes` holds `line` as one whole line.
-fn holds_line(bytes: &[u8], line: &str) -> bool {
-    bytes.split(|byte| *byte == b'\n').any(|candidate| candidate.strip_suffix(b"\r").unwrap_or(candidate) == line.as_bytes())
 }
