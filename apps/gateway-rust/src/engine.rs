@@ -1070,6 +1070,11 @@ async fn settle_route_step(
             tracing::warn!(step = %step.name, %error, "Route Gateway step refused");
             let code = if step.action == "analytics.verify_preimages" {
                 "owned_revision_conflict"
+            } else if error
+                .chain()
+                .any(|cause| cause.is::<analytics_disable::ResolverUnavailable>())
+            {
+                analytics_disable::RESOLVER_UNAVAILABLE
             } else {
                 "route.gateway_step_failed"
             };

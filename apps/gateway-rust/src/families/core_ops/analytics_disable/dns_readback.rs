@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
@@ -8,19 +9,55 @@ use tokio::net::UdpSocket;
 
 use crate::route_engine::invalid;
 
+pub(crate) const RESOLVER_UNAVAILABLE: &str = "private_dns.resolver_unavailable";
+
+#[derive(Debug)]
+pub(crate) struct ResolverUnavailable;
+
+impl fmt::Display for ResolverUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(RESOLVER_UNAVAILABLE)
+    }
+}
+
+impl std::error::Error for ResolverUnavailable {}
+
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct RemovedRecord {
+pub(super) struct DnsRecord {
     pub(super) host: String,
     pub(super) address: Ipv4Addr,
 }
 
-pub(super) async fn withdrawn(server: Ipv4Addr, record: &RemovedRecord) -> laravel::Result<()> {
-    let bad = || invalid("private_dns.withdrawal_unconfirmed");
+pub(super) async fn withdrawn(
+    server: Ipv4Addr,
+    control: &DnsRecord,
+    records: &[DnsRecord],
+) -> laravel::Result<()> {
+    let (control, answers) = tokio::join!(
+        answers_address(server, control),
+        futures_util::future::join_all(
+            records.iter().map(|record| answers_address(server, record))
+        ),
+    );
+    verify(control, &answers)
+}
+
+fn verify(control: Option<bool>, answers: &[Option<bool>]) -> laravel::Result<()> {
+    if control != Some(true) {
+        return Err(ResolverUnavailable.into());
+    }
+    if answers.iter().any(|answer| *answer != Some(false)) {
+        return Err(invalid("private_dns.withdrawal_unconfirmed"));
+    }
+    Ok(())
+}
+
+async fn answers_address(server: Ipv4Addr, record: &DnsRecord) -> Option<bool> {
     let mut id = [0; 2];
-    getrandom::fill(&mut id).map_err(|_| bad())?;
+    getrandom::fill(&mut id).ok()?;
     let mut question = Vec::new();
     for label in record.host.split('.') {
-        question.push(u8::try_from(label.len()).map_err(|_| bad())?);
+        question.push(u8::try_from(label.len()).ok()?);
         question.extend_from_slice(label.as_bytes());
     }
     question.extend_from_slice(&[0, 0, 1, 0, 1]); // Root label, A, IN.
@@ -36,12 +73,9 @@ pub(super) async fn withdrawn(server: Ipv4Addr, record: &RemovedRecord) -> larav
         Ok::<_, std::io::Error>(bytes)
     })
     .await
-    .map_err(|_| bad())?
-    .map_err(|_| bad())?;
-    if still_answers(&response, id, &question, record.address) != Some(false) {
-        return Err(bad());
-    }
-    Ok(())
+    .ok()?
+    .ok()?;
+    still_answers(&response, id, &question, record.address)
 }
 
 fn word(bytes: &[u8], index: usize) -> Option<u16> {
@@ -54,10 +88,17 @@ fn word(bytes: &[u8], index: usize) -> Option<u16> {
 fn still_answers(response: &[u8], id: [u8; 2], query: &[u8], retired: Ipv4Addr) -> Option<bool> {
     let flags = word(response, 2)?;
     let count = word(response, 6)?;
+    let answers_valid = match flags & 15 {
+        0 => true,
+        3 => count == 0,
+        // After the guarded reload, an uncatalogued name can be forwarded. The backend may
+        // refuse recursion. The listener's own private answers are authoritative.
+        5 => count == 0 && flags & 0x0400 == 0,
+        _ => false,
+    };
     if response.get(..2)? != id
         || flags & 0xFA00 != 0x8000 // Response, standard query, complete packet.
-        || !matches!(flags & 15, 0 | 3)
-        || (flags & 15 == 3 && count != 0)
+        || !answers_valid
         || word(response, 4)? != 1
         || response.get(12..12 + query.len())? != query
     {
@@ -126,5 +167,32 @@ mod tests {
         );
         response[2] |= 0x02;
         assert_eq!(still_answers(&response, id, query, retired), None);
+    }
+
+    #[test]
+    fn accepts_only_an_empty_forwarded_refusal() {
+        let id = [1, 2];
+        let query = b"\x05track\x04test\x00\x00\x01\x00\x01";
+        let retired = Ipv4Addr::new(10, 45, 0, 2);
+        let mut response = vec![1, 2, 0x81, 0x85, 0, 1, 0, 0, 0, 0, 0, 0];
+        response.extend_from_slice(query);
+        assert_eq!(still_answers(&response, id, query, retired), Some(false));
+
+        response[2] |= 0x04;
+        assert_eq!(still_answers(&response, id, query, retired), None);
+        response[2] &= !0x04;
+        response[7] = 1;
+        assert_eq!(still_answers(&response, id, query, retired), None);
+    }
+
+    #[test]
+    fn requires_a_positive_control_and_absent_withdrawn_answers() {
+        assert!(verify(Some(true), &[Some(false)]).is_ok());
+        for control in [Some(false), None] {
+            let error = verify(control, &[Some(false)]).unwrap_err();
+            assert!(error.chain().any(|cause| cause.is::<ResolverUnavailable>()));
+        }
+        assert!(verify(Some(true), &[Some(true)]).is_err());
+        assert!(verify(Some(true), &[None]).is_err());
     }
 }

@@ -49,6 +49,7 @@ When the task ends, the CLI prints a detail with Instance (by name), Domain, Tra
 | `analytics.gateway_unavailable` | The Gateway could not reach its Analytics handler. |
 | `analytics.tracking_changed` | The tracking hosts or their placement changed after the request was admitted. |
 | `private_dns.publication_failed` | The private DNS records could not be removed. |
+| `private_dns.resolver_unavailable` | A VPN resolver did not return the expected address for a retained private name. |
 | `route.withdraw_failed` | The Caddy sites or certificates could not be withdrawn. |
 | `route.removal_check_failed` | A tracking site is still loaded after the withdrawal. |
 | `analytics.disable_failed` | The task failed outside a named step. |

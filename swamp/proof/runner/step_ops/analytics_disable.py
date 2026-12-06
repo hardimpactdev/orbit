@@ -3,12 +3,13 @@ import json
 import re
 import secrets
 import shlex
+from contextlib import ExitStack
 from pathlib import Path
 
 import registry
 from clone_lifecycle import wait_for
 from route_lifecycle import RouteLane
-from steps import Infra, api_from, check_json, fleet_module, newest_operation
+from steps import Infra, analytics_processes, api_from, check_json, fleet_module, newest_operation
 
 CADDY = '/etc/caddy/Caddyfile'
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
@@ -57,8 +58,9 @@ def instance(run, helper):
 def require_operation(answer, label):
     operation = answer.get('operation') or {}
     if answer.get('status') != 202 or operation.get('status') != 'succeeded':
+        error = operation.get('error_code') or (answer.get('body') or {}).get('error', {}).get('code')
         raise Infra(f'{label}: HTTP {answer.get("status")} Operation {operation.get("status")} '
-                    f'{operation.get("failed_step")} {operation.get("error_code")}')
+                    f'{operation.get("failed_step")} {error}')
     return operation
 
 
@@ -124,6 +126,7 @@ def analytics_disable_input(run, args):
     if kind not in ('private', 'failed_enable', 'transition', 'public', 'foreign', 'canonical_dns'):
         raise Infra('unknown Analytics case input')
 
+    cluster = public_cluster(run, helper) if kind == 'public' else None
     primary = helper.db(f"""SELECT r.domain FROM routes r JOIN route_targets t ON t.route_id=r.id
         WHERE t.instance_id={target} AND r.kind='app' AND r.status='active' AND r.sites_published=1 ORDER BY t.position,r.id LIMIT 1""")
     if not primary:
@@ -156,10 +159,16 @@ def analytics_disable_input(run, args):
         # Labelled historical placement: the previous Node is confirmed by the operation even when its old site is absent.
         helper.db(f"UPDATE routes SET transition_node_id={int(run.fleet.nodes['app-prod']['node_id'])} WHERE id={route}")
     elif kind == 'public':
-        public_placement(run, helper, route)
+        public_placement(run, helper, cluster, route)
     elif kind == 'canonical_dns':
+        servers = (call(run, 'GET', 'database-servers').get('body') or {}).get('data') or []
+        postgres = next((server.get('process_id') for server in servers if server.get('slug') == 'proof-pgsql'), None)
+        clickhouse = analytics_processes(run, 'app-dev').get('plausible-clickhouse', {}).get('id')
+        if type(postgres) is not int or type(clickhouse) is not int:
+            raise Infra('the product Analytics fixture did not report both storage Process IDs')
         require_operation(call(run, 'POST', f'nodes/{helper.node_id}/roles',
-                               {'role': 'analytics', 'converge_existing': True},
+                               {'role': 'analytics', 'converge_existing': True,
+                                'postgres_process_id': postgres, 'clickhouse_process_id': clickhouse},
                                follow='data.id', seconds=900), 'Analytics role DNS publication')
     elif kind == 'foreign':
         helper.guest('app-dev', 'sh', '-ec', 'printf "\\n# foreign proof revision\\n" >> "$1"', 'sh', CADDY)
@@ -167,8 +176,8 @@ def analytics_disable_input(run, args):
 
 
 
-def public_placement(run, helper, route):
-    """Make the two serving roles through product APIs, then replay historical public Route placement with converge."""
+def public_cluster(run, helper):
+    """Activate the product Cluster before creating a private tracking Route."""
     ingress = int(run.fleet.nodes['app-prod']['node_id'])
     answer = call(run, 'POST', 'clusters', {'name': 'analytics-proof', 'tld': 'analytics-proof'})
     if answer.get('status') not in (200, 201):
@@ -179,8 +188,16 @@ def public_placement(run, helper, route):
             raise Infra('could not attach a publication participant to the Cluster')
     require_operation(call(run, 'PUT', f'clusters/{cluster}/router/{helper.node_id}', follow='data.id', seconds=330), 'Router assignment')
     require_operation(call(run, 'POST', f'nodes/{ingress}/roles', {'role': 'ingress'}, follow='data.id', seconds=330), 'Ingress assignment')
-    if call(run, 'POST', f'clusters/{cluster}/activate').get('status') != 200:
-        raise Infra('could not activate the historical placement Cluster')
+    activated = call(run, 'POST', f'clusters/{cluster}/activate')
+    if activated.get('status') != 200:
+        code = (activated.get('body') or {}).get('error', {}).get('code')
+        raise Infra(f'Cluster activation: HTTP {activated.get("status")} {code}')
+    return cluster
+
+
+def public_placement(run, helper, cluster, route):
+    """Recreate the historical public Route placement and publish it through converge."""
+    ingress = int(run.fleet.nodes['app-prod']['node_id'])
     helper.db(f"""UPDATE routes SET node_id=NULL,cluster_id={cluster},publication='public',
         replacement_step='public-activated' WHERE id={route}""")
     for node in [helper.node_id, ingress, int(run.fleet.nodes['gateway']['node_id'])]:
@@ -293,16 +310,31 @@ def analytics_disable_access(run, args):
         return ['A peer without the owning Node grant could replay, or the refusal changed Operations']
     return []
 
+
+def receipt_fault(helper, mode, operation):
+    command = shlex.join(['runuser', '-u', 'orbit', '--', 'php',
+                          helper.node_checkout + '/tools/swamp-proof-guest/analytics-disable-fault.php',
+                          mode, str(helper.node_id), str(operation)])
+    result = helper.run.fleet.sh('gateway', command)
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        raise Infra(f'Analytics receipt fault {mode}: exit {result.returncode}, no JSON') from None
+    if result.returncode or not answer.get('ok'):
+        raise Infra(f'Analytics receipt fault {mode}: exit {result.returncode}, {answer.get("error")}')
+    return answer['data']
+
+
 @registry.step('analytics_disable_receipt', ('act',), {'fault'}, {'save'}, lock='global')
 def analytics_disable_receipt(run, args):
     helper = lane(run)
     target = int(run.names['analytics_instance'])
     path = f'instances/{target}/analytics'
     step = f'caddy-{helper.node_id}-apply'
-    action = 'config.apply'
     key = f'analytics-withdraw-{target}-{secrets.token_hex(4)}'
-    helper.hold_publication()
-    try:
+    with ExitStack() as cleanup:
+        helper.hold_publication()
+        cleanup.callback(helper.release_publication)
         answer = call(run, 'DELETE', path, key=key)
         if answer.get('status') != 202:
             raise Infra(f'withdrawal admission answered {answer.get("status")} {(answer.get("body") or {}).get("error")}')
@@ -311,8 +343,15 @@ def analytics_disable_receipt(run, args):
         run.names['analytics_request'] = answer['request_id']
         for field, name in (args.get('save') or {}).items():
             run.names[name] = {'operation': operation, 'request': answer['request_id']}[field]
-        wait_for(lambda: helper.helper('pending-order', helper.node_id, operation, helper.node_id, step, action),
-                 'Analytics withdrawal did not reach the locked Caddyfile', 70, interval=0.25)
+        def caddy_dispatched():
+            for row in helper.steps(operation):
+                if row['status'] == 'failed':
+                    raise Infra(f'Analytics step {row["name"]} failed before dispatch: {row["error_code"]}')
+                if row['name'] == step and row['first_sent_ms'] is not None:
+                    return True
+            return False
+
+        wait_for(caddy_dispatched, 'Analytics withdrawal did not reach the locked Caddyfile', 70, interval=0.25)
         capture = getattr(run, 'event_capture', None)
         if capture:
             marker = f'{capture}.operation-{operation}.ready'
@@ -327,9 +366,12 @@ def analytics_disable_receipt(run, args):
                     or newest_operation(run) != before):
                 return ['Busy or keyed replay created another withdrawal or returned the wrong response']
         else:
-            helper.systemctl('gateway', 'stop', ENGINE)
+            cleanup.callback(helper.systemctl, 'gateway', 'kill', '--kill-whom=main', '--signal=CONT', ENGINE)
+            cleanup.callback(receipt_fault, helper, 'resume', operation)
+            receipt_fault(helper, 'pause', operation)
+            helper.systemctl('gateway', 'kill', '--kill-whom=main', '--signal=STOP', ENGINE)
             helper.release_publication()
-            dropped = wait_for(lambda: helper.helper('drop-receipt', helper.node_id, operation, helper.node_id, step, action),
+            dropped = wait_for(lambda: receipt_fault(helper, 'drop', operation),
                                'Analytics withdrawal did not produce an after-apply receipt', 60)
             if dropped.get('kept'):
                 return ['The Caddy apply failed before its receipt could be dropped']
@@ -341,9 +383,6 @@ def analytics_disable_receipt(run, args):
             run.evidence_text('analytics-withdraw-receipt.json', json.dumps({'dropped': dropped, 'while_fenced': facts}, indent=2))
             if args['fault'] == 'drift':
                 helper.db(f"UPDATE routes SET transition_node_id={int(run.fleet.nodes['app-prod']['node_id'])} WHERE id={int(run.names['analytics_route'])}")
-    finally:
-        helper.release_publication()
-        helper.systemctl('gateway', 'start', ENGINE)
     expected = 'failed' if args['fault'] == 'drift' else 'succeeded'
     terminal = helper.terminal(operation, expect=expected, seconds=180)
     if expected == 'failed' and terminal.get('error_code') != 'analytics.tracking_changed':

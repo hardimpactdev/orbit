@@ -24,7 +24,7 @@ use crate::{
 
 use super::{
     binding,
-    dns_readback::{self, RemovedRecord},
+    dns_readback::{self, DnsRecord, RESOLVER_UNAVAILABLE, ResolverUnavailable},
 };
 
 pub(crate) const RECORDS: &str = "/etc/dnsmasq.d/orbit-records.conf";
@@ -257,7 +257,7 @@ pub(super) struct Plan {
     pub(super) site: Option<Value>,
     caddy: BTreeMap<i64, Vec<Artifact>>,
     dns: BTreeMap<i64, Vec<Artifact>>,
-    dns_checks: Vec<RemovedRecord>,
+    dns_checks: Vec<DnsRecord>,
     root: String,
 }
 
@@ -410,7 +410,7 @@ pub(super) async fn capture(
                 if !domains.contains(host) || in_tld || !after_catalog["records"][host].is_null() {
                     return None;
                 }
-                Some(RemovedRecord {
+                Some(DnsRecord {
                     host: host.into(),
                     address: address.parse().ok()?,
                 })
@@ -687,6 +687,36 @@ fn preimage(file: &Artifact, outputs: &Outputs, step: &str) -> laravel::Result<S
     Ok(live)
 }
 
+fn resolver_control(plan: &Plan, node: i64) -> Option<DnsRecord> {
+    let artifact = plan
+        .dns
+        .get(&node)?
+        .iter()
+        .find(|file| file.path == CATALOG)?;
+    let catalog: Value = serde_json::from_str(&artifact.desired).ok()?;
+    // Choose a retained name whose address is the same for every requester of this resolver.
+    ["records", "suffixes"]
+        .into_iter()
+        .filter_map(|kind| catalog[kind].as_object())
+        .flat_map(serde_json::Map::iter)
+        .find_map(|(name, address)| {
+            if (!catalog["records"][name].is_null() && catalog["records"][name] != *address)
+                || plan.dns_checks.iter().any(|record| record.host == *name)
+                || catalog["overrides"].as_object().is_some_and(|requesters| {
+                    requesters
+                        .values()
+                        .any(|answers| !answers[name].is_null() && answers[name] != *address)
+                })
+            {
+                return None;
+            }
+            Some(DnsRecord {
+                host: name.clone(),
+                address: address.as_str()?.parse().ok()?,
+            })
+        })
+}
+
 pub(crate) async fn local_step(
     plan: &Value,
     step: &Step,
@@ -710,12 +740,8 @@ pub(crate) async fn local_step(
             .ok_or_else(|| invalid("private_dns.withdrawal_unconfirmed"))?
             .parse()
             .map_err(engine::fail)?;
-        futures_util::future::try_join_all(
-            plan.dns_checks
-                .iter()
-                .map(|record| dns_readback::withdrawn(address, record)),
-        )
-        .await?;
+        let control = resolver_control(&plan, node).ok_or(ResolverUnavailable)?;
+        dns_readback::withdrawn(address, &control, &plan.dns_checks).await?;
         return Ok(None);
     }
     for (family, nodes) in [("dns", plan.dns), ("caddy", plan.caddy)] {
@@ -872,6 +898,9 @@ pub(crate) async fn confirm_write(
 pub(crate) fn failure(step: &StepRow) -> (&'static str, &'static str) {
     if step.error_code.as_deref() == Some(CHANGED) {
         return ("Check the hosts are gone", CHANGED);
+    }
+    if step.error_code.as_deref() == Some(RESOLVER_UNAVAILABLE) {
+        return ("Remove private DNS", RESOLVER_UNAVAILABLE);
     }
     if step.name.starts_with("dns-") {
         return ("Remove private DNS", "private_dns.publication_failed");

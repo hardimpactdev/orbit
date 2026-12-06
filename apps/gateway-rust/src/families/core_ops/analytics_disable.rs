@@ -406,6 +406,7 @@ async fn binding(tx: &mut AnyTransaction<'_>, instance: i64) -> laravel::Result<
         .bind(format!("analytics.site.{instance}")).scalar().await
 }
 
+pub(crate) use dns_readback::{RESOLVER_UNAVAILABLE, ResolverUnavailable};
 pub(crate) use publication::{
     confirm_write, current, failure, host_input, local_step, project_success,
 };
