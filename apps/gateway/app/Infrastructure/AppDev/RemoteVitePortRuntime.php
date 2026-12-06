@@ -8,6 +8,7 @@ use App\Domain\AppDev\DevelopmentProjectionOperationLock;
 use App\Domain\AppDev\VitePortRuntime;
 use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Processes\ProcessOperationException;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentCommands\AgentCommandRefused;
 use App\Infrastructure\AgentCommands\AgentCommandRunner;
 use App\Infrastructure\AgentCommands\AgentStep;
@@ -15,6 +16,7 @@ use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Process;
+use Illuminate\Support\Facades\Log;
 
 /**
  * A development Instance's Vite server on its Node, through the agent's `vite.*` commands
@@ -111,7 +113,16 @@ final readonly class RemoteVitePortRuntime implements VitePortRuntime
         $this->projection->run(function () use ($instance): void {
             $instance->loadMissing('routes');
             if ($instance->routes->isNotEmpty()) {
-                $this->caddy->build($instance->node);
+                try {
+                    $this->caddy->build($instance->node);
+                } catch (ResourceOperationException $exception) {
+                    // Queued behind another write on the Node: it renders the stored port when it starts. The lifecycle goes on to
+                    // launch, so Vite never stays stopped and suspended on a busy Node.
+                    if ($exception->errorCode !== 'caddy.publication_pending') {
+                        throw $exception;
+                    }
+                    Log::info('Vite route publication queued; the start continues.', ['instance_id' => $instance->id, 'operation_id' => $exception->details['operation_id'] ?? null]);
+                }
             }
         });
     }

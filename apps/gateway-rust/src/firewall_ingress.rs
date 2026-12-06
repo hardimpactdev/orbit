@@ -171,22 +171,6 @@ pub fn serve(app: io::Result<Application>, path: &Path, forward_peer: bool) -> E
                         }
                     })).await;
                 }
-                if !forward_peer && std::env::var_os("ORBIT_RUST_SWAMP_ENVIRONMENT").is_some() {
-                    app.scope(async || laravel::task::spawn(async move {
-                        let Ok(transport) = laravel::resolve::<orbit_gateway::swamp_vault::VaultTransport>().await else {
-                            tracing::error!("The Swamp execution copy transport is unavailable");
-                            return;
-                        };
-                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                        loop {
-                            tick.tick().await;
-                            if crate::swamp_execution_copies::drain(&transport).await.is_err() {
-                                tracing::error!("The Swamp execution copy handoff drain failed");
-                            }
-                        }
-                    })).await;
-                }
                 if !forward_peer && crate::broadcast_stage::enabled() {
                     app.scope(async || laravel::task::spawn(crate::record_broadcast::drain()))
                         .await;

@@ -37,6 +37,9 @@ STEPS = {
     'dump_file': (('setup',), {'path'}, {'on', 'content', 'gzip', 'owner', 'kind', 'target', 'save'}),
     'database_plant': (('setup',), set(), {'server', 'database', 'record', 'legacy', 'role', 'alter', 'grant', 'revoke', 'user', 'valkey'}),
     'database_recipient_clear': (('setup',), {'on'}, set()),
+    'analytics_fixture': (('setup',), {'on'}, set()),
+    'plausible_facts': (('setup', 'expect'), {'on'}, {'expect', 'save'}),
+    'plausible_fault': (('setup', 'act', 'expect'), {'on', 'do'}, set()),
     'vault_fixture': (('setup',), set(), set()),
     'vault_credentials': (('setup',), set(), set()),
     'vault_facts': (('setup', 'expect'), set(), {'operation', 'activity', 'wrong', 'expect'}),
@@ -132,8 +135,8 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
-READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key'}
+GLOBAL_STEPS = {'analytics_fixture', 'plausible_fault', 'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture'}
+READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key', 'plausible_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
@@ -351,6 +354,10 @@ def bound_names(steps, extra):
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
+        if step.name == 'analytics_fixture':
+            names.update(('plausible', 'analytics_node', 'analytics_health'))
+        if step.name == 'plausible_facts':
+            names.update((step.args.get('save') or {}).values())
         if step.name == 'vault_credentials':
             names.update(VAULT_NAMES)
         if step.name == 'listener':
