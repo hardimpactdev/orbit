@@ -43,10 +43,11 @@ Deno.test("the node phase gives an existing start cache to the swamp account, an
                 "tasks/swamp-start-cache.yml"
         ).map((task: Item) => [play.tags[0], task.vars.swamp_cache_check_only])
     );
-    const runtimeImport = load("operation-node-role-add.yml").find((play) =>
+    // The node step first starts its phase clock (tasks/phase-clock.yml), then reconciles the role runtime.
+    const nodeTasks = load("operation-node-role-add.yml").find((play) =>
         play.tags.includes("node") && play.hosts === "role_node"
-    )?.tasks[0];
-    assertEquals(runtimeImport["ansible.builtin.import_tasks"], "tasks/node-role-runtime.yml");
+    )?.tasks.map((task: Item) => task["ansible.builtin.import_tasks"]);
+    assertEquals(nodeTasks.slice(0, 2), ["tasks/phase-clock.yml", "tasks/node-role-runtime.yml"]);
     const runtime = load("tasks/node-role-runtime.yml").filter((task) =>
         task["ansible.builtin.import_tasks"] === "swamp-start-cache.yml"
     ).map((task) => ["node", task.vars.swamp_cache_check_only]);

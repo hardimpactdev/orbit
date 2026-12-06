@@ -138,7 +138,7 @@ def fetch(module):
             remaining = math.ceil(deadline - time.monotonic())
             if index < last:
                 # A mirror leaves the pin its attempt: after a mirror fails, the pin is still tried in the same run.
-                remaining = math.floor(deadline - time.monotonic()) - PIN_RESERVE_SECONDS
+                remaining -= PIN_RESERVE_SECONDS
                 if remaining < MIN_ATTEMPT_SECONDS:
                     failures.append(f'{url}: not tried, the run keeps its time for the pin')
                     continue
