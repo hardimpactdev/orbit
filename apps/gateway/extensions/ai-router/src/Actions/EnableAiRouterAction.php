@@ -83,7 +83,7 @@ final readonly class EnableAiRouterAction
             true,
             $node->id,
             $data->cacheConnection,
-            $this->snapshots->snapshot()?->collectedAt,
+            $this->snapshots->lastCollectedAt(),
             AiRouterHostname::Value,
         );
     }

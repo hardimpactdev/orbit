@@ -13,7 +13,7 @@ covers:
 
 # Caddy configuration
 
-Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it through the Gateway engine and the Node's executor (`route.caddy_converge`: `config.apply` with its staged Caddy publication), with validation before replacement. Every whole-Node build (Route projection, app-dev and app-prod Caddy, websocket and ai-router publication) admits that Operation and waits for it; a build that is refused (`route.executor_unavailable` when the Node does not report `config.caddy_staged_publication`) or fails changed nothing on the Node, and one still running when the wait ends is pending. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
+Orbit owns `/etc/caddy/Caddyfile` on every Node that serves sites through Caddy. The Gateway renders the complete file from committed database state and publishes it as one `route.caddy_converge` Operation, with validation before replacement. Every whole-Node build (Route projection, app-dev and app-prod Caddy, websocket and ai-router publication, `orbit:caddy-build`) admits that Operation and waits for it, up to 240 seconds. It runs the native publication over pinned SSH, or, when the Route family routes to Rust and the Rust worker has its Caddy capture (`SPIKE_ROUTE_CADDY_CAPTURE`), the Gateway engine's plan on the Node's executor (`config.apply` with its staged Caddy publication; `route.executor_unavailable` when the Node does not report `config.caddy_staged_publication`). A refused or failed build changed nothing on the Node; one still running when the wait ends is pending, and its Operation runs on. The frozen agent has no publish command. [Node provisioning](/reference/node-provisioning#package-sources) describes how Orbit installs the pinned Caddy package (floor `2.9.0`).
 
 ## Native publication
 
@@ -87,7 +87,7 @@ When relocating `websocket`, the old Node keeps serving `reverb.orbit` (with dua
 
 ### When Caddy is absent
 
-Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. A build publishes the rendered file even when no site renders. On a Node without Caddy (no `caddy` account) the publication fails with `route.account_invalid`; the agent publish that skipped such a Node is gone with the frozen agent.
+Caddy roles are `gateway`, `router`, `ingress`, `app-dev`, `app-prod`, `websocket`, `analytics`, and `swamp`. On a Node without `/usr/bin/caddy` and without a running `caddy` service, the native publication skips cleanly when no site renders or no Caddy role is active or converging, moving any stale `/etc/caddy/Caddyfile` aside into `/etc/caddy/orbit-backups/<UTC timestamp>/` so a later start cannot fail on removed certificates. The Rust plan has no such skip: on a Node without Caddy (no `caddy` account) it fails with `route.account_invalid`.
 
 ### When a build fails
 

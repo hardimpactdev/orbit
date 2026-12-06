@@ -20,37 +20,60 @@ use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\Roles\CaddyRoleFailure;
 use App\Infrastructure\WebSocket\NativeWebSocketPublicationManager;
 use App\Infrastructure\WebSocket\NativeWebSocketRoutePublisher;
+use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\DatabaseConnection;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Route;
+use App\Models\RouteCustomProxy;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Sleep;
 use Orbit\Extensions\AiRouter\Actions\EnableAiRouterAction;
 use Orbit\Extensions\AiRouter\Actions\ShowAiRouterStatusAction;
 use Orbit\Extensions\AiRouter\Data\EnableAiRouterData;
 use Orbit\Extensions\AiRouter\Domain\AiRouterCache;
+use Orbit\Extensions\AiRouter\Domain\AiRouterHostname;
+use Orbit\Extensions\AiRouter\Domain\AiRouterProcess;
 use Orbit\Extensions\AiRouter\Domain\AiRouterPublicationManager;
 use Orbit\Extensions\AiRouter\Domain\AiRouterState;
+use Orbit\Extensions\AiRouter\Infrastructure\AiRouterRouteTakeover;
 use Orbit\Extensions\AiRouter\Infrastructure\NativeAiRouterPublicationManager;
 
 uses(LazilyRefreshDatabase::class);
 
 beforeEach(function (): void {
+    // The live default: the Route family stays in PHP, so a build runs the native route.caddy_converge.
     config([
-        'orbit.rust_families' => 'route',
+        'orbit.rust_families' => '',
+        'orbit.rust_caddy_capture' => '',
         'orbit.rust_socket' => '/test/rust.sock',
         'orbit.rust_engine_socket' => '/test/engine.sock',
     ]);
+    Bus::fake([StartAdmittedSwampRun::class]);
     $this->node = Node::withoutEvents(static fn (): Node => Node::query()->create([
         'name' => 'edge', 'platform' => 'linux', 'status' => 'active', 'wireguard_ip' => '10.44.0.7', 'architecture' => 'x86_64',
         'public_ssh_host' => '10.44.0.7', 'user' => 'orbit',
         'ssh_host_fingerprint' => 'SHA256:test', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'test-key',
     ]));
-    // The Rust `route.caddy_converge` admission answers this Operation; a test sets its end.
+    // The native run's end, as its projection records it: set the first time the build's wait sleeps. Without an end the
+    // Operation keeps running.
+    $this->native = function (?OperationStatus $end, ?string $code = null): void {
+        Sleep::fake(syncWithCarbon: true);
+        Sleep::whenFakingSleep(static function () use ($end, $code): void {
+            $operation = Operation::query()->where('kind', 'route.caddy_converge')->latest('id')->first();
+            if ($end !== null && $operation instanceof Operation && ! $operation->status->terminal()) {
+                $operation->update(['status' => $end, 'error_code' => $code, 'finished_at' => now(),
+                    'result' => $end === OperationStatus::Succeeded ? ['ready' => true] : null]);
+            }
+        });
+    };
+    // The Rust path: the Route family in Rust and the worker's Caddy capture configured. The Rust admission (another process)
+    // answers this Operation.
     $this->publication = function (?OperationStatus $status, ?string $code = null, int $http = 202): ?Operation {
+        config(['orbit.rust_families' => 'route', 'orbit.rust_caddy_capture' => '/srv/capture.php']);
         $operation = $status === null ? null : Operation::query()->create(['kind' => 'route.caddy_converge', 'target_type' => 'node_route_projection',
             'target_id' => $this->node->id, 'node_id' => $this->node->id, 'status' => $status, 'error_code' => $code,
             'result' => $status === OperationStatus::Succeeded ? ['ready' => true, 'result' => 'published'] : null,
@@ -61,6 +84,36 @@ beforeEach(function (): void {
 
         return $operation;
     };
+});
+
+it('publishes through the native route.caddy_converge when the Route family is not in Rust', function (): void {
+    Http::fake();
+    ($this->native)(OperationStatus::Succeeded);
+
+    expect(app(NodeCaddyBuilder::class)->build($this->node))->toBe(NodeCaddyBuildResult::Published);
+
+    $operation = Operation::query()->where('kind', 'route.caddy_converge')->sole();
+    expect([$operation->target_type, $operation->target_id, $operation->node_id, $operation->input['reason']])
+        ->toBe(['node_route_projection', $this->node->id, $this->node->id, 'Node Caddy build']);
+    Bus::assertDispatched(StartAdmittedSwampRun::class);
+    Http::assertNothingSent();
+});
+
+it('runs the native publication while the Rust worker has no Caddy capture, even with the Route family in Rust', function (): void {
+    config(['orbit.rust_families' => 'route']);
+    Http::fake();
+    ($this->native)(OperationStatus::Succeeded);
+
+    expect(app(NodeCaddyBuilder::class)->build($this->node))->toBe(NodeCaddyBuildResult::Published)
+        ->and(Operation::query()->where('kind', 'route.caddy_converge')->count())->toBe(1);
+    Http::assertNothingSent();
+});
+
+it('fails a build whose native publication failed, with its error code', function (): void {
+    ($this->native)(OperationStatus::Failed, 'route.caddy_validate_failed');
+
+    expect(fn () => app(NodeCaddyBuilder::class)->build($this->node))
+        ->toThrow(NodeCaddyBuildException::class, 'failed: route.caddy_validate_failed.');
 });
 
 it('publishes through the Rust Caddy plan and answers its outcome', function (): void {
@@ -96,8 +149,7 @@ it('fails a build whose publication Operation failed, with its error code', func
 });
 
 it('reports a publication still running when the wait ends as pending, with its Operation', function (): void {
-    Sleep::fake(syncWithCarbon: true);
-    $operation = ($this->publication)(OperationStatus::Running);
+    ($this->native)(null);
 
     $pending = null;
     try {
@@ -106,12 +158,14 @@ it('reports a publication still running when the wait ends as pending, with its 
         $pending = $exception;
     }
 
+    $operation = Operation::query()->where('kind', 'route.caddy_converge')->sole();
     expect($pending?->operationId)->toBe($operation->id)
-        ->and($operation->fresh()->status)->toBe(OperationStatus::Running);
+        ->and($operation->status->terminal())->toBeFalse();
 });
 
 it('keeps each caller\'s own error code for a refused or failed publication', function (string $caller, ?OperationStatus $status, int $http): void {
-    ($this->publication)($status, $status === null ? null : 'config.apply_failed', $http);
+    // Refused: the Rust admission declines; failed: the native publication fails.
+    $status === null ? ($this->publication)(null, null, $http) : ($this->native)($status, 'route.caddy_apply_failed');
     $failure = null;
     try {
         match ($caller) {
@@ -182,7 +236,8 @@ it('reads the ai-router status without a snapshot when the shared cache cannot b
 });
 
 it('keeps the websocket Route publisher\'s code for a refused or failed publication', function (?OperationStatus $status, int $http): void {
-    ($this->publication)($status, $status === null ? null : 'config.apply_failed', $http);
+    // Refused: the Rust admission declines; failed: the native publication fails.
+    $status === null ? ($this->publication)(null, null, $http) : ($this->native)($status, 'route.caddy_apply_failed');
     $route = new Route(['domain' => 'ws.example.test']);
     $site = new DevelopmentSite($this->node->id, '10.44.0.7', 'default', '/home/orbit/projects/ws', '/home/orbit/projects/ws/public', null, 'ws.example.test');
 
@@ -200,8 +255,7 @@ it('keeps the websocket Route publisher\'s code for a refused or failed publicat
 })->with(['refused' => [null, 409], 'failed' => [OperationStatus::Failed, 202]]);
 
 it('answers ai-router\'s pending publication as ai_router.caddy_publication_pending with its Operation', function (): void {
-    Sleep::fake(syncWithCarbon: true);
-    $operation = ($this->publication)(OperationStatus::Running);
+    ($this->native)(null);
 
     $pending = null;
     try {
@@ -210,10 +264,47 @@ it('answers ai-router\'s pending publication as ai_router.caddy_publication_pend
         $pending = $exception;
     }
 
+    $operation = Operation::query()->where('kind', 'route.caddy_converge')->sole();
     expect($pending?->errorCode)->toBe('ai_router.caddy_publication_pending')
         ->and($pending?->status)->toBe(409)
         ->and($pending?->details)->toBe(['operation_id' => $operation->id]);
 });
+
+it('answers a setup that published even when the shared cache cannot be read', function (): void {
+    $cache = DatabaseConnection::query()->create(['slug' => 'router-cache', 'driver' => DatabaseDriver::Redis, 'host' => '10.44.0.9', 'port' => 6379, 'database' => '0']);
+    app()->instance(AiRouterCache::class, new class implements AiRouterCache
+    {
+        public function get(string $key): ?string
+        {
+            throw new RuntimeException('Could not reach shared Valkey.');
+        }
+
+        public function renameCollectorKeys(string $from, string $to): void {}
+
+        public function put(string $key, string $value, ?int $seconds = null): void {}
+    });
+
+    $status = app(EnableAiRouterAction::class)->execute(new EnableAiRouterData($this->node->id, $cache->slug, 'http://10.44.0.9:8317', 'inert-key'));
+
+    expect($status->enabled)->toBeTrue()->and($status->collectedAt)->toBeNull()
+        ->and(app(AiRouterState::class)->enabled())->toBeTrue();
+});
+
+it('keeps the taken-over Route withdrawn while the collector publication is pending, and restores it when it failed', function (bool $pending): void {
+    $route = Route::query()->create(['kind' => 'custom_proxy', 'domain' => AiRouterHostname::Value,
+        'node_id' => $this->node->id, 'publication' => 'private', 'provenance' => 'explicit', 'status' => 'pending']);
+    $route->forceFill(['status' => 'active', 'sites_published' => true])->saveQuietly();
+    RouteCustomProxy::query()->create(['route_id' => $route->id, 'node_id' => $this->node->id, 'process_id' => null,
+        'upstream' => 'http://127.0.0.1:'.AiRouterProcess::PORT]);
+    $failure = $pending ? new NodeCaddyBuildPending('edge', 41) : new NodeCaddyBuildException('edge', 'publish', 'failed');
+
+    expect(fn () => app(AiRouterRouteTakeover::class)->publish($route, $this->node,
+        static fn () => throw new ResourceOperationException($pending ? 'ai_router.caddy_publication_pending' : 'ai_router.caddy_publication_failed', 'build', 422, $failure)))
+        ->toThrow(ResourceOperationException::class);
+
+    $route->refresh();
+    expect([$route->status->value, $route->sites_published])->toBe($pending ? ['retiring', false] : ['active', true]);
+})->with(['pending' => [true], 'failed' => [false]]);
 
 it('binds the executor builder for every caller', function (): void {
     expect(app(NodeCaddyBuilds::class))->toBeInstanceOf(NodeCaddyBuilder::class);
