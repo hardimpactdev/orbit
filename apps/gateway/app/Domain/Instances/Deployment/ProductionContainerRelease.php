@@ -281,7 +281,9 @@ final readonly class ProductionContainerRelease
             }
             $name = $receipt === null ? null : substr(ValidatedData::string($release['sha']), 0, 12);
             $facts = ['deployment_id' => $locked->state['deployment_id'] ?? null, 'release' => $name, 'selected_release' => $selected,
-                'commit' => $release['sha'], 'failed_step' => null];
+                'commit' => $release['sha'], 'failed_step' => null,
+                // A rollback's restore after a failed switch: false when the restored release did not stay up.
+                ...is_bool($data['restored'] ?? null) ? ['restored' => $data['restored']] : []];
             if ($status === 'failed') {
                 $detail = ValidatedData::object($data['failure'] ?? [])['detail'] ?? null;
                 if (is_string($detail) && preg_match('/\b(deployment\.[a-z_]{1,80}):/', $detail, $match) === 1 && ($data['error_code'] ?? null) !== 'deployment.selection_unconfirmed') {
@@ -291,7 +293,7 @@ final readonly class ProductionContainerRelease
             if ($status === 'failed') {
                 $label = NativeFailedStep::label($data, ['Check release ownership', 'Build the Instance release',
                     'Clone the prepared release', 'Sleep preparation', 'Check the Instance candidate', 'Hand over the release',
-                    'Release unused candidate', 'Read the serving release']);
+                    'Release unused candidate', 'Read the serving release', 'Restore the serving release']);
                 $facts['failed_step'] = ($data['error_code'] ?? null) === 'deployment.node_capacity' ? 'preparation' : ($label === 'Check release ownership' ? 'preparation' : ($label ?? 'release'));
             }
             if ($receipt !== null && is_array($receipt['best_effort_steps'] ?? null)) {
