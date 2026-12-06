@@ -7,6 +7,7 @@ use App\Actions\Nodes\StartNodeConvergeAction;
 use App\Actions\Operations\CancelOperationAction;
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Nodes\NativeNodeRoleRemovalInput;
+use App\Domain\Nodes\NodeRoleRemovalPlanner;
 use App\Domain\Nodes\NodeRoleRemovalProjection;
 use App\Domain\Nodes\NodeRoleRemoveInput;
 use App\Domain\Nodes\RoleName;
@@ -22,6 +23,7 @@ use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\FakeRoleRemovalPlanner;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
@@ -29,6 +31,7 @@ uses(LazilyRefreshDatabase::class);
 const REMOVE_LOCK_DIGESTS = ['agent' => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'];
 
 beforeEach(function (): void {
+    app()->instance(NodeRoleRemovalPlanner::class, new FakeRoleRemovalPlanner);
     Http::preventStrayRequests();
     app()->instance(SwampDispatch::class, new class
     {
@@ -191,12 +194,20 @@ it('releases the Node lock when the removal run ends, so a converge is admitted'
     expect(removeLockConverge($this->node)->lock_key)->toBe('node:'.$this->node->id);
 })->with(['succeeded', 'failed']);
 
-it('releases the Node lock when the removal is cancelled before its run', function (): void {
+it('releases the Node lock when the engine ends a cancelled removal', function (): void {
     removeLockAssignment($this->node);
     $operation = removeLockRemove($this->node);
     expect($operation->lock_key)->toBe('node:'.$this->node->id);
 
+    // The engine owns a bound plan: the request is recorded, and the engine's cancelled outcome ends the Operation.
     app(CancelOperationAction::class)->execute($operation);
+    expect($operation->refresh()->cancel_requested_at)->not->toBeNull()
+        ->and($operation->lock_key)->toBe('node:'.$this->node->id);
+    $now = now()->getTimestampMs();
+    $operation->forceFill(['state' => [...$operation->state, 'engine' => [...$operation->state['engine'],
+        'started_ms' => $now, 'finished_ms' => $now + 1000,
+        'receipt_outcome' => ['status' => 'cancelled', 'timed_out' => false, 'failed_step' => null]]]])->save();
+    app(NodeRoleRemovalProjection::class)->applyReceipt($operation);
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Cancelled)
         ->and($operation->lock_key)->toBeNull();

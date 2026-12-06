@@ -58,6 +58,8 @@ mod guest_conn_message;
 mod guest_conn_project;
 mod guest_conn_transport;
 mod guest_file_move;
+mod guest_check;
+pub use guest_check::{guest_output_read, guest_path_clear, guest_receipt_read};
 mod guest_dotenv_merge;
 mod guest_task;
 mod busy;
@@ -1122,5 +1124,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
+        // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
+        (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
     ]
 }

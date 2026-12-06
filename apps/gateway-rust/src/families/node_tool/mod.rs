@@ -26,6 +26,7 @@ mod inventory_receipt;
 pub(crate) mod remove;
 pub(crate) mod role_relocate;
 mod role_relocate_dns;
+pub(crate) mod role_remove;
 mod roles;
 mod scope;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub(super) const ENGINE_HANDLERS: &[super::EngineHandler] = &[
     ssh_operations::HANDLER,
     inventory::HANDLER,
     agent_rekey::HANDLER,
+    role_remove::HANDLER,
     converge::HANDLER,
     remove::HANDLER,
     role_relocate::worker::HANDLER,

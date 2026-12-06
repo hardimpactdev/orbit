@@ -16,7 +16,9 @@ use App\Domain\Nodes\NodeProvisioningLock;
 use App\Domain\Nodes\NodeRoleDependencyInspector;
 use App\Domain\Nodes\NodeRoleFirewallManager;
 use App\Domain\Nodes\NodeRoleFollowUpReport;
+use App\Domain\Nodes\NodeRoleRemovalPlanner;
 use App\Domain\Nodes\RoleBaselineConverger;
+use App\Domain\Nodes\RustNodeRoleRemoval;
 use App\Domain\Nodes\Storage\NodeStorageRootPreparer;
 use App\Domain\Nodes\WorkerKnownHostsPublisher;
 use App\Domain\Operations\OperationSecretSource;
@@ -84,6 +86,7 @@ final class NodesServiceProvider extends ServiceProvider
             ),
         );
         $this->app->singleton(NodeRoleConvergeLock::class);
+        $this->app->bind(NodeRoleRemovalPlanner::class, RustNodeRoleRemoval::class);
         $this->app->singleton(ManagedUserAccountResolver::class, AgentManagedUserAccountResolver::class);
         $this->app->scoped(NodeProvisioningLock::class, NativeNodeProvisioningLock::class);
         $this->app->scoped(NodeRoleFollowUpReport::class);

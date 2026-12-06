@@ -154,12 +154,12 @@ it('reads a Node with no role and refuses it while its executor is missing, but 
         ->and($this->probes['10.45.0.2'])->toContain('127.0.0.1:2019');
 });
 
-it('gives a Linux Node with no role the firewall family and a macOS Node no executor at all', function (): void {
+it('gives a Linux Node with no role the firewall and host families and a macOS Node no executor at all', function (): void {
     $bare = parityNode('bare', '10.45.0.5');
     $mac = parityNode('mac', '10.45.0.6', RoleName::Agent);
     $mac->update(['platform' => 'macos']);
 
-    expect(NodeExecutorInput::for($bare->refresh())['enabled'] ?? null)->toBe("firewall\nproof\n")
+    expect(NodeExecutorInput::for($bare->refresh())['enabled'] ?? null)->toBe("firewall\nhost\nproof\n")
         ->and(NodeExecutorInput::for($this->first->refresh())['enabled'] ?? null)->toBe("docker\nfirewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::for($mac->refresh()))->toBeNull();
 });

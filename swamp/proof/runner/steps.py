@@ -1276,6 +1276,8 @@ def cleanup(run):
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
     for node in sorted(run.role_firewall_faults):
         role_firewall_fault(run, node, clear=True)
+    for node in sorted(getattr(run, 'caddy_faults', ())):
+        restore_caddy(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
     restore_agent_verifiers(run)
@@ -2500,6 +2502,55 @@ def restore_agent_verifiers(run):
     run.agent_verifiers.clear()
 
 
+CADDY_FAULT = """#!/bin/sh
+# proof: caddy_validate_fault. Validation fails; every other command runs the real Caddy.
+if [ "$1" = validate ]; then
+  echo 'proof: caddy validate refused by caddy_validate_fault' >&2
+  exit 1
+fi
+exec /usr/bin/caddy.proof-real "$@"
+"""
+
+
+def caddy_validate_fault(run, args):
+    """Make `caddy validate` fail on the Node `on`, so a `config.apply` of the Caddyfile fails at its validator, puts the old file
+    back and leaves the running Caddy as it was. Every other Caddy command runs the real binary. `clear: true` puts the real
+    binary back; the case's cleanup does too."""
+    node = nodes_of(run, 'caddy_validate_fault', args['on'])[0]
+    faulted = run.__dict__.setdefault('caddy_faults', set())
+    if args.get('clear'):
+        restore_caddy(run, node)
+        return []
+    done = run.fleet.sh(node, '[ -e /usr/bin/caddy.proof-real ] || mv /usr/bin/caddy /usr/bin/caddy.proof-real; '
+                              'cat > /usr/bin/caddy && chmod 755 /usr/bin/caddy', stdin_text=CADDY_FAULT)
+    if done.returncode:
+        raise Infra(f'caddy_validate_fault {node}: {done.stderr.strip()[-200:]}')
+    faulted.add(node)
+    return []
+
+
+def restore_caddy(run, node):
+    done = run.fleet.sh(node, '[ ! -e /usr/bin/caddy.proof-real ] || mv -f /usr/bin/caddy.proof-real /usr/bin/caddy')
+    if done.returncode:
+        raise Infra(f'caddy_validate_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('caddy_faults', set()).discard(node)
+
+
+def file_text(run, args):
+    """Text a file on the Node `on` holds (`has`) or does not hold (`lacks`), as plain substrings. A missing file fails `has`
+    and passes `lacks`."""
+    node = nodes_of(run, 'file_text', args['on'])[0]
+    path = str(args['path'])
+    if not path.startswith('/'):
+        raise Infra('file_text path is absolute')
+    done = run.fleet.sh(node, shlex.join(['cat', '--', path]))
+    run.evidence_text('file-' + path.strip('/').replace('/', '_') + '.txt', done.stdout)
+    text = done.stdout if done.returncode == 0 else ''
+    failures = [f'file_text {node} {path}: lacks {needle!r}' for needle in args.get('has') or [] if needle not in text]
+    failures += [f'file_text {node} {path}: holds {needle!r}' for needle in args.get('lacks') or [] if needle in text]
+    return failures
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -2509,7 +2560,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'env_file': env_file, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_file': env_file, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,
