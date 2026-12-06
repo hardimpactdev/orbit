@@ -59,6 +59,10 @@ STEPS = {
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
     'service': (('setup', 'act', 'expect'), {'on', 'name', 'state'}, set()),
+    # A systemd unit on a Node as process:create leaves it: its loaded, active and boot state, User=, and its file with Orbit's
+    # X-Orbit-Process-ID marker; `unit_plant` is an outside change to that file (a labelled case input).
+    'unit_facts': (('setup', 'expect'), {'on', 'unit'}, {'expect', 'marker'}),
+    'unit_plant': (('setup', 'act'), {'on', 'unit', 'kind'}, set()),
     'package': (('expect',), {'on', 'any'}, set()),
     'ansible_changes': (('expect',), {'operation', 'phases', 'changed'}, set()),
     'doctor': (('expect',), {'node', 'drift'}, set()),

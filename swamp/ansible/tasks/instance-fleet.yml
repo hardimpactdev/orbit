@@ -99,7 +99,8 @@
   vars:
     fleet_checkout_device:
       checkout: {type: disk, source: "{{ intent.container.workspace }}", path: "{{ intent.fleet.checkout.path }}", shift: "false"}
-    # Docker in a nested Node skips its AppArmor profile when the kernel reads AppArmor as off.
+    # Docker in a nested Node skips its AppArmor profile when the kernel reads AppArmor as off. All three nested Nodes get it:
+    # a Docker workload on the nested Gateway (Metrics placed there, for one) fails without it.
     fleet_apparmor_device:
       apparmor-off: {type: disk, source: /etc/orbit/apparmor-off, path: /sys/module/apparmor/parameters/enabled, readonly: "true"}
     # The workspace is `agent:work` (2750:2760) with files of `orbit` (1000), facts of the image. All three nested Nodes keep
@@ -234,7 +235,7 @@
     fleet_rules:
       gateway:
         devices: >-
-          {{ fleet_checkout_device | combine({'club-key': {'type': 'disk', 'source': fleet_club_folder,
+          {{ fleet_checkout_device | combine(fleet_apparmor_device, {'club-key': {'type': 'disk', 'source': fleet_club_folder,
              'path': fleet_club_mount, 'required': 'false', 'shift': 'false'}}) }}
         config: "{{ fleet_idmap | combine(fleet_autostart, fleet_environment, fleet_memory['gateway']) }}"
         files: "{{ fleet_unit_files + fleet_pool_files + fleet_marker_files + fleet_egress_files + fleet_size_files + fleet_git_files + fleet_handshake_files.gateway + fleet_boot_files }}"

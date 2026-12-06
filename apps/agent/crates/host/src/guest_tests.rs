@@ -130,6 +130,17 @@ impl System for Box {
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        // A file listing through the REST API reaches the same command table as the CLI's `incus query local:…` did.
+        if let [incus, query, path] = argv {
+            if query == "query" && path.contains("/files?") {
+                let exit = self.exec_bounded(30, &[incus.clone(), query.clone(), format!("local:{path}")], 2 * 1024 * 1024)?;
+                return if exit.code == Some(0) {
+                    String::from_utf8(exit.stdout).map_err(|error| error.to_string())
+                } else {
+                    Err("not found".to_owned())
+                };
+            }
+        }
         self.calls.borrow_mut().push(argv.to_vec());
         if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
             return Ok(json!({"type": self.kind, "status": self.status, "location": self.location, "expanded_config": self.config}).to_string());
