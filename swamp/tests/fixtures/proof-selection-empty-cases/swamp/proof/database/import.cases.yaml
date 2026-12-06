@@ -1,0 +1,3 @@
+# Fixture for swamp/tests/proof_selection_test.ts: a cases file that names its command but has no runnable cases.
+command: database:import
+cases: []
