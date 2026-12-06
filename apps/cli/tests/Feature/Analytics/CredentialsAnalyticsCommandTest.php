@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Data\GatewayProfile;
 use App\Repositories\GatewayConfigRepository;
+use App\Support\Console\StandardInputReader;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Support\Str;
 use Orbit\Sdk\Requests\Analytics\SetAnalyticsCredentialsRequest;
@@ -11,6 +12,7 @@ use Orbit\Sdk\Requests\Analytics\ShowAnalyticsCredentialsRequest;
 use Orbit\Sdk\Requests\Analytics\UnsetAnalyticsCredentialsRequest;
 use Saloon\Http\Faking\MockClient;
 use Saloon\Http\Faking\MockResponse;
+use Tests\Support\FakeStandardInput;
 
 beforeEach(function (): void {
     MockClient::destroyGlobal();
@@ -73,6 +75,26 @@ describe('analytics:credentials', function (): void {
             ->assertExitCode(0);
     });
 
+    it('reads one credential from stdin and sends only the selected update', function (array $options, array $expected): void {
+        $value = $expected[array_key_last($expected)];
+        app()->instance(StandardInputReader::class, FakeStandardInput::piped($value."\n"));
+        $mockClient = MockClient::global([SetAnalyticsCredentialsRequest::class => ($this->answer)(false)]);
+
+        $this->artisan('analytics:credentials', ['--set' => true, '--json' => true, ...$options])
+            ->doesntExpectOutputToContain($value)
+            ->assertExitCode(0);
+
+        expect($mockClient->getLastPendingRequest()?->body()->all())->toBe($expected);
+    })->with([
+        'Stats key' => [[], ['api_key' => 'fixture-stats-secret']],
+        'management email' => [['--management-email' => true], ['management_email' => 'fixture-owner@example.invalid']],
+        'management password' => [['--management-password' => true], ['management_password' => ' fixture-password ']],
+        'site Plugins token' => [
+            ['--plugins-domain' => 'shop.example.test'],
+            ['plugins_domain' => 'shop.example.test', 'plugins_token' => 'fixture-token'],
+        ],
+    ]);
+
     it('clears the stored key', function (): void {
         MockClient::global([UnsetAnalyticsCredentialsRequest::class => ($this->answer)(false)]);
 
@@ -96,6 +118,7 @@ describe('analytics:credentials', function (): void {
     });
 
     it('refuses a missing key without a terminal', function (): void {
+        app()->instance(StandardInputReader::class, FakeStandardInput::piped(''));
         $mockClient = MockClient::global();
 
         $this->artisan('analytics:credentials', ['--set' => true, '--json' => true])

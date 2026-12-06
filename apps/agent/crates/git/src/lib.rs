@@ -29,6 +29,8 @@ mod fetch;
 mod history;
 mod push;
 mod read;
+mod merge;
+pub use merge::{worktree_commit, worktree_merge, Committed, MergeFacts, Merged};
 mod snapshot;
 pub use snapshot::{worktree_snapshot, Snapshot};
 mod ref_move;
