@@ -1103,5 +1103,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
+        // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
+        (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
     ]
 }

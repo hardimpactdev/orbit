@@ -98,6 +98,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
             "docker.container.read",
             &["docker.container.read_membership"],
         ),
+        // `docker.volume.ensure` with `absent` takes `unlabelled`: an older Orbit volume of the exact name without labels.
+        (
+            7,
+            "docker.volume.ensure",
+            &["docker.volume.ensure_unlabelled"],
+        ),
         // `docker.container.read` with `presence` takes `runtime`: whether the run runs, its main process ID and its restart
         // count, from the same inspect.
         (

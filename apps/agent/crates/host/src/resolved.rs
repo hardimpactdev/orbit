@@ -59,6 +59,9 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     if !input.is_object() {
         return Err(invalid("input"));
     }
+    if input.get("state").is_some() {
+        return link_revert(system, input);
+    }
     let input: Input = parse(input)?;
     if !link_name(&input.link) {
         return Err(invalid("link"));
@@ -98,6 +101,34 @@ pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         ));
     }
     Ok(changes)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertInput {
+    link: String,
+    state: String,
+    unless_path: String,
+}
+
+/// `{"link", "state": "reverted", "unless_path"}` (feature `resolved.link.ensure_revert`): `resolvectl revert <link>`, run
+/// only while the link exists and `unless_path` is absent, the guard a Gateway DNS role keeps when its link is owned by
+/// a WireGuard DNS hook. Answers `1` when it reverted and `0` when a guard held. The command and its argument are fixed.
+fn link_revert(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    let input: RevertInput = parse(input)?;
+    if input.state != "reverted" || !link_name(&input.link) || !crate::bounded(&input.unless_path) {
+        return Err(invalid("revert: link, state reverted and an absolute unless_path"));
+    }
+    let link = input.link.as_str();
+    if system.path(&input.unless_path).symlink_metadata().is_ok()
+        || system.path(&format!("/sys/class/net/{link}")).symlink_metadata().is_err()
+    {
+        return Ok(0);
+    }
+    system
+        .change(SECONDS, &crate::strings(&["resolvectl", "revert", link]))
+        .map_err(|detail| failure("resolved.ensure_failed", link, &detail))?;
+    Ok(1)
 }
 
 fn read(system: &impl System, link: &str) -> Result<State, Failure> {

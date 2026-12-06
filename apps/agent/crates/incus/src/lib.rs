@@ -84,7 +84,7 @@ pub use image::{image_read, Image};
 pub use instance::instance_ensure;
 pub use launch::instance_launch;
 pub use local::{Local, LocalCommand};
-pub use listener::{listener_read, Listener};
+pub use listener::{listener_ensure, listener_read, Listener};
 pub use list::{volume_list, Volume, VolumeList};
 pub use network::network_ensure;
 pub use pool::{pool_read, PoolRead};
