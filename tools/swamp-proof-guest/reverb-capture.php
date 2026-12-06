@@ -66,8 +66,7 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
             $event = $frame['event'];
             if ($event === 'pusher:connection_established') {
                 $socket = json_decode($frame['data'], true, flags: JSON_THROW_ON_ERROR)['socket_id'];
-                $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => 'private-orbit', 'socket_id' => $socket]);
-                $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => 'private-orbit', 'auth' => $auth['auth']]]);
+                subscribe($ws, $gateway, $peer, $ca, $socket, 'private-orbit');
             } elseif ($event === 'pusher_internal:subscription_succeeded') {
                 touch($capture.'.ready');
             } elseif ($event === 'pusher:ping') {
@@ -83,12 +82,18 @@ function capture(string $capture, string $gateway, string $peer, string $reverbA
                 if ($operationKind !== null && $event === 'operation.created' && $frame['channel'] === 'private-orbit'
                     && ($data['data']['kind'] ?? null) === $operationKind && is_int($id) && $socket !== null && ! isset($subscribed[$id])) {
                     $channel = 'private-operation.'.$id;
-                    $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
-                    $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
+                    subscribe($ws, $gateway, $peer, $ca, $socket, $channel);
                     $subscribed[$id] = true;
                 }
             }
         }
     }
     throw new RuntimeException('Reverb disconnected');
+}
+
+
+function subscribe(StreamWebSocketClient $ws, string $gateway, string $peer, string $ca, string $socket, string $channel): void
+{
+    $auth = gatewayRequest($gateway, $peer, 'broadcasting/auth', $ca, ['channel_name' => $channel, 'socket_id' => $socket]);
+    $ws->send(['event' => 'pusher:subscribe', 'data' => ['channel' => $channel, 'auth' => $auth['auth']]]);
 }

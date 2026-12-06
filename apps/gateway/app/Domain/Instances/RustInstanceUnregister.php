@@ -55,7 +55,7 @@ final readonly class RustInstanceUnregister
     {
         $rustAdmitted = isset($input['rust_unregister']);
         // Only a removal with a saved Rust manifest can resume on the Rust worker.
-        if (! self::routeFree($input)
+        if (! $instance->placedOnAppDev() || ! self::routeFree($input)
             || (! $rustAdmitted && ($instance->status === InstanceState::Removing || ! RustInstanceAdmission::selected('instance:unregister')))) {
             return null;
         }
@@ -71,6 +71,9 @@ final readonly class RustInstanceUnregister
                 return $replay;
             }
             $current = Instance::query()->lockForUpdate()->findOrFail($instance->id);
+            if (! $current->placedOnAppDev()) {
+                throw new ResourceOperationException('operation.kind_unavailable', 'Only a host checkout development Instance can be unregistered.', 503);
+            }
             if ($current->runtime()->exists()) {
                 throw new ResourceOperationException('instance.unregister_container', 'A container Instance must be destroyed.', 409);
             }

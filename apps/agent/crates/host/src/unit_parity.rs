@@ -202,6 +202,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// even for an unloaded unit. Every property must be present.
 /// With `stability: true`, one service observation returns `active_state` and `n_restarts`, on the host or, with `at`, in a
 /// running guest (`systemd.unit.read_stability_at`).
+/// With `effective: true`, reads the loaded properties of one service, socket or timer.
 /// With `diagnostics: true`, read the service's guest-side state, result, exit status, and restart count.
 ///
 /// # Errors
@@ -253,14 +254,14 @@ pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure>
         return Err(invalid("runtime and processes cannot combine"));
     }
     if effective {
-        let service = input.unit.ends_with(".service");
-        let node_timer = at.is_none() && matches!(input.unit.rsplit_once('.'), Some((_, "timer")));
-        if runtime || input.processes || wait_idle && !service
-            || !(service || node_timer || input.unit.ends_with(".socket"))
-        {
-            return Err(invalid("effective service, socket or Node timer read"));
+        let supported = [".service", ".socket", ".timer"].into_iter().any(|suffix| input.unit.ends_with(suffix));
+        if runtime || input.processes || !supported {
+            return Err(invalid("effective service, socket or timer read"));
         }
         if wait_idle {
+            if !input.unit.ends_with(".service") {
+                return Err(invalid("wait_idle requires an effective Node service read"));
+            }
             return wait_for_idle(system, input);
         }
         return effective_snapshot(system, at.as_ref(), &input);
