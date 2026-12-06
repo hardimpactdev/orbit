@@ -170,6 +170,20 @@ The worker holds the server fence. It inspects the exact Docker run, then sends 
 
 The worker then polls `database.dump.load.read`, a read outside the journal, every 2 seconds until it answers a final state. That poll is the only engine step whose budget ends the run after it was sent. Every failure, an interrupted start or a lost load included, ends the run with `database_state` in its result and releases the fence. [Managed database import](/reference/executor#managed-database-import)
 
+## Instance environment import
+
+`POST /api/v1/instances/{instance}/environment/import` (`env:import`) runs on the engine as plan `instance.env_import.host`, with no Swamp path. PHP admission records the plan and binds the Gateway's seal recipient. A Node whose executor does not report the reads answers `409 env.executor_unavailable` before it records anything. A development container Instance answers `503 operation.kind_unavailable`.
+
+The engine reads one of three placements:
+
+- a host checkout on app-dev, as the Node user;
+- a production home on app-prod with no serving release, as the production account;
+- the serving release container, in `/srv/workspace/current` as `orbit`.
+
+**Sealed range reads.** `account.read` gives the owner's uid. `file.read` then reads the `.env` in 32 KiB ranges, each sealed to the Gateway. On the Node, a `guard` requires a plain file of that uid of at most 1 MiB. Inside the container, the first range's answer must show the same. A wrong owner, a link, a folder or a larger file fails `env.import_source_missing`. Every range must name the first range's size and SHA-256, or the import fails `env.import_unconfirmed`. The PHP projection opens the ranges, parses and stores the values.
+
+**The serving release.** The engine reads the release selection before and after the `.env` read. That selection is the `live` link's target digest, plus the whole `inventory.json` and operation record. The release must be served both times: `live` names its container, `inventory.live` is its commit, and the operation record is settled. It must also be unchanged. `incus.instance.read` checks that the container is present and running and carries the release's target and commit. Each folder down to the application must be a real folder. Any mismatch fails `env.import_unconfirmed`. [Read inside an instance](/reference/executor#inside-an-instance)
+
 ## Managed database removal
 
 The `database` entry in `ORBIT_RUST_FAMILIES` routes `DELETE /api/v1/database-connections/{database_connection}` to the Rust handler. Removing a connection without a server deletes the record at once. A managed removal on a MySQL or PostgreSQL server runs on the engine with no Swamp path. Admission requires the server's running Docker Process, an enrolled recipient and a current executor report of `database.removal.read` and `database.removal.drop`. Otherwise it answers `409 database.executor_unavailable` before it records anything. A Valkey removal gets the same refusal until Valkey has a removal action.

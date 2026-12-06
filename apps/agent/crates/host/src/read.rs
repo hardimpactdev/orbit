@@ -17,8 +17,6 @@ use crate::at::{At, Kind};
 use crate::fs::NOFOLLOW;
 use crate::{absolute, invalid, parse, Failure, System};
 
-/// `O_PATH`: the descriptor names the path itself, a link included, and opens nothing for reading.
-const PATH: i32 = 0o10_000_000;
 /// `O_NONBLOCK`: a pipe swapped in for the file never holds the open.
 const NONBLOCK: i32 = 0o4000;
 /// `O_NOATIME`: reading the bytes leaves the access time as it was. The kernel refuses it (`EPERM`) to a caller that neither
@@ -466,7 +464,7 @@ fn guest_prefix(system: &impl System, at: &At, path: &str, prefix: &[u8]) -> Res
 /// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no
 /// link on the way and no mount crossed, and the entry itself is read with [`crate::guest::read_plain`], never followed and
 /// only as a regular file of at most 1 MiB, so a link, device, FIFO or folder at the path is refused and nothing else is read.
-/// It answers no owner or mode.
+/// It answers the owner and group as the instance sees them, and the mode.
 fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
     let (parent, leaf) = crate::guest::split(shown).ok_or_else(|| failed("not a file".to_owned()))?;
@@ -476,13 +474,24 @@ fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Ran
         Some(folder) => crate::guest::read_plain(&folder, leaf, SEALED_BOUND).map_err(failed)?,
     };
     at.still(system, &guest).map_err(failed)?;
-    let bytes = match found {
+    let plain = match found {
         crate::guest::Found::Absent => return Ok(Read::Absent),
         crate::guest::Found::Other(kind) => return Err(failed(format!("content of a {kind}"))),
-        crate::guest::Found::Plain(plain) => plain.bytes,
+        crate::guest::Found::Plain(plain) => plain,
     };
-    let (sha256, content, size) = pass(&mut bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
-    Ok(Read::Inside { kind: "file", sha256: Some(sha256), uid: None, gid: None, mode: None, content, size })
+    let (sha256, content, size) = pass(&mut plain.bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
+    // The owner and group as the instance sees them (`account.read` with `at` answers the same ids), and the mode, of the
+    // descriptor the bytes came from: a caller can require the file's owner as a Node guard does.
+    let (uid, gid) = guest.guest_ids(plain.uid, plain.gid).map_err(failed)?;
+    Ok(Read::Inside {
+        kind: "file",
+        sha256: Some(sha256),
+        uid: Some(uid),
+        gid: Some(gid),
+        mode: Some(format!("{:04o}", plain.mode)),
+        content,
+        size,
+    })
 }
 
 /// The read with its range's bytes sealed to `key`, and their clear form dropped.
@@ -501,7 +510,7 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>, guard: Op
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let guard_unmet = || Failure::new("file.read_guard_unmet", "the file did not meet the read guard");
     let path = system.path(shown);
-    let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
+    let held = match crate::fs::open_path(&path) {
         Ok(held) => held,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
         Err(error) => return Err(failed(error)),
@@ -608,7 +617,7 @@ fn read_guest_entries(system: &impl System, at: &At, path: &str, pattern: &str) 
 fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
-    let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
+    let held = match crate::fs::open_path(&path) {
         Ok(held) => held,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Read::Absent),
         Err(error) => return Err(failed(error)),
