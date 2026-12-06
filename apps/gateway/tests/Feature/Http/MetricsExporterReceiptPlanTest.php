@@ -138,8 +138,16 @@ it('binds the member and Metrics Node steps under the Metrics fence, with no Swa
             'port' => '9100', 'protocol' => 'tcp', 'comment' => 'orbit:metrics-node-exporter', 'interface_in' => 'orbit', 'ensure' => 'present',
         ])
         ->and($steps['exporter-rule-1']['input']['comment'])->toBe('orbit:metrics-cadvisor')
-        ->and($steps['exporter-rule-2']['input']['comment'])->toBe('orbit:metrics-service-fpm-allow')
-        ->and($steps['exporter-rule-3']['input']['comment'])->toBe('orbit:metrics-service-caddy-allow')
+        ->and($steps['exporter-rule-2']['input'])->toMatchArray(['comment' => 'orbit:metrics-service-fpm-allow', 'ensure' => 'absent'])
+        ->and($steps['exporter-rule-3']['input'])->toMatchArray(['comment' => 'orbit:metrics-service-caddy-allow', 'ensure' => 'absent'])
+        ->and($steps['exporter-deny-fpm']['input'])->toBe([
+            'route' => false, 'action' => 'deny', 'source' => 'any', 'destination' => '10.44.0.2',
+            'port' => '9114', 'protocol' => 'tcp', 'comment' => 'orbit:metrics-service-fpm-deny', 'interface_in' => 'orbit', 'ensure' => 'absent',
+        ])
+        ->and($steps['exporter-deny-caddy']['input'])->toBe([
+            'route' => false, 'action' => 'deny', 'source' => 'any', 'destination' => '10.44.0.2',
+            'port' => '9103', 'protocol' => 'tcp', 'comment' => 'orbit:metrics-service-caddy-deny', 'interface_in' => 'orbit', 'ensure' => 'absent',
+        ])
         ->and($this->preferences->get($this->member->id))->toBe(ExporterPreference::Enabled);
     Bus::assertNotDispatched(StartAdmittedSwampRun::class);
 });

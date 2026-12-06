@@ -200,6 +200,12 @@ final readonly class RustMetricsExporterAdmission
                 ...$rule->executorTuple(), 'ensure' => $desired[$rule->shape->port],
             ]);
         }
+        foreach (['fpm', 'caddy'] as $kind) {
+            $deny = $this->firewall->metricsService($member, $metrics, $kind, false);
+            if ($desired[$deny->shape->port] === 'absent') {
+                $steps['exporter-deny-'.$kind] = self::step('ufw.ensure_rule', [...$deny->executorTuple(), 'ensure' => 'absent']);
+            }
+        }
 
         foreach (ValidatedData::stringList($service['checks']) as $index => $check) {
             $steps['check-endpoint-'.$index] = ['node' => $metrics->id, ...self::step('http.probe', ['url' => $check, 'budget_ms' => 30_000])];

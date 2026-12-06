@@ -64,6 +64,8 @@ cases:
       each port, and Prometheus scrapes app-dev without a restart while every other target stays up.
     setup:
       - cli: {run: [metrics:exporter:disable, "${app-dev.id}"], expect: {exit: 0, status: succeeded}}
+      # Case input: the pair Swamp left behind before this member stopped exposing FPM metrics.
+      - exporter_legacy_fpm_rules: {on: app-dev, source: "${app-prod.wg}", address: "${app-dev.wg}"}
       - metrics_scrape: {on: app-prod, save: before}
     act:
       - api:
@@ -87,12 +89,15 @@ cases:
           rows:
             - {comment: orbit:metrics-node-exporter, action: ALLOW, from: "${app-prod.wg}"}
             - {comment: orbit:metrics-cadvisor, action: ALLOW, from: "${app-prod.wg}"}
+          absent:
+            - {comment: orbit:metrics-service-fpm-allow}
+            - {comment: orbit:metrics-service-fpm-deny}
       - metrics_scrape: {on: app-prod, expect: {started: before, up: {app-dev: [9100, 9102]}, others_up: true}}
 
   - id: disable-after-rust-enable
     batch: metrics-exporters
     covers: [interop, disable]
-    summary: Disable withdraws the target and the tagged allows that enable installed. It keeps the unrecorded distro package and legacy untagged rules.
+    summary: Disable withdraws the target and the tagged allows that enable installed.
     act:
       - cli: {run: [metrics:exporter:disable, "${app-dev.id}"], expect: {exit: 0, status: succeeded}}
     expect:
