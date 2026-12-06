@@ -7,7 +7,7 @@ covers:
   - apps/gateway/app/Infrastructure/Nodes/{NodeAgentSshExecutor,NodeAgentFootprint}.php
   - apps/gateway/{app/Infrastructure/AgentCommands/**,database/migrations/2027_01_02_000000_add_agent_failed_pin_to_nodes.php}
   - apps/gateway/app/{Http/Controllers/Api/AgentRealtimeController,Actions/Gateway/BootstrapGatewayAction}.php
-  - {apps/gateway/app/Http/Middleware/RequireNodeAgentSecret.php,swamp/workflows/workflow-operation-node-agent-rekey.yaml}
+  - apps/gateway/app/Http/Middleware/RequireNodeAgentSecret.php
   - apps/gateway/app/{Domain/Nodes/{NodeAgentRekey*,NodeAgentPendingKey,NodeConverge*,RustNodeAgentRekey,RustNodeBaseConverge},Actions/Nodes/StartNodeConvergeAction,Console/Commands/RekeyNodeAgentCommand}.php
   - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_01_11_120000_create_node_facts_table,2027_04_03_000003_create_node_agent_rekey_transfers,2027_04_06_000001_add_agent_rekey_pending_key}.php,app/Models/NodeFact.php,app/Data/Nodes/NodeAgentData.php,app/Domain/NodeFacts/**,app/Actions/NodeFacts/**}
 ---
@@ -110,6 +110,8 @@ Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instan
 Agent `0.56.0` makes every git family call with `at` trust the order's own path (`safe.directory=<path>`, never `*`), so `agent` reads a copy whose `.git` another account owns (feature `git.at_safe_directory`), and sets up `git.history.read`, `git.worktree.read` and `git.checkout` inside an instance with fewer `incus exec` calls. Both are in the known git family, so family gates are unchanged.
 
 The next agent delivery gives `laravel.config.cache` a Node form: without `at`, it refreshes a host release's existing cache on the Node as its account, for the production environment sync. The agent reports `laravel.config.cache_node` with the host family.
+
+The same delivery adds two reads for the serving release's environment sync. `file.read` takes `dotenv_keys` with `at` and answers a guest file's key names, never a value (`file.read.guest_dotenv_keys`). `git.worktree.read` takes `tracked` and answers whether Git tracks each named path (`git.worktree.tracked`).
 
 The next agent pin adds the row 2 incus primitives in one batch: `incus.pool.read` and `incus.volume.read`, `config` on `incus.instance.ensure` (feature `incus.instance.ensure_config`), `devices` on `incus.instance.read` (feature `incus.instance.read_devices`) and `take_from` on `incus.volume.ensure` (feature `incus.volume.ensure_take`). All are in the known incus family, so family gates are unchanged.
 

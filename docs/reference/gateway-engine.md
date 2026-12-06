@@ -19,11 +19,11 @@ Operation kinds move off Swamp one at a time. The owner recorded on the Operatio
 
 The managed public Rust listener delegates signed executor traffic and PHP providers to the private `engine:worker` Unix socket. The worker holds the executor signing key and NATS credentials. The listener accepts HTTP requests from the FrankenPHP account and uses its own system account to access the mounted SQLite store and worker RPC socket. [Service accounts and sockets](/reference/gateway-recovery#start-the-rust-gateway)
 
-## Preference-only Metrics exporter Operations in the development spike
+## Metrics exporter Operations
 
-For the scoped observer-only Fleet Rollout, the Rust worker commits each Node result before dispatching to the next. PHP projects the ordered results and releases the publication lease after settlement. After `live-after`, the worker reads the agent unit's restart count (`live-restarts`) and reads it again 10 s later (`live-stable`); a Node converges only when `live-stable` is done, so an agent that systemd keeps restarting fails with `agent.observer_unhealthy`.
+An exporter change with a Metrics Node uses a Rust receipt plan across the member and scraper. Disable holds the Metrics fence and any affected Caddy publication Node. PHP binds the plan before commit after signed live reads, and Rust sends the ordered executor steps over NATS. An executor that cannot take the plan gives `metrics.executor_unavailable` (409) before admission. [Exporter ownership and retries](/reference/metrics#exporter-selection)
 
-Set `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE=1` on PHP to enable the candidate. Start the Rust `engine:worker` with the same SQLite database and `ORBIT_RUST_ENGINE_SOCKET` as PHP, and run PHP's `orbit:engine-consume` and scheduled reconciliation. The worker's private `GET /engine/local-plans` confirms it supports the plan and sees the same database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer. The candidate covers a root exporter request on a managed Linux Node with the opposite preference explicitly stored, zero Metrics assignments and no unfinished Metrics role transition. Other requests use the stock admission and workflow.
+A root exporter request with no Metrics assignment or unfinished role transition uses the preference-only plan. The PHP Gateway and Rust worker share the SQLite database and `ORBIT_RUST_ENGINE_SOCKET`. The worker confirms its plan support and the database file before PHP takes the SQLite writer. PHP rechecks eligibility under that writer.
 
 PHP writes and reads back the preference and admits a queued Operation in one transaction. It freezes the pre-start deadline, binds the Rust owner and returns the queued 202 snapshot. The binding has zero engine steps. PHP publishes the start after commit and reconciles a lost start with the same JetStream message ID. Cancellation and expiry wake the worker through a separate deadline event.
 
@@ -246,9 +246,13 @@ The engine reads one of three placements:
 
 ## Instance environment sync
 
-`POST /api/v1/instances/{instance}/environment/sync` (`env:sync`) for a host checkout or a production home runs on the engine as plan `instance.sync_environment.r1`, with no Swamp path. The serving release container keeps its control helper for now. PHP admission renders the files, reads the account, the `orbit-env` group and each target file, and binds the steps. A Node whose executor lacks an action answers `409 env.executor_unavailable`. An unreadable account, or a target that is neither absent, a link nor a plain file of the account, answers `409 env.file_unsafe`. Both refusals record nothing.
+`POST /api/v1/instances/{instance}/environment/sync` (`env:sync`) for a host checkout or a production home runs on the engine as plan `instance.sync_environment.r1`, with no Swamp path. The serving release container runs the engine's planner instead, described below. The kind has no Swamp workflow. PHP admission renders the files, reads the account, the `orbit-env` group and each target file, and binds the steps. A Node whose executor lacks an action answers `409 env.executor_unavailable`. An unreadable account, or a target that is neither absent, a link nor a plain file of the account, answers `409 env.file_unsafe`. Both refusals record nothing.
 
 The steps ensure the group, write `.env` and a planned `.env.testing` from the Node's content store as the account, set group and mode 0640, and read each file back against its SHA-256. A root account writes as root. A production home then refreshes its runtime in order: `laravel.config.cache` on the Node, `systemd.unit.signal` `SIGUSR2` to PHP-FPM, and a restart of each running Process. A failed refresh step fails `env.runtime_refresh_failed`.
+
+**The serving release.** PHP admission binds a dynamic plan with what the planner needs and no value: the Process units that restart on deploy, the keys Orbit may replace, and the SQL proxy devices the release must hold. The planner reads the release selection and the container's identity and devices, then the release record for its application folders. Before the first write it checks every folder, each `.env`'s key names (`file.read` `dotenv_keys`) and, for a planned `.env.testing`, whether Git tracks it.
+
+The planner then writes each file as `orbit` through the guarded stage-then-rename path, requiring the file it checked (`from_revision`) or none (`expect_absent`), re-caches config, restarts the web unit and each running Process unit, and reads the selection again. Nothing is rolled back: a failed run's result names the files written and not.
 
 ## Managed database removal
 
@@ -350,7 +354,7 @@ Conn destroy commits its removal and queues the Operation before the start worke
 
 ## Conn environment restart
 
-The development receipt plan for `conn.environment_restart` binds to the admitted Instance lock. It reads the container state, machine-info digest and invocation-bound service membership before publishing the guarded restart. A missing receipt keeps the order identity and lock for recovery. After a confirmed replacement invocation, the engine schedules up to 21 signed label reads and PHP projects the terminal result through the existing Conn contract. [Conn restart](/reference/conn#restart-for-the-machine-name)
+Read completed `conn.environment_restart` records through the generic Operation API. [T3 machine-name restarts](/reference/old-paths#t3-machine-name-restarts)
 
 ## PostgreSQL reader creation in the development spike
 
