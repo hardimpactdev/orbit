@@ -19,6 +19,7 @@ mod mail_update;
 mod node_service_detach;
 mod rollback;
 mod server_switch;
+mod stability;
 mod start;
 
 use super::{EngineHandler, receipt_plan};

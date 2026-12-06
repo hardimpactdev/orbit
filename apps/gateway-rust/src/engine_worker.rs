@@ -144,6 +144,7 @@ pub async fn local_plans() -> Result<Json<serde_json::Value>, StatusCode> {
         crate::families::node_tool::worker_known_hosts::PLAN,
         crate::families::node_tool::update::PLAN,
         crate::families::node_tool::agent_rekey::PLAN,
+        crate::families::node_tool::inventory::PLAN,
         crate::families::node_tool::converge::PLAN,
         crate::families::node_tool::remove::PLAN,
         crate::families::node_tool::role_relocate::worker::PLAN,

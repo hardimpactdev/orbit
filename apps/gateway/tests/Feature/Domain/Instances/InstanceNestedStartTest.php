@@ -266,6 +266,7 @@ it('binds only the Node-scoped Club content reference when a Rust start is prepa
         ->and($admission->prepare($operation))->toBeTrue();
     $state = $operation->refresh()->state;
     expect($state['engine']['receipt_plan']['intent']['rust_start']['club']['key'])->toBe(['blob' => $reference])
+        ->and($state['engine']['receipt_plan']['intent']['rust_start']['stability'])->toBeTrue()
         ->and(json_encode($state, JSON_THROW_ON_ERROR))->not->toContain($fixture)
         ->and($operation->input)->not->toHaveKey('rust_start');
 });

@@ -51,6 +51,7 @@ STEPS = {
     'artisan': (('setup', 'act'), {'run'}, {'expect', 'save'}),
     'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
+    'agent_verifier_plant': (('setup',), {'on'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -73,6 +74,9 @@ STEPS = {
     'executor_power': (('act', 'expect'), {'on', 'instance', 'operation'}, {'action'}),
     'executor_lost_result': (('act', 'expect'), {'on', 'operation'}, set()),
     'clone_fixture': (('setup',), {'repository', 'branch'}, set()),
+    # conn:environment:renew: a clone whose create registered its server (names `env`, `instance`), and the facts a renewal changes.
+    'renew_fixture': (('setup',), {'repository', 'branch'}, set()),
+    'renew_facts': (('setup', 'expect'), set(), {'expect', 'after', 'cleanup_seconds', 'save'}),
     'clone_create': (('act',), {'name', 'via'}, set()),
     'clone_create_failed': (('act',), {'name'}, set()),
     'clone_destroy': (('act',), {'name', 'via', 'sibling'}, {'fault'}),
@@ -142,13 +146,13 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'metrics_fixture', 'grafana_down', 'analytics_fixture', 'plausible_fault', 'database_plant', 'database_recipient_clear', 'ufw_concurrency', 'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'stale_fixture', 'restart_fixture', 'production_fixture', 'production_release'}
-READ_STEPS = {'production_route', 'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'database_facts', 'websocket_facts', 'agent_key', 'plausible_facts'}
+GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'executor_key', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
+READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 
@@ -358,6 +362,10 @@ def bound_names(steps, extra):
         if step.name == 'node_fixture':
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
         if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key'):
+            names.update((step.args.get('save') or {}).values())
+        if step.name == 'renew_fixture':
+            names.update(('env', 'instance'))
+        if step.name == 'renew_facts':
             names.update((step.args.get('save') or {}).values())
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])

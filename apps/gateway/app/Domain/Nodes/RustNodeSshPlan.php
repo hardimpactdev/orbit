@@ -30,9 +30,17 @@ final readonly class RustNodeSshPlan
 
     public const string Enrollment = 'node.add';
 
-    private const array Plans = [self::Inventory => 'node.base_inventory.services.v1', self::Access => 'node.ssh_access_converge.linux.v1', self::Enrollment => 'node.add.existing_mac.v1'];
+    private const array Plans = [self::Inventory => 'node.base_inventory.executor.v1', self::Access => 'node.ssh_access_converge.linux.v1', self::Enrollment => 'node.add.existing_mac.v1'];
 
-    private const string Source = '602ea76363c2d9344221c23ec1e7ee33413c63ccabab9e4c349d9f5b0c580417';
+    /** The typed reads of the services inventory (docs/reference/rollout-base-inventory.md). */
+    public const array InventoryActions = ['file.read', 'file.stat', 'file.private.match', 'platform.read', 'machine.kernel.read',
+        'machine.boot.read', 'systemd.unit.read', 'systemd.unit.executable.read', 'systemd.unit.active_list', 'package.read',
+        'docker.container.read', 'http.probe'];
+
+    /** @var list<string> */
+    public const array InventoryFeatures = ['file.read_content', 'file.read_entries', 'systemd.unit.read_runtime',
+        'systemd.unit.read_stability', 'docker.container.read_presence', 'docker.container.read_runtime', 'http.probe.expect',
+        'http.probe.status_mode'];
 
     private const string Append = 'ssh.authorized_key.ensure';
 
@@ -65,9 +73,8 @@ final readonly class RustNodeSshPlan
     /**
      * @param  array<string,mixed>  $input
      * @param  array{control_node_id:int,public_key:string,target:array{name:string,node_id:int,host:string,user:string,port:int,host_keys:?list<string>}}  $ssh
-     * @param  array{node_id:int,profile:string,target:array<string,mixed>,expected:array<string,string>,websocket_port:int,backing_containers:list<string>}|null  $inventory
      */
-    public function admit(string $kind, Node $node, array $input, array $ssh, ?string $requestId, ?array $inventory = null, ?string $verifier = null): ?Operation
+    public function admit(string $kind, Node $node, array $input, array $ssh, ?string $requestId): ?Operation
     {
         $pin = $node->ssh_host_fingerprint;
         $key = $node->ssh_host_key;
@@ -81,21 +88,13 @@ final readonly class RustNodeSshPlan
             || $pin !== 'SHA256:'.rtrim(base64_encode(hash('sha256', (string) base64_decode($key, true), true)), '=')) {
             return null;
         }
-        $access = $kind === self::Access;
-        if ($access) {
-            $signingKey = config('orbit.executor.signing_key');
-            $secret = is_string($signingKey) ? base64_decode(trim($signingKey), true) : false;
-            if ((string) $node->id !== getenv('ORBIT_RUST_NODE_SSH_ACCESS_NODE')
-                || ! is_string($secret) || strlen($secret) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES
-                || ! in_array(self::Append, app(EngineBus::class)->nodeTargetActions($node->id), true)
-                || ! in_array(self::Append, app(EngineBus::class)->nodeActions($node->id), true)
-                || ! app(ManagedNodeEligibility::class)->allows($node)) {
-                return null;
-            }
-        } elseif ($node->id !== 17 || $inventory === null || $inventory['profile'] !== 'services'
-            || count($inventory['backing_containers']) > 64
-            || ! array_all($inventory['backing_containers'], static fn (string $name): bool => strlen($name) <= 100
-                && preg_match('/\Aorbit-process-[1-9][0-9]*-[a-z0-9-]+\z/D', $name) === 1)) {
+        $signingKey = config('orbit.executor.signing_key');
+        $secret = is_string($signingKey) ? base64_decode(trim($signingKey), true) : false;
+        if ($kind !== self::Access || (string) $node->id !== getenv('ORBIT_RUST_NODE_SSH_ACCESS_NODE')
+            || ! is_string($secret) || strlen($secret) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES
+            || ! in_array(self::Append, app(EngineBus::class)->nodeTargetActions($node->id), true)
+            || ! in_array(self::Append, app(EngineBus::class)->nodeActions($node->id), true)
+            || ! app(ManagedNodeEligibility::class)->allows($node)) {
             return null;
         }
         if (! app(RustEngineWorker::class)->supportsLocalPlan(self::Plans[$kind])) {
@@ -104,25 +103,46 @@ final readonly class RustNodeSshPlan
 
         app(DirectOperation::class)->writer($kind);
         $input['rust_ssh'] = ['target' => $target, 'fingerprint' => $pin, 'public_key' => $ssh['public_key'], 'control_node_id' => $control];
-        if ($access) {
-            $input['rust_ssh']['signer_sha256'] = hash('sha256', sodium_crypto_sign_publickey_from_secretkey($secret));
-        } else {
-            unset($inventory['target']);
-            $input['rust_ssh']['inventory'] = [...$inventory, 'source_sha256' => self::Source];
-        }
+        $input['rust_ssh']['signer_sha256'] = hash('sha256', sodium_crypto_sign_publickey_from_secretkey($secret));
         $store = app(OperationStore::class);
         $operation = $store->create($kind, 'node', $node->id, $node->id, $input, 'operator', $requestId,
-            $access ? self::accountHold($node) : null, prepareNativeStart: false);
+            self::accountHold($node), prepareNativeStart: false);
         if (! $operation->wasRecentlyCreated) {
             return $operation;
         }
-        if ($access) {
-            OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => 'append-authorized-key', 'node_id' => $node->id,
-                'action' => self::Append, 'target' => (string) $node->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
-                'budget_ms' => 60_000, 'resend_ms' => 10_000]);
-        } else {
-            $input['rust_ssh']['verifier'] = Crypt::encryptString(json_encode([$operation->id, $node->id, $verifier], JSON_THROW_ON_ERROR));
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => 'append-authorized-key', 'node_id' => $node->id,
+            'action' => self::Append, 'target' => (string) $node->id, 'after' => [], 'status' => 'pending', 'sends' => 0,
+            'budget_ms' => 60_000, 'resend_ms' => 10_000]);
+        $this->bind($store, $operation, $input);
+
+        return $operation;
+    }
+
+    /** Whether the Rust engine and the Node's executor can run the services inventory's typed reads. */
+    public function inventoryAvailable(int $node): bool
+    {
+        return app(RustEngineWorker::class)->supportsLocalPlan(self::Plans[self::Inventory])
+            && app(EngineBus::class)->supportsNodePlan($node, self::InventoryActions, self::InventoryFeatures);
+    }
+
+    /**
+     * Records the inventory Operation and binds it to the Rust engine. The agent verifiers, the current one and a rekey's
+     * pending one, travel encrypted in the intent and leave it when the capture ends.
+     *
+     * @param  array<string,mixed>  $input
+     * @param  array{node_id:int,profile:string,expected:object,websocket_port:int,backing_containers:list<string>}  $inventory
+     * @param  array{0:string,1:?string}  $verifiers
+     */
+    public function admitInventory(Node $node, array $input, array $inventory, ?string $requestId, #[\SensitiveParameter] array $verifiers): Operation
+    {
+        app(DirectOperation::class)->writer(self::Inventory);
+        $store = app(OperationStore::class);
+        $operation = $store->create(self::Inventory, 'node', $node->id, $node->id, $input, 'operator', $requestId, null, prepareNativeStart: false);
+        if (! $operation->wasRecentlyCreated) {
+            return $operation;
         }
+        $input['inventory'] = [...$inventory,
+            'verifiers' => Crypt::encryptString(json_encode([$operation->id, $node->id, $verifiers], JSON_THROW_ON_ERROR))];
         $this->bind($store, $operation, $input);
 
         return $operation;

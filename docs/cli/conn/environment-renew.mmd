@@ -1,15 +1,15 @@
 sequenceDiagram
-  %% Container runtime (ADR 0250 step 3, docs/reference/development-containers.md#t3-registration-and-pairing, docs/reference/conn.md#renewal-of-an-instance-server): how Orbit keeps the Gateway's admin session on a container's T3 server. The create flow registers the server (built, steps clone-t3 (its sessions check) and clone-register of workflow-operation-instance-create). This chart is its renewal, `conn.environment_renew`, workflow-operation-conn-environment-renew. The container cannot call the Gateway, so the Gateway records the session from the run's result.
+  %% Container runtime (ADR 0250 step 3, docs/reference/development-containers.md#t3-registration-and-pairing, docs/reference/conn.md#renewal-of-an-instance-server): how Orbit keeps the Gateway's admin session on a container's T3 server. The create flow registers the server (built, steps clone-t3 (its sessions check) and clone-register of workflow-operation-instance-create). This chart is its renewal, `conn.environment_renew`. Engine flow (phase 1): the renewal runs only on the executor of the Node that runs the Instance, as one signed `conn.guest_session.issue` step; there is no Swamp path. A Node whose executor does not report the action, or a Gateway whose private worker cannot serve the plan, refuses with 409 conn.executor_unavailable before anything is recorded. The container cannot call the Gateway, so the Gateway records the session from the sealed receipt.
   %% status: built
   %% command: none · hourly tick, and POST /conn/environments/{environment_id}/renew
   %% kind: conn.environment_renew
   autonumber
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane SW icon=workflow pill=executes tone=green
-  %% lane N icon=server pill=target tone=purple
+  %% lane N icon=server pill=executes tone=green
+  %% lane C icon=server pill=target tone=purple
   participant GW as Gateway<br/>Conn layer
-  participant SW as Swamp<br/>workflow execution
-  participant N as Node<br/>the container
+  participant N as Node<br/>agent executor
+  participant C as Container<br/>T3 or Conn Server
   Note over GW: Find sessions to renew<br/>hourly · under 7 days left
   %%> When:
   %%> - each session of an active Instance's T3 server that ends within seven days, or has ended
@@ -20,36 +20,46 @@ sequenceDiagram
   %%> Limits:
   %%> - at most five a tick, the earliest end first; one a Node at a time
   %%> - after `conn.environment_stopped`, the server waits six hours
+  %%> Refuses first, recording nothing:
+  %%> - the Node's executor does not report `conn.guest_session.issue`, or the private worker cannot serve the plan: `conn.executor_unavailable` (409)
+  %%> - the runtime's agent folder is not in the current machine recipe: `conn.renewal_unavailable` (503)
   %%> Result:
-  %%> - one Operation a server, holding the server's lock; the intent has no session
+  %%> - one Operation a server, on the Instance's Node, holding the server's lock; the intent has no session
+  %%> - its one step binds the server program from the current agent folder, the guest account (2750), the environment ID and the subject `orbit-renew:<server>:<cleanup revision>`
   %%> Same tick, afterwards:
   %%> - the held sessions of Nodes (session-hold.mmd): withdraw a session whose Node lost its grant, renew each that ends within seven days, those whose last renewal failed last, admit each owed revoke while its server runs
-  GW->>SW: Start run, full intent<br/>operation-conn-environment-renew
-  SW->>N: Issue the Gateway session<br/>t3 auth session issue
-  %%> Command, over the Node's SSH account, then in the container as `agent`:
-  %%> - `t3 auth session issue --label "Orbit Gateway" --json`, into a 0600 file of the SSH account
-  %%> - the Conn Server (`conn-server`) adds `--ttl 3650d`, its about 10-year cap from 0.2.0 on, so its session is not renewed again; the TypeScript T3 server keeps its 30-day session
-  %%> Refuses first:
-  %%> - a stopped container, `conn.environment_stopped`; no container, `conn.environment_missing`
-  %%> Why no old session:
-  %%> - an ended session renews too, so a container stopped past its end comes back
-  SW->>N: Copy the session<br/>to the worker
-  SW->>SW: Store the session<br/>one authenticated read
+  GW->>N: Signed order<br/>conn.guest_session.issue
+  %%> Input:
+  %%> - the container, the server program, its home `/home/agent/.t3`, the account, the environment ID
+  %%> - the session: label `Orbit Gateway`, the subject, the scopes, `ttl` `3650d` for a Conn Server (its about 10-year cap) or `30d` for the TypeScript T3 server, and the Gateway's sealing key
+  N->>C: Find and check the guest<br/>Incus REST API
   %%> What it does:
-  %%> - removes the copy, then reads `/.well-known/t3/environment` and `/api/auth/session` at the recorded URL, the path a pairing takes
-  %%> - the id must be the recorded one, else `conn.environment_mismatch`; T3 must accept the session with `access:read` and `access:write`
-  %%> - only then stores it as a native sensitive field
-  SW->>N: Remove the copies<br/>on every path
+  %%> - reads the instance, the server and the state over the Node's Incus socket, no `incus` CLI; the container must run on this Node
+  %%> - checks the init's cgroup and namespaces, then the binary path (owned by guest root, not group- or other-writable) and `<home>/userdata/environment-id`
+  %%> Refuses:
+  %%> - `conn.binary_untrusted`, `conn.environment_changed`, `conn.guest_session_failed` (a stopped or changed guest)
+  N->>C: List, then issue<br/>exec API websockets
+  %%> Commands, as the order's account with an empty environment (`env -i`):
+  %%> - `auth session list --json`; a session with this subject fails `conn.session_issued`, so a revision never issues twice
+  %%> - `auth session issue --label "Orbit Gateway" --subject … --ttl … --scope … --json`
+  %%> Custody:
+  %%> - output travels over the exec websockets into the executor's memory (`record-output: false`), never into a file on the Node
+  %%> - the executor checks the subject and scopes, then seals `{token, expires_at}` to the Gateway; an uncertain issue is `conn.issue_outcome_unknown` and is never replayed
+  N-->>GW: Receipt<br/>session id · scopes · sealed
+  Note over GW: Prove the session
+  %%> What it does:
+  %%> - opens the sealed token, reads `/.well-known/t3/environment` and `/api/auth/session` at the recorded URL, the path a pairing takes
+  %%> - the id must be the recorded one, else `conn.environment_mismatch`; the server must accept the session until the sealed end
+  %%> - the server row must still hold the admitted environment, URL and cleanup revision, else `conn.environment_changed`
   alt the session is proven
-    SW-->>GW: Run succeeded<br/>vault key · end
-    Note over GW: Record the session
-    %%> What it does:
-    %%> - stores the session encrypted, clears the last refusal, deletes the vault copy
+    Note over GW: Store it
     %%> Result:
+    %%> - stores the session encrypted, clears the last refusal, raises the cleanup revision, clears the step's sealed output
     %%> - then admits the cleanup that revokes older `Orbit Gateway` sessions; it waits while a pairing or a held-session run that carries the old session runs
     %%> - then renews the server's held sessions that end within seven days, which waited for this session
-  else a step refused
-    SW--xGW: Run failed<br/>conn.* code
+  else the issue or the proof failed
+    Note over GW: Keep the old session
     %%> Result:
-    %%> - the old session stays; the server record keeps the code and its time, and the next tick tries again
+    %%> - the Operation fails with its `conn.*` code; the server record keeps the code and its time, and the next tick tries again
+    %%> - a proven session of a revision that changed, or of a run cancelled after the issue, goes to the owed revokes, so the server revokes it
   end

@@ -1,0 +1,165 @@
+# The cases of node:base-inventory (POST /api/v1/nodes/{node}/base-inventory and the MCP tool node-base-inventory). Format:
+# docs/reference/verification-cases. They assert outcomes and events only: the HTTP and MCP reply, the Operation and who ran
+# it, the receipt's observations of the Node (files, units, running binaries, the agent key match, the WebSocket probe) and
+# the Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# The nested Gateway Node holds the websocket role, so its profile is services, the profile that runs on the executor;
+# app-dev holds none of the inventory roles. Its executor reports the host and docker families its websocket role adds,
+# through the base converge. `agent_verifier_plant` is a case input: a planted Gateway record that stands for a rekey
+# whose new key is on the Node but not yet promoted.
+command: node:base-inventory
+chart: node/base-inventory
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "case:router-profile": "The router profile reads WireGuard, nftables and the Caddy publication; it answers node.executor_unavailable until its stacked PR adds those native reads. The refusal is covered by the admission tests."
+  "case:swamp-profile": "The swamp profile retires with Swamp and answers node.executor_unavailable; the admission tests cover the refusal."
+  "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator. The admission tests cover the 403."
+
+cases:
+
+  - id: services-capture
+    batch: base-inventory
+    covers: [main, succeeded]
+    summary: >-
+      A services capture runs on the executor and answers the receipt: platform, files with digests against the admitted
+      intent, units, the running agent and executor, the agent key match and the WebSocket probe. A keyed repeat answers the
+      same Operation.
+    setup:
+      - events_listen: {}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "nodes/${gateway.id}/base-inventory"
+              key: proof-base-inventory-1
+              save: {data.id: op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: node.base_inventory}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: error_code, equals: null}
+                  - {path: result.profile, equals: services}
+                  - {path: result.os.status, equals: ok}
+                  - {path: result.boot_id.status, equals: ok}
+                  - {path: result.agent_secret_match.status, equals: ok}
+                  - {path: result.agent_secret_match.match, equals: true}
+                  - {path: 'result.files."/etc/orbit/agent/config.toml".digest.matches_intent', equals: true}
+                  - {path: 'result.files."/etc/orbit/agent/secret".mode', equals: "0600"}
+                  - {path: 'result.files."/etc/orbit/agent/secret".digest', absent: true}
+                  - {path: 'result.files."/run/orbit-executor.sock".status', present: true}
+                  - {path: 'result.units."orbit-agent.service".active', equals: active}
+                  - {path: 'result.units."orbit-executor.service".active', equals: active}
+                  - {path: result.agent_running.status, equals: ok}
+                  - {path: result.agent_running.matches_intent, equals: true}
+                  - {path: result.executor_running.status, equals: ok}
+                  - {path: result.websocket_ready.ready, equals: true}
+                  - {path: 'result.powersync."orbit-process-264-powersync-hauzer-dev".status', present: true}
+                  - {path: result.doctor, present: true}
+        expect:
+          - database_facts:
+              operation: "${op}"
+              expect:
+                - {path: engine_owner, equals: rust}
+                - {path: swamp_run, equals: false}
+                - {path: lock_key, equals: null}
+          - events:
+              has:
+                - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+                - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+      # The same key answers the same Operation and starts no other.
+      - act:
+          - api:
+              method: POST
+              path: "nodes/${gateway.id}/base-inventory"
+              key: proof-base-inventory-1
+              expect: {status: 202, json: [{path: data.id, equals: "${op}"}], request: none}
+        expect: []
+
+  - id: mcp-capture
+    batch: base-inventory
+    covers: [main, succeeded]
+    summary: The MCP tool node-base-inventory starts the same executor capture and answers the Operation to poll.
+    act:
+      - mcp:
+          tool: node-base-inventory
+          arguments: {node: "${gateway.id}"}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json: [{path: operation.kind, equals: node.base_inventory}]
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.profile, equals: services}
+              - {path: result.agent_secret_match.match, equals: true}
+    expect:
+      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
+
+  - id: no-inventory-role
+    batch: base-inventory
+    covers: []
+    summary: A Node without a database, websocket, analytics, router or swamp role is refused and nothing is recorded.
+    act:
+      - api:
+          method: POST
+          path: "nodes/${app-dev.id}/base-inventory"
+          expect: {status: 422, code: node.base_inventory_unsupported, request: none}
+    expect: []
+
+  - id: body-refused
+    batch: base-inventory
+    covers: []
+    summary: A request body is refused before anything is recorded.
+    act:
+      - api:
+          method: POST
+          path: "nodes/${gateway.id}/base-inventory"
+          body: {path: /etc/shadow}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect: []
+
+  - id: executor-unavailable
+    batch: base-inventory-refusal
+    covers: []
+    summary: An executor without the host family cannot read the services profile; the request is refused with nothing recorded.
+    setup:
+      - executor_families: {on: gateway, without: [host]}
+    act:
+      - api:
+          method: POST
+          path: "nodes/${gateway.id}/base-inventory"
+          expect: {status: 409, code: node.executor_unavailable, request: none}
+    expect: []
+
+  - id: pending-agent-key
+    batch: base-inventory-pending
+    covers: [main, succeeded]
+    summary: >-
+      While a rekey's new key is pending, the capture still reports a matching agent key: it accepts the current or the
+      pending verifier.
+    setup:
+      # The agent stops first: its next login with the key on disk would promote the pending key.
+      - service: {on: gateway, name: orbit-agent.service, state: stop}
+      # Case input, a planted record: the Gateway's row as a rekey leaves it before its key settles. The key on the Node is
+      # the pending verifier and a planted random value the current one. The cleanup restores the row.
+      - agent_verifier_plant: {on: gateway}
+      - agent_key: {on: gateway, expect: [{path: disk, equals: pending}, {path: pending, equals: true}]}
+    act:
+      - api:
+          method: POST
+          path: "nodes/${gateway.id}/base-inventory"
+          save: {data.id: op}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.agent_secret_match.status, equals: ok}
+              - {path: result.agent_secret_match.match, equals: true}
+    expect:
+      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: swamp_run, equals: false}]}
+      - agent_key: {on: gateway, expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: leaked, equals: false}]}

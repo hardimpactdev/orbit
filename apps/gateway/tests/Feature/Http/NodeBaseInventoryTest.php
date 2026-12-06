@@ -2,23 +2,22 @@
 
 declare(strict_types=1);
 
+use App\Actions\Nodes\AdmitNodeBaseInventoryAction;
 use App\Domain\AgentView\AgentNodeView;
 use App\Domain\AgentView\AgentStateView;
 use App\Domain\AgentView\AgentViewFreshness;
 use App\Domain\AgentView\AgentViewSubscriberHealth;
-use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Nodes\NodeBaseInventoryProjection;
-use App\Infrastructure\AgentView\WebSocketClient;
-use App\Models\DatabaseServer;
+use App\Domain\Nodes\RustNodeSshPlan;
+use App\Models\Cluster;
 use App\Models\Node;
 use App\Models\NodeFact;
 use App\Models\Operation;
-use App\Models\Process as ProcessModel;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Process;
-use Illuminate\Support\Facades\Queue;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -62,72 +61,59 @@ describe('rollout base inventory HTTP admission', function (): void {
         'plain text' => ['', 'hostname'],
     ]);
 
-    it('refuses a granted Node outside the fixed rollout', function (): void {
+    it('refuses a granted Node without a database, websocket, analytics, router or swamp role', function (): void {
         $target = inventoryNode(21, '10.44.0.3');
+        $target->roles()->create(['role' => 'app-dev', 'status' => 'active']);
         $this->caller->accessibleNodes()->attach($target);
         $this->call('POST', '/api/v1/nodes/21/base-inventory', server: ['HTTP_ACCEPT' => 'application/json'])
             ->assertUnprocessable()->assertJsonPath('error.code', 'node.base_inventory_unsupported');
         expect(Operation::query()->count())->toBe(0);
     });
 
-    it('records one Node-bound intent and keeps the verifier in the private vault frame', function (int $id, string $profile): void {
-        Queue::fake();
-        config([
-            'swamp.run_token' => 'test-token', 'swamp.read_token' => 'read-token', 'swamp.address' => 'swamp.test',
-            'swamp.ca_path' => '/test/ca.pem',
-            'swamp.ssh_public_key' => 'ssh-ed25519 '.base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('k', 32)),
-        ]);
-        $frames = [];
-        $socket = Mockery::mock(WebSocketClient::class);
-        $socket->shouldReceive('connect', 'close')->andReturnNull();
-        $socket->shouldReceive('isConnected')->andReturnTrue();
-        $socket->shouldReceive('send')->once()->andReturnUsing(function (array $frame) use (&$frames): void {
-            $frames[] = $frame;
-        });
-        $socket->shouldReceive('receive')->andReturnUsing(function () use (&$frames): array {
-            $frame = end($frames);
-
-            return [['type' => 'vault.put', 'id' => $frame['id'], 'payload' => ['data' => [
-                'vaultName' => 'orbit-control-inputs', 'secretKey' => $frame['payload']['key'], 'vaultType' => 'local_encryption',
-            ]]]];
-        });
-        app()->instance(WebSocketClient::class, $socket);
-        $this->mock(LeafCertificateSigner::class, fn ($mock) => $mock->shouldReceive('rootCertificate')->andReturn("-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n"));
-        $control = inventoryNode(1, '10.44.0.1');
-        $control->roles()->create(['role' => 'swamp', 'status' => 'active']);
-        $control->roles()->create(['role' => 'gateway', 'status' => 'active']);
-        $target = inventoryNode($id, '10.44.0.3');
-        $this->caller->accessibleNodes()->attach($target);
-        $backing = [];
-        if ($id === 17) {
-            $process = ProcessModel::query()->create(['owner_type' => Node::class, 'owner_id' => $id, 'name' => 'primary-storage', 'runtime' => 'docker',
-                'runtime_config' => ['image' => 'postgres:18', 'command' => ['postgres']], 'desired_state' => 'running', 'status' => 'active', 'keep_alive' => true]);
-            DatabaseServer::query()->create(['node_id' => $id, 'process_id' => $process->id, 'slug' => 'primary-storage',
-                'driver' => 'pgsql', 'tag' => '18', 'port' => 5432, 'status' => 'active', 'root_password' => 'fixture-password']);
-            $backing[] = 'orbit-process-'.$process->id.'-primary-storage';
+    it('chooses the profile from active roles: services, then router, then swamp', function (array $roles, ?string $profile): void {
+        $node = inventoryNode(30, '10.44.0.30');
+        $cluster = Cluster::query()->create(['name' => 'inventory', 'tld' => 'test']);
+        $node->forceFill(['cluster_id' => $cluster->id])->saveQuietly();
+        foreach ($roles as $role => $status) {
+            $node->roles()->create(['role' => $role, 'status' => $status, 'cluster_id' => $role === 'router' ? $cluster->id : null]);
         }
-        $headers = ['HTTP_ACCEPT' => 'application/json', 'HTTP_IDEMPOTENCY_KEY' => 'rollout-inventory-'.$id];
+        expect(AdmitNodeBaseInventoryAction::profile($node))->toBe($profile);
+    })->with([
+        'production services Node' => [['app-dev' => 'active', 'database' => 'active', 'websocket' => 'active', 'analytics' => 'active'], 'services'],
+        'production router Node' => [['router' => 'active', 'app-prod' => 'active'], 'router'],
+        'production swamp Node' => [['swamp' => 'active'], 'swamp'],
+        'a Gateway with Swamp and Reverb' => [['gateway' => 'active', 'swamp' => 'active', 'vpn' => 'active', 'websocket' => 'active'], 'services'],
+        'a router that also runs databases' => [['router' => 'active', 'database' => 'active'], 'services'],
+        'a failed websocket role' => [['websocket' => 'failed', 'swamp' => 'active'], 'swamp'],
+        'none of the roles' => [['app-dev' => 'active', 'vpn' => 'active'], null],
+    ]);
 
-        $response = $this->call('POST', "/api/v1/nodes/{$id}/base-inventory", server: $headers);
-        expect($response->status())->toBe(202, $response->getContent());
-        $response->assertJsonPath('data.target_id', $id);
-        $operation = Operation::query()->sole();
-        $this->call('POST', "/api/v1/nodes/{$id}/base-inventory", server: $headers)
-            ->assertAccepted()->assertJsonPath('data.id', $operation->id);
+    it('refuses with node.executor_unavailable and records nothing when the executor cannot read the profile', function (string $role): void {
+        $target = inventoryNode(17, '10.44.0.3');
+        $cluster = Cluster::query()->create(['name' => 'inventory', 'tld' => 'test']);
+        $target->forceFill(['cluster_id' => $cluster->id])->saveQuietly();
+        $target->roles()->create(['role' => $role, 'status' => 'active', 'cluster_id' => $role === 'router' ? $cluster->id : null]);
+        $this->caller->accessibleNodes()->attach($target);
+        $this->call('POST', '/api/v1/nodes/17/base-inventory', server: ['HTTP_ACCEPT' => 'application/json'])
+            ->assertConflict()->assertJsonPath('error.code', 'node.executor_unavailable');
+        expect(Operation::query()->count())->toBe(0);
+    })->with(['services, without the Rust plan' => 'websocket', 'router' => 'router', 'swamp' => 'swamp']);
+
+    it('binds one Rust capture and keeps the current and pending verifiers encrypted', function (?string $pending): void {
+        $target = inventoryNode(17, '10.44.0.3');
         $verifier = hash('sha256', 'private-agent-fixture');
-        $private = json_decode($frames[0]['payload']['value'], true, flags: JSON_THROW_ON_ERROR);
-        expect($frames)->toHaveCount(1)
-            ->and($frames[0]['type'])->toBe('vault.put')
-            ->and($private['verifier'])->toBe($verifier)
-            ->and($private['admission']['operation_id'])->toBe($operation->id)
-            ->and($private['admission']['node_id'])->toBe($id)
-            ->and($private['admission']['profile'])->toBe($profile)
-            ->and($private['admission']['target']['node_id'])->toBe($id)
-            ->and($private['admission']['target']['host_keys'])->toBe(['ssh-ed25519 pinned'])
-            ->and($private['admission']['backing_containers'])->toBe($backing)
-            ->and(json_encode($operation->input))->not->toContain($verifier, 'private-agent-fixture')
-            ->and($response->getContent())->not->toContain($verifier, 'execution_secrets');
-    })->with([[4, 'router'], [17, 'services'], [209, 'swamp']]);
+        $operation = app(RustNodeSshPlan::class)->admitInventory($target, ['participant_node_ids' => [17], 'profile' => 'services'],
+            ['node_id' => 17, 'profile' => 'services', 'expected' => (object) [], 'websocket_port' => 6001, 'backing_containers' => []],
+            null, [$verifier, $pending]);
+
+        $operation->refresh();
+        $encrypted = $operation->input['inventory']['verifiers'];
+        expect($operation->state['engine'])->toMatchArray(['owner' => 'rust', 'plan' => 'node.base_inventory.executor.v1'])
+            ->and(RustNodeSshPlan::owns($operation))->toBeTrue()
+            ->and(json_decode(Crypt::decryptString($encrypted), true))->toBe([$operation->id, 17, [$verifier, $pending]])
+            ->and(json_encode($operation->input))->not->toContain($verifier)->not->toContain('private-agent-fixture')
+            ->and($operation->lock_key)->toBeNull();
+    })->with(['nothing pending' => null, 'a pending rekey key' => str_repeat('b', 64)]);
 
     it('only accepts native operation results', function (): void {
         $operation = new Operation(['kind' => 'node.base_inventory']);
