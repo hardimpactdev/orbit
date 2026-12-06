@@ -47,15 +47,16 @@ sequenceDiagram
   %%> - an item Orbit published that also sits in another collection stops the teardown before anything changes (`vault.item_shared`)
   %%> - an item at a recorded ID with another source or another installation's mark is not Orbit's: it stays and is listed
   loop each published item, one at a time
-    GW->>VW: Move to the trash<br/>journalled first
+    GW->>VW: Delete permanently<br/>journalled first
     %%> What it does:
-    %%> - journals the claim, trashes the item and confirms it from the reply; Orbit never purges an item
+    %%> - journals the claim with the item's revision, purges it with `--permanent` and confirms it from the reply
+    %%> - an item of Orbit's that is already in the trash is purged too
   end
   GW->>VW: Read the collection again
   %%> What it does:
-  %%> - settles every claim still open from this read; each trashed item must read back as trashed or gone
-  alt every item trashed
-    VW-->>GW: items in the trash
+  %%> - settles every claim still open from this read; each purged item must be gone from the live list and the trash
+  alt every item deleted
+    VW-->>GW: items gone
     Note over GW: Clear the setup<br/>backend absent
     %%> Result:
     %%> - in one transaction: the setup, the ledger and the sync state are deleted, the installation ID stays, the snapshot goes
@@ -64,9 +65,9 @@ sequenceDiagram
     VW--xGW: refused or no answer
     Note over GW: Keep the setup<br/>task failed · rerun to retry
     %%> Result:
-    %%> - only the items moved to the trash leave the ledger; the setup stays; task #5169 fails with `vault.teardown_failed`
+    %%> - only the deleted items leave the ledger; the setup stays; task #5169 fails with `vault.teardown_failed`
     %%> Retry:
-    %%> - run the same command again; it trashes what is left
+    %%> - run the same command again; it deletes what is left
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show #5169

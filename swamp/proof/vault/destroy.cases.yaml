@@ -52,7 +52,7 @@ fixtures:
 
 uncovered:
   "code:vault.worker_unavailable": "The product install always provides the CLI and the plan; the Rust tests of vault:setup prove the refusal, which teardown shares (vault_public::tests)."
-  "code:vault.teardown_failed": "Needs Vaultwarden to refuse a trash without a reply; the claim rules are proven by vault_worker::tests (a lost trash reply settled from the inventory)."
+  "code:vault.teardown_failed": "Needs Vaultwarden to refuse a delete without a reply; the claim rules are proven by vault_worker::tests (a lost purge reply settled from the live list and the trash)."
   "path:cancelled": "Needs a cancel between two removals of one run."
 
 cases:
@@ -192,18 +192,21 @@ cases:
             - {path: operation.engine_owner, equals: rust}
             - {path: configuration, equals: null}
 
-  - id: trashes-orbits-items-only
+  - id: deletes-orbits-items-only
     batch: vault-teardown
     covers: [main, succeeded]
     summary: >-
-      The teardown moves every item Orbit published to the trash, never purging, clears the setup and ledger, and leaves a marked copy
-      in another collection and another installation's item untouched.
+      The teardown permanently deletes every item Orbit published, including one a person already moved to the trash, clears the
+      setup and ledger, and leaves a marked copy in another collection and another installation's item untouched.
     setup:
       - use: configured
       - use: {fixture: source, slug: proof-t, key: proof_t, password: proof-password-t}
+      - use: {fixture: source, slug: proof-u, key: proof_u, password: proof-password-u}
       - use: published
+      - vault_plant: {trash: {source: "database-connection:${proof_u_id}"}}
       - vault_items:
-          save: {"sources.database-connection:${proof_t_id}.ids[0]": t_item}
+          expect:
+            - {path: "sources.database-connection:${proof_u_id}.trashed", equals: 1}
       - vault_plant: {item: {source: "database-connection:${proof_t_id}", password: a-copy, installation: this, collections: [Proof other collection]}}
       - vault_plant: {item: {source: "database-connection:${proof_t_id}", password: another-gateway, installation: other, collections: [orbit]}}
       - events_listen: {}
@@ -222,13 +225,15 @@ cases:
     expect:
       - vault_items:
           expect:
-            - {path: "sources.database-connection:${proof_t_id}.trashed_ids", equals: ["${t_item}"]}
+            # Gone from the trash too: Orbit's item, and the one a person trashed.
+            - {path: "sources.database-connection:${proof_t_id}.trashed", equals: 0}
+            - {path: "sources.database-connection:${proof_u_id}", absent: true}
             # The marked copy elsewhere and the other installation's item stay live.
             - {path: "sources.database-connection:${proof_t_id}.live", equals: 2}
             - {path: "sources.database-connection:${proof_t_id}.installations", equals: [other, this]}
       - vault_facts:
           operation: "${op}"
-          wrong: [proof-password-t]
+          wrong: [proof-password-t, proof-password-u]
           expect:
             - {path: operation.engine_owner, equals: rust}
             - {path: operation.local_plan, equals: vault.teardown.r1}
