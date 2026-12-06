@@ -2172,6 +2172,95 @@ def agent_plant(run, args):
     return []
 
 
+# What a Laravel candidate needs before its release serves: Orbit copies no dependencies into a clone, and its production deploy
+# runs only the steps the Instance records (docs/reference/instance-cloning#next-steps). Without them the release has no
+# vendor/, the candidate answers HTTP 500 on /up and the deploy fails at `Check the Instance candidate` with deployment.not_ready.
+PRODUCTION_STEPS = ({'name': 'composer', 'command': 'composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader',
+                     'timeout': 600},)
+# The Nodes that resolve an app-prod Route in the nested fleet: their private DNS routes the Node TLDs. The nested Gateway's own
+# resolver routes only the VPN domain (GatewayPrivateDnsResolver), so it never reads an app Route.
+ROUTE_READERS = ('app-prod', 'app-dev')
+ROUTE_SECONDS = 10
+
+
+def cli_document(run, argv, what):
+    """One JSON CLI call that must succeed: its document. A refusal or a failed Operation fails the step with its code."""
+    result = run.cli([str(item) for item in argv])
+    document = result['json'] if isinstance(result['json'], dict) else {}
+    if result['rc'] != 0 or document.get('status', 'succeeded') != 'succeeded':
+        run.failed_calls.append(failed_call(argv, result))
+        detail = document.get('failed_step') or ' '.join(terminal.plain(result.get('stderr') or '').split())[-STDERR_TAIL:]
+        raise Failed(f"{what}: exit {result['rc']}, status {document.get('status')}, code {error_code(document)} ({detail})")
+    return document
+
+
+def default_candidate(run):
+    """The fleet's one active default Instance on app-dev: the candidate a production clone starts from."""
+    app_dev = run.fleet.nodes['app-dev']['node_id']
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    found = [row['id'] for row in rows if row.get('name') == 'default' and row.get('node_id') == app_dev and row.get('status') == 'active']
+    if len(found) != 1:
+        raise Infra(f'production_release: the fleet needs one active default Instance on app-dev, found {found}')
+    return found[0]
+
+
+def route_pages(run, domain, health):
+    """The HTTP status of `https://<domain><health>` from each Route reader, without a proxy: the Route Caddy serves on app-prod."""
+    url = shlex.quote(f'https://{domain}{health}')
+    pages = {}
+    for node in ROUTE_READERS:
+        done = run.fleet.sh(node, f"curl -sS --noproxy '*' --max-time {ROUTE_SECONDS} -o /dev/null -w '%{{http_code}}' {url}",
+                            timeout=ROUTE_SECONDS + 20)
+        pages[node] = done.stdout.strip() if done.returncode == 0 else f'curl exit {done.returncode}: {done.stderr.strip()[-120:]}'
+    return pages
+
+
+def production_release(run, args):
+    """Setup: a production Instance on app-prod that serves a release, made through the public CLI only. It clones the candidate
+    (`candidate`, or the fleet's default Instance) to app-prod as `name` with the preview `preview`, records each deploy step
+    (`steps`, or composer install), deploys, and requires the Instance's Route to answer 200 on `health` from app-prod and app-dev.
+    It binds `<as>.instance`, `<as>.domain`, `<as>.release`, `<as>.commit` and `<as>.home`. Batches restore `base` afterwards."""
+    label = args['as']
+    candidate = args.get('candidate') or default_candidate(run)
+    name, preview, health = args.get('name', 'production'), args.get('preview', 'preview'), args.get('health', '/up')
+    node = run.fleet.nodes['app-prod']['node_id']
+    cloned = cli_document(run, ['instance:clone', candidate, node, name, f'--preview-name={preview}'], 'instance:clone')
+    instance = (cloned.get('result') or {}).get('instance_id')
+    if not isinstance(instance, int):
+        raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+    recorded = []
+    for step in args.get('steps') or PRODUCTION_STEPS:
+        argv = ['instance:deploy-step:create', instance, step['name'], f"--command={step['command']}", f"--timeout={step.get('timeout', 300)}"]
+        if step.get('phase'):
+            argv.append(f"--phase={step['phase']}")
+        recorded.append(cli_document(run, argv, f"instance:deploy-step:create {step['name']}").get('name'))
+    deployed = cli_document(run, ['instance:deploy', instance], 'instance:deploy')
+    release = (deployed.get('result') or {}).get('release')
+    if not release:
+        raise Failed(f'instance:deploy: no serving release: {deployed.get("result")}')
+    shown = cli_document(run, ['instance:show', instance], 'instance:show')
+    pages = route_pages(run, shown['domain'], health)
+    run.evidence_text(f'production-release-{label}.json', json.dumps(
+        {'candidate': candidate, 'instance': instance, 'steps': recorded, 'clone_operation': cloned.get('id'), 'deploy_operation': deployed.get('id'),
+         'release': release, 'domain': shown['domain'], 'home': shown.get('production_home'), 'health': health, 'pages': pages}, indent=2))
+    run.names.update({f'{label}.instance': instance, f'{label}.domain': shown['domain'], f'{label}.release': release,
+                      f'{label}.commit': (deployed.get('result') or {}).get('commit'), f'{label}.home': shown.get('production_home')})
+    return [f'production_release {label}: {shown["domain"]}{health} from {reader} answered {code}, not 200'
+            for reader, code in pages.items() if code != '200']
+
+
+def production_route(run, args):
+    """The production Instance `production_release` made as `release` still serves its Route: 200 on `health` from app-prod and
+    app-dev."""
+    label, health = args['release'], args.get('health', '/up')
+    domain = run.names.get(f'{label}.domain')
+    if not domain:
+        raise Infra(f'production_route: no production_release bound {label}')
+    pages = route_pages(run, domain, health)
+    run.evidence_text(f'production-route-{label}-{run.calls}.json', json.dumps({'domain': domain, 'health': health, 'pages': pages}, indent=2))
+    return [f'production_route {label}: {domain}{health} from {reader} answered {code}, not 200' for reader, code in pages.items() if code != '200']
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -2215,4 +2304,5 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'process_restart': clone_step('restart'), 'restart_replay': clone_step('replay'), 'restart_retry': clone_step('retry'),
                   'restart_lost_read': clone_step('read_replay'), 'restart_refused': clone_step('refused'),
                   'production_fixture': lambda run, args: clone_fixture(run, args, 'ProductionLane', 'process_control'),
-                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused')})
+                  'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused'),
+                  'production_release': production_release, 'production_route': production_route})
