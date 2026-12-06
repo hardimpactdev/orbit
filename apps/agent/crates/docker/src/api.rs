@@ -140,8 +140,14 @@ impl NodeSystem {
     /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream,
     /// including that error text, is not copied into the detail or the receipt.
     pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
+        self.pull_with_auth(path, None)
+    }
+
+    /// [`Self::pull`] with an `X-Registry-Auth` value: the registry credential, which no failure detail ever carries.
+    pub(crate) fn pull_with_auth(&self, path: &str, auth: Option<&str>) -> Result<(), Failure> {
         let fail = |detail: String| Failure::new("docker.pull_failed", detail);
-        let stream = self.send("POST", path, None, &[])?;
+        let header = auth.map(|auth| format!("X-Registry-Auth: {auth}\r\n"));
+        let stream = self.send_with("POST", path, None, header.as_deref().unwrap_or(""), &[])?;
         let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
         let head = Self::head(&mut body, "POST", path).map_err(|failure| fail(failure.detail))?;
         let code = status(&head).map_err(|detail| fail(detail.to_owned()))?;
@@ -191,12 +197,17 @@ impl NodeSystem {
     /// Connects and sends one request, within the deadline, and answers the open connection. `body` is sent after the
     /// headers and is never copied into an error.
     fn send(&self, method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> Result<UnixStream, Failure> {
+        self.send_with(method, path, content_type, "", body)
+    }
+
+    /// [`Self::send`] with `extra`, more header lines, each ending in CRLF.
+    fn send_with(&self, method: &str, path: &str, content_type: Option<&str>, extra: &str, body: &[u8]) -> Result<UnixStream, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| io_failure(method, path, &error);
         let mut stream = self.connect().map_err(io)?;
         let content_type = content_type.map_or_else(String::new, |kind| format!("Content-Type: {kind}\r\n"));
         let header = format!(
-            "{method} {path} HTTP/1.0\r\nHost: docker\r\n{content_type}Content-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.0\r\nHost: docker\r\n{content_type}{extra}Content-Length: {}\r\n\r\n",
             body.len()
         );
         let mut request = header.into_bytes();

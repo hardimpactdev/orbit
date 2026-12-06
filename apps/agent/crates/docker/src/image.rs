@@ -219,7 +219,7 @@ fn inspect(docker: &NodeSystem, name: &str, digest: &str) -> Result<Option<Inspe
 }
 
 /// A repository name: a registry and path Docker can pull, with no tag and no digest.
-fn budget(socket: Option<&str>, timeout: u64) -> Result<(), Failure> {
+pub(crate) fn budget(socket: Option<&str>, timeout: u64) -> Result<(), Failure> {
     if socket.is_some_and(|socket| {
         !socket.starts_with('/') || socket.split('/').any(|part| part == "..")
     }) {

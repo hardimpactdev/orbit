@@ -43,7 +43,7 @@ apps/gateway-rust/src/families/instance_fleet/power.rs instance:sleep instance:w
 apps/gateway-rust/src/families/instance_fleet/register.rs instance:register
 apps/gateway-rust/src/families/instance_fleet/unregister.rs instance:unregister
 apps/gateway-rust/src/families/instance_fleet/wake.rs instance:wake
-apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy websocket:app:rotate
+apps/gateway-rust/src/families/core_ops/websocket_admission.rs  websocket:app:create websocket:app:destroy websocket:app:rotate websocket:sync
 apps/gateway-rust/src/families/core_ops/websocket_admission/rotation.rs  websocket:app:rotate
 apps/gateway-rust/src/families/database/import.rs  none: database:import has no runnable fleet cases yet (swamp/proof/database/import.cases.yaml has cases: [])
 apps/gateway-rust/src/families/database/public_create.rs  database:create database:destroy
@@ -85,11 +85,16 @@ swamp/ansible/files/gateway-web/orbit-bw/**                vault:setup
 swamp/proof/websocket/app-create.cases.yaml                websocket:app:create
 swamp/proof/websocket/app-destroy.cases.yaml               websocket:app:destroy
 swamp/proof/websocket/app-rotate.cases.yaml                websocket:app:rotate
+swamp/proof/websocket/sync.cases.yaml                      websocket:sync
 # process:create of a Node-owned systemd Process on the executor (slice A1): its admission, plan and settlement.
 swamp/proof/process/create.cases.yaml                      process:create
 apps/gateway/app/Domain/Processes/RustProcessLifecycle.php  process:create
 apps/agent/crates/host/src/file.rs                         process:create
-
+# process:create of a Node Docker Process and a managed systemd environment (slice A2): the tag pull, and the sealed environment
+# the analytics replacement container shares.
+apps/agent/crates/docker/src/pull.rs                       process:create
+apps/agent/crates/docker/src/process*.rs                   analytics:update process:create
+apps/gateway-rust/src/families/core_ops/analytics_update.rs  analytics:update process:create
 # The retired proof routes answer 410 proof.retired (ADR 0277).
 apps/gateway/app/Http/Controllers/Api/RetiredProofController.php  proof:retired
 swamp/proof/proof/retired.cases.yaml                       proof:retired
@@ -160,6 +165,8 @@ swamp/ansible/files/node-ufw.py                           node:converge
 swamp/proof/node/converge.cases.yaml                      node:converge
 swamp/proof/node/agent-rekey.cases.yaml                   node:agent-rekey
 swamp/proof/node/base-inventory.cases.yaml                node:base-inventory
+swamp/proof/node/role-remove.cases.yaml                   node:role:remove
+apps/gateway-rust/src/families/node_tool/role_remove.rs  node:role:remove
 apps/gateway-rust/src/families/node_tool/inventory.rs  node:base-inventory
 apps/gateway/app/Actions/Nodes/AdmitNodeBaseInventoryAction.php  node:base-inventory
 swamp/proof/node/list.cases.yaml                          node:list

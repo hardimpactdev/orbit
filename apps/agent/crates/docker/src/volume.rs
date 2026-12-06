@@ -24,6 +24,17 @@ struct VolumeInput {
     /// Labels that mark this volume. The order names every key and value. Create writes them. A delete requires them.
     labels: BTreeMap<String, String>,
     timeout_seconds: u64,
+    /// With `absent` (feature `docker.volume.ensure_unlabelled`): a volume of this exact name that carries none of the
+    /// order's label keys is Orbit's older volume and goes too. One that names another owner in those keys stays.
+    #[serde(default)]
+    unlabelled: bool,
+}
+
+/// Whether `absent` also takes a volume of the exact name that predates Orbit's labels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unlabelled {
+    Refused,
+    Accepted,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,14 +79,20 @@ pub fn volume_ensure(input: &Value) -> Result<u32, Failure> {
     let input: VolumeInput =
         serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
-    if !labels_valid(&input.labels) {
+    if !labels_valid(&input.labels) || (input.unlabelled && input.state == Presence::Present) {
         return Err(invalid("labels"));
     }
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let found = inspect(&docker, &input.name)?;
     match input.state {
         Presence::Present => present(&docker, &input.name, &input.labels, found),
-        Presence::Absent => absent(&docker, &input.name, &input.labels, found),
+        Presence::Absent => absent(
+            &docker,
+            &input.name,
+            &input.labels,
+            found,
+            if input.unlabelled { Unlabelled::Accepted } else { Unlabelled::Refused },
+        ),
     }
 }
 
@@ -236,10 +253,22 @@ fn absent(
     name: &str,
     labels: &BTreeMap<String, String>,
     found: Option<Inspected>,
+    unlabelled: Unlabelled,
 ) -> Result<u32, Failure> {
     let Some(found) = found else { return Ok(0) };
-    // Name and labels before any delete. A volume someone else created under this name is left in place.
-    same_volume(name, labels, &found)?;
+    // Name and labels before any delete. A volume someone else created under this name is left in place. An older Orbit
+    // volume carries none of the label keys at all; with `unlabelled` its exact name is enough.
+    let older = unlabelled == Unlabelled::Accepted && labels.keys().all(|key| !found.labels.contains_key(key));
+    if older {
+        if found.name != name {
+            return Err(Failure::new(
+                "docker.volume_unrelated",
+                format!("{name} is not {}", found.name),
+            ));
+        }
+    } else {
+        same_volume(name, labels, &found)?;
+    }
     if found.ref_count > 0 || mounted(docker, name)? {
         return Err(Failure::new(
             "docker.volume_in_use",
