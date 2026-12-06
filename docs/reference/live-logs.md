@@ -116,6 +116,8 @@ The Node agent and Gateway enforce these bounds on every stream:
 Both the Node agent and the Gateway redact lines before delivery, collapsing overlapping or adjacent matches into one `[REDACTED]` marker ([text-redaction failures](/cli/activity#text-redaction-failures)):
 
 - **Agent and Gateway:** PEM blocks (spanning lines from `BEGIN` through `END`), credentials in URLs, `Authorization` and `Proxy-Authorization` headers, `Bearer` tokens, and values after secret-named keys (`API_KEY`, `password`, `db_password`, and similar).
+- **Agent and Gateway, bare tokens:** GitHub tokens that start with `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` or `github_pat_`.
+- **Agent:** JSON Web Tokens (two `eyJ` segments and a signature).
 - **Gateway:** stored Instance or Docker Process environment values of 8 characters or more, except the exact non-secret setting keys: `APP_ENV`, `APP_NAME`, `APP_DEBUG`, `APP_LOCALE`, `APP_FALLBACK_LOCALE`, `APP_FAKER_LOCALE`, `APP_TIMEZONE`, `APP_MAINTENANCE_DRIVER`, `APP_MAINTENANCE_STORE`, `BCRYPT_ROUNDS`, `LOG_CHANNEL`, `LOG_STACK`, `LOG_LEVEL`, `LOG_DEPRECATIONS_CHANNEL`, `DB_CONNECTION`, `DB_PORT`, `SESSION_DRIVER`, `SESSION_LIFETIME`, `SESSION_ENCRYPT`, `BROADCAST_CONNECTION`, `FILESYSTEM_DISK`, `QUEUE_CONNECTION`, `CACHE_STORE`, `CACHE_DRIVER`, `MAIL_MAILER`, `MAIL_PORT`, and `MAIL_ENCRYPTION`.
 
 The CLI runs a final redaction pass and renders markers in lowercase (`[redacted]`). Redaction is defense-in-depth and does not catch arbitrary personal data or encoded secrets; Node access grants control who may read logs. The `websocket` Node terminates TLS for Reverb and is trusted as part of the realtime layer.

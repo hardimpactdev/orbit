@@ -150,6 +150,8 @@ Create and Migrate place the network wait mask through a guest link order while 
 
 Set `ORBIT_RUST_RECEIPT_PLANS` to select `instance.seed_copy`, `instance.restore` or `instance.clone` on the private worker. PHP records the admitted Instance, Nodes, Operation version and locks. Seed copy binds the destination listener's certificate and WireGuard address before any copy. Each target gets its own result, and the worker retains the seed hold until outstanding signed mutation receipts settle.
 
+PHP hands each engine event and receipt to the private worker and waits up to 25 s for its answer (105 to 125 s for the SSH plans, 55 s for role relocation). The worker runs the transition inside that request, Gateway-local steps included, so the limit outlasts the slowest local step (a preview probe fails after three 5 s attempts) and stays below the 30 s ack wait of the `gateway-engine` consumer. A request PHP stops waiting for is dropped mid-run, and its step would be sent again without a result.
+
 A qualified Clone reads its host candidate, fetches as the production account and checks the application environment before publishing its pending preview. The Gateway delivers the Git credential and environment bytes through the destination Node’s content key. Only the digest enters the signed order, and the Node handles each private payload in memory for that order.
 
 Restore selects the private Route plan with one serving Node and a TLS probe. The worker seals the admin credential to each signed PostgreSQL order for the admitted Docker run. It reads database availability before Route publication, validates the staged Caddyfile as the serving account, and publishes the inode it validated. After the HTTPS probe passes, it clears only the admitted live database names whose OIDs match their journal rows. The worker seals to the Node's [database recipient key](/reference/executor#the-database-recipient-key), which its converge enrolls. [PostgreSQL credential enrollment](/reference/gateway-engine#managed-postgresql-removal-in-the-development-spike)
@@ -230,6 +232,19 @@ The private Rust worker can stage execution copies in Swamp over the authenticat
 Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
 
 Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
+## Task checks
+
+PHP admits `tasks.check` and binds a receipt plan (`tasks.check.r1`) for a baseline check of a task copy. It does so only when the Node has the [task check actions](/reference/executor#task-check-reads). Any other check shape runs through Swamp. [Baseline check](/reference/tasks#baseline-check)
+
+The worker runs the steps in order:
+
+1. It clears the scratch and snapshots the handed-off tree.
+2. It clears the receipt, starts the Project command, observes it and stops it.
+3. It reads the receipt and snapshots the tree twice.
+4. It reads the output tail and clears the scratch.
+
+The observe step carries `poll_while`. While its answer still matches, the worker reads it again every 3 s, one guest call each time. The step's own budget is 3,720 s; past it the step fails with `engine.poll_timed_out`. A cancel or failure after the start runs the stop and recovery steps. PHP projects the outcome from the step answers.
 
 ## Task pull request plans
 
