@@ -471,7 +471,7 @@ pub(crate) fn entry(
             .map(|r| {
                 (
                     r.id,
-                    data.map_or_else(|| "unverifiable".to_owned(), |d| rule_comparison(d, r)),
+                    data.map_or_else(|| "unverifiable".to_owned(), |d| rule_comparison(d, r, input.nft)),
                 )
             })
             .collect()
@@ -857,8 +857,9 @@ pub(crate) fn live_read(input: &LiveInput<'_>) -> LiveRead {
 }
 
 /// ListLiveFirewallRulesAction::matchRules() for one rule against an active report.
-fn rule_comparison(data: &Value, rule: &RuleRow) -> String {
-    comparison(data, &rule_lines(rule)).unwrap_or_else(|_| "unverifiable".to_owned())
+fn rule_comparison(data: &Value, rule: &RuleRow, nft: bool) -> String {
+    let lines = if nft { rule_lines_named(rule) } else { rule_lines(rule) };
+    comparison(data, &lines).unwrap_or_else(|_| "unverifiable".to_owned())
 }
 
 pub(crate) struct Snapshot {
@@ -1381,6 +1382,27 @@ impl Unserialize<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nftables_node_matches_operator_rules_by_their_table_name() {
+        let live = |comment: &str, source: &str, port: &str| {
+            json!({"action": "allow", "protocol": "tcp", "port": port, "destination": "any", "source_port": "any", "source": source,
+                "direction": "in", "in_interface": null, "out_interface": null, "family": "v4", "comment": comment})
+        };
+        let fact = |rules: Vec<Value>| {
+            nft_fact(&json!({"backend": "nft", "state": "applied", "live_present": true, "rules": rules}).to_string())
+        };
+        let recorded = rule(7, "6100", "10.45.0.1", "tcp");
+        let exact = fact(vec![live("orbit:rule-7", "10.45.0.1", "6100"), live("proof:stray", "10.45.0.1", "6200")]);
+        assert_eq!(rule_comparison(&exact, &recorded, true), "exact");
+        let snapshot = inspect(&exact, &rule_lines_named(&recorded)).unwrap();
+        assert_eq!(snapshot.live.iter().map(|r| r["match"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["exact", "unmanaged"]);
+        let drifted = fact(vec![live("orbit:rule-7", "10.98.0.9", "6100")]);
+        assert_eq!(rule_comparison(&drifted, &recorded, true), "drift");
+        assert_eq!(rule_comparison(&fact(vec![]), &recorded, true), "missing");
+        let absent = nft_fact(&json!({"backend": "nft", "state": "absent", "live_present": false, "rules": []}).to_string());
+        assert_eq!(inspect(&absent, &[]).unwrap().backend, "inactive");
+    }
 
     fn rule(id: i64, port: &str, source: &str, protocol: &str) -> RuleRow {
         RuleRow {
