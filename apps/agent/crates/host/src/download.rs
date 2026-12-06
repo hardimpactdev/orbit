@@ -510,7 +510,7 @@ mod tests {
             _ => None,
         };
         let debug = format!("{:?}", proxy(service).unwrap());
-        assert!(debug.contains("10.232.2.1:3128") && debug.contains(".orbit"), "{debug}");
+        assert!(debug.contains("Ipv4(10.232.2.1)") && debug.contains("Some(3128)") && debug.contains(".orbit"), "{debug}");
         assert!(proxy(|name| (name == "https_proxy").then(|| "http://lower:1".to_owned())).is_some());
         // Neither HTTP_PROXY nor ALL_PROXY applies to an HTTPS URL; an unparsable value names no proxy.
         let other = |name: &str| matches!(name, "HTTP_PROXY" | "http_proxy" | "ALL_PROXY").then(|| "http://p:1".to_owned());
