@@ -38,8 +38,8 @@ cases:
           on: gateway
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.wg}"}
       - metrics_scrape: {on: app-prod, expect: {started: before, up: {gateway: [9100, 9102]}, others_up: true}}
 
   - id: enable-after-swamp-disable
@@ -71,8 +71,8 @@ cases:
           on: app-dev
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.wg}"}
       - metrics_scrape: {on: app-prod, expect: {started: before, up: {app-dev: [9100, 9102]}, others_up: true}}
 
   - id: disable-swamp-after-rust-enable
@@ -89,8 +89,8 @@ cases:
           family: 4
           rows: []
           absent:
-            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.wg}"}
       - metrics_scrape: {on: app-prod, expect: {absent: {app-dev: [9100, 9102]}}}
 
   - id: retry-after-mid-plan-failure
@@ -127,8 +127,8 @@ cases:
           on: app-dev
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.wg}"}
       - metrics_scrape: {on: app-prod, expect: {started: restarted, up: {app-dev: [9100, 9102]}, others_up: true}}
 
   - id: enable-gateway-after-swamp-disable
@@ -155,8 +155,8 @@ cases:
           on: gateway
           family: 4
           rows:
-            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.src}"}
-            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.src}"}
+            - {to: 9100/tcp, action: ALLOW, from: "${app-prod.wg}"}
+            - {to: 9102/tcp, action: ALLOW, from: "${app-prod.wg}"}
       - metrics_scrape: {on: app-prod, expect: {started: before, up: {gateway: [9100, 9102]}, others_up: true}}
 
   - id: enable-mcp
@@ -192,6 +192,6 @@ cases:
             status: 409
             json:
               - {path: error.code, equals: metrics.executor_unavailable}
-              - {path: error.details.converge.0.node_id, equals: "${app-dev.id}"}
+              - {path: "error.details.converge[0].node_id", equals: "${app-dev.id}"}
     expect:
       - unchanged: {since: act, what: [operations]}

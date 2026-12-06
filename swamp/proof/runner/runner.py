@@ -92,6 +92,11 @@ class Run:
         node, kind = found[1], found[2]
         if kind == 'id':
             return self.fleet.nodes[node]['node_id']
+        if kind == 'wg':  # the WireGuard address the Gateway records for the Node: the source of fleet-internal rules
+            key = (node, 'wg')
+            if key not in self.sources:
+                self.sources[key] = steps.node_address(self, node)
+            return self.sources[key]
         key = (node, 6 if kind == 'src6' else 4)
         if key not in self.sources:
             self.sources[key] = self.source_of(*key)

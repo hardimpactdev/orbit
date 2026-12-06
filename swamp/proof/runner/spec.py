@@ -14,10 +14,10 @@ import yaml
 NODES = ('gateway', 'app-dev', 'app-prod')
 SECTIONS = ('setup', 'act', 'expect', 'negative')
 PLACEHOLDER = re.compile(r'\$\{([^}]+)\}')
-NODE_VALUE = re.compile(r'(%s)\.(id|src|src6)$' % '|'.join(NODES))
+NODE_VALUE = re.compile(r'(%s)\.(id|src|src6|wg)$' % '|'.join(NODES))
 # Step keys whose value is a Node name, or a list of them.
 NODE_KEYS = {'on', 'from', 'to', 'node', 'nodes', 'consumer', 'serving', 'choose'}
-NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6)\}' % '|'.join(NODES))
+NODE_PLACEHOLDER = re.compile(r'\$\{(%s)\.(id|src|src6|wg)\}' % '|'.join(NODES))
 # step -> (sections it may stand in, required keys, optional keys)
 STEPS = {
     'listener': (('setup',), {'on'}, {'proto', 'family', 'ports', 'block'}),
