@@ -36,6 +36,7 @@ mod firewall_remove;
 pub mod gateway_config;
 mod gateway_sqlite_file;
 mod gateway_sqlite_write;
+mod github_app;
 mod mcp;
 mod node_work_admission;
 mod operation_show;

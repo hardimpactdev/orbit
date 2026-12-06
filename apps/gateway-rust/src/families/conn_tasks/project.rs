@@ -1,6 +1,11 @@
 //! Gateway-local Project operation decisions and SQLite projection.
 
 mod admission;
+#[allow(
+    dead_code,
+    reason = "The project.detect plan wires the inspection library in (project.detect PR 3)"
+)]
+mod detect;
 mod forge;
 mod merge_admission;
 mod observation;
