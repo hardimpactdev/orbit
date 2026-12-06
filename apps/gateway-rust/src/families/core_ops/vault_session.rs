@@ -399,7 +399,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let device = "0F1E2D3C-4B5A-4978-8695-A4B3C2D1E0F9";
-        seed_device(home.path(), &serde_json::json!({"device_identifier": device})).unwrap();
+        seed_device(
+            home.path(),
+            &serde_json::json!({"device_identifier": device}),
+        )
+        .unwrap();
         let path = home.path().join("data.json");
         let data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
