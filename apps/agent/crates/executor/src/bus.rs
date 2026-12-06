@@ -849,6 +849,7 @@ mod tests {
             "file.read_guest_prefix",
             "file.ensure_metadata",
             "file.ensure.path_guard",
+            "file.ensure.owner_line",
             "file.sealed.ensure_numeric_owner",
             "file.sealed.ensure_recipient_base64",
             "file.private.match_numeric_owner",

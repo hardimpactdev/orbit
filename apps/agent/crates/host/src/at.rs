@@ -202,11 +202,18 @@ impl At {
         call
     }
 
+    /// What `incus query <path>` printed for `argv` (`[incus, "query", path]`), read from the Node's own Incus through its REST
+    /// API ([`System::local_incus`]) within `limit`: no process starts. The metadata comes back as JSON; a request Incus
+    /// refuses, such as an instance that is not there, is an error, as the CLI's non-zero exit was.
     pub(crate) fn query_local(system: &impl System, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
-        let [program, query, path] = argv else {
+        let [_, query, path] = argv else {
             return Err("invalid Incus query".to_owned());
         };
-        system.run_clean(limit, &[program.clone(), query.clone(), format!("local:{path}")])
+        if query != "query" {
+            return Err("invalid Incus query".to_owned());
+        }
+        let path = path.strip_prefix("local:").unwrap_or(path);
+        system.local_incus().query(path, limit)
     }
 
     /// `incus query /1.0/instances/<instance>/state?project=<project>`: `incus query` refuses `--project`, so the project goes
@@ -324,13 +331,14 @@ impl At {
 
     /// Direct child names from the Incus file API, without guest execution or content reads.
     pub(crate) fn names(&self, system: &impl System, path: &str) -> Result<Vec<String>, String> {
-        let request = format!("local:/1.0/instances/{}/files?project={}&path={}",
+        let request = format!("/1.0/instances/{}/files?project={}&path={}",
             self.instance.name, query_value(&self.instance.project), query_value(path));
-        let out = system.exec_bounded(30, &strings(&[INCUS, "query", &request]), 2 * 1024 * 1024)?;
-        if out.code != Some(0) {
+        let out = Self::query_local(system, std::time::Duration::from_secs(30), &strings(&[INCUS, "query", &request]))
+            .map_err(|_| "the guest directory could not be listed".to_owned())?;
+        if out.len() > 2 * 1024 * 1024 {
             return Err("the guest directory could not be listed".into());
         }
-        serde_json::from_slice(&out.stdout)
+        serde_json::from_str(&out)
             .map_err(|_| "the directory listing did not contain names".to_owned())
     }
 

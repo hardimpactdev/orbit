@@ -73,8 +73,12 @@ function workspaceRepositories(string $folder): string
 
 function workspaceGit(string $directory, string ...$arguments): string
 {
+    // Never fall back to the process's own folder: there Git would change the developer's checkout (its origin remote among others).
+    if (! is_dir($directory)) {
+        throw new RuntimeException("The Git fixture folder {$directory} is missing.");
+    }
     $process = new LocalProcess(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'init.defaultBranch=main', ...$arguments],
-        is_dir($directory) ? $directory : null, ['HOME' => sys_get_temp_dir(), 'GIT_CONFIG_NOSYSTEM' => '1']);
+        $directory, ['HOME' => sys_get_temp_dir(), 'GIT_CONFIG_NOSYSTEM' => '1']);
     $process->mustRun();
 
     return $process->getOutput();
