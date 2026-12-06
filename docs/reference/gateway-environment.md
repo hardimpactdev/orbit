@@ -30,7 +30,7 @@ Set `ORBIT_RUST_DIRECT_BROADCAST=true` when switching a family to Rust after its
 
 ### Task cancel writer
 
-The Rust engine worker serves the private Task cancel writer. Its start script sets `ORBIT_RUST_TASK_CANCEL_SOCKET` to `task-cancel.sock` in the worker's runtime directory, for the worker only. PHP's `ORBIT_RUST_TASK_CANCEL_SOCKET` defaults to `/run/orbit-gateway-rust-worker/task-cancel.sock` when the worker unit is installed, and to empty otherwise.
+The Rust engine worker serves the private Task cancel writer. Its start script sets `ORBIT_RUST_TASK_CANCEL_SOCKET` to `task-cancel.sock` in the worker's runtime directory, for the worker only. PHP's `ORBIT_RUST_TASK_CANCEL_SOCKET` defaults to `/run/orbit-gateway-rust-worker/task-cancel.sock` when the worker unit is installed, and to empty otherwise. When nothing accepts that socket (the worker is not serving), PHP records the cancel itself. A writer that took the request and failed answers `tasks.cancel_writer_unavailable` (503); it reopens its database connection for the next request.
 
 `ORBIT_RUST_TASK_CANCEL_STORE` defaults to empty. PHP then pins the writable SQLite file it has open by that file's own `device:inode`, and the writer refuses a pin that is not its own open file. Set it only to require one file, as `device:inode` from `stat -Lc '%d:%i'`. Both processes need the same account, canonical database path and `ORBIT_HOME`, as the worker and PHP have.
 

@@ -56,6 +56,10 @@ final readonly class RustTaskCancel
             'caller' => $caller, 'request_id' => $requestId, 'peer' => $peer,
             'key' => $this->keys->key, 'fingerprint' => $this->keys->fingerprint, 'store' => $store,
         ]);
+        // No writer answered the connect, so nothing was sent: PHP records this cancel itself.
+        if ($answer === null) {
+            return null;
+        }
         $outcome = $answer['outcome'] ?? null;
         $id = $answer['id'] ?? null;
         if ($outcome === 'idempotency_conflict') {
@@ -81,23 +85,29 @@ final readonly class RustTaskCancel
         return $receipt;
     }
 
-    /** @param array<string,mixed> $input
-     * @return array<string,mixed>
+    /**
+     * Null when no writer accepted the connection (the worker is not serving, or the socket is gone): nothing was sent. Any failure
+     * after that is unavailable, because the writer may have recorded the cancel.
+     *
+     * @param  array<string,mixed>  $input
+     * @return array<string,mixed>|null
      */
-    private function exchange(string $path, NativeTaskExecutionLock $execution, int $group, array $input): array
+    private function exchange(string $path, NativeTaskExecutionLock $execution, int $group, array $input): ?array
     {
         $socket = socket_create(AF_UNIX, SOCK_STREAM, 0);
         if ($socket === false) {
-            throw $this->unavailable();
+            return null;
         }
         try {
             $frame = json_encode($input, JSON_THROW_ON_ERROR)."\n";
             if (! socket_set_option($socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 2, 'usec' => 0])
                 || ! socket_set_option($socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 8, 'usec' => 0])
-                || ! @socket_connect($socket, $path)
-                || @socket_sendmsg($socket, ['iov' => ['L'], 'control' => [
-                    ['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$execution->share($group)]],
-                ]]) !== 1 || @socket_write($socket, $frame) !== strlen($frame)) {
+                || ! @socket_connect($socket, $path)) {
+                return null;
+            }
+            if (@socket_sendmsg($socket, ['iov' => ['L'], 'control' => [
+                ['level' => SOL_SOCKET, 'type' => SCM_RIGHTS, 'data' => [$execution->share($group)]],
+            ]]) !== 1 || @socket_write($socket, $frame) !== strlen($frame)) {
                 throw $this->unavailable();
             }
             $reply = '';
