@@ -57,7 +57,9 @@ final readonly class ForgeSettings
         }
         $plain = $this->layout->isPlainCheckout();
         // A plain checkout's `.env` may be a bind mount; SwampReaderEnvironment then rewrites it in place.
-        $environment = new SwampReaderEnvironment($this->layout, path: $plain ? ForgeUrls::environmentPath($this->layout) : null, rename: $this->rename);
+        // Its backups go to storage: a plain checkout's `apps/gateway/` is a Git workspace, and the backup holds the env's secrets.
+        $environment = new SwampReaderEnvironment($this->layout, path: $plain ? ForgeUrls::environmentPath($this->layout) : null, rename: $this->rename,
+            backups: $plain ? storage_path('app/env-backups') : null);
 
         return $this->lock->run(fn (): string => $environment->replace($environment->contents(), $origins));
     }

@@ -16,7 +16,11 @@ use Illuminate\Support\Facades\Http;
 uses(LazilyRefreshDatabase::class);
 
 beforeEach(fn () => ForgeUrls::flush());
-afterEach(fn () => ForgeUrls::flush());
+afterEach(function (): void {
+    ForgeUrls::flush();
+    // Each plain-checkout write leaves a private backup in storage; these hold only the fixture env.
+    array_map(unlink(...), glob(storage_path('app/env-backups/.env.before-swamp-*')) ?: []);
+});
 
 /** A plain-checkout Gateway (as a nested fleet's) whose own `.env` holds `$contents`; the layout and lock point at it. */
 function forgeCheckout(string $contents = "APP_NAME=Orbit\nAPP_KEY=base64:keep\n", int $mode = 0600): string
@@ -133,6 +137,11 @@ it('writes only the forge settings to a plain checkout env and resets them', fun
     expect(file_get_contents($path))->toBe("APP_NAME=Orbit\nORBIT_GITHUB_API_URL=http://127.0.0.1:18080\nAPP_KEY=base64:keep\nORBIT_PACKAGIST_URL=http://127.0.0.1:18081\n")
         ->and(fileperms($path) & 0777)->toBe(0600)
         ->and(file_get_contents($backup))->toBe("APP_NAME=Orbit\nORBIT_GITHUB_API_URL=https://api.github.com\nAPP_KEY=base64:keep\n")
+        // A plain checkout's folder is a Git workspace: the backup, which holds the env's secrets, goes to storage.
+        ->and(dirname($backup))->toBe(storage_path('app/env-backups'))
+        ->and(fileperms(dirname($backup)) & 0777)->toBe(0700)
+        ->and(fileperms($backup) & 0777)->toBe(0600)
+        ->and(glob(dirname($path).'/.env.before-swamp-*'))->toBe([])
         ->and(ForgeUrls::overrides())->toBe(['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080', 'ORBIT_PACKAGIST_URL' => 'http://127.0.0.1:18081']);
 
     app(ForgeSettings::class)->reset();
@@ -157,6 +166,8 @@ it('rewrites a bind-mounted env in place when rename(2) answers EBUSY, and reade
         ->and(fileperms($path) & 0777)->toBe(0600)
         ->and(file_get_contents($path))->toBe("APP_NAME=Orbit\nAPP_KEY=base64:keep\nORBIT_GITHUB_API_URL=http://127.0.0.1:18081\n")
         ->and(file_get_contents($backup))->toBe("APP_NAME=Orbit\nAPP_KEY=base64:keep\n")
+        ->and(dirname($backup))->toBe(storage_path('app/env-backups'))
+        ->and(glob(dirname($path).'/.env.before-swamp-*'))->toBe([])
         ->and(glob(dirname($path).'/.gateway.env.swamp-*'))->toBe([])
         ->and(ForgeUrls::github())->toBe('http://127.0.0.1:18081');
 });

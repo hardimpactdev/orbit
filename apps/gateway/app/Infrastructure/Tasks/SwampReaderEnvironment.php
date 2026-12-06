@@ -18,7 +18,8 @@ final readonly class SwampReaderEnvironment
 
     /**
      * `$path` names another env file than the layout's shared one: a plain checkout's own `.env` (ForgeSettings). `$rename` replaces
-     * rename(2) in tests; it returns null on success, 'busy' for EBUSY and 'failed' otherwise.
+     * rename(2) in tests; it returns null on success, 'busy' for EBUSY and 'failed' otherwise. `$backups` puts the private backup in
+     * that folder instead of next to the env file: a plain checkout's `apps/gateway/` is a Git workspace, so its backups go to storage.
      *
      * @param  (Closure(string, string): ?string)|null  $rename
      */
@@ -27,6 +28,7 @@ final readonly class SwampReaderEnvironment
         private string $guestProjection = '/opt/orbit-gateway-environment',
         private ?string $path = null,
         private ?Closure $rename = null,
+        private ?string $backups = null,
     ) {}
 
     public function contents(): string
@@ -115,12 +117,12 @@ final readonly class SwampReaderEnvironment
             throw new RuntimeException('Install Gateway credentials on the host.');
         }
         $suffix = now()->utc()->format('Ymd\THis\Z').'-'.bin2hex(random_bytes(8));
-        $backup = $path.'.before-swamp-'.$suffix;
+        $backup = $this->backups === null ? $path.'.before-swamp-'.$suffix : $this->backupFolder().'/'.basename($path).'.before-swamp-'.$suffix;
         $temporary = dirname($path).'/.gateway.env.swamp-'.$suffix;
         $this->writePrivate($backup, $original);
         try {
             $this->writePrivate($temporary, $updated);
-            $this->publish($temporary, $path, $original);
+            $this->publish($temporary, $path, $original, $backup);
         } finally {
             if (is_file($temporary)) {
                 @unlink($temporary);
@@ -139,7 +141,7 @@ final readonly class SwampReaderEnvironment
         }
     }
 
-    private function publish(string $temporary, string $path, #[\SensitiveParameter] string $original): void
+    private function publish(string $temporary, string $path, #[\SensitiveParameter] string $original, string $backup): void
     {
         $directory = dirname($path).'/.gateway-release-environment';
         clearstatcache(true, $directory);
@@ -152,7 +154,7 @@ final readonly class SwampReaderEnvironment
                 if ($contents === false) {
                     throw new RuntimeException('Cannot publish the host settings.');
                 }
-                $this->rewrite($path, $contents);
+                $this->rewrite($path, $contents, $backup);
                 @unlink($temporary);
             } elseif ($failure !== null) {
                 throw new RuntimeException('Cannot publish the host settings.');
@@ -209,17 +211,34 @@ final readonly class SwampReaderEnvironment
         return str_contains(error_get_last()['message'] ?? '', 'Device or resource busy') ? 'busy' : 'failed';
     }
 
-    /** Replace the contents of the existing file, keeping its inode, owner and mode. */
-    private function rewrite(string $path, #[\SensitiveParameter] string $contents): void
+    /** The private backup folder, made 0700 when missing. */
+    private function backupFolder(): string
+    {
+        $folder = (string) $this->backups;
+        $mask = umask(0077);
+        try {
+            if (! is_dir($folder) && ! @mkdir($folder, 0700, true) && ! is_dir($folder)) {
+                throw new RuntimeException('Cannot create the private env backup folder.');
+            }
+        } finally {
+            umask($mask);
+        }
+        $this->privateDirectory($folder);
+
+        return $folder;
+    }
+
+    /** Replace the contents of the existing file, keeping its inode, owner and mode. A failure names the backup to restore. */
+    private function rewrite(string $path, #[\SensitiveParameter] string $contents, string $backup): void
     {
         $handle = @fopen($path, 'r+');
         if ($handle === false) {
-            throw new RuntimeException('Cannot rewrite the host settings.');
+            throw new RuntimeException("Cannot rewrite the host settings; the previous file is unchanged, its backup is {$backup}.");
         }
         try {
             if (! flock($handle, LOCK_EX) || ! ftruncate($handle, 0) || ! rewind($handle)
                 || fwrite($handle, $contents) !== strlen($contents) || ! fflush($handle) || ! fsync($handle)) {
-                throw new RuntimeException('Cannot rewrite the host settings.');
+                throw new RuntimeException("Cannot rewrite the host settings; restore {$path} from {$backup}.");
             }
         } finally {
             flock($handle, LOCK_UN);

@@ -8,6 +8,7 @@ use App\Domain\Forges\ForgeSettings;
 use App\Domain\Forges\ForgeUrls;
 use Illuminate\Console\Command;
 use InvalidArgumentException;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -60,8 +61,12 @@ final class GatewayForgesCommand extends Command
             $this->error($exception->getMessage());
 
             return self::INVALID;
+        } catch (RuntimeException $exception) {
+            // Our own messages name paths only, never the env file's contents: a failed in-place rewrite names its backup.
+            $this->error($exception->getMessage().' Run it on the Gateway host as the Gateway account; the env file must be private (0600) and the release lock free.');
+
+            return self::FAILURE;
         } catch (Throwable) {
-            // The env file holds credentials: never print an exception that might quote it.
             $this->error('The forge settings were not changed. Run it on the Gateway host as the Gateway account; the env file must be private (0600) and the release lock free.');
 
             return self::FAILURE;
