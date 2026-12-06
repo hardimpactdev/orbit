@@ -276,3 +276,54 @@ Deno.test("a 64-hex credential printed in colour is redacted, and plain output s
     );
     assertEquals(redactText("plain output, no secrets\n"), "plain output, no secrets\n");
 });
+
+Deno.test("a 64-hex credential joined to the next word by a stripped colour code is redacted", () => {
+    const hex = "a1".repeat(32);
+    assertEquals(redactText(hex + "\x1b[0mfoo"), "[REDACTED]foo");
+});
+
+Deno.test("two 64-hex credentials joined by a stripped colour code are both redacted", () => {
+    const first = "a1".repeat(32);
+    const second = "b2".repeat(32);
+    assertEquals(
+        redactText(first + "\x1b[0m" + second),
+        "[REDACTED][REDACTED]",
+    );
+});
+
+Deno.test("a 64-hex credential after the tput sgr0 charset reset is redacted", () => {
+    const hex = "c3".repeat(32);
+    assertEquals(redactText("key \x1b(B\x1b[m" + hex + " end"), "key [REDACTED] end");
+    assertEquals(redactText("\x1b)0\x1b7" + hex + "\x1b8"), "[REDACTED]");
+    assertEquals(redactText("x\x1b]0;title\x07" + hex), "x]0;title\x07[REDACTED]");
+});
+
+Deno.test("a GitHub token after a colour code that follows a word is redacted", () => {
+    const token = "ghp_" + "A".repeat(36);
+    assertEquals(redactText("got\x1b[32m" + token + "\x1b[0m"), "got[REDACTED]");
+});
+
+Deno.test("plain output without escapes passes through byte for byte, CRLF included", () => {
+    const plain = "line one\r\nline two: done\r\n\r\nsha 1234\n";
+    assertEquals(redactText(plain), plain);
+});
+
+Deno.test("a GitHub token wrapped in a coloured console error box is redacted on every line", () => {
+    const lines = ["", "ghs_AAAAAAAAAAAAAAAAAAAA_eyJhbGciOi.sig-na", "ture_ok", ""];
+    const box = (open: string, close: string) =>
+        lines.map((s) => open + "  " + s.padEnd(40) + "  " + close + "\n").join("");
+    const out = redactText(box("\x1b[37;41m", "\x1b[39;49m"));
+    assertEquals(out.includes("ture_ok"), false, out);
+    assertEquals(out.includes("ghs_"), false, out);
+    // The same box without colour redacts the same way.
+    assertEquals(out, redactText(box("", "")));
+    assertEquals(redactText(box("", "").replaceAll("\n", "\r\n")).includes("ture_ok"), false);
+});
+
+Deno.test("a GitHub token or JWT cut by a colour code inside it is redacted in full", () => {
+    const token = "ghp_" + "A".repeat(16) + "\x1b[1m" + "A".repeat(20) + "\x1b[0m";
+    assertEquals(redactText("got " + token + " end"), "got [REDACTED] end");
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxw\x1b[01;31mRJSMeKKF2QT4fwpM\x1b[m";
+    assertEquals(redactText("token " + jwt + " end"), "token [REDACTED] end");
+    assertEquals(redactText("ey\x1b[1mJabcdefghij.eyJabcdefghij.sig"), "[REDACTED]");
+});
