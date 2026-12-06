@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Instances;
 
+use App\Domain\AppDev\RuntimeConvergenceException;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
@@ -17,6 +18,7 @@ use App\Domain\Operations\OperationOutcome;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessInstanceOperation;
 use App\Domain\Processes\ProcessLifecycleInput;
+use App\Domain\Projects\ProjectType;
 use App\Domain\Routes\RouteStatus;
 use App\Domain\Schedules\ScheduleInstanceOperation;
 use App\Domain\Schedules\ScheduleOperationCompletion;
@@ -92,16 +94,24 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
             $steps = OperationEngineStep::query()->where('operation_id', $operation->id);
             if ($status === 'succeeded') {
                 $result = ValidatedData::object($outcome['result'] ?? null);
+                // On the candidate's branch the clone holds the candidate's commit; another branch names no candidate commit.
+                $sameBranch = $operation->input['branch'] === data_get($operation->input, 'candidate.branch');
                 if (($result['ready'] ?? false) !== true || ($result['instance_id'] ?? null) !== $operation->target_id
                     || ($result['branch'] ?? null) !== $operation->input['branch']
-                    || ($result['commit'] ?? null) !== ($result['candidate_commit'] ?? null)
+                    || ($result['candidate_commit'] ?? null) !== ($sameBranch ? ($result['commit'] ?? null) : null)
                     || ! is_string($result['commit'] ?? null)
                     || preg_match('/\A[a-f0-9]{40}(?:[a-f0-9]{24})?\z/D', $result['commit']) !== 1
-                    || ! (clone $steps)->where('name', 'probe-0')->where('status', 'done')->exists()
+                    || (isset($operation->input['route_id']) && ! (clone $steps)->where('name', 'probe-0')->where('status', 'done')->exists())
                     || (clone $steps)->where('status', '!=', 'done')->exists()) {
                     throw new ResourceOperationException('operation.result_invalid', 'The clone receipts are incomplete.', 422);
                 }
-                $data['result'] = $result;
+                try {
+                    $profile = $this->profile($operation, ValidatedData::object($result['profile'] ?? null));
+                    $data['result'] = [...$result, 'php_version' => $profile->phpVersion, 'laravel' => $profile->laravel];
+                } catch (RuntimeConvergenceException $refusal) {
+                    $data = [...$data, 'status' => 'failed', 'error_code' => $refusal->errorCode,
+                        'failure' => ['failed_step' => 'Prepare the source', 'stderr_recorded' => false]];
+                }
             } elseif (($outcome['timed_out'] ?? false) === true) {
                 $data['error_code'] = 'operation.timed_out';
             } elseif ($status === 'failed') {
@@ -117,6 +127,9 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
                 $data['error_code'] = is_string($code) ? $code : 'instance.clone_failed';
                 $data['failure'] = ['failed_step' => $label, 'stderr_recorded' => false];
             }
+            // A preview site written before the failure stays recorded as published, so that destroying the Instance withdraws it.
+            $data['preview_published'] = OperationEngineStep::query()->where('operation_id', $operation->id)
+                ->where('name', 'like', 'site-%-caddy')->where('status', 'done')->exists();
             $this->apply($operation, $data);
         });
     }
@@ -132,7 +145,7 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
             $projected = $this->direct->project($operation, $data, $result);
             if (! $terminal) {
                 // An active Instance needs its authoritative Route, so the preview Route serves first.
-                $this->completePreviewRoute($operation, $projected);
+                $this->completePreviewRoute($operation, $projected, $data);
                 $instance = Instance::query()->lockForUpdate()->findOrFail($operation->target_id);
                 if ($projected->status === OperationStatus::Succeeded) {
                     $instance->forceFill(['status' => InstanceState::Active, 'provisioning_step' => 'active', 'first_setup_pending' => false,
@@ -151,8 +164,42 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
         });
     }
 
+    /**
+     * The target's Composer profile, read by the run after its checkout, classified by the rules every other source takes: no
+     * composer.json and no entry point is no profile; an entry point without composer.json, a link, or a file larger than the one
+     * range the run reads is refused.
+     *
+     * @param  array<string,mixed>  $profile
+     */
+    private function profile(Operation $operation, array $profile): DevelopmentSourceProfile
+    {
+        $plan = ValidatedData::object($operation->input['direct_provisioning']);
+        $composer = ValidatedData::object($profile['composer'] ?? null);
+        $entry = ValidatedData::object($profile['entry'] ?? null);
+        $unsafe = static fn (): RuntimeConvergenceException => new RuntimeConvergenceException(step: 'source-classification',
+            errorCode: 'app-dev.source_metadata_unsafe', message: 'The cloned source metadata is unsafe.');
+        if (($plan['skip_profile'] ?? false) === true) {
+            return new DevelopmentSourceProfile(null, false);
+        }
+        $entryKind = match (true) {
+            ($entry['state'] ?? null) === 'absent' => 'absent',
+            ($entry['type'] ?? null) === 'file' => 'regular',
+            default => 'unsafe',
+        };
+        if (($composer['state'] ?? null) === 'absent') {
+            return $entryKind === 'absent' ? new DevelopmentSourceProfile(null, false) : throw $unsafe();
+        }
+        $json = is_string($composer['base64'] ?? null) ? base64_decode($composer['base64'], true) : false;
+        if (($composer['type'] ?? null) !== 'file' || $json === false || ! is_int($composer['size'] ?? null) || $composer['size'] !== strlen($json)) {
+            throw $unsafe();
+        }
+
+        return app(ComposerSourceClassifier::class)->classify($json, ProjectType::from(ValidatedData::string($plan['project_type'])), $entryKind);
+    }
+
     /** The preview Route serves once the clone succeeds, as route.create records it; a failure stays on the pending Route. */
-    private function completePreviewRoute(Operation $operation, Operation $projected): void
+    /** @param array<string,mixed> $data */
+    private function completePreviewRoute(Operation $operation, Operation $projected, array $data = []): void
     {
         $route = $operation->input['route_id'] ?? null;
         if (! is_int($route) || ! $projected->status->terminal() || $projected->status === OperationStatus::Cancelled) {
@@ -160,7 +207,8 @@ final readonly class InstanceCloneProjection implements DirectOperationProjectio
         }
         Route::query()->whereKey($route)->update($projected->status === OperationStatus::Succeeded
             ? ['status' => RouteStatus::Active, 'sites_published' => true, 'replacement_step' => null, 'failed_step' => null, 'error_code' => null]
-            : ['failed_step' => 'instance-clone', 'error_code' => $projected->error_code]);
+            : ['failed_step' => 'instance-clone', 'error_code' => $projected->error_code,
+                ...($data['preview_published'] ?? false ? ['sites_published' => true] : [])]);
     }
 
     /** The Schedule install view of this clone: its admitted Schedule members under the shared members key. */

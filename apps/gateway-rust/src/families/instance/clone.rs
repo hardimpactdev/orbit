@@ -17,6 +17,18 @@ const FETCH: &str = "clone-fetch";
 const CHECKOUT: &str = "clone-checkout";
 const ACCOUNT: &str = "clone-account-read";
 const ENVIRONMENT_GROUP: &str = "clone-env-group-read";
+/// The account before anything is written: absent, or this target's own from an earlier attempt (its marker present).
+const ACCOUNT_BEFORE: &str = "clone-account-before";
+/// The root-owned release-layout marker of this target (`/var/lib/orbit/app-instance-sources/<id>/release-layout`).
+const MARKER: &str = "clone-marker-read";
+/// The target checkout's profile, read after the checkout: `composer.json` (first range) and the framework entry point.
+const TARGET_COMPOSER: &str = "clone-target-composer";
+const TARGET_ENTRY: &str = "clone-target-entry";
+/// The first range of `composer.json` the profile reads; a larger file is refused (`app-dev.source_metadata_unsafe`).
+const COMPOSER_RANGE: u32 = 32 * 1024;
+/// The candidate profile paths that may be present: `composer.json` (index 0) and, read apart, the entry point. Any other is
+/// a Node.js or Vite+ manifest, which this plan does not prepare.
+const PROFILE_ALLOWED: usize = 1;
 const PROFILE_PATHS: [&str; 6] = [
     "composer.json",
     "package.json",
@@ -33,19 +45,29 @@ fn invalid() -> laravel::Error {
 pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
     let candidate = node(&input["candidate"]["node_id"])?;
     let destination = node(&input["direct_provisioning"]["node_id"])?;
-    let mut site = input["route_create"].clone();
-    if site["site_nodes"] != json!([destination])
-        || site["probes"].as_array().is_none_or(|rows| rows.len() != 1)
-        || site["probes"][0]["node_id"] != destination
-        || site["probes"][0]["domain"] != site["domain"]
-        || site["awake"] != json!([])
-        || input["route_id"] != site["route_id"]
-        || input["branch"] != input["candidate"]["branch"]
-    {
+    // A Project that serves no web root has no preview Route: the plan then publishes and probes nothing.
+    let mut publication = if input["route_create"].is_null() {
+        if !input["route_id"].is_null() {
+            return Err(invalid());
+        }
+        Vec::new()
+    } else {
+        let mut site = input["route_create"].clone();
+        if site["site_nodes"] != json!([destination])
+            || site["probes"].as_array().is_none_or(|rows| rows.len() != 1)
+            || site["probes"][0]["node_id"] != destination
+            || site["probes"][0]["domain"] != site["domain"]
+            || site["awake"] != json!([])
+            || input["route_id"] != site["route_id"]
+        {
+            return Err(invalid());
+        }
+        site["probes"] = json!([]);
+        crate::route_create::build_site(&site, true)?
+    };
+    if input["branch"].as_str().is_none_or(str::is_empty) {
         return Err(invalid());
     }
-    site["probes"] = json!([]);
-    let mut publication = crate::route_create::build_site(&site, true)?;
     let mut steps = vec![
         Step::host(
             CANDIDATE_ACCOUNT,
@@ -89,13 +111,18 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
         before,
         30_000,
     ));
+    // Ownership before any write: account.ensure changes an existing account, so the account and this target's marker are read
+    // first. An absent account gets the marker, then is created; a present one is adopted only with this target's marker.
+    append(&mut steps, destination, ACCOUNT_BEFORE, Action::AccountRead);
+    append(&mut steps, destination, MARKER, Action::FileRead);
+    local(&mut steps, "clone-adopt-check", "clone.account.check");
     for (name, action) in [
+        ("clone-state", Action::FileEnsure),
+        ("clone-layout", Action::FileEnsure),
         ("clone-account", Action::AccountEnsure),
         (ACCOUNT, Action::AccountRead),
         ("clone-home", Action::FileEnsure),
         ("clone-releases", Action::FileEnsure),
-        ("clone-state", Action::FileEnsure),
-        ("clone-layout", Action::FileEnsure),
         (FETCH, Action::GitFetch),
     ] {
         append(&mut steps, destination, name, action);
@@ -108,6 +135,8 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
         Action::GitConfigEnsure,
     );
     append(&mut steps, destination, CHECKOUT, Action::GitCheckout);
+    append(&mut steps, destination, TARGET_COMPOSER, Action::FileRead);
+    append(&mut steps, destination, TARGET_ENTRY, Action::FileRead);
     append(
         &mut steps,
         destination,
@@ -156,8 +185,10 @@ pub(crate) fn build(input: &Value) -> laravel::Result<Vec<Step>> {
     for step in publication.iter_mut().filter(|step| step.after.is_empty()) {
         step.after.push("clone-env-check".into());
     }
-    steps.append(&mut publication);
-    local(&mut steps, "probe-0", "route.probe");
+    if !publication.is_empty() {
+        steps.append(&mut publication);
+        local(&mut steps, "probe-0", "route.probe");
+    }
     route_engine::validate(&steps)?;
     Ok(steps)
 }
@@ -252,6 +283,11 @@ pub(crate) fn order(
             };
             json!({"path": format!("{}/{path}", text(settings, "candidate_application")?)})
         }
+        ACCOUNT_BEFORE => json!({"user": user}),
+        MARKER => json!({"path": format!("{state}/release-layout")}),
+        TARGET_COMPOSER => json!({"path": format!("{application}/composer.json"),
+            "content": {"offset": 0, "length": COMPOSER_RANGE}}),
+        TARGET_ENTRY => json!({"path": format!("{application}/{}", text(direct, "entry_point")?)}),
         "clone-account" => json!({"state": "present", "user": user, "group": user,
             "assign": true, "home": home, "shell": "/usr/sbin/nologin"}),
         ACCOUNT => json!({"user": user}),
@@ -327,10 +363,7 @@ pub(crate) async fn local_step(
                     "instance.clone_candidate_source_invalid",
                 ));
             }
-            for name in (0..PROFILE_PATHS.len())
-                .map(|i| format!("clone-profile-{i}"))
-                .chain(["clone-entry".into()])
-            {
+            for name in (PROFILE_ALLOWED..PROFILE_PATHS.len()).map(|i| format!("clone-profile-{i}")) {
                 if observation(outputs, &name)?["state"] != "absent" {
                     return Err(route_engine::invalid(
                         "instance.clone_profile_outside_scope",
@@ -338,12 +371,18 @@ pub(crate) async fn local_step(
                 }
             }
         }
+        "clone-adopt-check" => adopt_check(
+            &observation(outputs, ACCOUNT_BEFORE)?,
+            &observation(outputs, MARKER)?,
+            direct,
+        )?,
         "clone-verify-fetch" => {
             let found = observation(outputs, FETCH)?;
             if found["commit"].is_null() {
                 return Err(route_engine::invalid("instance.branch_not_found"));
             }
-            if found["commit"] != held["head"] {
+            // On the candidate's own branch the clone takes the candidate's commit; another branch is pinned to what was fetched.
+            if same_branch(input) && found["commit"] != held["head"] {
                 return Err(route_engine::invalid("instance.clone_candidate_changed"));
             }
         }
@@ -372,7 +411,7 @@ pub(crate) async fn local_step(
                 || file["uid"] != account["uid"]
                 || file["gid"] != group["gid"]
                 || file["mode"] != "0640"
-                || checkout["head"] != held["head"]
+                || checkout["head"] != observation(outputs, FETCH)?["commit"]
                 || checkout["branch"] != input["branch"]
             {
                 return Err(route_engine::invalid(
@@ -434,6 +473,7 @@ pub(crate) async fn plan(
             "clone-env-install" => &["file.ensure.account"],
             "clone-env-protect" => &["file.ensure_metadata"],
             "clone-env-link-read" => &["file.read_entries"],
+            TARGET_COMPOSER => &["file.read_content"],
             name if name.ends_with("-caddy") => &[route_caddy::FEATURE],
             _ if step.action == Action::TlsEnsureCsr.name() => &["tls.csr_input"],
             _ if step.action == Action::PosixAclEnsure.name() => &[
@@ -505,6 +545,7 @@ pub(in crate::families) async fn execute(
                     "instance.branch_not_found",
                     "instance.clone_environment_link_conflict",
                     "instance.clone_environment_check_failed",
+                    "instance.clone_account_conflict",
                 ]
                 .into_iter()
                 .find(|code| reason.contains(code))
@@ -573,20 +614,61 @@ async fn record(
     Ok(recorded)
 }
 
+/// The terminal result. `php_version` and `laravel` come from `profile`, which the Gateway's projection classifies with the
+/// same Composer rules as every other source; a clone of another branch than the candidate's names no candidate commit.
 pub(in crate::families) fn report(input: &Value, outputs: &Outputs) -> laravel::Result<Value> {
     let candidate = observation(outputs, CANDIDATE)?;
     let checkout = observation(outputs, CHECKOUT)?;
+    let composer = observation(outputs, TARGET_COMPOSER)?;
+    let entry = observation(outputs, TARGET_ENTRY)?;
     Ok(json!({
         "ready": true,
         "instance_id": input["instance_id"],
         "branch": checkout["branch"],
         "commit": checkout["head"],
-        "candidate_commit": candidate["head"],
+        "candidate_commit": if same_branch(input) { candidate["head"].clone() } else { Value::Null },
         "php_version": null,
         "laravel": false,
+        "profile": {
+            "composer": {"state": composer["state"], "type": composer["type"], "size": composer["size"],
+                "base64": composer["content"]["base64"]},
+            "entry": {"state": entry["state"], "type": entry["type"]},
+        },
         "vp_environment": null,
         "environment_keys": input["rust_clone"]["environment_keys"],
     }))
+}
+
+fn same_branch(input: &Value) -> bool {
+    input["branch"] == input["candidate"]["branch"]
+}
+
+/// An absent account is the clone's to create. A present one is adopted only when this target's root-owned marker already
+/// holds the admitted release layout (an earlier attempt of this clone wrote it before creating the account); any other
+/// account of that name is refused, and nothing is written.
+fn adopt_check(account: &Value, marker: &Value, direct: &Value) -> laravel::Result<()> {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    match account["state"].as_str() {
+        Some("absent") => Ok(()),
+        Some("present") => {
+            let layout = base64::engine::general_purpose::STANDARD
+                .decode(text(&direct["home"], "release_layout")?)
+                .map_err(|_| invalid())?;
+            let expected = hex::encode(sha2::Sha256::digest(&layout));
+            if marker["state"] == "present"
+                && marker["type"] == "file"
+                && marker["sha256"] == expected.as_str()
+                && account["user"] == direct["user"]
+                && account["home"] == direct["home"]["path"]
+            {
+                Ok(())
+            } else {
+                Err(route_engine::invalid("instance.clone_account_conflict"))
+            }
+        }
+        _ => Err(invalid()),
+    }
 }
 
 #[cfg(test)]
@@ -616,7 +698,11 @@ mod tests {
         });
         let graph = build(&input).expect("clone graph");
         let step = |name| graph.iter().find(|step| step.name == name).expect("step");
-        assert_eq!(step("clone-account").after, ["clone-ready"]);
+        assert_eq!(step(ACCOUNT_BEFORE).after, ["clone-ready"]);
+        assert_eq!(step("clone-adopt-check").after, [MARKER]);
+        assert_eq!(step("clone-state").after, ["clone-adopt-check"]);
+        assert_eq!(step("clone-account").after, ["clone-layout"]);
+        assert_eq!(step(TARGET_ENTRY).after, [TARGET_COMPOSER]);
         assert!(step("clone-ready").after.contains(&CANDIDATE.to_owned()));
         assert_eq!(step("clone-env-link").after, ["clone-env-link-check"]);
         assert_eq!(step("site-2-read-trust").after, ["clone-env-check"]);
@@ -673,5 +759,61 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn direct() -> Value {
+        use base64::Engine as _;
+        json!({"user":"app","home":{"path":"/home/app","state":"/var/lib/example/41",
+            "release_layout": base64::engine::general_purpose::STANDARD.encode(b"layout")}})
+    }
+
+    #[test]
+    fn an_absent_account_is_created_and_only_this_targets_marked_account_is_adopted() {
+        use sha2::Digest as _;
+        let marked = json!({"state":"present","type":"file","sha256":hex::encode(sha2::Sha256::digest(b"layout"))});
+        let account = json!({"state":"present","user":"app","home":"/home/app"});
+        adopt_check(&json!({"state":"absent"}), &json!({"state":"absent"}), &direct()).expect("absent: create");
+        adopt_check(&account, &marked, &direct()).expect("this target's retry: adopt");
+        let conflict = |account: &Value, marker: &Value| {
+            adopt_check(account, marker, &direct()).expect_err("refused").to_string().contains("instance.clone_account_conflict")
+        };
+        assert!(conflict(&account, &json!({"state":"absent"})), "a foreign account without the marker");
+        assert!(conflict(&account, &json!({"state":"present","type":"file","sha256":"0".repeat(64)})), "another layout");
+        assert!(conflict(&account, &json!({"state":"present","type":"symlink","sha256":marked["sha256"]})), "a link as marker");
+        assert!(conflict(&json!({"state":"present","user":"app","home":"/srv/elsewhere"}), &marked), "another home");
+    }
+
+    #[test]
+    fn a_project_without_a_web_root_gets_no_publication_and_no_probe() {
+        let input = json!({"instance_id":41, "route_id":null, "route_create":null, "branch":"main",
+            "candidate":{"node_id":1,"branch":"main"}, "direct_provisioning":{"node_id":2}});
+        let graph = build(&input).expect("graph without a Route");
+        assert!(graph.iter().all(|step| !step.name.starts_with("site-") && step.name != "probe-0"));
+        assert_eq!(graph.last().expect("a step").name, "clone-env-check");
+        assert!(build(&json!({"route_id":42, "route_create":null, "branch":"main",
+            "candidate":{"node_id":1}, "direct_provisioning":{"node_id":2}})).is_err(), "a Route id without its plan");
+    }
+
+    #[tokio::test]
+    async fn another_branch_is_pinned_to_its_fetch_and_names_no_candidate_commit() {
+        let record = |value: Value| route_engine::StepOutput { output: Some(value.to_string()), done_ms: None };
+        let input = json!({"instance_id":41, "branch":"release", "candidate":{"branch":"main"},
+            "rust_clone":{"environment_keys":["APP_ENV"]}});
+        let step = Step::local("clone-verify-fetch", "clone.fetch.check", vec![], 1);
+        let mut outputs = Outputs::from([
+            (CANDIDATE.into(), record(json!({"head":"1".repeat(40)}))),
+            (FETCH.into(), record(json!({"commit":"2".repeat(40)}))),
+        ]);
+        local_step(&input, &step, &outputs).await.expect("another branch takes its own head");
+        outputs.insert(FETCH.into(), record(json!({"commit":null})));
+        assert!(local_step(&input, &step, &outputs).await.is_err(), "a missing branch is refused");
+        outputs.insert(CHECKOUT.into(), record(json!({"branch":"release","head":"2".repeat(40)})));
+        outputs.insert(TARGET_COMPOSER.into(), record(json!({"state":"present","type":"file","size":12,"content":{"base64":"e30="}})));
+        outputs.insert(TARGET_ENTRY.into(), record(json!({"state":"absent"})));
+        let result = report(&input, &outputs).expect("report");
+        assert_eq!(result["candidate_commit"], Value::Null);
+        assert_eq!(result["commit"], "2".repeat(40));
+        assert_eq!(result["profile"]["composer"]["base64"], "e30=");
+        assert_eq!(result["profile"]["entry"]["state"], "absent");
     }
 }
