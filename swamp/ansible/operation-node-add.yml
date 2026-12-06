@@ -81,6 +81,8 @@
     - name: Apply the update policy
       ansible.builtin.import_tasks: tasks/node-update-policy.yml
       vars: { update_policy: "{{ intent.updates }}" }
+    - name: Reconcile the system bus
+      ansible.builtin.import_tasks: tasks/node-system-bus.yml
     - name: Read the firewall state
       ansible.builtin.command: ufw status
       register: firewall

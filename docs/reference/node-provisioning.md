@@ -176,7 +176,7 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes and its [database recipient key](/reference/executor#the-database-recipient-key), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes and its [database recipient key](/reference/executor#the-database-recipient-key), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), [update policy](#update-policy), and the [system bus](#system-bus) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
@@ -239,6 +239,10 @@ Both `node:add` (`baseline`) and `node:converge` (`agent`) apply the Ubuntu secu
 | `/etc/apt/apt.conf.d/53orbit-reboot-due` and `/usr/local/lib/orbit/reboot-due` | Marks `/var/run/reboot-required` when a protected unit runs an outdated library |
 
 Protected units (`orbit-swamp-*`, `orbit-gateway-*`, `orbit-process-*`, `orbit-agent`, `docker`, `containerd`, `incus*`, `wg-quick@*`) wait for a drained [fleet reboot](/reference/gateway-recovery#fleet-reboot). Nested fleet Nodes keep these files with daily apt timers disabled.
+
+### System bus
+
+Both `node:add` (`baseline`) and `node:converge` (`agent`) make sure the Node has a running system bus. The agent and the executor reach systemd only through it. The tasks install `dbus` only when neither `dbus` nor `dbus-broker` is installed, then enable and start `dbus.socket`. A Node that already has both sees no change. A missing socket fails the Node with `systemd bus unreachable`. See [Node agent requirements](/reference/node-agent#requirements).
 
 ### Shutdown never waits
 
