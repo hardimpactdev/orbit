@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\GitHub;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubApiException;
 use App\Domain\GitHub\GitHubAppStore;
 use App\Domain\GitHub\GitHubRepository;
@@ -27,8 +28,6 @@ use Throwable;
  */
 final readonly class GitHubActionsReader
 {
-    public const string Api = 'https://api.github.com';
-
     /** Responses of the JSON endpoints are read up to this size. */
     private const int JsonBytes = 1024 * 1024;
 
@@ -92,7 +91,7 @@ final readonly class GitHubActionsReader
      */
     public function json(string $path, #[SensitiveParameter] string $token, ?array $payload = null, int $limit = self::JsonBytes): array
     {
-        $data = json_decode($this->body(self::Api.$path, $token, $limit, $payload), true);
+        $data = json_decode($this->body(ForgeUrls::github().$path, $token, $limit, $payload), true);
 
         if (! is_array($data)) {
             throw new GitHubActionsUnavailable(invalid: true);
@@ -254,7 +253,7 @@ final readonly class GitHubActionsReader
 
     private function storageLocation(string $path, #[SensitiveParameter] string $token): string
     {
-        $url = self::Api.$path;
+        $url = ForgeUrls::github().$path;
 
         try {
             $response = Http::withToken($token)->withoutRedirecting()->timeout($this->deadline->cap(10))

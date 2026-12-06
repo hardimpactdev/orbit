@@ -1,0 +1,67 @@
+# The cases of proof:retired: the refusal of the retired proof routes (docs/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations).
+# Format: docs/reference/verification-cases.
+#
+# The Gateway runs no proof any more. For one release, POST /api/v1/proof/run, proof/verify, proof/pool/drain and proof/pool/resume
+# answer 410 proof.retired, so an old CLI, MCP client or CI job stops and says where proofs went. Each case asserts the reply and that
+# the call started no Operation (`request: none`). The cases share the fresh fleet.
+command: proof:retired
+chart: decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations
+target: gateway
+sources: [gateway]
+baseline: [operations]
+
+uncovered:
+  "case:mcp-tools-absent": "The MCP tools proof, proof-run, proof-pool-drain and proof-pool-resume are generated from named routes; the Gateway Pest test RetiredProofRoutesTest asserts that no named proof route is left. An MCP call of an unknown tool answers a JSON-RPC error, which the mcp step does not assert."
+
+cases:
+  - id: proof-run-retired
+    batch: fresh-fleet
+    covers: [retired]
+    summary: "POST proof/run with a commit answers 410 proof.retired and starts no Operation."
+    act:
+      - api:
+          method: POST
+          path: proof/run
+          key: proof-retired-run
+          body: {commit: "0000000000000000000000000000000000000000"}
+          expect: {status: 410, code: proof.retired, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: proof-verify-retired
+    batch: fresh-fleet
+    covers: [retired]
+    summary: "POST proof/verify with a command and a group answers 410 proof.retired and starts no Operation."
+    act:
+      - api:
+          method: POST
+          path: proof/verify
+          key: proof-retired-verify
+          body: {command: "firewall:allow", group: 1}
+          expect: {status: 410, code: proof.retired, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: proof-pool-drain-retired
+    batch: fresh-fleet
+    covers: [retired]
+    summary: "POST proof/pool/drain answers 410 proof.retired and starts no Operation."
+    act:
+      - api:
+          method: POST
+          path: proof/pool/drain
+          expect: {status: 410, code: proof.retired, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: proof-pool-resume-retired
+    batch: fresh-fleet
+    covers: [retired]
+    summary: "POST proof/pool/resume answers 410 proof.retired and starts no Operation."
+    act:
+      - api:
+          method: POST
+          path: proof/pool/resume
+          expect: {status: 410, code: proof.retired, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -36,6 +36,7 @@
     "swamp/ansible/tasks/node-ufw.yml",
     "swamp/ansible/files/node-ufw.py",
     "swamp/ansible/tasks/node-update-policy.yml",
+    "swamp/ansible/tasks/node-system-bus.yml",
     "swamp/ansible/tasks/proof-seed-certificate.yml"
   ],
   "cut_imports": [

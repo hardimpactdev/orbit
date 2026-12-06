@@ -22,8 +22,6 @@ Each command is one noun family and one last segment. The last segment is a verb
 `database:create --locale` selects a builtin locale on a PostgreSQL server. `instance:database:add --network` selects the connection network. These options keep the existing command names; see [Database commands](/cli/database).
 
 
-The docs-first contract for [`proof:run`](/cli/proof/run) agrees one new family, `proof`, with the action `run` and operation kind `proof.run`. It belongs to the tasks extension. Runtime delivery must register it and update `CommandVocabulary`, its command-surface tests, and the family-actions table together. Until that implementation, the table below describes the current registered vocabulary.
-
 `CommandVocabulary` in `apps/cli` holds these lists. `CommandSurfaceTest` fails when a registered command, or a Gateway route that serves one, breaks them. It also fails when this page and the lists differ. Keep this test's command count and family names aligned when commands are removed as part of legacy cleanup.
 
 `gateway:release:rollback` switches Gateway code to a retained release. It leaves the database in place; [Gateway recovery](/reference/gateway-recovery#roll-back) describes database restoration.
@@ -107,7 +105,6 @@ Some families have actions outside the pairs above. Each action belongs only to 
 | `process` | `logs`, `restart`, `start`, `stop`, `upgrade` | The CLI reads Process logs, changes Process runtime state, or upgrades a Process to another release of its artifact. |
 | `profile` | `profile` | The CLI profiles one HTTP request from the operator machine. |
 | `project` | `archive`, `download`, `inspect`, `read`, `restore`, `restore-version`, `search`, `upload`, `versions`, `write` | The CLI manages [Project Documents](/reference/project-documents) and their file content, or [inspects](/cli/project/maintenance-inspect) a Project's dependencies. |
-| `proof` | `drain`, `proof`, `resume`, `run` | [proof](/cli/proof/proof) proves one command. [proof:run](/cli/proof/run) proves a commit. [proof:pool:drain](/cli/proof/pool-drain) and [proof:pool:resume](/cli/proof/pool-resume) stop and restart the warm copy pool. |
 | `realtime` | `logs` | The CLI streams Gateway events with `--follow`. Realtime has no retained history. |
 | `schedule` | `logs`, `run` | The CLI reads Schedule logs or runs a Schedule once. |
 | `self-update` | `self-update` | [`self-update`](/cli/self-update) updates this machine to the Gateway's CLI release. |
@@ -116,7 +113,7 @@ Some families have actions outside the pairs above. Each action belongs only to 
 | `vault` | `setup`, `status`, `sync` | The CLI stores the Gateway's Vaultwarden account, reports the published Database items, publishes changes now, or deletes the items and the account. The commands belong to the `vault` extension. |
 | `websocket` | `rotate`, `sync` | Rotate one app secret or wait for the live app registry to apply. |
 
-`doctor`, `profile`, `proof`, and `self-update` are one-segment commands. Each family name is the command. Project display names, source defaults, and task settings use `project:update`; create and destroy remain the lifecycle commands.
+`doctor`, `profile`, and `self-update` are one-segment commands. Each family name is the command. Project display names, source defaults, and task settings use `project:update`; create and destroy remain the lifecycle commands.
 
 `tool:scan` reads supported package-manager inventory without creating Tool intent. Its Gateway route is `GET /api/v1/tool-inventory`. `tool:adopt` establishes intent for one existing package without installing it. Both use the [Tool contract](/reference/tools).
 
@@ -127,7 +124,7 @@ Six commands end in a noun.
 | Command | Result |
 | --- | --- |
 | `ai-router:task-guard` | The CLI applies the [task VM guard](/reference/ai-router#task-vm-guard) of the model router, or with `--remove` takes it off. |
-| `analytics:credentials` | The CLI shows whether a Plausible Stats API key is stored, stores one, or clears it. It never prints the key. |
+| `analytics:credentials` | Store Plausible credentials, or check or clear the Stats API key. |
 | `metrics:credentials` | The CLI shows or resets Metrics Grafana credentials. |
 | `node:metrics` | The CLI shows one Node metrics snapshot. |
 | `node:wireguard-key` | Set an unmanaged Node's public key and reconverge the WireGuard hub. |

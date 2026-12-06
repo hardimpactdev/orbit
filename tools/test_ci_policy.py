@@ -117,9 +117,10 @@ class RequiredGateTest(unittest.TestCase):
         agent = workflow['agent']
         self.assertEqual([{'uses': uses}], [step for step in agent['steps'] if 'agent-cargo-cache' in step.get('uses', '')])
         self.assertNotIn('actions/cache', json.dumps(agent))
-        self.assertEqual(4, agent['timeout-minutes'])
+        self.assertEqual('${{ matrix.timeout }}', agent['timeout-minutes'])
         self.assertIn('agent', workflow['required']['needs'])
-        self.assertEqual({'fail-fast': False, 'matrix': {'duty': ['check and lint', 'test']}}, agent['strategy'])
+        self.assertFalse(agent['strategy']['fail-fast'])
+        self.assertEqual(['check and lint', 'test'], [entry['duty'] for entry in agent['strategy']['matrix']['include']])
         self.assertNotIn('continue-on-error', json.dumps(agent))
         commands = {step['run']: step['if'] for step in agent['steps'] if 'run' in step}
         self.assertEqual({
@@ -127,7 +128,8 @@ class RequiredGateTest(unittest.TestCase):
             'cargo clippy --locked --workspace --all-targets -- -D warnings': "matrix.duty == 'check and lint'",
             '../../bin/ci-runner-prerequisites dpkg-dev': "matrix.duty == 'test'",
             'scripts/check-crates test --locked': "matrix.duty == 'test'",
-            '../../bin/ci-runner-prerequisites nftables': "matrix.duty == 'test'",
+            '../../bin/ci-runner-prerequisites nftables\n'
+            '../../bin/ci-runner-prerequisites wireguard-tools\n': "matrix.duty == 'test'",
             'crates/firewall/scripts/netns-tests': "matrix.duty == 'test'",
         }, commands)
         runtimes = [step for step in agent['steps'] if step.get('uses', '').startswith(
