@@ -209,6 +209,11 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | --- | --- | --- |
 | `listener` | `setup` | Start TCP/UDP listeners on free ports (or consecutive `block` ranges). |
 | `ufw_concurrency` | `expect` | Race eight Instance route adds against a sibling delete and check each saved and kernel rule before and after reload. Runs exclusively on a disposable Node. |
+| `firewall_migrate` | `setup` | Move each named Node to Orbit's nftables table through `firewall:migrate` with a short soak. Holds the whole fleet. |
+| `rule` | `setup` | Make a rule through the public API and bind it for `rules`. `sources` names Nodes; the source is then the smallest network that holds their addresses. |
+| `rule_add` | `setup` | Add an operator's own rule by hand to the end of Orbit's nftables table, on an `nft` Node only. |
+| `rule_delete` | `setup`, `negative` | Remove matching rules by hand: from Orbit's nftables table on an `nft` Node, else from UFW. |
+| `rules` | `expect` | The Node's rules hold the given rows in order, each once, and none of `absent`, on either backend. |
 | `ufw_rule`, `ufw_delete` | `setup`, `negative` | Insert or delete test-owned UFW rules directly on a Node. |
 
 ### Instance

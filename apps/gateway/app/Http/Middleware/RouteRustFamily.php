@@ -75,6 +75,7 @@ final readonly class RouteRustFamily
 
             'firewall:allow' => ['firewall', 'firewall.allow'],
             'firewall:deny' => ['firewall', 'firewall.deny'],
+            'firewall:migrate' => ['firewall', 'firewall.migrate'],
             'firewall:remove' => ['firewall', 'firewall.remove'],
 
             'project:maintenance:inspect' => ['project', 'project.detect'],
