@@ -3,7 +3,7 @@
 # the Metrics Node scrapes (metrics_scrape: its container's StartedAt and its active targets' health).
 #
 # The `metrics-exporters` batch sets up through Orbit's own paths only. metrics_fixture enables Metrics on app-prod through
-# POST /api/v1/metrics, with its base converges, so app-prod's executor runs the host and docker families. base_converge then runs
+# POST /api/v1/metrics, with its base converges, so app-prod's executor runs the host and docker families. Its `converge` list then runs
 # node:converge --base on app-dev and the gateway Node, so both members run the host family. Metrics enable selects app-dev and the
 # gateway by their roles, so Swamp installed both exporters before the cases run.
 # Two steps are case inputs, not setup shortcuts: `executor_families` stands for a Node no converge has given the host family, and

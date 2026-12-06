@@ -48,8 +48,7 @@ batches:
       As metrics: Metrics on app-prod through POST /api/v1/metrics with its base converges, then base converges of app-dev and the
       gateway Node through node:converge --base, so both members' executors run the host family.
     setup:
-      - metrics_fixture: {on: app-prod}
-      - base_converge: {nodes: [app-dev, gateway]}
+      - metrics_fixture: {on: app-prod, converge: [app-dev, gateway]}
   metrics-family:
     summary: As fresh-fleet, with the metrics family on the nested Rust Gateway and app-prod's recipient enrolled, but no Metrics role.
     setup:
