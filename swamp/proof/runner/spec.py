@@ -346,6 +346,10 @@ def bound_names(steps, extra):
             names.update(f"{step.args['as']}.{part}" for part in ('id', 'name', 'cluster_name', 'tld'))
         if step.name in ('cli', 'api', 'mcp', 'websocket_facts', 'artisan', 'agent_key'):
             names.update((step.args.get('save') or {}).values())
+        if step.name == 'rule_delete' and step.args.get('as'):
+            names.add(f"{step.args['as']}.comment")
+        if step.name == 'rule' and step.args.get('as'):
+            names.add(f"{step.args['as']}.source")
         if step.name == 'dump_file' and step.args.get('save'):
             names.add(step.args['save'])
         if step.name == 'listener':
