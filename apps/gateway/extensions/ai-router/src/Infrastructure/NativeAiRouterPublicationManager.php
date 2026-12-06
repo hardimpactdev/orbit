@@ -9,10 +9,12 @@ use App\Domain\Certificates\GatewayCertificateIssuer;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Nodes\AgentCaddyPackage;
 use App\Models\Node;
 use App\Models\Route;
+use Illuminate\Support\Facades\Log;
 use Orbit\Extensions\AiRouter\Domain\AiRouterPublicationManager;
 
 final readonly class NativeAiRouterPublicationManager implements AiRouterPublicationManager
@@ -39,23 +41,52 @@ final readonly class NativeAiRouterPublicationManager implements AiRouterPublica
         }
         $this->certificateRecords()->record($node->id, AiRouterCaddySiteSource::CertificateSlug);
 
-        if (! $takeover instanceof Route) {
-            $this->build($node);
-            $this->dns->converge($node);
+        // A pending publication renders the collector site from the stored state when it starts, so the steps after it run
+        // regardless and the pending answer comes last: setup never stops half way on a busy Node.
+        $pending = null;
+        $routes = $takeover instanceof Route ? ($this->takeover ?? app(AiRouterRouteTakeover::class)) : null;
 
-            return;
+        try {
+            $routes === null ? $this->build($node) : $routes->publish($takeover, $node, fn () => $this->build($node));
+        } catch (ResourceOperationException $exception) {
+            if ($exception->errorCode !== self::PendingCode) {
+                throw $exception;
+            }
+            $pending = $exception;
         }
 
-        $routes = $this->takeover ?? app(AiRouterRouteTakeover::class);
-        $routes->publish($takeover, $node, fn () => $this->build($node));
         $this->dns->converge($node);
-        $routes->remove($takeover);
+
+        if ($routes !== null) {
+            $this->removeTakeoverRoute($routes, $takeover, $pending);
+        }
+
+        if ($pending !== null) {
+            throw $pending;
+        }
+    }
+
+    /**
+     * The Route is already withdrawn in stored state, so its removal runs also when the collector publication is pending. Its
+     * own Caddy step may then be pending too: the removal keeps its checkpoint, and the next setup or `route:destroy` resumes it.
+     */
+    private function removeTakeoverRoute(AiRouterRouteTakeover $routes, Route $takeover, ?ResourceOperationException $pending): void
+    {
+        try {
+            $routes->remove($takeover);
+        } catch (ResourceOperationException $exception) {
+            if ($pending === null || $exception->errorCode !== 'caddy.publication_pending') {
+                throw $exception;
+            }
+            Log::info('ai-router takeover Route removal waits for a queued Caddy publication.', ['route_id' => $takeover->id, 'operation_id' => $exception->details['operation_id'] ?? null]);
+        }
     }
 
     public function remove(Node $node): void
     {
         $this->address($node);
-        // The extension is already disabled, so the build withdraws the collector site before its certificate.
+        // The extension is already disabled, so the build withdraws the collector site before its certificate. A pending build
+        // stops here: the certificate may go only after the site is gone.
         $this->build($node);
         $this->certificatePublisher->remove($node);
         $this->certificateRecords()->forget($node->id, AiRouterCaddySiteSource::CertificateSlug);
@@ -72,6 +103,14 @@ final readonly class NativeAiRouterPublicationManager implements AiRouterPublica
     {
         try {
             $this->builds->build($node);
+        } catch (NodeCaddyBuildPending $pending) {
+            throw new ResourceOperationException(
+                self::PendingCode,
+                $pending->getMessage(),
+                409,
+                $pending,
+                ['operation_id' => $pending->operationId],
+            );
         } catch (NodeCaddyBuildException $exception) {
             throw new ResourceOperationException(
                 'ai_router.caddy_publication_failed',

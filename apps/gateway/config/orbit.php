@@ -29,6 +29,9 @@ return [
     'rust_families' => env('ORBIT_RUST_FAMILIES', ''),
     'rust_excluded_operations' => env('ORBIT_RUST_EXCLUDED_OPERATIONS', 'ai_router.task_guard,instance.start,node.add,instance.fleet'),
     'rust_held_fleet_reboot' => env('ORBIT_RUST_HELD_FLEET_REBOOT', false),
+    // The Rust worker's Caddy capture script (the Rust route.caddy_converge plan reads the same variable). Without it a Node
+    // Caddy build runs the native Route publication even when the Route family routes to Rust.
+    'rust_caddy_capture' => (string) env('SPIKE_ROUTE_CADDY_CAPTURE', ''),
     'rust_engine_socket' => env('ORBIT_RUST_ENGINE_SOCKET', is_file('/etc/systemd/system/orbit-gateway-rust-worker.service')
         ? '/run/orbit-gateway-rust-worker/engine.sock' : ''),
     'rust_host_control' => (bool) env('ORBIT_RUST_HOST_CONTROL', false),

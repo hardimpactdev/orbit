@@ -151,7 +151,12 @@ final class Operation extends Model
             }
             // The engine bind reads a Route write's Nodes from this column, never its input (RouteWriteNodes::refuseEngineBeside).
             if ($operation->isDirty(['kind', 'input'])) {
-                $operation->write_nodes = RoutePublicationHolds::tracks($operation->kind) ? RouteWriteNodes::of($operation->input ?? []) : null;
+                $operation->write_nodes = match (true) {
+                    // A whole-Node Caddy publication writes its one Node's Caddyfile.
+                    $operation->kind === 'route.caddy_converge' => is_int($operation->node_id) ? [$operation->node_id] : null,
+                    RoutePublicationHolds::tracks($operation->kind) => RouteWriteNodes::of($operation->input ?? []),
+                    default => null,
+                };
             }
         });
     }

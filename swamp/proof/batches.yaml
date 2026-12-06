@@ -44,6 +44,13 @@ batches:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
     summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
+  analytics:
+    summary: >-
+      As database. The cases' own setup (analytics_fixture) assigns the analytics role on app-dev through the product API: the database
+      role, a plausible-db connection on proof-pgsql, a ClickHouse Process, then the role, which runs Plausible at the default pin. The
+      cases run in file order on that one role.
+    # The role's first convergence pulls Plausible and ClickHouse and took about 4 minutes on Beast; each update pulls one more image.
+    budget_seconds: 6000
   agent-rekey:
     summary: >-
       As database: app-dev's executor is enrolled as the database recipient, the key a rekey seals the new agent key to. The cases of

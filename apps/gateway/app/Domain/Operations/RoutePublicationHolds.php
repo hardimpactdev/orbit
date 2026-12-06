@@ -48,7 +48,7 @@ final class RoutePublicationHolds
 {
     /** @var list<string> */
     private const array Kinds = ['instance.create', 'instance.complete', 'instance.destroy', 'instance.unregister', 'instance.clone', 'instance.transfer', 'instance.migrate',
-        'instance.restore', 'route.create', 'route.update', 'route.destroy', 'route.target_set'];
+        'instance.restore', 'route.create', 'route.update', 'route.destroy', 'route.target_set', 'route.caddy_converge'];
 
     /** Kinds that render their whole publication again from the current catalog when a promotion starts them. */
     private const array RefreshedKinds = ['instance.create', 'instance.complete', 'instance.clone', 'instance.restore', 'route.create'];
@@ -243,6 +243,8 @@ final class RoutePublicationHolds
         }
         $nodes = match ($operation->kind) {
             'metrics.enable', 'metrics.disable' => MetricsRoleInput::publicationNodes($operation->input),
+            // A whole-Node Caddy publication (a Node Caddy build, orbit:caddy-build) writes that one Node's Caddyfile.
+            'route.caddy_converge' => is_int($operation->node_id) ? [$operation->node_id] : [],
             default => [],
         };
         self::collect($operation->input, $nodes);
@@ -587,6 +589,8 @@ final class RoutePublicationHolds
     private static function rendersAtStart(Operation $operation): bool
     {
         return InstanceDestroyKind::removes($operation->kind)
+            // Its run renders the Node's whole Caddyfile when it starts (NativeCaddyPublicationProjection::input), after the write it waited for.
+            || $operation->kind === 'route.caddy_converge'
             || (in_array($operation->kind, self::RefreshedKinds, true) && isset($operation->input['route_create']));
     }
 

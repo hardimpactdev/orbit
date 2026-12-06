@@ -11,6 +11,7 @@ use App\Domain\WebSocket\WebSocketHostname;
 use App\Domain\WebSocket\WebSocketPublicationManager;
 use App\Infrastructure\Caddy\Build\CaddySiteCertificates;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
+use App\Infrastructure\Caddy\Build\NodeCaddyBuildPending;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuilds;
 use App\Infrastructure\Caddy\Build\Sources\WebSocketCaddySiteSource;
 use App\Models\Node;
@@ -104,6 +105,17 @@ final readonly class NativeWebSocketPublicationManager implements WebSocketPubli
     {
         try {
             $operation();
+        } catch (NodeCaddyBuildPending $pending) {
+            // Private DNS may name this Node only once its site serves, so the role step stops here, named, and node:converge
+            // finishes it once the Node is free; the queued publication lands meanwhile.
+            throw new NodeRoleOperationException(
+                'websocket-caddy',
+                'node_role.convergence_failed',
+                'caddy.publication_pending',
+                $pending->getMessage(),
+                $pending->result(),
+                $pending,
+            );
         } catch (NodeCaddyBuildException $exception) {
             throw new NodeRoleOperationException(
                 'websocket-caddy',

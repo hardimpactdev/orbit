@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\AiRouter\Domain;
 
+use Illuminate\Support\Facades\Log;
 use JsonException;
+use RuntimeException;
 
 final readonly class AiRouterSnapshotStore
 {
@@ -12,6 +14,18 @@ final readonly class AiRouterSnapshotStore
         private AiRouterCache $cache,
         private AiRouterPoolCompiler $compiler = new AiRouterPoolCompiler,
     ) {}
+
+    /** The last collection time; a shared Valkey that cannot be read answers none, with a warning, so a status still reads. */
+    public function lastCollectedAt(): ?string
+    {
+        try {
+            return $this->snapshot()?->collectedAt;
+        } catch (RuntimeException $exception) {
+            Log::warning('ai-router read no snapshot: the shared cache could not be read.', ['exception' => $exception->getMessage()]);
+
+            return null;
+        }
+    }
 
     public function snapshot(): ?AiRouterSnapshot
     {
