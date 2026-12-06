@@ -95,7 +95,8 @@ final readonly class NodeRemovalInput
             $after = app(NodeFirewallRuleCatalog::class)->routerLanIngress($member);
             foreach ($prior as $rule) {
                 if (! array_any($after, static fn ($desired): bool => $desired->shape->matches($rule->shape))) {
-                    $routerRules[] = ['ssh' => $ssh->forNode($member), 'input' => ['argv' => $rule->removalArguments()]];
+                    $routerRules[] = ['ssh' => $ssh->forNode($member), 'input' => ['argv' => $rule->removalArguments()],
+                        'node_id' => $member->id, 'rule' => NativeNodeRoleRemovalInput::rule($rule)];
                 }
             }
         }
@@ -132,7 +133,7 @@ final readonly class NodeRemovalInput
                 'probe' => ['host' => $node->wireguard_ip, 'port' => 22], 'ssh' => $target,
                 'task_host_input_comments' => [...NodeFirewallRuleCatalog::TaskHostInputComments, ...NodeFirewallRuleCatalog::TaskContainerInputComments],
                 'roles' => $roleIntents, 'dns' => $dns, 'peers' => $peers, 'hub' => $hub, 'router_rules' => $routerRules,
-                'public_ssh' => ['argv' => ['ufw', ...array_slice($publicSsh->arguments, 2)]],
+                'public_ssh' => ['argv' => ['ufw', ...array_slice($publicSsh->arguments, 2)], 'rule' => NativeNodeRoleRemovalInput::rule($publicSsh)],
                 'managed_keys' => array_values(array_unique([trim(app(SshKeyProvider::class)->publicKey()), $ssh->identity()['public_key']])),
                 'preserved_on_node' => ['User account, installed packages, application data, role release data and volumes, and host-side WireGuard configuration'],
                 'retained_on_node' => [...$retained, 'Swamp worker unit, credentials and cache', 'Orbit management SSH keys'],
