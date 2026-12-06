@@ -23,6 +23,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - a Node has the `websocket` role
   %%> - the name is free and is not `gateway`; otherwise `validation.failed`
+  %%> - a Reverb process serves the registry: a required runtime reported in the last 15 s; otherwise 409 `websocket.runtime_unavailable` (`no_runtime`) and nothing is stored
   %%> What it does:
   %%> - generates the app ID, key and secret; the secret is stored encrypted and never returned
   %%> - saves the app and a new registry revision 19 in one transaction
