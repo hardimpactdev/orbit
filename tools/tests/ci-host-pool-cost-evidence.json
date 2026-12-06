@@ -1,5 +1,5 @@
 {
-  "source": "ci-unit-times-self-hosted-* artifacts of pull request CI runs on the self-hosted pool, 17 and 18 November 2026, two units at once per shard",
+  "source": "ci-unit-times-self-hosted-* artifacts of pull request CI runs on the self-hosted pool, 17 and 18 November 2026, two units at once per shard; the T3 restart drop-in retry case, which no pool run has yet, from its passed time in an ubuntu:26.04 container on Beast, 6 December 2026",
   "rule": "case cost = ceil(largest passed case seconds); the planner adds startup",
   "files": {
     "swamp/tests/ansible_instance_host_runtime_test.ts": {
@@ -78,7 +78,8 @@
       ],
       "case_seconds": {
         "a T3 with an open turn gets its drop-in and reload but no restart, stays on the Node's list as deferred, and restarts once when idle": 126.039,
-        "an idle root with a running subagent child (T3) or side chat (Conn Server) defers the restart, read from the server's own store, or the other server's when a switched unit still runs the old one; once they settle it restarts once, and a container with no store restarts at once": 47.859
+        "an idle root with a running subagent child (T3) or side chat (Conn Server) defers the restart, read from the server's own store, or the other server's when a switched unit still runs the old one; once they settle it restarts once, and a container with no store restarts at once": 47.859,
+        "a container whose exec fails once while it stays running gets its drop-in on the step's second pass, and the converge goes on": 5.33
       }
     }
   }
