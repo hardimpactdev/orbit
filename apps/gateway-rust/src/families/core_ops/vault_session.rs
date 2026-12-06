@@ -41,6 +41,16 @@ fn private_write(path: &std::path::Path, value: &[u8]) -> Result<()> {
         .map_err(|_| "vault.custody_failed")
 }
 
+/// The CLI's application ID is the device it logs in as. Each run has a fresh workspace, so without a seed every login would register
+/// a new Vaultwarden device. The stored setup's `device_identifier` is seeded where the pinned CLI keeps it (its global
+/// `applicationId` state), so every run logs in as the same device.
+fn seed_device(home: &Path, configuration: &Value) -> Result<()> {
+    let device = setting(configuration, "device_identifier")?;
+    let device = uuid::Uuid::parse_str(device).map_err(|_| "vault.intent_changed")?;
+    let data = serde_json::json!({"global_applicationId_appId": device.hyphenated().to_string()});
+    private_write(&home.join("data.json"), data.to_string().as_bytes())
+}
+
 fn workspace(ca_file: &Path, operation: i64) -> Result<tempfile::TempDir> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let home = ca_file
@@ -181,6 +191,7 @@ impl Session {
             &folder.path().join("origin.cjs"),
             include_bytes!("vault_origin.cjs"),
         )?;
+        seed_device(folder.path(), configuration)?;
         let mut client = Self {
             program,
             folder,
@@ -381,6 +392,43 @@ mod tests {
             cli_at(Some(pinned.into_os_string())).await,
             Err("vault.cli_unavailable")
         );
+    }
+
+    #[test]
+    fn every_run_logs_in_as_the_stored_device() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let device = "0F1E2D3C-4B5A-4978-8695-A4B3C2D1E0F9";
+        seed_device(home.path(), &serde_json::json!({"device_identifier": device})).unwrap();
+        let path = home.path().join("data.json");
+        let data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({"global_applicationId_appId": device.to_lowercase()})
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        for configuration in [
+            serde_json::json!({}),
+            serde_json::json!({"device_identifier": ""}),
+        ] {
+            assert_eq!(
+                seed_device(other.path(), &configuration),
+                Err("vault.intent_missing")
+            );
+        }
+        assert_eq!(
+            seed_device(
+                other.path(),
+                &serde_json::json!({"device_identifier": "not-a-uuid"})
+            ),
+            Err("vault.intent_changed")
+        );
+        assert!(!other.path().join("data.json").exists());
     }
 
     #[test]
