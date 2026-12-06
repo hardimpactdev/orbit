@@ -352,6 +352,10 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      */
     public static function failure(Operation $operation, string $step, string $action, string $code): array
     {
+        if ($step === self::ReadStep && $action === self::ContainerReadAction
+            && in_array($operation->kind, ['process.start', 'process.stop'], true)) {
+            [$step, $action] = [self::Step, self::ContainerAction];
+        }
         if (isset(self::BaseActions[$action])) {
             [$action, $code] = [self::BaseActions[$action], self::BaseCodes[$code] ?? $code];
         }

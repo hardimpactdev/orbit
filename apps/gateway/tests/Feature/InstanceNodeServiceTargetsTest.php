@@ -13,6 +13,7 @@ use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstanceNodeServiceTargets;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NodeServiceTargetOperation;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Processes\ProcessRemovalGuard;
 use App\Domain\Processes\ProcessRuntime;
@@ -807,6 +808,7 @@ it('refuses changing an attached publication but permits unrelated intent and re
         [...RustProcessLifecycle::ContainerControlReadFeatures, ...RustProcessLifecycle::ContainerRestartFeatures],
         $this->beforeApplicationDestroyed(...));
     [$instance, $caller, $remote, $process, $input] = remoteNodeServiceFixture();
+    ($remoteTarget ? $remote : $caller)->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
     $bind = $remoteTarget ? '10.44.0.11' : '0.0.0.0';
     if (! $remoteTarget) {
         $process = nodeServiceAttachmentProcess($caller, ['0.0.0.0:8094:8080/tcp'], 'local-service');

@@ -637,7 +637,7 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 ### process.start and process.stop
 
-PHP binds a Rust receipt plan for a plain Node-owned unit or Docker container on a Node outside production placement. The start or stop sends `converge`. Docker also reads the existing container and binds its ID before the change. A running systemd unit is enabled at boot. A stopped one is disabled and receives the final stop.
+PHP binds a Rust receipt plan for a plain Node-owned unit or Docker container on a development Node with the `app-dev` role. The start or stop sends `converge`. Docker also reads the existing container and binds its ID before the change. A running systemd unit is enabled at boot. A stopped one is disabled and receives the final stop.
 
 A plain Node Process without the required executor plan, action or feature returns `409 process.executor_unavailable` before recording an Operation. The PHP engine still handles supported app-dev Instance Processes.
 
@@ -672,7 +672,7 @@ Eligibility comes from the Process and its placement, for both verbs, so one Pro
 
 The production limit uses the Gateway’s recorded placement independently of the executor’s report. The PHP engine continues to require development placement for its Instance controls.
 
-The app-dev role check belongs to the PHP engine. The Rust receipt plan for a plain Node Process checks the active Linux Node and the exact executor capabilities.
+PHP admits a plain Node Process when its Linux Node is active, has the `app-dev` role and is placed in development. The executor must report the required capabilities.
 
 [`process.restart`](#processrestart) takes the same admission. All three kinds are receipt-bound, as `instance.destroy` and `tasks.sync` are (`EngineDefinition::ReceiptBound`, which each receipt-bound flow sets). The run, its steps and its lock (`process:<id>`, `Engine::fenceKey`) commit in one transaction before the start event. Binding also refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process (`EngineTargetFence`). While the lock is held, Process admission refuses `operation.target_busy`, and so does every synchronous Process writer under the runtime lease (a direct start or restart, a bootstrap or reconverge, a direct removal), before it changes the row or the runtime.
 

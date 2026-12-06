@@ -9,6 +9,7 @@ use App\Actions\Processes\StopProcessAction;
 use App\Data\Processes\AddProcessData;
 use App\Domain\Agents\AgentStateView;
 use App\Domain\Engine\RustHostControl;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessControlEngineFlow;
 use App\Domain\Processes\ProcessRuntime;
@@ -47,6 +48,7 @@ beforeEach(function (): void {
         'name' => 'apps', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.5',
         'public_ssh_host' => '10.44.0.5', 'user' => 'orbit', 'ssh_host_fingerprint' => 'SHA256:fingerprint',
     ]));
+    $this->node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
     $view = new CacheAgentStateView(Cache::store('array'));
     app()->instance(AgentStateView::class, $view);
     $view->putSubscriber(true, true, 1);
@@ -157,6 +159,21 @@ it('pins the owned container after create settlement without sending an image', 
     }
 })->with(['start', 'stop', 'restart']);
 
+it('keeps Node controls on Swamp outside app-dev placement', function (array $roles): void {
+    $this->node->roles()->delete();
+    foreach ($roles as $role) {
+        $this->node->roles()->create(['role' => $role, 'status' => 'active']);
+    }
+
+    $operation = processControlAdmit('start', processControlProcess($this->node, 'docker', 'stopped'));
+
+    expect(data_get($operation->state, 'engine.owner'))->toBeNull()
+        ->and($operation->state)->toHaveKey('swamp_start');
+})->with([
+    'no app roles' => [[]],
+    'both app roles' => [[RoleName::AppDev, RoleName::AppProd]],
+]);
+
 it('refuses with process.executor_unavailable and records nothing when the executor cannot run the control', function (string $gap): void {
     $process = processControlProcess($this->node);
     match ($gap) {
@@ -199,3 +216,18 @@ it('settles a control as the engine did: the Process active with its state, or f
         ->and($stopped->state['native_failure']['detail'])->toBe('process.ensure_state process.unit_missing')
         ->and($process->refresh()->status)->toBe(LifecycleStatus::Failed);
 });
+
+it('settles a missing Docker container read under the requested control', function (string $verb, string $label, string $action): void {
+    $process = processControlProcess($this->node, 'docker', $verb === 'start' ? 'stopped' : 'running');
+    $operation = processControlSettle(processControlAdmit($verb, $process), 'failed', 'read', 'docker.container_missing');
+
+    expect($operation->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('operation.native_failed')
+        ->and($operation->failed_step)->toBe($label)
+        ->and($operation->state['native_failure']['detail'])->toBe($action.' process.container_missing')
+        ->and($process->refresh()->status)->toBe(LifecycleStatus::Failed);
+})->with([
+    'start' => ['start', 'Start the container', 'process.ensure_state'],
+    'stop' => ['stop', 'Stop the container', 'process.ensure_state'],
+    'restart' => ['restart', 'Restart the container', 'process.read_instance'],
+]);

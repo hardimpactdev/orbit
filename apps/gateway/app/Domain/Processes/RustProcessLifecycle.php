@@ -6,6 +6,7 @@ namespace App\Domain\Processes;
 
 use App\Domain\Engine\EngineRun;
 use App\Domain\Metrics\RustMetricsEnableAdmission;
+use App\Domain\Nodes\RoleName;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
@@ -206,7 +207,7 @@ final readonly class RustProcessLifecycle
         // Plain Node restarts change the run only. Existing Node Service and custom proxy attachments keep their endpoint.
         $restart = $kind === 'process.restart';
         $node = Node::query()->findOrFail(ValidatedData::integer($input['node_id']));
-        if ($node->placementEnvironment() === 'production') {
+        if ($node->placementEnvironment() !== 'development' || ! $node->roles->contains('role', RoleName::AppDev)) {
             return [];
         }
         $unit = $input['runtime'] === 'systemd';
