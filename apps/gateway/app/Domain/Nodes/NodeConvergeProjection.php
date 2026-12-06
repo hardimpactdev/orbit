@@ -166,9 +166,13 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
                     ? app(NodeConvergePhaseDigest::class)->held(array_map(ValidatedData::string(...), ValidatedData::object($snapshot['held_digests'])),
                         array_map(ValidatedData::object(...), is_array($phases) ? $phases : []), ($intent['network'] ?? null) !== null)
                     : ValidatedData::object($result['digests']);
-                $restartDeferred = ($result['conn_server_restart_deferred'] ?? []) !== [];
+                $deferred = ValidatedData::stringList($result['conn_server_restart_deferred'] ?? []);
+                $restartDeferred = $deferred !== [];
                 if ($restartDeferred) {
                     unset($digests['roles']);
+                    app(NodeConvergeDeferral::class)->remember(ValidatedData::integer($operation->node_id), $deferred);
+                } else {
+                    app(NodeConvergeDeferral::class)->clear(ValidatedData::integer($operation->node_id));
                 }
                 if (in_array('failed', array_column($tools, 'status'), true)) {
                     unset($digests['tools']);
