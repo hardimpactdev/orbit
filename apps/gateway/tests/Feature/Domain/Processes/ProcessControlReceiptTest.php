@@ -107,7 +107,8 @@ it('admits a Node unit control as one Rust receipt plan with the engine\'s steps
         ->and(RustHostControl::owns($operation))->toBeFalse()
         ->and(array_keys($steps))->toBe($names);
     if ($verb === 'restart') {
-        expect($steps['read'])->toMatchArray(['action' => 'systemd.unit.read', 'observe' => true, 'capture' => true])
+        expect($steps['read'])->toMatchArray(['action' => 'systemd.unit.read', 'receipt_expect' => []])
+            ->not->toHaveKey('observe')
             ->and($steps['read']['input']['replay'])->toBe('first')
             ->and($steps['restart']['input_from'])->toBe(['step' => 'read', 'field' => 'invocation_id', 'target' => 'expect_invocation'])
             ->and($steps['restart']['receipt_expect'])->toBe([])
@@ -129,7 +130,9 @@ it('admits a Node container control with parity on the admitted image, and a res
 
     expect($stop)->toMatchArray(['action' => 'docker.container.ensure'])
         ->and($stop['input'])->toBe(['parity' => true, 'name' => 'orbit-process-'.$process->id.'-cache', 'state' => 'stopped', 'image' => 'redis:7', 'timeout_seconds' => 20])
-        ->and($restart['read']['action'])->toBe('docker.container.read')
+        ->and($restart['read'])->toMatchArray(['action' => 'docker.container.read', 'receipt_expect' => []])
+        ->not->toHaveKey('observe')
+        ->and($restart['read']['input']['replay'])->toBe('first')
         ->and($restart['restart']['input_from'])->toBe([['step' => 'read', 'field' => 'id', 'target' => 'expect.id'],
             ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']])
         ->and($restart['restart']['input'])->toMatchArray(['parity' => true, 'image' => 'redis:7', 'restart_seconds' => 60]);

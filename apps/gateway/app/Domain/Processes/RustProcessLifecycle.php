@@ -226,11 +226,11 @@ final readonly class RustProcessLifecycle
      *
      * - start or stop: one change, `systemd.unit.ensure` strict (enabled at boot only while running; a stop ends with the
      *   final stop) or `docker.container.ensure` parity with the admitted image;
-     * Each read and restart answers JSON: `observe` keeps a read on its own Node, and an empty `receipt_expect` binds its step
-     * to that output.
-     *
      * - restart: a read of the run in place, its first answer journaled, then the parity restart bound to that run (a unit's
      *   invocation, a container's ID and start time), so a resend never restarts twice.
+     *
+     * The journaled read goes through the receipt-bound orders subject. An empty `receipt_expect` binds each restart step
+     * to its JSON output.
      *
      * @return array<string,array<string,mixed>>
      */
@@ -248,7 +248,7 @@ final readonly class RustProcessLifecycle
         if ($image === null) {
             return [
                 'read' => ['action' => ProcessControlEngineFlow::UnitReadAction, 'input' => ['unit' => $name, 'budget_ms' => self::Budget, 'replay' => 'first'],
-                    'observe' => true, 'capture' => true, 'receipt_expect' => (object) []],
+                    'receipt_expect' => (object) []],
                 'restart' => ['action' => ProcessControlEngineFlow::UnitRestartAction, 'input' => [
                     'unit' => $name, 'budget_ms' => self::Budget, 'parity' => true, 'enabled' => true, 'call_ms' => 60_000, 'polls' => 30, 'poll_ms' => 1_000,
                 ], 'input_from' => ['step' => 'read', 'field' => 'invocation_id', 'target' => 'expect_invocation'], 'receipt_expect' => (object) []],
@@ -257,7 +257,7 @@ final readonly class RustProcessLifecycle
 
         return [
             'read' => ['action' => ProcessControlEngineFlow::ContainerReadAction, 'input' => ['name' => $name, 'timeout_seconds' => 20, 'replay' => 'first'],
-                'observe' => true, 'capture' => true, 'receipt_expect' => (object) []],
+                'receipt_expect' => (object) []],
             'restart' => ['action' => ProcessControlEngineFlow::ContainerRestartAction, 'input' => [
                 'parity' => true, 'name' => $name, 'image' => $image, 'timeout_seconds' => 20, 'restart_seconds' => 60,
             ], 'input_from' => [['step' => 'read', 'field' => 'id', 'target' => 'expect.id'], ['step' => 'read', 'field' => 'started_at', 'target' => 'expect.started_at']],

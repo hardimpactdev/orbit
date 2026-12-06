@@ -695,7 +695,7 @@ A Node Service attachment or custom proxy keeps serving through its existing end
 
 Every send of `restart` rebuilds the same input from the recorded `read` output, so a resend pins the same run. With `replay: first` the executor journals a read's first answer, success or failure, and answers it to every send of the same step. So a lost read receipt never pins a run that started after the first read: the restart then finds another run and answers `already`, as the journaled `process.read_instance` did.
 
-The Rust plan saves the signed read output. A unit restart uses the recorded `invocation_id`. Docker binds `id` and `started_at` from the same output through two `input_from` references. A pending source waits. A completed source with missing or invalid evidence fails the dependent step.
+The Rust plan sends the journaled read through the signed orders subject and saves its receipt output. A unit restart uses the recorded `invocation_id`. Docker binds `id` and `started_at` from the same output through two `input_from` references. A pending source waits. A completed source with missing or invalid evidence fails the dependent step.
 
 The PHP engine uses `ProcessControlEngineFlow::evidence` to validate the output from its Instance controls. Both paths resend with the same step identity. The executor journal and the restart note keep each Operation to one restart.
 
