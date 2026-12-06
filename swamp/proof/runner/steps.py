@@ -1235,6 +1235,7 @@ def cleanup(run):
     restore_executor_families(run)
     restore_database_recipients(run)
     restart_grafana(run)
+    restart_prometheus(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1891,6 +1892,130 @@ def restart_grafana(run):
         start_grafana(run, node)
 
 
+PROMETHEUS_CONTAINER = 'orbit-metrics-prometheus'
+SCRAPE_SECONDS = 120
+
+
+def production_instance(run, args):
+    """Batch setup only: a production Instance on the Node through the product API (fleet.production_instance): a Project, its
+    default Instance on app-dev and instance:clone of it to the Node. No deploy runs."""
+    node = nodes_of(run, 'production_instance', args['on'])[0]
+    try:
+        fleet_module.production_instance(run.fleet, node)
+    except fleet_module.FleetError as error:
+        raise Infra(f'production_instance {node}: {error}') from None
+    return []
+
+
+def prometheus_down(run, args):
+    """Case input, an outside fault: stop the Metrics Node's Prometheus container. The case's cleanup starts it again."""
+    node = nodes_of(run, 'prometheus_down', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['docker', 'stop', '--time', '5', PROMETHEUS_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'prometheus_down {node}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.setdefault('prometheus_stopped', set()).add(node)
+    return []
+
+
+def prometheus_up(run, args):
+    """Start the Metrics Node's Prometheus container again after prometheus_down, and wait until it answers its readiness check."""
+    start_prometheus(run, nodes_of(run, 'prometheus_up', args['on'])[0])
+    return []
+
+
+def start_prometheus(run, node):
+    done = run.fleet.sh(node, shlex.join(['docker', 'start', PROMETHEUS_CONTAINER]), timeout=60)
+    if done.returncode:
+        raise Infra(f'cannot start Prometheus on {node} again: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.__dict__.get('prometheus_stopped', set()).discard(node)
+    ready = run.fleet.sh(node, 'timeout 120 sh -c "until curl -fsS --noproxy \\* --max-time 5 http://127.0.0.1:9090/-/ready >/dev/null; do sleep 2; done"', timeout=130)
+    if ready.returncode:
+        raise Infra(f'Prometheus on {node} did not come back after prometheus_up')
+
+
+def restart_prometheus(run):
+    for node in sorted(run.__dict__.get('prometheus_stopped', set())):
+        start_prometheus(run, node)
+
+
+def node_address(run, node):
+    listed = run.fleet.api({'method': 'GET', 'path': f"/api/v1/nodes/{run.fleet.nodes[node]['node_id']}", 'body': None, 'headers': {},
+                            'follow': None, 'seconds': 30})
+    address = ((listed.get('body') or {}).get('data') or {}).get('wireguard_ip') if listed.get('status') == 200 else None
+    if not isinstance(address, str) or not re.fullmatch(r'[0-9.]+', address):
+        raise Infra(f"cannot read {node}'s WireGuard address: HTTP {listed.get('status')}")
+    return address
+
+
+def prometheus_facts(run, node):
+    """The Prometheus container's StartedAt and its active targets as {"<host>:<port>": health}, read on the Metrics Node."""
+    started = run.fleet.sh(node, shlex.join(['docker', 'inspect', '--format', '{{.State.StartedAt}}', PROMETHEUS_CONTAINER]), timeout=30)
+    if started.returncode or not started.stdout.strip():
+        raise Infra(f'metrics_scrape {node}: cannot inspect {PROMETHEUS_CONTAINER}: {started.stderr.strip()[-200:]}')
+    listed = run.fleet.sh(node, "curl -fsS --noproxy '*' --max-time 10 'http://127.0.0.1:9090/api/v1/targets?state=active'", timeout=20)
+    try:
+        targets = json.loads(listed.stdout)['data']['activeTargets'] if listed.returncode == 0 else None
+    except (ValueError, KeyError, TypeError):
+        targets = None
+    if not isinstance(targets, list):
+        raise Infra(f'metrics_scrape {node}: Prometheus answered no target list')
+    health = {}
+    for target in targets:
+        instance = (target.get('labels') or {}).get('instance') or (target.get('discoveredLabels') or {}).get('__address__')
+        if isinstance(instance, str):
+            health[instance] = target.get('health')
+    return {'started': started.stdout.strip(), 'targets': health}
+
+
+def metrics_scrape(run, args):
+    """Prometheus on the Metrics Node `on`. `save: NAME` keeps its container's StartedAt and targets. `expect` waits up to
+    SCRAPE_SECONDS for: `started: NAME`, the same StartedAt as saved (no restart); `up: {node: [ports]}`, each target healthy;
+    `absent: {node: [ports]}`, no such target; `others_up: true`, every other target healthy."""
+    node = nodes_of(run, 'metrics_scrape', args['on'])[0]
+    if 'save' in args:
+        name = args['save']
+        if not isinstance(name, str) or not name.isidentifier():
+            raise Infra('metrics_scrape save is a name')
+        facts = prometheus_facts(run, node)
+        run.__dict__.setdefault('prometheus_saved', {})[name] = facts
+        run.evidence_text(f'prometheus-{name}.json', json.dumps(facts, indent=2, sort_keys=True))
+        return []
+    expect = args.get('expect')
+    if not isinstance(expect, dict) or not expect or set(expect) - {'started', 'up', 'absent', 'others_up'}:
+        raise Infra('metrics_scrape needs save, or expect with started, up, absent or others_up')
+    saved = None
+    if 'started' in expect:
+        saved = run.__dict__.get('prometheus_saved', {}).get(expect['started'])
+        if saved is None:
+            raise Infra(f"metrics_scrape: nothing saved as {expect['started']}")
+    named = {}
+    for key in ('up', 'absent'):
+        for member, ports in (expect.get(key) or {}).items():
+            address = node_address(run, nodes_of(run, 'metrics_scrape', member)[0])
+            named.setdefault(key, []).extend(f'{address}:{int(port)}' for port in ports)
+
+    def failures(facts):
+        found = []
+        if saved is not None and facts['started'] != saved['started']:
+            found.append(f"Prometheus restarted: StartedAt {saved['started']} -> {facts['started']}")
+        found += [f'{target} is {facts["targets"].get(target, "not a target")}, expected up' for target in named.get('up', [])
+                  if facts['targets'].get(target) != 'up']
+        found += [f'{target} is still a target' for target in named.get('absent', []) if target in facts['targets']]
+        if expect.get('others_up') is True:
+            found += [f'{target} is {health}' for target, health in sorted(facts['targets'].items())
+                      if target not in named.get('up', []) and health != 'up']
+        return found
+
+    deadline = time.monotonic() + SCRAPE_SECONDS
+    while True:
+        facts = prometheus_facts(run, node)
+        found = failures(facts)
+        if not found or time.monotonic() >= deadline:
+            run.evidence_text(f'prometheus-{int(time.time())}.json', json.dumps(facts, indent=2, sort_keys=True))
+            return [f'metrics_scrape {node}: {line}' for line in found]
+        time.sleep(5)
+
+
 ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'
 
 
@@ -2181,7 +2306,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'production_instance': production_instance, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

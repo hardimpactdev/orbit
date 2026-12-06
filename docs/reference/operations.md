@@ -21,6 +21,7 @@ Operations execute on one of these backends depending on kind and configuration:
 - **Swamp workflows:** The default backend for most fleet, Instance, Route, and task Operations ([Swamp execution](#swamp-execution)).
 - **Gateway engine:** Runs firewall allow, deny and remove over NATS JetStream. Other opt-in kinds use `ORBIT_ENGINE_KINDS` ([Gateway engine](/reference/gateway-engine)).
 - **Metrics reset:** The Rust Gateway runs `metrics.credentials_reset` as one `grafana.admin_password.rotate` order on the Metrics Node.
+- **Metrics exporter enable:** The Rust Gateway runs `metrics.exporter_enable` as one receipt plan across the member and the Metrics Node. Without a Metrics Node, it records only the preference.
 - **Signed executor:** Direct WebSocket signed orders for container `instance.sleep` and `instance.wake` ([Executor](/reference/executor#signed-power-delivery)).
 - **Gateway-local:** Coordinators and diagnostics that the Gateway settles directly (`websocket.*`, `proof.run`, `executor.proof`, and record-only `instance.node_service_detach`).
 

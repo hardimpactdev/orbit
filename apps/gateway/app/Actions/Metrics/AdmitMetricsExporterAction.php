@@ -78,6 +78,14 @@ final readonly class AdmitMetricsExporterAction
             }
             $preference = $enabled ? ExporterPreference::Enabled : ExporterPreference::Disabled;
             $local = $localReady && $metrics === null && $this->qualifiesForLocalPlan($locked, $kind, $enabled, $idempotency);
+            if ($enabled && $metrics === null && ! $local) {
+                // Enable has no Swamp path: without a Metrics Node it only records the preference, on the Rust worker's local plan.
+                if (NodeRole::query()->where('role', RoleName::Metrics)->exists()
+                    || ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists()) {
+                    throw new ResourceOperationException('operation.target_busy', 'A Metrics role change is running; retry after it ends.', 409);
+                }
+                throw new ResourceOperationException('operation.kind_unavailable', 'The Gateway engine does not run exporter enable here.', 503);
+            }
             $this->preferences->put($node->id, $preference);
             $runtime = null;
             if ($metrics instanceof Node) {
@@ -131,14 +139,15 @@ final readonly class AdmitMetricsExporterAction
         }
     }
 
+    /** Enable always takes the local plan without a Metrics Node; disable keeps its flag and its preference-change rule. */
     private function qualifiesForLocalPlan(Node $node, string $kind, bool $enabled, OperationIdempotency $idempotency): bool
     {
-        return config()->boolean('orbit.rust_metrics_exporter_preference')
+        return ($enabled || config()->boolean('orbit.rust_metrics_exporter_preference'))
             && request()->routeIs($enabled ? 'metrics:exporter:enable' : 'metrics:exporter:disable')
             && $idempotency->parent($kind) === null
             && OperationVersions::admit($kind) === 1
             && $this->eligibility->allows($node)
-            && $this->preferences->get($node->id) === ($enabled ? ExporterPreference::Disabled : ExporterPreference::Enabled)
+            && ($enabled || $this->preferences->get($node->id) === ExporterPreference::Enabled)
             && ! NodeRole::query()->where('role', RoleName::Metrics)->exists()
             && ! ReconcileSwampOperations::open(['metrics.enable', 'metrics.disable'], includeReleasedTimeouts: true)->exists();
     }

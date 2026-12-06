@@ -709,7 +709,7 @@ These actions take signed orders targeted to the Node itself and require the hos
 | --- | --- | --- |
 | `ssh.authorized_key.ensure` | `path`, `owner` with `user`, `group` and octal `mode`, and one public `key` line | Adds an Ed25519, RSA or NIST ECDSA key by type and body. Existing entries, options, comments, owner, mode and access list stay in place. |
 | `file.sealed.ensure` | `path`, `owner`, `recipient_path`, base64 `sealed` box and plaintext `sha256`. Supply `from_sha256` for replacement or omit it for creation. | Opens a libsodium-compatible sealed box with the local recipient. An already matching file returns zero changes. |
-| `file.overwrite_in_place` | `path`, `from_sha256`, `content` (a blob) | Rewrites the existing regular file through its own inode, keeping its owner, mode and inode, so a single-file bind mount in a running container sees the new bytes. Answers 0 when the file already holds the content. Refuses a link, a missing file (`file.overwrite_missing`) and a file that holds neither `from_sha256` nor the new bytes (`file.overwrite_changed`). |
+| `file.overwrite_in_place` | `path`, `from_sha256`, `content` (a blob) | Rewrites the regular file through its own inode, so a single-file bind mount sees the new bytes. Answers 0 when it already holds them. Refuses links, missing files and changed files. |
 | `file.private.match` | `path`, `sha256` | Returns only `matches`. Absence or a different digest or owner/mode gives false. |
 | `platform.read` | `os_release`, the absolute path of a regular OS release file | Returns `id`, `version_id` and the kernel's `architecture`. The executor parses the file as data. |
 | `symlink.digest.read` | `path`, absolute `target_path` and `sha256` | Returns the stored `target` text and verified `sha256`. The link must resolve to the regular file opened for hashing and still resolve to it after hashing. The file limit is 128 MiB. |
@@ -720,6 +720,8 @@ These actions take signed orders targeted to the Node itself and require the hos
 | `wireguard.link.read` | `interface` | Returns `up` from the administrative UP flag, the installed `public_key`, numeric `listen_port`, and numeric `fwmark`. |
 | `wireguard.peers.ensure` | `interface`, expected interface `public_key`, `peers` with each `public_key` and `allowed_ips`, optional `settings` with `listen_port` and `fwmark`, and optional `from_peers` mapping keys to allowed IPs | Applies and verifies supplied settings and peers. With `from_peers`, live peers must match the admitted or desired set. Retains the installed key. |
 | `wireguard.peers.read` | `interface` | Returns `peers`, a map from public keys to allowed CIDRs, from a fresh read of the live interface. |
+
+`file.overwrite_in_place` keeps the file's owner, mode and inode. A missing path or a link fails `file.overwrite_missing`. A file that holds neither `from_sha256` nor the new bytes fails `file.overwrite_changed`.
 
 The DNS query runs `/usr/bin/dig` with a three-second command limit. A negative response with answer records, a truncated reply, another response code, or a failed lookup fails with `dns.query_failed`.
 
@@ -3324,9 +3326,11 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 | `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
 | `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
 | `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
-| `docker.container.signal` | `name`, `signal` (`HUP`, `USR1` or `USR2`), `timeout_seconds`, optional `socket` | Sends the signal to the running container through the Docker Engine API and answers `{"id", "started_at", "signal"}`. A stopped container fails `docker.container_not_running`. A run after the signal that is not the same run fails `docker.signal_replaced_run`: a reload never restarts. |
+| `docker.container.signal` | `name`, `signal` (`HUP`, `USR1` or `USR2`), `timeout_seconds`, optional `socket` | Signals the running container through the Docker Engine API. Answers `{"id", "started_at", "signal"}`. |
 | `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
 | `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
+
+`docker.container.signal` fails `docker.container_not_running` for a stopped container. It fails `docker.signal_replaced_run` when the run after the signal is not the same run: a reload never restarts.
 
 `docker.container.process.create` creates and starts one container at a vacant name.
 - `restart` is `no`, `on-failure`, `always` or `unless-stopped`.

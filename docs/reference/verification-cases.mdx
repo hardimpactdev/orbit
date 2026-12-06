@@ -74,6 +74,18 @@ Metrics runs on app-prod, apart from app-dev, which carries the database fixture
 
 The reset cases read the stored password through `GET /api/v1/metrics/credentials` and check it against Grafana from the Gateway Node with `grafana_login`. The password reaches `curl` on stdin and never the evidence. `grafana_down` is a labelled case input: it stops the Grafana container, as an outage would, and the case's cleanup starts it again.
 
+### The Metrics exporter fixture
+
+The `metrics-exporters` batch of `metrics:exporter:enable` acts on two members of a Metrics Node, through Orbit's own paths only:
+
+1. `metrics_fixture` runs on the gateway Node, so Metrics runs there. Its converge gives the gateway's executor the `host` and `docker` families.
+2. `production_instance` (`steps.py` and `fleet.py`) makes the Project `metrics-prod` from `laravel/prompts`. It creates the default Instance on app-dev and clones it to app-prod with `POST /api/v1/instances/{id}/clone`. The clone has no release, and no deploy runs. The step changes nothing when app-prod already holds an active Instance of the Project.
+3. It converges app-prod and app-dev with `node:converge --base`, so both executors run the `host` family.
+
+Metrics enable selects both members by their roles, so Swamp installed their exporters before the cases run. The cases run in file order on that one fleet.
+
+`metrics_scrape` reads Prometheus on the Metrics Node: its container's `StartedAt` and the health of each active target. `save` keeps both under a name. `expect` waits up to 120 seconds for the same `StartedAt` (no restart), named targets up or absent, and every other target up. `prometheus_down` is a labelled case input: it stops the Prometheus container, and the case's cleanup starts it again. `prometheus_up` starts it inside a case and waits for `/-/ready`.
+
 ### The Vault fixture
 
 The `vault` batch's setup (`vault_fixture` in `fleet.py`) changes nothing that the fleet already holds:
