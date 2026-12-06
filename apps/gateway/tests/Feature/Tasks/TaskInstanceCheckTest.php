@@ -380,7 +380,7 @@ it('asks only a gated group\'s handoff check to keep the handed-off work as it w
 });
 
 /** A handoff check whose planner ran and recorded `$decision`, with the step answers that carry its output. */
-function handoffCheck(array $decision, string $status = 'succeeded', array $outputs = []): Operation
+function executorHandoffCheck(array $decision, string $status = 'succeeded', array $outputs = []): Operation
 {
     [$group, $subtask, $instance] = instanceCheckWorld();
     $operation = app(TaskCheckIntent::class)->start($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Handoff), 'test', null);
@@ -402,7 +402,7 @@ function handoffCheck(array $decision, string $status = 'succeeded', array $outp
 
 it('projects a handoff check from the decision its planner recorded, with the commit and its base', function (): void {
     $head = str_repeat('a', 40);
-    $operation = handoffCheck(['outcome' => 'passed', 'exit_code' => 0, 'deliverables' => [['id' => 'test', 'outcome' => 'passed', 'failures' => []]],
+    $operation = executorHandoffCheck(['outcome' => 'passed', 'exit_code' => 0, 'deliverables' => [['id' => 'test', 'outcome' => 'passed', 'failures' => []]],
         'failed_deliverables' => [], 'head_before' => $head, 'tree_before' => str_repeat('b', 40), 'head' => $head, 'tree' => str_repeat('b', 40),
         'changed_paths' => [], 'evidence' => ['start' => null, 'diff' => [], 'commands' => ['test' => ['exit_code' => 0, 'unit' => 'd0']]],
         'handed_off_head' => $head, 'handed_off_tree' => str_repeat('b', 40), 'commit' => str_repeat('c', 40), 'merge' => null],
@@ -420,7 +420,7 @@ it('projects a handoff check from the decision its planner recorded, with the co
 
 it('never passes a handoff check whose planner decided it failed, and names the deliverable', function (): void {
     $head = str_repeat('a', 40);
-    $operation = handoffCheck(['outcome' => 'failed', 'exit_code' => 0, 'failed_deliverables' => ['test'],
+    $operation = executorHandoffCheck(['outcome' => 'failed', 'exit_code' => 0, 'failed_deliverables' => ['test'],
         'deliverables' => [['id' => 'test', 'outcome' => 'failed', 'failures' => ['test: the required command did not pass.']]],
         'head_before' => $head, 'tree_before' => $head, 'head' => $head, 'tree' => $head, 'changed_paths' => [],
         'evidence' => ['start' => null, 'diff' => [], 'commands' => ['test' => ['exit_code' => 2, 'unit' => 'd0']]], 'handed_off_head' => $head, 'handed_off_tree' => $head],
@@ -435,7 +435,7 @@ it('never passes a handoff check whose planner decided it failed, and names the 
 });
 
 it('fails a handoff check on a merge conflict with the conflicting paths', function (): void {
-    $operation = handoffCheck(['error_code' => 'tasks.check_conflict', 'conflicting_paths' => ['app/A.php'], 'conflicting_more' => 0], 'failed');
+    $operation = executorHandoffCheck(['error_code' => 'tasks.check_conflict', 'conflicting_paths' => ['app/A.php'], 'conflicting_more' => 0], 'failed');
 
     app(TaskCheckProjection::class)->applyReceipt($operation);
 
@@ -445,7 +445,7 @@ it('fails a handoff check on a merge conflict with the conflicting paths', funct
 });
 
 /** A handoff check that waits for its base sync, as TaskCheckBase::admit records it. */
-function waitingHandoff(): array
+function executorWaitingHandoff(): array
 {
     [$group, $subtask, $instance] = instanceCheckWorld();
     $intent = app(TaskCheckIntent::class)->capture($group, new StartTaskCheckData($subtask->id, TaskCheckKind::Handoff));
@@ -458,7 +458,7 @@ function waitingHandoff(): array
 }
 
 it('fails a waiting handoff check whose Node cannot run its plan when its sync ends, with the base unavailable', function (): void {
-    [$check, $sync] = waitingHandoff();
+    [$check, $sync] = executorWaitingHandoff();
 
     app(OperationStore::class)->change($sync, ['status' => OperationStatus::Failed, 'finished_at' => now(), 'error_code' => 'instance.sync_base_failed']);
 
@@ -469,7 +469,7 @@ it('fails a waiting handoff check whose Node cannot run its plan when its sync e
 });
 
 it('cancels the base sync with a waiting handoff check', function (): void {
-    [$check, $sync] = waitingHandoff();
+    [$check, $sync] = executorWaitingHandoff();
 
     app(CancelOperationAction::class)->execute($check);
 
