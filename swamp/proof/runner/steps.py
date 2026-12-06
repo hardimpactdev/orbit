@@ -2084,6 +2084,11 @@ def env_host_fixture(run, args):
     node = 'app-dev'
     node_id = run.fleet.nodes[node]['node_id']
     if getattr(run, 'env_project', None) is None:
+        # One Project for every case: a repository belongs to one Project, so a later case reuses the first case's.
+        listed = run.fleet.api({'method': 'GET', 'path': '/api/v1/projects', 'body': None, 'headers': {}, 'follow': None, 'seconds': 60})
+        rows = (listed.get('body') or {}).get('data') or []
+        run.env_project = next((int(row['id']) for row in rows if str(row.get('slug', '')).startswith('proof-env-')), None)
+    if run.env_project is None:
         slug = 'proof-env-' + os.urandom(4).hex()
         answer = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'headers': {}, 'follow': None, 'seconds': 60,
                                 'body': {'slug': slug, 'type': 'laravel-package', 'repository_url': 'https://github.com/laravel/prompts.git',
@@ -2096,7 +2101,8 @@ def env_host_fixture(run, args):
     owner = args.get('owner', 'orbit')
     script = 'install -d -o orbit -g orbit -m 755 "$1"'
     if 'env' in args:
-        script += ' && install -o "$2" -g "$2" -m 600 /dev/stdin "$1/.env"'
+        # Not `install /dev/stdin`: under incus exec the stdin pipe cannot be reopened.
+        script += ' && (umask 077 && cat > "$1/.env") && chown "$2:$2" "$1/.env"'
     done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, owner]), stdin_text=str(args.get('env', '')))
     if done.returncode:
         raise Infra(f'env_host_fixture: {done.stderr.strip()[-200:]}')
