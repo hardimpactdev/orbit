@@ -63,7 +63,7 @@ An Instance's [Vite+ runtime environment](/reference/tools#project-environments-
 
 ## Import
 
-Import reads the Instance's live `.env` file (never `.env.example`), verifies the file type, owner, size (at most 1 MiB), and SHA-256 digest, and stores the parsed keys and values encrypted on the Gateway. A missing, symlinked, wrong-owner, or oversized file fails the Operation with `env.import_source_missing`. A size or digest mismatch fails with `env.import_unconfirmed` and stores nothing. See the [`env:import` chart](/cli/env/import).
+Import reads the Instance's live `.env` file (never `.env.example`), verifies the file type, owner, size (at most 1 MiB), and SHA-256 digest, and stores the parsed keys and values encrypted on the Gateway. A missing, symlinked, wrong-owner, or oversized file fails the Operation with `env.import_source_missing`. A size or digest mismatch fails with `env.import_unconfirmed` and stores nothing. The Gateway's engine reads the file on the Node's executor in sealed, owner-guarded ranges; a Node whose executor cannot do these reads is refused with `env.executor_unavailable` (HTTP 409) before anything is recorded. See the [`env:import` chart](/cli/env/import).
 
 On a Node that supports guarded reads, the Instance Rust worker can import from a development host checkout in merge mode for a non-Laravel source. The Node seals each range to the Gateway after checking the file owner and size. The Gateway verifies the joined contents, stores the values, and clears the sealed ranges from the Operation during settlement.
 
@@ -196,6 +196,7 @@ Update and the admission of import or synchronization return these codes with th
 | `env.configuration_missing` | 409 | Synchronization found no stored configuration. Import or store values first. |
 | `env.reference_unavailable` | 409 | A placeholder remained unresolved after rendering, or a required Route is missing or transitioning. |
 | `env.sync_would_drop_keys` | 409 | The live file has unmanaged keys (`details.keys` names them). Import them or pass `--force`. |
+| `env.executor_unavailable` | 409 | The Instance's Node executor cannot do the sealed file reads `env:import` needs. Nothing is recorded. |
 | `env.keys_not_observed` | 409 | The Node agent has not observed the file's key names. Run `env:import` then `env:sync --force` (or `--force` alone for a missing file). |
 | `operation.target_busy` | 409 | Another operation holds the Instance. |
 | `operation.kind_unavailable` | 409 | The operation is not supported for this Instance (such as `env:import` on a container Instance). |
