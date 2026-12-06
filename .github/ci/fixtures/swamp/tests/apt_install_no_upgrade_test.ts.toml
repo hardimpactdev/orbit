@@ -3,6 +3,8 @@ cases = [
   "no workflow installs packages with the official apt model, which upgrades a held package it reads as missing",
   "every apt-get install a workflow runs leaves installed packages as they are (--no-upgrade)",
   "the Metrics package installs name their packages and no upgrade",
+  "no workflow reads package state with the official apt model's check, which reads a held package as missing",
+  "the Tool workflows read apt state with dpkg's own status, held or not",
 ]
 file = "swamp/tests/apt_install_no_upgrade_test.ts"
 # Parses every workflow file once; under a second locally.
