@@ -21,8 +21,6 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\RetiredOperationSettlement;
 use App\Domain\Operations\RoutePublicationHolds;
 use App\Domain\Projects\ProjectRustSettlement;
-use App\Domain\Proof\ProofRunWatch;
-use App\Domain\Proof\ProofWarmPool;
 use App\Domain\Tasks\TaskCheckBase;
 use App\Domain\Tasks\TaskEnd;
 use App\Domain\Tasks\TaskRustPublish;
@@ -114,24 +112,12 @@ final class ReconcileSwampOperations implements ShouldBeUnique, ShouldQueue
         } catch (Throwable $exception) {
             Log::warning('The Operations of retired kinds could not be settled; the next pass tries again.', ['exception_type' => $exception::class]);
         }
-        // A proof.run has no Swamp run, so no budget of its own: this ends one whose request stopped, and closes one whose runs have ended.
-        try {
-            app(ProofRunWatch::class)->sweep();
-        } catch (Throwable $exception) {
-            Log::warning('The proof runs could not be watched; the next pass tries again.', ['exception_type' => $exception::class]);
-        }
         // A task copy's cancel has no run either: this ends one whose destroy a worker without its follow-up recorded.
         try {
             app(TaskEnd::class)->sweep();
             app(TaskCheckBase::class)->sweep();
         } catch (Throwable $exception) {
             Log::warning('The task copy cancels could not be settled; the next pass tries again.', ['exception_type' => $exception::class]);
-        }
-        // After a warm copy is taken or dropped, and after a seed refresh, the pool replaces and refills its warm copies.
-        try {
-            app(ProofWarmPool::class)->keep();
-        } catch (Throwable $exception) {
-            Log::warning('The warm proof copies could not be kept; the next pass tries again.', ['exception_type' => $exception::class]);
         }
         app(RoutePublicationHolds::class)->sweep();
 

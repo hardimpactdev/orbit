@@ -155,8 +155,6 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 
 | Public endpoint | Family | Current mechanism | PHP work for Rust to take over | Existing Rust and remaining work | Size |
 | --- | --- | --- | --- | --- | --- |
-| `POST /api/v1/proof/run` | proof | PHP admission → worker/provider | Task/copy access, proof target and workflow policy | Rust evaluator/worker slice | L |
-| `POST /api/v1/proof/verify` | proof | Forward configured; PHP evaluator | Bound repository/target, chart and evidence policy | Rust evaluator CLI. No public registration | L |
 
 ### Tasks worker-backed endpoints
 
@@ -251,8 +249,6 @@ Rust's `gateway_config::enabled_families` parses the switch. The managed router 
 | `POST /api/v1/tasks` | tasks | PHP or family middleware without matching Rust registration | TaskGroupsController::store, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | L |
 | `GET /api/v1/tasks/{task}` | tasks | PHP or family middleware without matching Rust registration | TaskGroupsController::show, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | M |
 | `PATCH /api/v1/tasks/{task}` | tasks | PHP or family middleware without matching Rust registration | TaskGroupsController::update, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | L |
-| `POST /api/v1/proof/pool/drain` | proof | PHP or family middleware without matching Rust registration | ProofPoolController::drain, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | L |
-| `POST /api/v1/proof/pool/resume` | proof | PHP or family middleware without matching Rust registration | ProofPoolController::resume, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | L |
 | `GET /api/v1/processes` | process | PHP or family middleware without matching Rust registration | ProcessesController::index, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | M |
 | `GET /api/v1/processes/{process}/logs` | process | PHP or family middleware without matching Rust registration | ProcessesController::logs, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | M |
 | `GET /api/v1/metrics/status` | metrics | PHP or family middleware without matching Rust registration | MetricsController::status, bound-resource access, request validation and Activity policy | Public route needed if included in the family cutover | M |
@@ -374,7 +370,6 @@ These entry points support mounted routes, existing in-flight Operations or CLI/
 | `ORBIT_RUST_DATABASE_CREATE_SERVER`, `ORBIT_RUST_DATABASE_SERVER_CREATE_NODE`, `ORBIT_RUST_METRICS_PACKAGE_VERSIONS` | Move named PostgreSQL server, Valkey freshness and Metrics package qualification beside the Rust admissions. Current database declines return to PHP only before admission. Decide the supported input envelope before enabling the whole route. |
 | `ORBIT_RUST_ENGINE_SOCKET`, `ORBIT_RUST_RECEIPT_PLANS`, `ORBIT_RUST_HOST_CONTROL`, `ORBIT_RUST_TASKS_SYNC`, `ORBIT_RUST_HELD_FLEET_REBOOT`, `ORBIT_RUST_METRICS_EXPORTER_PREFERENCE` | Worker address and plan/host-control eligibility. Keep capability checks and pinned ownership. Record which settings still belong to executor plan rollout after HTTP pass-through. |
 | `ORBIT_RUST_CONN_OPERATIONS_SOCKET`, `ORBIT_RUST_ANALYTICS_DISABLE_SOCKET`, `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET`, `ORBIT_RUST_TASK_CANCEL_SOCKET` / `_STORE`, `ORBIT_RUST_VAULT_CLI` | Existing alternate transports and shared-store checks. Public ingress must stop depending on PHP to produce their plan data. Keep internal service clients where needed. |
-| `ORBIT_RUST_PROOF_VERIFY_EVALUATOR`, `ORBIT_RUST_PROOF_COMMAND_EVALUATOR` | Evaluator executables are worker dependencies, separate from ordinary HTTP route selection. |
 | `ORBIT_RUST_CONN_SERVER_ROLLOUT_NODES`, `ORBIT_RUST_OBSERVER_ROLLOUT_NODES`, `ORBIT_RUST_FLEET_CLI_NODES`, `ORBIT_RUST_RETAINED_RELEASE_SHA` | Fleet canaries and retained Gateway release qualification. Move their checks with the corresponding Rust admission. |
 | `ORBIT_RUST_TASK_TURN_RECIPIENTS`, `ORBIT_RUST_TASK_PUBLISH_RECIPIENTS`, `ORBIT_RUST_TASKS_PR_READY_REPOSITORIES`, `ORBIT_RUST_TOOL_KEY_HOSTS` | Explicit recipient, repository and key-source allowlists. Preserve fail-closed lookup and private material handling. Node SSH/known-hosts selectors include `ORBIT_RUST_NODE_SSH_CONTROL_NODE`, `ORBIT_RUST_NODE_SSH_ACCESS_NODE`, `ORBIT_RUST_NODE_ADD_NAME`, and `ORBIT_RUST_WORKER_KNOWN_HOSTS_{PIN_NODE,CALLER_NODE,SCOPE_FILE}`. |
 
