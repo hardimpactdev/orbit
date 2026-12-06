@@ -68,11 +68,24 @@ The `metrics` batch of `metrics:credentials` sets up Metrics through Orbit's own
 1. It enrolls app-prod's executor as the recipient as the database fixture does: a `node:converge --base` of app-prod when the Gateway records no key.
 2. It adds `metrics` to the nested Gateway's `ORBIT_RUST_FAMILIES` and restarts the Rust Gateway when the `.env` changed.
 3. It enables the Metrics role on app-prod through `POST /api/v1/metrics` and follows the Operation to its end. The `metrics-family` batch stops before this step.
-4. It converges app-prod with `node:converge --base`: the `metrics` role enables the executor's `host` family, and the converge installs it.
+4. It converges app-prod with `node:converge --base`: the `metrics` role enables the executor's `docker` family, and the converge installs it.
 
 Metrics runs on app-prod, apart from app-dev, which carries the database fixture's servers and its own Instance bridge. The Metrics containers, their firewall rules and the recipient record a case clears then touch neither.
 
 The reset cases read the stored password through `GET /api/v1/metrics/credentials` and check it against Grafana from the Gateway Node with `grafana_login`. The password reaches `curl` on stdin and never the evidence. `grafana_down` is a labelled case input: it stops the Grafana container, as an outage would, and the case's cleanup starts it again.
+
+### The Metrics exporter fixture
+
+The `metrics-exporters` batch of `metrics:exporter:enable` acts on two members of the Metrics Node, through Orbit's own paths only:
+
+1. `metrics_fixture` runs on app-prod, as for `metrics:credentials`, so app-prod's executor runs the `host` and `docker` families.
+2. In the same step, its `converge` list runs `node:converge --base` on app-dev and the gateway Node (`fleet.base_converge`), so both members' executors run the `host` family. One step keeps both inside the batch setup's deadline.
+
+Metrics enable selects both members by their roles, so Swamp installed their exporters before the cases run. The cases run in file order on that one fleet. The nested gateway Node cannot run Docker yet, so it is a member here, not the Metrics Node.
+
+The Metrics Node's rules allow its WireGuard address, so the cases name it as `${app-prod.wg}`: the address the Gateway records for the Node, not its proof-bridge source (`${app-prod.src}`).
+
+`metrics_scrape` reads Prometheus on the Metrics Node: its container's `StartedAt` and the health of each active target. `save` keeps both under a name. `expect` waits up to 120 seconds for the same `StartedAt` (no restart), named targets up or absent, and every other target up. `prometheus_down` is a labelled case input: it stops the Prometheus container, and the case's cleanup starts it again. `prometheus_up` starts it inside a case and waits for `/-/ready`.
 
 ### The Vault fixture
 
