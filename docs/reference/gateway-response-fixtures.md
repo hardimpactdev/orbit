@@ -11,7 +11,7 @@ covers:
 
 # Gateway response fixtures
 
-The `gateway/gateway-status` fixtures carry `reconcile` beside `doctor`. The Doctor fixture includes recorded pass facts for a peer with Gateway Node access; the peer fixture keeps `reconcile` null without that access. SDK mapping and CLI expectations use the same three fields. The human output adds one line with the pass time, duration, and unsettled count. [Gateway status](/cli/gateway/status) owns their meaning and access rule.
+The `gateway/gateway-status` fixtures carry `reconcile` beside `doctor`. The Doctor fixture includes recorded pass facts for a peer with Gateway Node access; the peer fixture keeps `reconcile` null without that access. They also carry `forge_overrides`: `{}` in the Doctor fixture, where every origin is the default, and null in the peer fixture. SDK mapping and CLI expectations use the same fields. The human output adds one line with the pass time, duration, and unsettled count. [Gateway status](/cli/gateway/status) owns their meaning and access rule.
 
 The `database-server-update` fixtures replay [`database:server:update --require-password`](/cli/database/server-update). The request uses PATCH and an explicit true field; its Operation fixture retains `database_server.close`, the persisted execution kind.
 
