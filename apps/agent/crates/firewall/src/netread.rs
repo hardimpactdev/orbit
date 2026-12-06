@@ -175,7 +175,7 @@ fn object(message: &NftMessage) -> Result<Option<(String, Vec<u8>)>, &'static st
             let kind = be32(nl::find(&attrs, 3));
             (
                 format!("4 {family} {} {}", text(1), text(2)),
-                canonical(&message.attrs, |k| !matches!(k, 5..=7) && !(k == 4 && kind == 1), |k, v| {
+                canonical(&message.attrs, |k| !(matches!(k, 5..=7) || (k == 4 && kind == 1)), |k, v| {
                     (k == 4 && kind == 2).then(|| canonical(v, |q| q != QUOTA_CONSUMED && q != QUOTA_PAD, |_, _| None).ok()).flatten()
                 })?,
             )
@@ -192,8 +192,8 @@ fn object(message: &NftMessage) -> Result<Option<(String, Vec<u8>)>, &'static st
 }
 
 /// The elements of one `NFT_MSG_NEWSETELEM` message, each in canonical form: without its expiration, and its expressions
-/// without their run-time state. `NFTA_SET_ELEM_*`: KEY 1, DATA 2, FLAGS 3, TIMEOUT 4, EXPIRATION 5, USERDATA 6, EXPR 7,
-/// OBJREF 8, KEY_END 9, EXPRESSIONS 10.
+/// without their run-time state. `NFTA_SET_ELEM_*`: `KEY` 1, `DATA` 2, `FLAGS` 3, `TIMEOUT` 4, `EXPIRATION` 5, `USERDATA` 6, `EXPR` 7,
+/// `OBJREF` 8, `KEY_END` 9, `EXPRESSIONS` 10.
 fn elements(message: &NftMessage) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
     let attrs = nl::attrs(&message.attrs)?;
     let text = |kind| nl::find(&attrs, kind).and_then(nl::string).unwrap_or_default();
@@ -548,7 +548,7 @@ fn endpoint(value: &[u8]) -> Option<String> {
     }
 }
 
-/// One allowed IP (`WGALLOWEDIP_A_*`: FAMILY 1, IPADDR 2, CIDR_MASK 3).
+/// One allowed IP (`WGALLOWEDIP_A_*`: `FAMILY` 1, `IPADDR` 2, `CIDR_MASK` 3).
 fn allowed_ip(value: &[u8]) -> Result<Option<String>, &'static str> {
     let attrs = nl::attrs(value)?;
     let family = nl::find(&attrs, 1).and_then(|v| v.get(..2)).and_then(|v| v.try_into().ok()).map(u16::from_ne_bytes);
@@ -559,9 +559,9 @@ fn allowed_ip(value: &[u8]) -> Result<Option<String>, &'static str> {
 
 /// The device from the payloads of one `WG_CMD_GET_DEVICE` dump, after their `genlmsghdr`. A large device spans several
 /// messages: the device attributes repeat and a peer may continue in the next message, so peers merge by public key.
-/// `WGDEVICE_A_*`: IFINDEX 1, IFNAME 2, PRIVATE_KEY 3 (never read), PUBLIC_KEY 4, FLAGS 5, LISTEN_PORT 6, FWMARK 7, PEERS 8.
-/// `WGPEER_A_*`: PUBLIC_KEY 1, PRESHARED_KEY 2 (never read), FLAGS 3, ENDPOINT 4, PERSISTENT_KEEPALIVE_INTERVAL 5,
-/// ALLOWEDIPS 9.
+/// `WGDEVICE_A_*`: `IFINDEX` 1, `IFNAME` 2, `PRIVATE_KEY` 3 (never read), `PUBLIC_KEY` 4, `FLAGS` 5, `LISTEN_PORT` 6, `FWMARK` 7,
+/// `PEERS` 8. `WGPEER_A_*`: `PUBLIC_KEY` 1, `PRESHARED_KEY` 2 (never read), `FLAGS` 3, `ENDPOINT` 4,
+/// `PERSISTENT_KEEPALIVE_INTERVAL` 5, `ALLOWEDIPS` 9.
 ///
 /// # Errors
 ///
@@ -636,9 +636,12 @@ mod kernel {
         SEQ.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Each answer's message kind and payload; None for a missing object.
+    type Answers = Option<Vec<(u16, Vec<u8>)>>;
+
     /// The answers of one dump request: each message's kind and payload. A missing object (`ENOENT`, `ENODEV`) is an empty
     /// answer. The receive buffer is zeroed before it is dropped: a `WireGuard` dump carries the device's private key.
-    fn dump(protocol: i32, request: &[u8]) -> std::io::Result<Option<Vec<(u16, Vec<u8>)>>> {
+    fn dump(protocol: i32, request: &[u8]) -> std::io::Result<Answers> {
         let socket = Socket::open(protocol)?;
         socket.send(request)?;
         let mut out = Vec::new();
