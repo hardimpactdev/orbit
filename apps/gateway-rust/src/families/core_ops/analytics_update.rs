@@ -320,13 +320,105 @@ fn classify(status: u16, digest: Option<&str>) -> Registry {
     }
 }
 
-/// Resolves `v<version>` to the digest the registry serves for it: for a multi-platform image, its index digest. The
-/// request honours the Gateway's `HTTPS_PROXY` and `NO_PROXY`: a Gateway whose only way out is its egress proxy reaches the
-/// registry through it.
+/// The file whose `HTTPS_PROXY` and `NO_PROXY` the registry lookup honours.
+const ENVIRONMENT_FILE: &str = "/etc/environment";
+
+/// The egress proxy settings of the Gateway's `/etc/environment`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Egress {
+    https_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+/// Reads `KEY=value` and `KEY="value"` lines (an `export ` prefix, comments and blank lines allowed). An upper-case key wins
+/// over its lower-case twin; an empty value is no value.
+fn egress(text: &str) -> Egress {
+    let mut found: [(Option<String>, Option<String>); 2] = Default::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|quote| {
+                value
+                    .strip_prefix(*quote)
+                    .and_then(|rest| rest.strip_suffix(*quote))
+            })
+            .unwrap_or(value);
+        let value = (!value.is_empty()).then(|| value.to_owned());
+        match key.trim() {
+            "HTTPS_PROXY" => found[0].0 = value,
+            "https_proxy" => found[1].0 = value,
+            "NO_PROXY" => found[0].1 = value,
+            "no_proxy" => found[1].1 = value,
+            _ => {}
+        }
+    }
+    let [upper, lower] = found;
+    Egress {
+        https_proxy: upper.0.or(lower.0),
+        no_proxy: upper.1.or(lower.1),
+    }
+}
+
+/// Whether `NO_PROXY` sends `host` direct: `*`, the host itself, or a domain it ends in (with or without a leading dot).
+fn bypassed(no_proxy: Option<&str>, host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    no_proxy
+        .into_iter()
+        .flat_map(|list| list.split(','))
+        .any(|entry| {
+            let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+            let domain = entry.trim_start_matches('.');
+            entry == "*"
+                || (!domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}"))))
+        })
+}
+
+/// The proxy the registry lookup of `base` takes, from the Gateway's environment file: `None` for direct egress, which is also
+/// the answer for a missing or unreadable file, an empty `HTTPS_PROXY`, a host `NO_PROXY` covers, or a malformed proxy URL. A
+/// malformed one is logged without its value, which may hold credentials.
+fn registry_proxy(file: Option<&str>, base: &str) -> Option<reqwest::Proxy> {
+    let egress = egress(file?);
+    let host = reqwest::Url::parse(base).ok()?.host_str()?.to_owned();
+    let url = egress.https_proxy?;
+    if bypassed(egress.no_proxy.as_deref(), &host) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
+    match parsed.and_then(|url| reqwest::Proxy::all(url).ok()) {
+        Some(proxy) => Some(proxy),
+        None => {
+            tracing::warn!(
+                file = ENVIRONMENT_FILE,
+                "The HTTPS_PROXY for the analytics registry lookup is not a valid URL; using direct egress"
+            );
+            None
+        }
+    }
+}
+
+/// Resolves `v<version>` to the digest the registry serves for it: for a multi-platform image, its index digest. Only this
+/// lookup honours the `HTTPS_PROXY` and `NO_PROXY` of the Gateway's `/etc/environment`, so a Gateway whose only way out is its
+/// egress proxy reaches the registry; no other client or child process gets them.
 async fn resolve(version: &str) -> Registry {
     let base = crate::var("ORBIT_ANALYTICS_REGISTRY_URL", "https://ghcr.io");
     let base = base.trim_end_matches('/');
-    let mut builder = reqwest::Client::builder()
+    let file = tokio::fs::read_to_string(ENVIRONMENT_FILE).await.ok();
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if let Some(proxy) = registry_proxy(file.as_deref(), base) {
+        builder = builder.proxy(proxy);
+    }
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::limited(3))
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(2))
@@ -1499,6 +1591,73 @@ mod tests {
         assert_eq!(others_running(&own, Some(41)), Some(false));
         assert_eq!(others_running(&own, None), Some(true));
         assert_eq!(others_running(&json!({}), Some(41)), None);
+    }
+
+    #[test]
+    fn the_environment_file_parses_plain_quoted_exported_and_commented_lines() {
+        let text = "# egress\n\nPATH=/usr/bin\nexport https_proxy='http://lower:3128'\nHTTPS_PROXY=\"http://10.253.0.1:3128\"\n  NO_PROXY = localhost,.orbit \nno_proxy=ignored\nnot a line\n";
+        assert_eq!(
+            egress(text),
+            Egress {
+                https_proxy: Some("http://10.253.0.1:3128".into()),
+                no_proxy: Some("localhost,.orbit".into()),
+            }
+        );
+        assert_eq!(
+            egress("https_proxy=http://lower:3128\n")
+                .https_proxy
+                .as_deref(),
+            Some("http://lower:3128")
+        );
+        assert_eq!(egress("HTTPS_PROXY=\"\"\n"), Egress::default());
+        assert_eq!(egress(""), Egress::default());
+    }
+
+    #[test]
+    fn no_proxy_sends_ghcr_direct_by_host_domain_or_wildcard() {
+        for list in [
+            "ghcr.io",
+            ".ghcr.io",
+            "localhost, ghcr.io",
+            "io",
+            "*",
+            "GHCR.IO",
+        ] {
+            assert!(bypassed(Some(list), "ghcr.io"), "{list}");
+        }
+        for list in [
+            "localhost,127.0.0.1,.orbit,10.45.0.0/24",
+            "xghcr.io",
+            "",
+            ",",
+        ] {
+            assert!(!bypassed(Some(list), "ghcr.io"), "{list}");
+        }
+        assert!(!bypassed(None, "ghcr.io"));
+    }
+
+    #[test]
+    fn the_registry_proxy_comes_only_from_a_readable_file_with_a_valid_url() {
+        let base = "https://ghcr.io";
+        assert!(registry_proxy(None, base).is_none(), "no file: direct");
+        assert!(registry_proxy(Some("PATH=/usr/bin\n"), base).is_none());
+        let proxied = "HTTPS_PROXY=http://10.253.0.1:3128\nNO_PROXY=localhost,.orbit\n";
+        assert!(registry_proxy(Some(proxied), base).is_some());
+        let bypass = "HTTPS_PROXY=http://10.253.0.1:3128\nNO_PROXY=ghcr.io\n";
+        assert!(registry_proxy(Some(bypass), base).is_none());
+        for malformed in [
+            "HTTPS_PROXY=not a url\n",
+            "HTTPS_PROXY=ftp://user:secret@proxy:21\n",
+            "HTTPS_PROXY=http://\n",
+        ] {
+            assert!(
+                registry_proxy(Some(malformed), base).is_none(),
+                "{malformed}"
+            );
+        }
+        assert!(
+            registry_proxy(Some("HTTPS_PROXY=http://user:secret@10.0.0.1:3128\n"), base).is_some()
+        );
     }
 
     #[test]
