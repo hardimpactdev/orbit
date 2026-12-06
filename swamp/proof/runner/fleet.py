@@ -693,28 +693,33 @@ def database_facts(request, what):
         raise FleetError(f'{what}: {type(error).__name__}') from error
 
 
-def database_recipient(fleet):
-    """The executor database recipient the nested Gateway records on app-dev, or None."""
-    return database_facts({'recipient': {'node': DATABASE_NODE}}, f'cannot read the database recipient of {DATABASE_NODE}').get('recipient')
+def database_recipient(fleet, node=DATABASE_NODE):
+    """The executor database recipient the nested Gateway records on the Node (app-dev by default), or None."""
+    return database_facts({'recipient': {'node': node}}, f'cannot read the database recipient of {node}').get('recipient')
 
 
-def database_enroll(fleet):
-    """Enroll app-dev's executor as the database recipient the supported way: a base converge of app-dev, whose executor install makes
-    the key on the Node and whose result the Gateway records. Nothing when the Gateway already records one."""
-    if database_recipient(fleet):
+def database_enroll(fleet, node=DATABASE_NODE):
+    """Enroll the Node's executor (app-dev by default) as the database recipient the supported way: a base converge of the Node, whose
+    executor install makes the key on the Node and whose result the Gateway records. Nothing when the Gateway already records one."""
+    if database_recipient(fleet, node):
         return
-    node_id = fleet.nodes[DATABASE_NODE]['node_id']
+    node_id = fleet.nodes[node]['node_id']
     done = fleet.cli(['node:converge', str(node_id), '--base'])
     status = done['json'].get('status') if isinstance(done.get('json'), dict) else None
     if done['rc'] or status != 'succeeded':
-        raise FleetError(f'{DATABASE_NODE}: the converge that enrolls the database recipient did not succeed: rc {done["rc"]}, '
+        raise FleetError(f'{node}: the converge that enrolls the database recipient did not succeed: rc {done["rc"]}, '
                          f'{status}, {(done["stderr"] or done["stdout"]).strip()[-300:]}')
-    if not database_recipient(fleet):
-        raise FleetError(f'{DATABASE_NODE}: the converge succeeded but the Gateway records no database recipient')
+    if not database_recipient(fleet, node):
+        raise FleetError(f'{node}: the converge succeeded but the Gateway records no database recipient')
 
 
 def database_environment():
     """The nested Gateway's `.env` with the database families on the Rust Gateway. True when it changed."""
+    return rust_families_environment(DATABASE_FAMILIES)
+
+
+def rust_families_environment(families):
+    """The nested Gateway's `.env` with `families` added to the families the Rust Gateway serves. True when it changed."""
     env = NODE_CHECKOUT + '/apps/gateway/.env'
     script = r"""set -eu
 env=$1; shift
@@ -729,13 +734,51 @@ printf 'ORBIT_RUST_FAMILIES=%s\n' "$families" >> "$env.next"
 chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
 cat "$env.next" > "$env"; rm -f "$env.next"
 """
-    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *DATABASE_FAMILIES],
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *families],
                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     if done.returncode == 3:
         return False
     if done.returncode:
-        raise FleetError(f'cannot select the database family on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
+        raise FleetError(f'cannot select the {",".join(families)} family on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
     return True
+
+
+def restart_rust_gateway(why):
+    """Restart the nested Gateway's Rust units and its web services after its `.env` changed, and confirm the Rust units run."""
+    Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
+               f'cannot restart the nested Gateway after {why}')
+    Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
+               f'the nested Rust Gateway did not come back after {why}')
+
+
+# The Metrics fixture (metrics:credentials): the metrics family served by the Rust Gateway, the Metrics Node's executor enrolled as the
+# recipient through a base converge (as the database fixture), and the Metrics role enabled through the Gateway's own
+# POST /api/v1/metrics, followed to its end. The setup never writes a key, a credential or a record.
+METRICS_FAMILIES = ('metrics',)
+METRICS_SECONDS = 900
+
+
+def metrics_fixture(fleet, node, enabled):
+    database_enroll(fleet, node)
+    if rust_families_environment(METRICS_FAMILIES):
+        restart_rust_gateway('selecting the metrics family')
+    if not enabled:
+        return
+    status = fleet.api({'method': 'GET', 'path': '/api/v1/metrics/status', 'body': None, 'headers': {}, 'follow': None, 'seconds': 30})
+    data = (status.get('body') or {}).get('data') if status.get('status') == 200 else None
+    if not isinstance(data, dict):
+        raise FleetError(f"cannot read the nested Gateway's Metrics status: HTTP {status.get('status')}")
+    if data.get('enabled') is True:
+        assignment = data.get('assignment')
+        if isinstance(assignment, dict) and assignment.get('node_id') not in (None, fleet.nodes[node]['node_id']):
+            raise FleetError(f'Metrics is enabled on another Node than {node}: {data.get("assignment")!r:.200}')
+        return
+    made = fleet.api({'method': 'POST', 'path': '/api/v1/metrics', 'body': {'node_id': fleet.nodes[node]['node_id']}, 'headers': {},
+                      'follow': 'data.id', 'seconds': METRICS_SECONDS}, timeout=METRICS_SECONDS + 30)
+    operation = made.get('operation') or {}
+    if made.get('status') != 202 or operation.get('status') != 'succeeded':
+        raise FleetError(f"cannot enable Metrics on {node}: HTTP {made.get('status')}, Operation {operation.get('id')} "
+                         f"{operation.get('status')} {operation.get('error_code')} {made.get('operation_error') or ''}".strip())
 
 
 def database_servers(fleet):
@@ -783,11 +826,8 @@ def database_fixture(fleet, phases=None):
     if phases:
         phases.lap('database_recipient')
     if database_environment():
-        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],
-                   'cannot restart the nested Gateway after selecting the database family')
         # systemctl restart returns once the units report started; one read confirms both run.
-        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'is-active', '--quiet', *RUST_UNITS],
-                   'the nested Rust Gateway did not come back after selecting the database family')
+        restart_rust_gateway('selecting the database family')
     if phases:
         phases.lap('database_family')
     database_servers(fleet)
