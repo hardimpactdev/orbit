@@ -1524,6 +1524,43 @@ ACTION = 'ufw.ensure_rule'
 FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
 
 
+def unit_facts(run, args):
+    """One unit on a Node: `load_state`, `active_state`, `sub_state`, `unit_file_state` and `user` as systemd reports them, and its
+    file under /etc/systemd/system: `file` (present or absent), its `mode` and `owner`, and `marker`, whether it holds the line
+    `marker` names (Orbit's X-Orbit-Process-ID=<id>) as one whole line. `expect` checks paths of those facts."""
+    node = nodes_of(run, 'unit_facts', args['on'])[0]
+    unit = str(args['unit'])
+    if not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra(f'unit_facts: not a service unit name: {unit}')
+    path = '/etc/systemd/system/' + unit
+    marker = str(args.get('marker') or '')
+    script = ('systemctl show -p LoadState -p ActiveState -p SubState -p UnitFileState -p User -- "$1"; '
+              'if [ -f "$2" ]; then echo "File=present"; stat -c "Mode=%a" "$2"; stat -c "Owner=%U:%G" "$2"; '
+              'if [ -n "$3" ] && grep -qxF -- "$3" "$2"; then echo "Marker=true"; else echo "Marker=false"; fi; '
+              'else echo "File=absent"; fi')
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', unit, path, marker]))
+    if done.returncode:
+        raise Infra(f'unit_facts {node} {unit}: {done.stderr.strip()[-200:]}')
+    raw = dict(line.split('=', 1) for line in done.stdout.splitlines() if '=' in line)
+    facts = {'load_state': raw.get('LoadState'), 'active_state': raw.get('ActiveState'), 'sub_state': raw.get('SubState'),
+             'unit_file_state': raw.get('UnitFileState'), 'user': raw.get('User'), 'file': raw.get('File'),
+             'mode': raw.get('Mode'), 'owner': raw.get('Owner'), 'marker': raw.get('Marker') == 'true'}
+    run.evidence_text(f'unit-{unit}.json', json.dumps(facts, indent=2))
+    return [f'unit_facts {unit}: {failure}' for failure in check_json(facts, args.get('expect') or [])]
+
+
+def unit_plant(run, args):
+    """An outside change to a unit's file on a Node, a case input no product path makes: `kind: strip_marker` removes Orbit's
+    X-Orbit-Process-ID line, so the file is no longer the Process's own."""
+    node = nodes_of(run, 'unit_plant', args['on'])[0]
+    unit = str(args['unit'])
+    if args['kind'] != 'strip_marker' or not re.fullmatch(r'[A-Za-z0-9@._-]{1,200}\.service', unit):
+        raise Infra('unit_plant: kind strip_marker on a service unit')
+    path = '/etc/systemd/system/' + unit
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', 'test -f "$1" && sed -i "/^X-Orbit-Process-ID=/d" "$1" && systemctl daemon-reload', 'sh', path]))
+    return [] if done.returncode == 0 else [f'unit_plant {node} {unit}: {done.stderr.strip()[-200:]}']
+
+
 def executor_families(run, args):
     """Restart a Node's executor without some of its families, and wait until the Gateway reads its report without ufw.ensure_rule
     (`firewall`). The case's cleanup puts the families back and waits for the report with it again."""
@@ -2383,7 +2420,7 @@ FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': graf
                   'clone_fixture': lambda run, args: clone_fixture(run, args, anonymous=True), 'clone_create': clone_step('create'), 'clone_create_failed': clone_step('create_failed'), 'clone_destroy': clone_step('destroy'), 'clone_work': clone_step('work'), 'clone_work_compose': clone_step('work_compose'),
                   'clone_shape': clone_step('shape'), 'clone_database': clone_step('own_database'), 'clone_work_shapes': clone_step('work_shapes'), 'clone_conn_destroy': clone_step('conn_destroy'), 'clone_hooks_unrun': clone_step('hooks_unrun'),
                   'clone_compare': clone_step('compare'), 'clone_cleanup': clone_step('cleanup'),
-                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts,
+                  'renew_fixture': renew_fixture, 'renew_facts': renew_facts, 'unit_facts': unit_facts, 'unit_plant': unit_plant,
                   'route_fixture': route_fixture, 'route_create': clone_step('route_create'), 'route_swamp_merge': clone_step('route_swamp_merge'), 'route_destroy': clone_step('route_destroy'), 'route_main_serves': clone_step('route_main_serves'),
                   'route_clone_destroy': clone_step('route_clone_destroy'), 'route_compare': clone_step('route_compare'),
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),

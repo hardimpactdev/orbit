@@ -11,9 +11,11 @@ use App\Domain\AgentView\AgentStateView;
 use App\Domain\NodeFacts\NodeFactKind;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Processes\ProcessTargetType;
+use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentCommands\AgentCommandRunner;
 use App\Infrastructure\AgentView\CacheAgentStateView;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Process;
@@ -22,6 +24,7 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\RustExecutorFixture;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -60,6 +63,9 @@ function processUserExisting(Node $node): Process
 }
 
 beforeEach(function (): void {
+    // A Node-owned systemd create runs on the executor: this Node's reports it can.
+    RustExecutorFixture::install(['process.create.r1'], RustProcessLifecycle::CreateActions,
+        [...RustProcessLifecycle::CreateFeatures, UnitStability::Feature], $this->beforeApplicationDestroyed(...));
     $this->freezeTime();
     Queue::fake();
     Http::preventStrayRequests();

@@ -38,6 +38,9 @@ enum Input {
         from_sha256: Option<String>,
         #[serde(default)]
         expect_absent: bool,
+        /// A line that marks the file as the order's own: a live file must hold it as one whole line, else nothing changes.
+        /// A missing file is written. The content must hold the line too.
+        owner_line: Option<String>,
     },
     /// Converge one file through the named account, preserving an existing file's group.
     AccountFile { path: String, content: BlobRef, user: String, uid: u32, mode: String },
@@ -158,7 +161,12 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     let input: Input = parse(input)?;
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
-        Input::File { path, content, source_path, source_sha256, owner, from_sha256, expect_absent } => {
+        Input::File { path, content, source_path, source_sha256, owner, from_sha256, expect_absent, owner_line } => {
+            if let Some(line) = &owner_line {
+                if expect_absent || from_sha256.is_some() || !owner_line_ok(line) {
+                    return Err(invalid("owner_line is one plain line, without expect_absent or from_sha256"));
+                }
+            }
             if expect_absent {
                 let (Some(content), None, None, None) = (content, source_path, source_sha256, from_sha256) else {
                     return Err(invalid("expected-absent file creation requires blob content and no other guard"));
@@ -185,6 +193,17 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             let alias = || Failure::new("file.source_alias", format!("{path} is the source file"));
             let failed_or_alias = |error: std::io::Error| if fs::Alias::is(&error) { alias() } else { failed(error.to_string()) };
             let ids = owner.ids(system, "file.ensure_failed")?;
+            if let Some(line) = &owner_line {
+                if !holds_line(&bytes, line) {
+                    return Err(invalid("the content does not hold owner_line"));
+                }
+                // A file that is there must already be this order's own; a missing one is written.
+                if let Some((current, _)) = fs::read(&dest).map_err(|error| failed(error.to_string()))? {
+                    if !holds_line(&current, line) {
+                        return Err(Failure::new("file.owner_mismatch", format!("{path} is not marked as this order's own")));
+                    }
+                }
+            }
             if let Some(from) = &from_sha256 {
                 let live = fs::read(&dest).map_err(|error| failed(error.to_string()))?;
                 // A guard names bytes the file must still hold: a missing file holds none of them.
@@ -757,6 +776,16 @@ fn guarded_link(system: &impl System, dest: &Path, target: &str, uid: u32, gid: 
         let _ = stdfs::remove_file(temporary);
     }
     result
+}
+
+/// One plain line of at most 256 bytes, with no control character.
+fn owner_line_ok(line: &str) -> bool {
+    !line.is_empty() && line.len() <= 256 && !line.chars().any(char::is_control)
+}
+
+/// Whether `bytes` holds `line` as one whole line.
+fn holds_line(bytes: &[u8], line: &str) -> bool {
+    bytes.split(|byte| *byte == b'\n').any(|candidate| candidate.strip_suffix(b"\r").unwrap_or(candidate) == line.as_bytes())
 }
 
 #[cfg(test)]
