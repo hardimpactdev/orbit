@@ -201,19 +201,6 @@ impl Run {
         Ok(Outcome::Refused(self.stop().await?.unwrap_or(code)))
     }
 
-    async fn issue_cipher(
-        &mut self,
-        name: &str,
-        scope: &Scope,
-        cipher: &str,
-        revision: &str,
-    ) -> laravel::Result<bool> {
-        self.save(|state| {
-            state["engine"]["vault_effects"][name] = json!({"phase":"issued", "organization":scope.organization_id,
-                "collection":scope.collection_id, "cipher":cipher,"revision":revision});
-        }, false).await
-    }
-
     async fn finish(&mut self, outcome: Outcome) -> laravel::Result<()> {
         if self.unresolved() || matches!(outcome, Outcome::Pending) {
             return Err(engine::fail("vault.effect_unconfirmed"));
@@ -851,15 +838,14 @@ enum Step {
     Skip(&'static str),
 }
 
-struct Wanted<'a> {
-    fingerprint: &'a str,
+struct Wanted {
     payload: Value,
 }
 
 /// The sync's frozen inputs, from the sealed snapshot and checked against the Operation's public intent.
 struct SyncInput<'a> {
     ledger: BTreeMap<String, &'a Value>,
-    wanted: BTreeMap<String, Wanted<'a>>,
+    wanted: BTreeMap<String, Wanted>,
     present: BTreeSet<String>,
     installation: &'a str,
 }
@@ -911,16 +897,7 @@ impl<'a> SyncInput<'a> {
                 "folderId":null,"name":row_text(cipher,"name")?,"notes":cipher["notes"],"secureNote":{"type":0},
                 "favorite":false,"reprompt":0,"fields":fields});
             public.push(json!({"source": source, "fingerprint": fingerprint}));
-            if wanted
-                .insert(
-                    source,
-                    Wanted {
-                        fingerprint,
-                        payload,
-                    },
-                )
-                .is_some()
-            {
+            if wanted.insert(source, Wanted { payload }).is_some() {
                 return Err("vault.intent_changed");
             }
         }
@@ -1560,11 +1537,10 @@ mod tests {
                 .collect(),
             wanted: wanted
                 .iter()
-                .map(|(source, fingerprint)| {
+                .map(|(source, _)| {
                     (
                         (*source).to_owned(),
                         Wanted {
-                            fingerprint,
                             payload: payload(source, "new"),
                         },
                     )
