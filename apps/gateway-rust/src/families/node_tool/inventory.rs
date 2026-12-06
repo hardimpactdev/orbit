@@ -16,8 +16,7 @@ use super::inventory_receipt;
 use crate::{
     activity_http::gateway_db,
     engine::{
-        self, TERMINAL, WRITER, change, claim, fail, now, now_ms, operation, request_read,
-        state_of,
+        self, TERMINAL, WRITER, change, claim, fail, now, now_ms, operation, request_read, state_of,
     },
 };
 
@@ -99,7 +98,9 @@ fn managed_cli(name: &str) -> bool {
     name.strip_prefix("orbit-0.")
         .and_then(|rest| rest.strip_suffix(".0"))
         .is_some_and(|n| {
-            (1..=10).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+            (1..=10).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
         })
 }
 
@@ -109,15 +110,17 @@ fn managed_target(target: &str) -> bool {
 
 /// The active database and analytics services the services profile lists.
 fn active_name(name: &str) -> bool {
-    ["postgresql", "mysql", "clickhouse", "plausible"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(".service"))
-            .is_some_and(|middle| {
-                middle
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
-            })
-    })
+    ["postgresql", "mysql", "clickhouse", "plausible"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(".service"))
+                .is_some_and(|middle| {
+                    middle
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+                })
+        })
 }
 
 /// `orbit-process-<id>-<name>`, a Docker Process's container.
@@ -129,7 +132,9 @@ fn container_name(name: &str) -> bool {
                     && !id.starts_with('0')
                     && id.bytes().all(|b| b.is_ascii_digit())
                     && !slug.is_empty()
-                    && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && slug
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             })
         })
 }
@@ -139,7 +144,8 @@ fn sysctl_values(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
-            (key.trim() == "net.ipv4.ip_nonlocal_bind").then(|| value.trim())
+            (key.trim() == "net.ipv4.ip_nonlocal_bind")
+                .then(|| value.trim())
                 .filter(|value| matches!(*value, "0" | "1"))
         })
         .collect()
@@ -147,8 +153,10 @@ fn sysctl_values(text: &str) -> Vec<&str> {
 
 /// An RFC 3339 time with microseconds and `Z`, from the clock in milliseconds.
 fn rfc3339(ms: i64) -> String {
-    laravel::time::Timestamp::from_millisecond(ms)
-        .map_or_else(|_| String::new(), |time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+    laravel::time::Timestamp::from_millisecond(ms).map_or_else(
+        |_| String::new(),
+        |time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+    )
 }
 
 /// The frozen intent PHP admitted: the expected public digests, the WebSocket port and the backing containers.
@@ -270,7 +278,10 @@ impl Names {
                 && let (Ok(uid), Ok(gid)) = (uid.parse::<u64>(), gid.parse::<u64>())
             {
                 names.users.entry(uid).or_insert_with(|| (*name).to_owned());
-                names.user_rows.entry((*name).to_owned()).or_insert((uid, gid));
+                names
+                    .user_rows
+                    .entry((*name).to_owned())
+                    .or_insert((uid, gid));
             }
         }
         for line in String::from_utf8_lossy(group).lines() {
@@ -278,7 +289,10 @@ impl Names {
             if let [name, _, gid, ..] = fields.as_slice()
                 && let Ok(gid) = gid.parse::<u64>()
             {
-                names.groups.entry(gid).or_insert_with(|| (*name).to_owned());
+                names
+                    .groups
+                    .entry(gid)
+                    .or_insert_with(|| (*name).to_owned());
                 names.group_rows.entry((*name).to_owned()).or_insert(gid);
             }
         }
@@ -286,11 +300,17 @@ impl Names {
     }
 
     fn user(&self, uid: u64) -> String {
-        self.users.get(&uid).cloned().unwrap_or_else(|| uid.to_string())
+        self.users
+            .get(&uid)
+            .cloned()
+            .unwrap_or_else(|| uid.to_string())
     }
 
     fn group(&self, gid: u64) -> String {
-        self.groups.get(&gid).cloned().unwrap_or_else(|| gid.to_string())
+        self.groups
+            .get(&gid)
+            .cloned()
+            .unwrap_or_else(|| gid.to_string())
     }
 }
 
@@ -306,7 +326,12 @@ fn kind(file_type: &str) -> &'static str {
 
 /// One `file.read` answer as the receipt's file observation: metadata, and for a public path the digest of a root-owned
 /// plain file with `matches_intent` against the admitted digest.
-fn file_observation(answer: &Value, public: bool, expected: Option<&String>, names: &Names) -> Value {
+fn file_observation(
+    answer: &Value,
+    public: bool,
+    expected: Option<&String>,
+    names: &Names,
+) -> Value {
     if answer["state"] == "absent" {
         return missing();
     }
@@ -341,14 +366,23 @@ fn unit_observation(runtime: &Value, stability: Option<&Value>) -> Value {
     if runtime["load_state"] == "not-found" {
         return missing();
     }
-    let (Some(load), Some(active)) = (runtime["load_state"].as_str(), runtime["active_state"].as_str()) else {
+    let (Some(load), Some(active)) = (
+        runtime["load_state"].as_str(),
+        runtime["active_state"].as_str(),
+    ) else {
         return read_error();
     };
     let mut unit = ok(json!({"load": load, "active": active}));
-    if let Some(enabled) = runtime["unit_file_state"].as_str().filter(|value| !value.is_empty()) {
+    if let Some(enabled) = runtime["unit_file_state"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
         unit["enabled"] = json!(enabled);
     }
-    if let Some(sub) = runtime["sub_state"].as_str().filter(|value| !value.is_empty()) {
+    if let Some(sub) = runtime["sub_state"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
         unit["sub"] = json!(sub);
     }
     if let Some(pid) = runtime["main_pid"].as_u64() {
@@ -362,14 +396,20 @@ fn unit_observation(runtime: &Value, stability: Option<&Value>) -> Value {
 
 async fn unit(reader: &mut Reader, name: &str) -> Value {
     let Ok(runtime) = reader
-        .read("systemd.unit.read", json!({"unit": name, "budget_ms": 5_000, "runtime": true}))
+        .read(
+            "systemd.unit.read",
+            json!({"unit": name, "budget_ms": 5_000, "runtime": true}),
+        )
         .await
     else {
         return read_error();
     };
     let stability = if name.ends_with(".service") && runtime["load_state"] != "not-found" {
         match reader
-            .read("systemd.unit.read", json!({"unit": name, "budget_ms": 5_000, "stability": true}))
+            .read(
+                "systemd.unit.read",
+                json!({"unit": name, "budget_ms": 5_000, "stability": true}),
+            )
             .await
         {
             Ok(value) => Some(value),
@@ -382,7 +422,12 @@ async fn unit(reader: &mut Reader, name: &str) -> Value {
 }
 
 /// The running executable of a unit: its digest bound to the unit's run, and `matches_intent` against the admitted one.
-async fn running(reader: &mut Reader, name: &str, state: &Value, expected: Option<&String>) -> Value {
+async fn running(
+    reader: &mut Reader,
+    name: &str,
+    state: &Value,
+    expected: Option<&String>,
+) -> Value {
     if state["status"] != "ok" {
         return json!({"status": state["status"]});
     }
@@ -458,7 +503,9 @@ async fn package(reader: &mut Reader, name: &str) -> Value {
         Ok(answer) if answer["present"] == false => missing(),
         Ok(answer) => match answer["coordinate"].as_str() {
             Some(coordinate) => {
-                let version = coordinate.rsplit_once('=').map_or(coordinate, |(_, version)| version);
+                let version = coordinate
+                    .rsplit_once('=')
+                    .map_or(coordinate, |(_, version)| version);
                 ok(json!({"installed": true, "state": "installed", "version": version}))
             }
             None => read_error(),
@@ -468,7 +515,10 @@ async fn package(reader: &mut Reader, name: &str) -> Value {
 }
 
 async fn sysctl(reader: &mut Reader) -> Value {
-    let effective = match reader.content("/proc/sys/net/ipv4/ip_nonlocal_bind", 16).await {
+    let effective = match reader
+        .content("/proc/sys/net/ipv4/ip_nonlocal_bind", 16)
+        .await
+    {
         Ok(Some(bytes)) => match String::from_utf8_lossy(&bytes).trim() {
             "0" => ok(json!({"value": 0, "matches_intent": false})),
             "1" => ok(json!({"value": 1, "matches_intent": true})),
@@ -527,7 +577,10 @@ async fn cli(reader: &mut Reader, names: &Names, expected: &BTreeMap<String, Str
                 entries["after"] = json!(after);
             }
             let answer = reader
-                .read("file.read", json!({"path": "/usr/local/bin", "entries": entries}))
+                .read(
+                    "file.read",
+                    json!({"path": "/usr/local/bin", "entries": entries}),
+                )
                 .await?;
             if answer["listing"]["state"] == "absent" {
                 return Ok(None);
@@ -552,7 +605,10 @@ async fn cli(reader: &mut Reader, names: &Names, expected: &BTreeMap<String, Str
             let full = format!("/usr/local/bin/{name}");
             let answer = reader.read("file.read", json!({"path": full})).await?;
             if answer["type"] == "file" {
-                files.insert(full.clone(), file_observation(&answer, true, expected.get(&full), names));
+                files.insert(
+                    full.clone(),
+                    file_observation(&answer, true, expected.get(&full), names),
+                );
             }
         }
         Ok::<_, Unread>(Some(files))
@@ -574,7 +630,10 @@ async fn secret_match(reader: &mut Reader, file: &Value, verifiers: &Verifiers) 
     let mut answers = Vec::new();
     for verifier in std::iter::once(&verifiers.current).chain(verifiers.pending.as_ref()) {
         let answer = match reader
-            .read("file.private.match", json!({"path": SECRET, "sha256": verifier}))
+            .read(
+                "file.private.match",
+                json!({"path": SECRET, "sha256": verifier}),
+            )
             .await
         {
             Ok(answer) => answer["matches"].as_bool(),
@@ -605,7 +664,9 @@ fn account_user(names: &Names, name: &str) -> Value {
     names
         .user_rows
         .get(name)
-        .map_or_else(missing, |(uid, gid)| ok(json!({"id": uid, "primary_gid": gid})))
+        .map_or_else(missing, |(uid, gid)| {
+            ok(json!({"id": uid, "primary_gid": gid}))
+        })
 }
 
 fn account_group(names: &Names, name: &str) -> Value {
@@ -616,14 +677,27 @@ fn account_group(names: &Names, name: &str) -> Value {
 }
 
 /// The services capture: every read of the retired collector's services profile, in its receipt shape.
-async fn collect(reader: &mut Reader, intent: &Intent, verifiers: &Verifiers) -> Result<Value, Unread> {
+async fn collect(
+    reader: &mut Reader,
+    intent: &Intent,
+    verifiers: &Verifiers,
+) -> Result<Value, Unread> {
     let captured_at = rfc3339(now_ms());
-    let passwd = reader.content("/etc/passwd", 32_768).await?.unwrap_or_default();
-    let group = reader.content("/etc/group", 32_768).await?.unwrap_or_default();
+    let passwd = reader
+        .content("/etc/passwd", 32_768)
+        .await?
+        .unwrap_or_default();
+    let group = reader
+        .content("/etc/group", 32_768)
+        .await?
+        .unwrap_or_default();
     let names = Names::parse(&passwd, &group);
 
     let platform = reader
-        .read("platform.read", json!({"os_release": "/usr/lib/os-release"}))
+        .read(
+            "platform.read",
+            json!({"os_release": "/usr/lib/os-release"}),
+        )
         .await?;
     let architecture = platform["architecture"].as_str().ok_or(Unread)?.to_owned();
     let os = match (platform["id"].as_str(), platform["version_id"].as_str()) {
@@ -667,22 +741,38 @@ async fn collect(reader: &mut Reader, intent: &Intent, verifiers: &Verifiers) ->
     for name in UNITS {
         units.insert((*name).to_owned(), unit(reader, name).await);
     }
-    let agent_running = running(reader, AGENT_UNIT, &units[AGENT_UNIT], intent.expected.get(AGENT)).await;
-    let executor_running =
-        running(reader, EXECUTOR_UNIT, &units[EXECUTOR_UNIT], intent.expected.get(EXECUTOR)).await;
+    let agent_running = running(
+        reader,
+        AGENT_UNIT,
+        &units[AGENT_UNIT],
+        intent.expected.get(AGENT),
+    )
+    .await;
+    let executor_running = running(
+        reader,
+        EXECUTOR_UNIT,
+        &units[EXECUTOR_UNIT],
+        intent.expected.get(EXECUTOR),
+    )
+    .await;
 
     let mut packages = Map::new();
     for name in PACKAGES {
         packages.insert((*name).to_owned(), package(reader, name).await);
     }
     let apt_cache = match reader
-        .read("file.stat", json!({"path": "/var/lib/apt/periodic/update-success-stamp"}))
+        .read(
+            "file.stat",
+            json!({"path": "/var/lib/apt/periodic/update-success-stamp"}),
+        )
         .await
     {
         Ok(answer) if answer["status"] == "absent" => missing(),
-        Ok(answer) => answer["mtime_unix_seconds"].as_i64().map_or_else(read_error, |mtime| {
-            ok(json!({"age_seconds": (now_ms() / 1_000 - mtime).max(0)}))
-        }),
+        Ok(answer) => answer["mtime_unix_seconds"]
+            .as_i64()
+            .map_or_else(read_error, |mtime| {
+                ok(json!({"age_seconds": (now_ms() / 1_000 - mtime).max(0)}))
+            }),
         Err(Unread) => read_error(),
     };
 
@@ -696,7 +786,12 @@ async fn collect(reader: &mut Reader, intent: &Intent, verifiers: &Verifiers) ->
         Ok(answer) => {
             let names_found: Vec<String> = answer["units"]
                 .as_array()
-                .map(|units| units.iter().filter_map(|unit| unit.as_str().map(str::to_owned)).collect())
+                .map(|units| {
+                    units
+                        .iter()
+                        .filter_map(|unit| unit.as_str().map(str::to_owned))
+                        .collect()
+                })
                 .unwrap_or_default();
             if names_found.len() > 128 || !names_found.iter().all(|name| active_name(name)) {
                 read_error()
@@ -767,7 +862,10 @@ fn checked(row: &engine::OpRow, state: &Value) -> laravel::Result<(Value, Intent
         || intent.profile != PROFILE
         || saved["profile"] != PROFILE
         || intent.backing_containers.len() > 64
-        || !intent.backing_containers.iter().all(|name| container_name(name))
+        || !intent
+            .backing_containers
+            .iter()
+            .all(|name| container_name(name))
         || !intent.expected.values().all(|sha| digest(sha))
     {
         return Err(fail("engine.owner_mismatch"));
@@ -895,7 +993,10 @@ mod tests {
 
     #[test]
     fn maps_file_reads_to_receipt_observations() {
-        let names = Names::parse(b"root:x:0:0::/root:/bin/sh\norbit:x:1000:1000::/home/orbit:/bin/sh\n", b"root:x:0:\norbit-env:x:998:\n");
+        let names = Names::parse(
+            b"root:x:0:0::/root:/bin/sh\norbit:x:1000:1000::/home/orbit:/bin/sh\n",
+            b"root:x:0:\norbit-env:x:998:\n",
+        );
         let expected = "a".repeat(64);
         let plain = json!({"state": "present", "type": "file", "sha256": expected, "uid": 0, "gid": 0, "mode": "0644"});
         assert_eq!(
@@ -904,24 +1005,61 @@ mod tests {
                    "digest": {"status": "ok", "sha256": expected, "matches_intent": true}})
         );
         let foreign = json!({"state": "present", "type": "file", "sha256": expected, "uid": 1000, "gid": 4242, "mode": "0644"});
-        assert_eq!(file_observation(&foreign, true, None, &names)["digest"], json!({"status": "read_error"}));
-        assert_eq!(file_observation(&foreign, false, None, &names)["group"], "4242");
-        assert_eq!(file_observation(&json!({"state": "absent"}), true, None, &names), json!({"status": "missing"}));
-        let socket = json!({"state": "present", "type": "socket", "uid": 0, "gid": 0, "mode": "0660"});
-        assert_eq!(file_observation(&socket, false, None, &names)["type"], "socket");
-        assert_eq!(account_group(&names, "orbit-env"), json!({"status": "ok", "id": 998}));
-        assert_eq!(account_user(&names, "orbit-executor-relay"), json!({"status": "missing"}));
+        assert_eq!(
+            file_observation(&foreign, true, None, &names)["digest"],
+            json!({"status": "read_error"})
+        );
+        assert_eq!(
+            file_observation(&foreign, false, None, &names)["group"],
+            "4242"
+        );
+        assert_eq!(
+            file_observation(&json!({"state": "absent"}), true, None, &names),
+            json!({"status": "missing"})
+        );
+        let socket =
+            json!({"state": "present", "type": "socket", "uid": 0, "gid": 0, "mode": "0660"});
+        assert_eq!(
+            file_observation(&socket, false, None, &names)["type"],
+            "socket"
+        );
+        assert_eq!(
+            account_group(&names, "orbit-env"),
+            json!({"status": "ok", "id": 998})
+        );
+        assert_eq!(
+            account_user(&names, "orbit-executor-relay"),
+            json!({"status": "missing"})
+        );
     }
 
     #[test]
     fn matches_the_collector_names_and_sysctl_lines() {
         assert!(managed_cli("orbit-0.42.0") && managed_target("/usr/local/bin/orbit-0.7.0"));
-        assert!(!managed_cli("orbit-0.042.0") && !managed_cli("orbit-0..0") && !managed_cli("orbit-0.12345678901.0"));
+        assert!(
+            !managed_cli("orbit-0.042.0")
+                && !managed_cli("orbit-0..0")
+                && !managed_cli("orbit-0.12345678901.0")
+        );
         assert!(active_name("postgresql@16-main.service") && active_name("plausible.service"));
-        assert!(!active_name("postgres.service") && !active_name("mysql.socket") && !active_name("mysql x.service"));
-        assert!(container_name("orbit-process-12-pg-main") && !container_name("orbit-process-012-pg") && !container_name("orbit-process-1-PG"));
-        assert_eq!(sysctl_values("# c\n net.ipv4.ip_nonlocal_bind = 1 \nnet.ipv4.ip_forward=1\n"), ["1"]);
-        assert_eq!(sysctl_values("net.ipv4.ip_nonlocal_bind=2\n"), Vec::<&str>::new());
+        assert!(
+            !active_name("postgres.service")
+                && !active_name("mysql.socket")
+                && !active_name("mysql x.service")
+        );
+        assert!(
+            container_name("orbit-process-12-pg-main")
+                && !container_name("orbit-process-012-pg")
+                && !container_name("orbit-process-1-PG")
+        );
+        assert_eq!(
+            sysctl_values("# c\n net.ipv4.ip_nonlocal_bind = 1 \nnet.ipv4.ip_forward=1\n"),
+            ["1"]
+        );
+        assert_eq!(
+            sysctl_values("net.ipv4.ip_nonlocal_bind=2\n"),
+            Vec::<&str>::new()
+        );
         assert!(rfc3339(1_765_000_000_123).ends_with(".123000Z"));
     }
 
@@ -930,11 +1068,18 @@ mod tests {
         let yes = json!({"status": "ok", "match": true});
         let no = json!({"status": "ok", "match": false});
         assert_eq!(key_match(&[Some(true)]), yes, "the current verifier");
-        assert_eq!(key_match(&[Some(false), Some(true)]), yes, "the pending verifier");
+        assert_eq!(
+            key_match(&[Some(false), Some(true)]),
+            yes,
+            "the pending verifier"
+        );
         assert_eq!(key_match(&[Some(false), Some(false)]), no, "neither");
         assert_eq!(key_match(&[Some(false)]), no, "no pending verifier");
         assert_eq!(key_match(&[None]), json!({"status": "read_error"}));
-        assert_eq!(key_match(&[Some(false), None]), json!({"status": "read_error"}));
+        assert_eq!(
+            key_match(&[Some(false), None]),
+            json!({"status": "read_error"})
+        );
     }
 
     #[test]
@@ -942,13 +1087,22 @@ mod tests {
         let runtime = json!({"load_state": "loaded", "active_state": "active", "sub_state": "running",
                              "unit_file_state": "enabled", "main_pid": 42});
         assert_eq!(
-            unit_observation(&runtime, Some(&json!({"active_state": "active", "n_restarts": 3}))),
+            unit_observation(
+                &runtime,
+                Some(&json!({"active_state": "active", "n_restarts": 3}))
+            ),
             json!({"status": "ok", "load": "loaded", "active": "active", "sub": "running", "enabled": "enabled",
                    "pid": 42, "restarts": 3})
         );
         let timer = json!({"load_state": "loaded", "active_state": "active", "sub_state": "waiting", "unit_file_state": "", "main_pid": 0});
         assert_eq!(unit_observation(&timer, None)["enabled"], Value::Null);
-        assert_eq!(unit_observation(&json!({"load_state": "not-found"}), None), json!({"status": "missing"}));
-        assert_eq!(unit_observation(&json!({}), None), json!({"status": "read_error"}));
+        assert_eq!(
+            unit_observation(&json!({"load_state": "not-found"}), None),
+            json!({"status": "missing"})
+        );
+        assert_eq!(
+            unit_observation(&json!({}), None),
+            json!({"status": "read_error"})
+        );
     }
 }

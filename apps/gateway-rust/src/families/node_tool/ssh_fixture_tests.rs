@@ -45,13 +45,29 @@ fn scoped_control_ssh() {
             let pin = scan(&endpoint, &fingerprint, deadline).await.unwrap();
             assert!(matches!(
                 identity
-                    .read(&endpoint, &wrong_pin, "/usr/bin/true", &[], 0, deadline, Duration::from_secs(30))
+                    .read(
+                        &endpoint,
+                        &wrong_pin,
+                        "/usr/bin/true",
+                        &[],
+                        0,
+                        deadline,
+                        Duration::from_secs(30)
+                    )
                     .await,
                 Err(ReadError::Transport)
             ));
             assert!(matches!(
                 identity
-                    .read(&endpoint, &pin, "/usr/bin/true", &[], 0, Instant::now(), Duration::from_secs(30))
+                    .read(
+                        &endpoint,
+                        &pin,
+                        "/usr/bin/true",
+                        &[],
+                        0,
+                        Instant::now(),
+                        Duration::from_secs(30)
+                    )
                     .await,
                 Err(ReadError::Deadline)
             ));
