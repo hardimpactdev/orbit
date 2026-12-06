@@ -57,6 +57,8 @@ struct Input {
     /// Converge activity without changing how the unit is enabled.
     #[serde(default)]
     preserve_enabled: bool,
+    /// Pin the fragment and drop-ins of the unit a guarded write is allowed to change.
+    #[serde(default)]
     expected_identity: Option<UnitIdentity>,
 }
 
