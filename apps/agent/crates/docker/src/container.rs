@@ -839,7 +839,7 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
             input.timeout_seconds,
             &labels,
             MembershipRead::Required,
-            false,
+            RuntimeRead::Without,
         )
         .and_then(|found| found.ok_or_else(|| Failure::new("docker.container_missing", "absent"))),
     }
@@ -923,6 +923,13 @@ enum MembershipRead {
     Presence,
 }
 
+/// Whether a read also answers the run's [`Runtime`] (feature `docker.container.read_runtime`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeRead {
+    Without,
+    With,
+}
+
 /// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
 /// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
 fn read_membership(
@@ -931,7 +938,7 @@ fn read_membership(
     timeout: u64,
     wanted: &[String],
     mode: MembershipRead,
-    runtime: bool,
+    runtime: RuntimeRead,
 ) -> Result<Option<Container>, Failure> {
     let presence = matches!(mode, MembershipRead::Presence);
     let url = format!("/containers/{name}/json");
@@ -958,7 +965,7 @@ fn read_membership(
     let networks = found
         .network_settings
         .and_then(|settings| settings.networks);
-    let run = runtime
+    let run = (runtime == RuntimeRead::With)
         .then(|| run_runtime(found.state.as_ref(), found.restart_count, &url, code))
         .transpose()?;
     let (config, image) = match found.config {
@@ -990,13 +997,13 @@ fn read_membership(
 }
 
 /// Removes `runtime` from an object order: `true` asks for [`Runtime`], an absent field for none. Any other value refuses.
-fn take_runtime(input: &mut Value) -> Result<bool, Failure> {
+fn take_runtime(input: &mut Value) -> Result<RuntimeRead, Failure> {
     match input
         .as_object_mut()
         .and_then(|fields| fields.remove("runtime"))
     {
-        None => Ok(false),
-        Some(Value::Bool(true)) => Ok(true),
+        None => Ok(RuntimeRead::Without),
+        Some(Value::Bool(true)) => Ok(RuntimeRead::With),
         Some(_) => Err(invalid("runtime")),
     }
 }

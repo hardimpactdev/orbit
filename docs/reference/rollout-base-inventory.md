@@ -27,6 +27,8 @@ Only the services profile runs, on the Node's executor. The router profile follo
 
 ## Refusals
 
+The Gateway refuses a capture it cannot run before it records an Operation:
+
 | Code | When |
 | --- | --- |
 | `422 node.base_inventory_unsupported` | The Node has none of the profile roles, or it is not an active, managed Linux Node. |
@@ -57,9 +59,9 @@ The agent key matches when the file holds the recorded verifier or, while a reke
 
 The receipt keeps the stock shape, and these observations changed:
 
-- Units no longer report their monotonic start and trigger times.
+- Units report no monotonic start or trigger times.
 - A package's `state` is `installed` for any installed package.
-- A file digest needs a root-owned plain file; the read no longer checks the file's link count.
+- A file digest needs a root-owned plain file; the read does not check the file's link count.
 - The agent key match also requires the file to be owned by root with mode `0600`, because `file.private.match` checks owner and mode with the digest.
 
 Take one capture before admission and one after settlement. Then compare public file digests, kernel policy, service starts, and network or publication digests.
