@@ -39,7 +39,23 @@ final class ShowGatewayStatusRequest extends GatewayRequest
             autoRelease: $this->autoRelease($data['auto_release'] ?? null),
             doctor: $this->doctor($data['doctor'] ?? null),
             reconcile: $this->reconcile($data['reconcile'] ?? null),
+            forgeOverrides: $this->forgeOverrides($data['forge_overrides'] ?? null),
         );
+    }
+
+    /** @return array<string, string>|null */
+    private function forgeOverrides(mixed $value): ?array
+    {
+        if (! is_array($value) || array_is_list($value) && $value !== []) {
+            return null;
+        }
+        foreach ($value as $setting => $origin) {
+            if (! is_string($setting) || ! is_string($origin)) {
+                return null;
+            }
+        }
+
+        return $value;
     }
 
     /** @return array{finished_at: ?string, last_pass_ms: int|float|null, unsettled_count: int}|null */

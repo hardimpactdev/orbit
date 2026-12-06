@@ -9,9 +9,38 @@ use App\Models\Schedule;
 use Illuminate\Support\Facades\DB;
 use SensitiveParameter;
 
-/** Custody of the protected definition command. An admitted Run holds its own sealed snapshot. */
+/**
+ * Custody of the protected definition command. An admitted Run holds its own sealed snapshot.
+ *
+ * The material key (docs/reference/gateway-recovery.md#the-schedule-material-key) is made once by the Gateway itself, in its durable
+ * state, and recorded by fingerprint. It is never made while stored commands exist, and a key whose fingerprint differs from the
+ * recorded one is refused, so a lost or swapped key never silently orphans or replaces sealed commands. Phase 1 has no rotation.
+ */
 final class SchedulePrivateMaterial
 {
+    public const string KeyTable = 'schedule_native_material_key';
+
+    /**
+     * Makes the key when it is absent and nothing was ever sealed or recorded, then checks it. Returns null when the key is ready, or
+     * why it is not: `missing` (absent while stored commands or a recorded fingerprint exist) or `invalid` (present but refused).
+     */
+    public function ensure(): ?string
+    {
+        if ($this->ready()) {
+            return null;
+        }
+        $path = config()->string('orbit.schedule_material_key_file');
+        if (! str_starts_with($path, '/') || file_exists($path) || is_link($path)) {
+            return 'invalid';
+        }
+        if (DB::table('schedule_native_material')->exists() || DB::table(self::KeyTable)->exists()) {
+            return 'missing';
+        }
+        self::create($path);
+
+        return $this->ready() ? null : 'invalid';
+    }
+
     public function ready(): bool
     {
         try {
@@ -27,11 +56,12 @@ final class SchedulePrivateMaterial
     public function put(Schedule $schedule, string $revision, #[SensitiveParameter] string $command): void
     {
         $key = $this->key();
+        $keyId = self::keyId($key);
         $record = random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
         $plaintext = json_encode($this->identity($schedule, $revision) + ['command' => $command], JSON_THROW_ON_ERROR);
         try {
             DB::table('schedule_native_material')->insert([
-                'schedule_id' => $schedule->id, 'revision' => $revision,
+                'schedule_id' => $schedule->id, 'revision' => $revision, 'key_id' => $keyId,
                 'wrapped_key' => self::seal($record, $key), 'content' => self::seal($plaintext, $record),
             ]);
         } finally {
@@ -101,13 +131,73 @@ final class SchedulePrivateMaterial
             $value = stream_get_contents($file, 46);
             $decoded = is_string($value) ? base64_decode(rtrim($value, "\n"), true) : false;
             if ($decoded === false || strlen($decoded) !== SODIUM_CRYPTO_SECRETBOX_KEYBYTES
-                || ! in_array($value, [base64_encode($decoded), base64_encode($decoded)."\n"], true)) {
+                || ! in_array($value, [base64_encode($decoded), base64_encode($decoded)."\n"], true)
+                || ! self::recognised(self::keyId($decoded))) {
+                if (is_string($decoded)) {
+                    sodium_memzero($decoded);
+                }
+
                 throw self::unavailable();
             }
 
             return $decoded;
         } finally {
             fclose($file);
+        }
+    }
+
+    /** A public fingerprint of the key: never the key, and not usable to derive it. */
+    private static function keyId(#[SensitiveParameter] string $key): string
+    {
+        return hash('sha256', 'orbit-schedule-material-key-id:'.$key);
+    }
+
+    /**
+     * The recorded fingerprint must match. A key seen for the first time is recorded, unless a row was sealed with another one.
+     */
+    private static function recognised(string $keyId): bool
+    {
+        $recorded = DB::table(self::KeyTable)->where('id', 1)->value('key_id');
+        if ($recorded === null) {
+            if (DB::table('schedule_native_material')->whereNotNull('key_id')->where('key_id', '!=', $keyId)->exists()) {
+                return false;
+            }
+            DB::table(self::KeyTable)->insertOrIgnore(['id' => 1, 'key_id' => $keyId, 'recorded_at' => now()]);
+            $recorded = DB::table(self::KeyTable)->where('id', 1)->value('key_id');
+        }
+
+        return is_string($recorded) && hash_equals($recorded, $keyId);
+    }
+
+    /**
+     * Writes a new key beside the target and links it into place, so two Gateways that share ORBIT_HOME (release containers) never
+     * both write it: the link fails when the target exists, and the loser keeps the winner's key.
+     */
+    private static function create(string $path): void
+    {
+        $directory = dirname($path);
+        $staging = $directory.'/.'.basename($path).'.'.bin2hex(random_bytes(8));
+        $mask = umask(0077);
+        $key = random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES);
+        try {
+            $file = @fopen($staging, 'x');
+            if ($file === false) {
+                return;
+            }
+            try {
+                $encoded = base64_encode($key)."\n";
+                $written = fwrite($file, $encoded) === strlen($encoded) && fflush($file) && fsync($file);
+                sodium_memzero($encoded);
+            } finally {
+                fclose($file);
+            }
+            if ($written && chmod($staging, 0600)) {
+                @link($staging, $path);
+            }
+        } finally {
+            @unlink($staging);
+            sodium_memzero($key);
+            umask($mask);
         }
     }
 

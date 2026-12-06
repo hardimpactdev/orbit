@@ -2,10 +2,15 @@
 
 declare(strict_types=1);
 
+use App\Domain\Agents\AgentStateView;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Processes\ProcessTargetResolver;
+use App\Domain\Processes\RustProcessLifecycle;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\AgentCommands\AgentCommandRunner;
+use App\Infrastructure\AgentView\CacheAgentStateView;
+use App\Infrastructure\Engine\UnitStability;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Node;
@@ -13,21 +18,31 @@ use App\Models\Operation;
 use App\Models\Process;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Sleep;
 use Orbit\Extensions\AiRouter\Domain\AiRouterProcess;
 use Orbit\Extensions\AiRouter\Infrastructure\NativeAiRouterRuntimeLifecycle;
 use Orbit\Extensions\AiRouter\Models\AiRouterProcessSource;
+use Tests\Support\RustExecutorFixture;
 
 uses(LazilyRefreshDatabase::class);
 
 beforeEach(function (): void {
     Bus::fake([StartAdmittedSwampRun::class]);
+    // The collector's create runs on the executor; its environment file is sealed to the Node's recipient key.
+    RustExecutorFixture::install(['process.create.r1'], [...RustProcessLifecycle::CreateActions, RustProcessLifecycle::EnvironmentAction],
+        [...RustProcessLifecycle::CreateFeatures, UnitStability::Feature], $this->beforeApplicationDestroyed(...));
     $this->node = Node::withoutEvents(fn (): Node => Node::query()->create([
         'name' => 'app-dev', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64', 'wireguard_ip' => '10.44.0.2', 'public_ssh_host' => '10.44.0.2', 'user' => 'orbit',
     ]));
+    $this->node->forceFill(['executor_database_recipient' => base64_encode(sodium_crypto_box_publickey(sodium_crypto_box_keypair()))])->saveQuietly();
+    $view = new CacheAgentStateView(Cache::store('array'));
+    app()->instance(AgentStateView::class, $view);
+    $view->putSubscriber(true, true, 1);
+    $view->putNode($this->node->id, [], 'absent', 1, CacheAgentStateView::now(), null);
     $this->node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
     // The legacy source removal is a frozen agent call outside what this test proves; no other agent command may run.
-    $this->mock(App\Infrastructure\AgentCommands\AgentCommandRunner::class, fn ($mock) => $mock->shouldReceive('run')
+    $this->mock(AgentCommandRunner::class, fn ($mock) => $mock->shouldReceive('run')
         ->withArgs(static fn ($node, string $command): bool => $command === 'ai-router.remove-source')->andReturn(['removed' => false]));
     $this->environment = ['AI_ROUTER_CLIPROXY_URL' => 'http://127.0.0.1:8317', 'AI_ROUTER_MANAGEMENT_KEY' => 'management-secret',
         'AI_ROUTER_READ_TOKEN' => 'read', 'AI_ROUTER_CONTROL_TOKEN' => 'control', 'AI_ROUTER_CACHE_HOST' => '10.44.0.9',
@@ -55,8 +70,10 @@ it('creates the collector through the normal Process create, whose operation sec
     expect($operation->kind)->toBe('process.create')
         ->and($operation->target_id)->toBe($process->id)
         ->and($process->runtime_config['environment'])->toMatchArray(['AI_ROUTER_MANAGEMENT_KEY' => 'management-secret', 'AI_ROUTER_PORT' => '8787'])
-        ->and(AiRouterProcessSource::query()->findOrFail($process->id)->activation_pending)->toBeFalse();
-    Bus::assertDispatched(StartAdmittedSwampRun::class);
+        ->and(AiRouterProcessSource::query()->findOrFail($process->id)->activation_pending)->toBeFalse()
+        ->and($operation->state['engine']['owner'])->toBe('rust')
+        ->and(json_encode([$operation->state, $operation->input]))->not->toContain('management-secret');
+    Bus::assertNotDispatched(StartAdmittedSwampRun::class);
     // The unit names the environment file and holds no secret.
     $unit = app(SystemdProcessRenderer::class)->render($process, app(ProcessTargetResolver::class)->forInstallation($process));
     expect($unit)->toContain('EnvironmentFile=/etc/orbit/processes/'.$process->id.'/')

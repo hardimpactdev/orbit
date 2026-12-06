@@ -37,6 +37,12 @@ batches:
       As fresh-fleet. process:create's cases each make a Node systemd Process on app-dev through the public API or MCP, and one runs
       app-dev's executor without its host family, so they keep apart from the clone cases.
     budget_seconds: 1800
+  process-create-docker:
+    summary: >-
+      As fresh-fleet. process:create's Docker cases each make a Process container on app-dev through the public API (pulling
+      busybox:1.36), and the last turns ai-router on to create its collector with a managed environment, so they keep apart from the
+      systemd batch.
+    budget_seconds: 1800
   conn-renew:
     summary: >-
       As fresh-fleet. conn:environment:renew's cases each make a disposable Project, its seeded default and one clone on app-dev, and
@@ -67,9 +73,15 @@ batches:
     summary: >-
       As fresh-fleet, with the Metrics fixture made through Orbit's own paths: the metrics family on the nested Rust Gateway, app-prod's
       executor enrolled as the recipient by a base converge, the Metrics role enabled on app-prod through POST /api/v1/metrics,
-      and a base converge of app-prod after it, which installs the host family the role enables.
+      and a base converge of app-prod after it, which installs the docker family the role enables.
     setup:
       - metrics_fixture: {on: app-prod}
+  metrics-exporters:
+    summary: >-
+      As metrics: Metrics on app-prod through POST /api/v1/metrics with its base converges, then base converges of app-dev and the
+      gateway Node through node:converge --base, so both members' executors run the host family.
+    setup:
+      - metrics_fixture: {on: app-prod, converge: [app-dev, gateway]}
   metrics-family:
     summary: As fresh-fleet, with the metrics family on the nested Rust Gateway and app-prod's recipient enrolled, but no Metrics role.
     setup:

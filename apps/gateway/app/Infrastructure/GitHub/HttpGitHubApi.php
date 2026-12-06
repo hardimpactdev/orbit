@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Infrastructure\GitHub;
 
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubAccessToken;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubApiException;
@@ -34,8 +35,6 @@ use Throwable;
 
 final readonly class HttpGitHubApi implements GitHubApi
 {
-    private const string BASE_URL = 'https://api.github.com';
-
     private const float TIMEOUT = 10.0;
 
     private const int PAGE_SIZE = 100;
@@ -329,7 +328,7 @@ final readonly class HttpGitHubApi implements GitHubApi
 
     public function pullRequestMergeQueueEntry(#[SensitiveParameter] string $token, GitHubRepository $repository, int $number): ?GitHubMergeQueueEntry
     {
-        $response = $this->send(fn (): Response => $this->request()->withToken($token)->post(self::BASE_URL.'/graphql', [
+        $response = $this->send(fn (): Response => $this->request()->withToken($token)->post(ForgeUrls::github().'/graphql', [
             'query' => 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeQueueEntry { id state position headCommit { oid } } } } }',
             'variables' => ['owner' => $repository->owner, 'name' => $repository->name, 'number' => $number],
         ]));
@@ -882,7 +881,7 @@ final readonly class HttpGitHubApi implements GitHubApi
 
     private function request(?ReadDeadline $deadline = null): PendingRequest
     {
-        $request = Http::baseUrl(self::BASE_URL)
+        $request = Http::baseUrl(ForgeUrls::github())
             ->timeout(self::TIMEOUT)
             ->acceptJson()
             ->withHeaders([

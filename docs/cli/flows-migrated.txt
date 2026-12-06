@@ -28,7 +28,6 @@ instance.unregister
 metrics.disable
 metrics.enable
 metrics.exporter_disable
-metrics.exporter_enable
 node.add
 node.ssh_access_converge
 node.update
