@@ -246,7 +246,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
     if input.enabled.is_some() && !input.preserve_enabled && before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
-        let exit = commands.run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
+        let exit = commands.run(&strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
         if exit.code != Some(0) {
             return Err(Failure::new("unit.apply_failed", format!("{}: daemon-reload exited {:?}", input.unit, exit.code)));
         }
@@ -388,19 +388,19 @@ struct UnitCommands<'a, S> {
 }
 
 impl<S: System> UnitCommands<'_, S> {
-    fn run(&self, argv: Vec<String>, code: &'static str) -> Result<crate::Exit, Failure> {
+    fn run(&self, argv: &[String], code: &'static str) -> Result<crate::Exit, Failure> {
         let limit = Duration::from_millis(self.input.budget_ms);
         match self.at {
-            Some(at) => self.system.run_for(limit, &at.exec(limit, &argv)),
+            Some(at) => self.system.run_for(limit, &at.exec(limit, argv)),
             // On the Node the call goes to systemd's D-Bus API; a blocking start, stop or try-restart waits for its job.
-            None => self.system.unit_bus().systemctl(&argv, limit),
+            None => self.system.unit_bus().systemctl(argv, limit),
         }
         .map_err(|detail| Failure::new(code, detail))
     }
 
     fn systemctl(&self, args: &[&str], code: &'static str) -> Result<String, Failure> {
         let unit = &self.input.unit;
-        let exit = self.run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(), code)?;
+        let exit = self.run(&[strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(), code)?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
             Some(124 | 137) => Err(Failure::new(code, format!("{unit}: systemctl {} outlasted {} ms", args[0], self.input.budget_ms))),

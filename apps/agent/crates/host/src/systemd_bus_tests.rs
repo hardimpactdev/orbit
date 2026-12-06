@@ -148,6 +148,7 @@ impl Drop for Fake {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one match answers every manager call the fake serves, each arm a few lines")]
 async fn serve(
     stream: tokio::net::UnixStream,
     table: Arc<HashMap<String, HashMap<String, OwnedValue>>>,
@@ -601,16 +602,19 @@ fn show_of_every_loaded_unit_gives_one_block_per_primary_id() {
     assert!(!out.contains("alias-of-"), "{out}");
 }
 
-/// What one write leaves: whether it succeeded, then the unit's `ActiveState` and `UnitFileState` (read with `systemctl`).
-fn outcome(exit_ok: bool, unit: &str) -> (bool, String, String) {
+/// What one write leaves on the unit: its `ActiveState` and `UnitFileState` (read with `systemctl`).
+fn left_state(unit: &str) -> (String, String) {
     let shown = std::process::Command::new("/usr/bin/systemctl")
         .args(["show", "--property=ActiveState", "--property=UnitFileState", "--", unit])
         .output()
         .expect("systemctl show");
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
     let get = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).unwrap_or_default().to_owned();
-    (exit_ok, get("ActiveState="), get("UnitFileState="))
+    (get("ActiveState="), get("UnitFileState="))
 }
+
+/// One write case: its label, the `systemctl` steps that set the unit up, the write itself, and the unit to read back.
+type WriteCase<'a> = (&'a str, Vec<Vec<String>>, Vec<String>, String);
 
 fn systemctl_quiet(args: &[&str]) {
     let _ = std::process::Command::new("/usr/bin/systemctl").args(args).output();
@@ -649,7 +653,7 @@ fn the_bus_writes_as_systemctl_writes_for_real_units() {
         std::process::Command::new("/usr/bin/systemctl").args(words).status().expect("systemctl").success()
     };
     // Each case: how to set the unit up, then the write, then which unit to read back.
-    let cases: Vec<(&str, Vec<Vec<String>>, Vec<String>, String)> = vec![
+    let cases: Vec<WriteCase<'_>> = vec![
         ("start", vec![vec!["stop".into(), "--".into(), ok.clone()]], vec!["start".into(), "--".into(), ok.clone()], ok.clone()),
         ("reload", vec![vec!["start".into(), "--".into(), ok.clone()]], vec!["reload".into(), ok.clone()], ok.clone()),
         ("restart", vec![vec!["start".into(), "--".into(), ok.clone()]], vec!["restart".into(), "--".into(), ok.clone()], ok.clone()),
@@ -679,11 +683,11 @@ fn the_bus_writes_as_systemctl_writes_for_real_units() {
         prepare();
         let cli = through_cli(&words);
         std::thread::sleep(Duration::from_millis(500));
-        let cli = outcome(cli, unit);
+        let cli = (cli, left_state(unit));
         prepare();
         let (native, detail) = through_bus(&words);
         std::thread::sleep(Duration::from_millis(500));
-        let native = outcome(native, unit);
+        let native = (native, left_state(unit));
         assert_eq!(native, cli, "{label}: {words:?}: the bus said {detail:?}");
         eprintln!("{label}: {cli:?}");
     }
