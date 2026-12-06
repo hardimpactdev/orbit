@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Middleware;
 
+use App\Domain\Nodes\NodeAgentPendingKey;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Node;
 use Closure;
@@ -33,14 +34,24 @@ final class RequireNodeAgentSecret
 
     private function authenticate(Node $node, ?string $secret): void
     {
-        $stored = $node->agent_secret_hash;
-
         if (! is_string($secret) || $secret === '') {
             throw new ResourceOperationException('agent.secret_required', 'The Node agent secret is required.', 401);
         }
 
-        if (! is_string($stored) || preg_match('/\\A[0-9a-f]{64}\\z/D', $stored) !== 1 || ! hash_equals($stored, hash('sha256', $secret))) {
+        $given = hash('sha256', $secret);
+        $current = self::matches($node->agent_secret_hash, $given);
+        // A rekey's pending key is accepted beside the current one; its first login makes it the only key.
+        $pending = self::matches($node->agent_secret_pending_hash, $given);
+        if ($pending) {
+            NodeAgentPendingKey::promoteOnLogin($node);
+        }
+        if (! $current && ! $pending) {
             throw new ResourceOperationException('agent.secret_invalid', 'The Node agent secret is not valid.', 403);
         }
+    }
+
+    private static function matches(?string $stored, string $given): bool
+    {
+        return is_string($stored) && preg_match('/\\A[0-9a-f]{64}\\z/D', $stored) === 1 && hash_equals($stored, $given);
     }
 }

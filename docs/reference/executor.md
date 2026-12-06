@@ -410,7 +410,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
-| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
+| `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain, in-process (rcgen); folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
 
@@ -1083,6 +1083,8 @@ The Node's converge makes the key pair and enrolls it. The executor install in t
 The converge reports the public half in its result. The Gateway records it on the Node (`nodes.executor_database_recipient`) and leaves it out of the public Operation result. The Node holds the private key, so its report wins: a changed key replaces the record. The executor intent carries the recorded key, so a Node without one never skips the agent phase by its digest.
 
 Every database operation that seals a secret for the executor reads the recipient from the Node record. A Node with no record answers `409 database.executor_unavailable` before anything is recorded. Run `orbit node:converge <node> --base` to enroll a Node. If the key file on a Node is lost while the record stays, sealed orders fail on the Node. Run `orbit node:converge <node> --base --full`, which makes a new key and records it.
+
+`node.agent_rekey` seals the new agent secret to the same recipient. Its `file.sealed.ensure` names `/etc/orbit/executor/database.key` as `recipient_path`, and the Gateway sends it only to an executor that reports `file.sealed.ensure_recipient_base64` ([Agent secret](/reference/node-agent#agent-secret)).
 
 | Action | Additional input | Box's `secret` | JSON receipt output |
 | --- | --- | --- | --- |
@@ -1893,7 +1895,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
@@ -1969,9 +1971,9 @@ A validation failure leaves the live entry in place. A reload failure leaves the
 
 An executor with the `route` family reports the `tls.csr_input` feature. With it, `tls.ensure_csr` takes `directory`, `key`, `user`, `group`, `directory_mode`, `key_mode` and `subject`; the Gateway sends `<directory>/key.pem`, root, `caddy`, `0750`, `0640` and `/CN=Orbit`.
 
-It keeps a key that `openssl pkey` reads as PEM or DER, and puts its owner and mode right. A file that is decisively not a key (empty, or holding no PEM block of any kind and failing DER) is replaced once, as on main, and the request goes on.
+The action runs in-process and starts no program: the folder through the file system, the key and the request through rcgen on aws-lc-rs. It makes the version folder (its parents as `install -d` did) and sets its owner and mode through a descriptor that never follows a link. A missing key is a new RSA 2048 key in PKCS #8 PEM, written through a file the action creates exclusively, never through a link, then moved in place. The request is PKCS #10, signed with SHA-256 (`sha256WithRSAEncryption`), with the input's subject (`CN`, `O`, `OU`, `C`, `ST` and `L`; any other attribute refuses the input with `route.input_invalid`) and exactly one subject name, `DNS:<domain>`.
 
-Deviation from main, for safety: a file with a PEM block openssl cannot read (encrypted, a certificate only, other), or an inspection that times out or cannot start, fails the request with `app-dev.certificate_request_failed` and keeps the file. Main replaced these; Orbit never writes such keys. A missing key is made new through a file the action creates exclusively, never through a link. A Route whose leaf Node lacks the feature runs on Swamp.
+An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS #1 PEM (a certificate before it is skipped), or DER. A file that holds no RSA key the action can read (empty, broken, encrypted, a certificate only, or another key type) fails the request with `app-dev.certificate_request_failed` and is never replaced: replacing it could destroy a key that a signed certificate matches. Orbit never writes such files. A Route whose leaf Node lacks the feature runs on Swamp.
 
 #### `http.probe`'s options
 

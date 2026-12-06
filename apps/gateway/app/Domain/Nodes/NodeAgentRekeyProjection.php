@@ -10,21 +10,20 @@ use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Infrastructure\Engine\RustReceiptPlan;
-use App\Infrastructure\Swamp\SwampScheduleWorkflows;
-use App\Models\Node;
 use App\Models\Operation;
 use App\Support\ValidatedData;
-use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 
-/** The admitted verifier is stored only after the native end check proved the key on the Node; the vault copy goes at the end. */
+/**
+ * Projects the Rust receipt of node.agent_rekey. Success promotes the pending key the end check proved on the Node. A
+ * failure keeps it pending: the Node may hold it, so the Gateway keeps accepting it until the agent logs in with it, a
+ * later attempt proves it, or another writer records a new key (docs/reference/node-agent.md#agent-secret).
+ */
 final readonly class NodeAgentRekeyProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
     public function input(Operation $operation): array
     {
-        $admitted = ValidatedData::object($operation->input['_agent_rekey']);
-
-        return ['intent' => Arr::except($admitted, ['agent_key']), 'execution_secrets' => ['agent_key' => ValidatedData::object($admitted['agent_key'])]];
+        return ['intent' => ValidatedData::object($operation->input['_agent_rekey'])];
     }
 
     public function applyReceipt(Operation $operation): void
@@ -49,14 +48,13 @@ final readonly class NodeAgentRekeyProjection implements DirectOperationProjecti
                     'failed_step' => match ($outcome['failed_step']) {
                         'write-agent-key' => 'Write the new agent key',
                         'restart-agent' => 'Restart the Node agent',
-                        'verify-agent' => 'Check the Node agent',
+                        'verify-agent', 'verify-agent-stable' => 'Check the Node agent',
                         'verify-key' => 'Check the new key',
                         default => 'Prove the new key',
                     },
                     'stderr_recorded' => false,
                 ]] : []),
             ]);
-            DB::table(RustNodeAgentRekey::Transfers)->where('operation_id', $locked->id)->delete();
         });
     }
 
@@ -70,21 +68,15 @@ final readonly class NodeAgentRekeyProjection implements DirectOperationProjecti
             default => [],
         };
 
-        $projected = DB::transaction(function () use ($operation, $data, $status, $result, $admitted): Operation {
+        return DB::transaction(function () use ($operation, $data, $status, $result, $admitted): Operation {
             $operation->setRawAttributes(Operation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             $terminal = $operation->status->terminal();
             $projected = app(DirectOperation::class)->project($operation, $data, $result);
             if (! $terminal && $status === OperationStatus::Succeeded) {
-                Node::query()->findOrFail($operation->node_id)->forceFill(['agent_secret_hash' => ValidatedData::string($admitted['verifier_hash'])])->save();
+                NodeAgentPendingKey::promoteVerified(ValidatedData::integer($operation->node_id), ValidatedData::string($admitted['verifier_hash']));
             }
 
             return $projected;
         });
-        if ($projected->status->terminal() && isset($admitted['agent_key'])) {
-            $copy = ValidatedData::object($admitted['agent_key']);
-            app(SwampScheduleWorkflows::class)->deleteSecret(ValidatedData::string($copy['vault']), ValidatedData::string($copy['key']));
-        }
-
-        return $projected;
     }
 }
