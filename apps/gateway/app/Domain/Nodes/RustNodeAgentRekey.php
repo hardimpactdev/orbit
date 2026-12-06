@@ -8,6 +8,7 @@ use App\Actions\Operations\StartOperationAction;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
@@ -34,11 +35,6 @@ final readonly class RustNodeAgentRekey
     /** @var list<string> */
     private const array Actions = ['file.sealed.ensure', 'systemd.unit.restart', 'systemd.unit.read', 'file.private.match'];
 
-    private const string StabilityFeature = 'systemd.unit.read_stability';
-
-    /** How long the agent must run without a systemd restart after the rekey restart. */
-    private const int StabilityMs = 10_000;
-
     public function __construct(private RustReceiptPlan $worker, private StartOperationAction $operations, private ManagedNodeEligibility $eligibility) {}
 
     /**
@@ -51,7 +47,7 @@ final readonly class RustNodeAgentRekey
     {
         $recipient = is_string($node->executor_database_recipient) ? base64_decode($node->executor_database_recipient, true) : false;
         if ($recipient === false || strlen($recipient) !== SODIUM_CRYPTO_BOX_PUBLICKEYBYTES
-            || ! $this->worker->available(self::Kind, $node->id, self::Actions, [self::RecipientFeature, self::StabilityFeature], owned: true)) {
+            || ! $this->worker->available(self::Kind, $node->id, self::Actions, [self::RecipientFeature, UnitStability::Feature], owned: true)) {
             throw new ResourceOperationException('node.executor_unavailable', 'The Node executor cannot rekey the agent. Run orbit node:converge <node> --base to enroll its recipient and actions.', 409);
         }
 
@@ -99,18 +95,15 @@ final readonly class RustNodeAgentRekey
 
         $file = ['path' => self::Path, 'sha256' => $verifier];
         $unit = ['unit' => self::Unit, 'budget_ms' => 30_000];
-        // A crash-looping agent reads `active` right after the restart. The second read waits and must see the same
-        // restart count, so a unit systemd keeps restarting fails the check.
-        $stability = ['action' => 'systemd.unit.read', 'input' => [...$unit, 'stability' => true], 'expect' => ['active_state' => 'active']];
+        // A crash-looping agent reads `active` right after the restart: the second read must see the same restart count.
         $this->worker->bind($operation, [
             'write-agent-key' => ['action' => 'file.sealed.ensure', 'input' => [
                 ...$file, 'recipient_path' => self::RecipientPath, 'from_sha256' => $current,
                 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0600'],
             ]],
             'restart-agent' => ['action' => 'systemd.unit.restart', 'input' => $unit, 'receipt_expect' => ['state' => 'restarted']],
-            'verify-agent' => [...$stability, 'capture' => true],
-            'verify-agent-stable' => [...$stability, 'delay_after' => 'verify-agent', 'delay_ms' => self::StabilityMs,
-                'expect_from' => ['step' => 'verify-agent', 'field' => 'n_restarts']],
+            'verify-agent' => UnitStability::first($unit),
+            'verify-agent-stable' => UnitStability::second('verify-agent', $unit),
             'verify-key' => ['action' => 'file.private.match', 'input' => $file, 'expect' => ['matches' => true]],
         ]);
 

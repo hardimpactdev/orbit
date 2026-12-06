@@ -1911,7 +1911,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. With `at` (feature `systemd.unit.read_stability_at`), it reads one service inside a running guest; a guest that is not running fails the read with `unit.read_failed`, and the read never starts it. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
@@ -2073,6 +2073,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.read_template` | `systemd.unit.read` | `template: true`: one concrete host template instance |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
 | `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
+| `systemd.unit.read_stability_at` | `systemd.unit.read` | `stability: true` with `at` reads one guest service's activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |

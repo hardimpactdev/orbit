@@ -407,30 +407,10 @@ export function removalPlan(input: Input, step: Step) {
     };
 }
 
-/** Package state from an official behavior check, or the manager's one read command. */
+/** Package state from the manager's one read command. For apt that is `dpkg-query`, which reads a held package as installed
+ * (`hold ok installed`); the official apt model's check reads it as missing, so it is no longer a source. */
 export function after(input: Input, value: Record<string, unknown> | null) {
     if (value === null) throw new ToolRefusal("tool.version_probe_failed");
-    if (input.manager === "apt") {
-        const state = z.object({
-            status: z.enum(["compliant", "non_compliant"]),
-            packages: z.array(
-                z.object({
-                    name: z.string(),
-                    installed: z.boolean(),
-                    version: z.string().nullable(),
-                }),
-            ),
-        }).parse(value);
-        const selected = state.packages.filter((p) => p.name === input.package);
-        if (selected.length !== 1) {
-            throw new ToolRefusal("tool.version_probe_failed");
-        }
-        return {
-            manager_version: input.manager,
-            versions: selected[0].installed ? [selected[0].version] : [],
-            complete: true,
-        };
-    }
     return inventory(input, {
         status: "succeeded",
         outputs: { stdout: input.manager, exitCode: 0 },

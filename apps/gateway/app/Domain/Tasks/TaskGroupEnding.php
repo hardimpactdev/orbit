@@ -20,5 +20,10 @@ final readonly class TaskGroupEnding
             'settled_at' => now(), 'reserved_at' => null, 'capacity_wait_reason' => null])->save();
         $group->tasks()->whereNotIn('status', [TaskStatus::Completed, TaskStatus::Failed, TaskStatus::Cancelled])
             ->update(['status' => TaskStatus::Cancelled, 'settled_at' => now()]);
+        // A group can end inside a long-running worker (a copy's destroy projection), where no request or command ends to flush the
+        // collected notices: send this group's change now, after the caller's commit.
+        $broadcasts = app(TaskBroadcasts::class);
+        $broadcasts->groupChanged($group->id);
+        $broadcasts->flush();
     }
 }

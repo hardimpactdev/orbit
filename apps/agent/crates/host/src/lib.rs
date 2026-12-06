@@ -956,6 +956,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         (5, "systemd.unit.read", &["systemd.unit.read_runtime", "systemd.unit.read_guest_processes", "systemd.unit.read_template"]),
         (5, "systemd.unit.read", &["systemd.unit.read_stability"]),
+        // `stability: true` with `at`: the same observation of one service inside a running guest.
+        (5, "systemd.unit.read", &["systemd.unit.read_stability_at"]),
         (5, "file.download.ensure", &["file.download.ensure_expected_digest"]),
         (5, "systemd.unit.read", &["systemd.unit.read_guest_diagnostics"]),
         (5, "systemd.unit.read", &["systemd.unit.read_effective"]),
