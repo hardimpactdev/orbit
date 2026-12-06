@@ -197,6 +197,72 @@ mod registry_tests {
         assert_eq!(family_of("orbit_gateway_rust::engine_worker"), "");
     }
 
+    /// The source files of the families that declare per module (`engine_handler!`, `local_plan!`).
+    fn declaring_sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    out.push((path, text));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families");
+        let mut out = Vec::new();
+        for family in ["instance", "instance_fleet", "node_tool", "conn_tasks"] {
+            walk(&root.join(family), &mut out);
+        }
+        out
+    }
+
+    /// A dropped `local_plan!` or `engine_handler!` line fails here: every plan constant (`PLAN`, `*_PLAN`) and every handler
+    /// constant (`HANDLER`, `ENGINE_HANDLER`) of these families is declared in its own file, unless the line above it says
+    /// `// not declared with local_plan!: <reason>`.
+    #[test]
+    fn every_plan_and_handler_constant_is_declared() {
+        let mut missing = Vec::new();
+        for (path, text) in declaring_sources() {
+            let code = text.split("#[cfg(test)]").next().unwrap_or("");
+            let lines: Vec<&str> = code.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let Some(rest) = line
+                    .strip_prefix("pub(crate) const ")
+                    .or_else(|| line.strip_prefix("pub(super) const "))
+                    .or_else(|| line.strip_prefix("const "))
+                else {
+                    continue;
+                };
+                let Some((name, kind)) = rest.split_once(": ") else {
+                    continue;
+                };
+                let plan = (name == "PLAN" || name.ends_with("_PLAN")) && kind.starts_with("&str");
+                let handler = (name == "HANDLER" || name == "ENGINE_HANDLER")
+                    && kind.contains("EngineHandler");
+                let excused = index > 0
+                    && lines[index - 1]
+                        .trim_start()
+                        .starts_with("// not declared with local_plan!:");
+                if plan && !excused && !text.contains(&format!("local_plan!({name})")) {
+                    missing.push(format!("{}: local_plan!({name})", path.display()));
+                }
+                if handler && !text.contains(&format!("engine_handler!({name})")) {
+                    missing.push(format!("{}: engine_handler!({name})", path.display()));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "declare these in their own file: {missing:#?}"
+        );
+    }
+
     #[test]
     fn declared_local_plans_are_sorted_and_unique() {
         let plans = registered_local_plans();
