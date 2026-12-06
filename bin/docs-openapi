@@ -3160,7 +3160,7 @@ for route in sorted(routes, key=lambda r: (r['uri'], r['method'])):
         responses['403'] = error_response("The request does not come from the WireGuard address of the copy's Node (`copy.peer_mismatch`).")
     elif route['name'] == 'github:token':
         responses['403'] = error_response("The request does not come from the WireGuard address of the container's Node (`github_token.peer_mismatch`).")
-    elif route['name'] == 'node:executor:proof':
+    elif route['name'] in ('node:executor:proof', 'node:base-inventory'):
         op['x-orbit-bodyless'] = True
         responses['403'] = error_response('The caller is not an active WireGuard peer (`peer.identity_unknown`) or lacks target Node access or Gateway authority (`node_access.required`).')
         responses['422'] = error_response('The request included a body or query parameters (`validation.failed`).')

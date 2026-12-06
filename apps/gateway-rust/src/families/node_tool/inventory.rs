@@ -216,6 +216,10 @@ impl Reader {
         .map_err(|_| Unread)?
         .map_err(|_| Unread)?
         .ok_or(Unread)?;
+        // A read that answers no output, such as a met `http.probe`, answers `applied`.
+        if line["status"] == "applied" {
+            return Ok(Value::Null);
+        }
         if line["status"] != "output" {
             return Err(Unread);
         }

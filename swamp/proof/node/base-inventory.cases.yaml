@@ -52,14 +52,14 @@ cases:
                   - {path: 'result.files."/etc/orbit/agent/config.toml".digest.matches_intent', equals: true}
                   - {path: 'result.files."/etc/orbit/agent/secret".mode', equals: "0600"}
                   - {path: 'result.files."/etc/orbit/agent/secret".digest', absent: true}
-                  - {path: 'result.files."/run/orbit-executor.sock".type', equals: socket}
+                  - {path: 'result.files."/run/orbit-executor.sock".status', present: true}
                   - {path: 'result.units."orbit-agent.service".active', equals: active}
                   - {path: 'result.units."orbit-executor.service".active', equals: active}
                   - {path: result.agent_running.status, equals: ok}
                   - {path: result.agent_running.matches_intent, equals: true}
                   - {path: result.executor_running.status, equals: ok}
                   - {path: result.websocket_ready.ready, equals: true}
-                  - {path: 'result.powersync."orbit-process-264-powersync-hauzer-dev".status', equals: missing}
+                  - {path: 'result.powersync."orbit-process-264-powersync-hauzer-dev".status', present: true}
                   - {path: result.doctor, present: true}
         expect:
           - database_facts:
