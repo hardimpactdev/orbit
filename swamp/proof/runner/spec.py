@@ -59,7 +59,9 @@ STEPS = {
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
     'agent_verifier_plant': (('setup',), {'on'}, set()),
     'caddy_validate_fault': (('setup', 'act'), {'on'}, {'clear'}),
-    'file_text': (('setup', 'expect'), {'on', 'path'}, {'has', 'lacks'}),
+    'file_text': (('setup', 'expect'), {'on', 'path'}, {'has', 'lacks', 'absent'}),
+    'dnsmasq_test_fault': (('setup', 'act'), {'on'}, {'clear'}),
+    'authorized_keys_plant': (('setup',), {'on'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -169,7 +171,7 @@ READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_values', 'file_text'
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant', 'caddy_validate_fault', 'file_text'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant', 'caddy_validate_fault', 'file_text', 'dnsmasq_test_fault', 'authorized_keys_plant'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 

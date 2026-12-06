@@ -2,6 +2,7 @@
 
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
+import base64
 import json
 import math
 import os
@@ -1278,6 +1279,8 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     for node in sorted(getattr(run, 'caddy_faults', ())):
         restore_caddy(run, node)
+    for node in sorted(getattr(run, 'dnsmasq_faults', ())):
+        restore_dnsmasq(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
     restore_agent_verifiers(run)
@@ -2723,7 +2726,7 @@ def restore_caddy(run, node):
 
 def file_text(run, args):
     """Text a file on the Node `on` holds (`has`) or does not hold (`lacks`), as plain substrings. A missing file fails `has`
-    and passes `lacks`."""
+    and passes `lacks`. `absent: true` checks that nothing is at the path."""
     node = nodes_of(run, 'file_text', args['on'])[0]
     path = str(args['path'])
     if not path.startswith('/'):
@@ -2731,9 +2734,68 @@ def file_text(run, args):
     done = run.fleet.sh(node, shlex.join(['cat', '--', path]))
     run.evidence_text('file-' + path.strip('/').replace('/', '_') + '.txt', done.stdout)
     text = done.stdout if done.returncode == 0 else ''
+    if args.get('absent') is True:
+        exists = run.fleet.sh(node, shlex.join(['test', '-e', path]))
+        return [f'file_text {node} {path}: present'] if exists.returncode == 0 else []
     failures = [f'file_text {node} {path}: lacks {needle!r}' for needle in args.get('has') or [] if needle not in text]
     failures += [f'file_text {node} {path}: holds {needle!r}' for needle in args.get('lacks') or [] if needle in text]
     return failures
+
+
+DNSMASQ_FAULT = """#!/bin/sh
+# proof: dnsmasq_test_fault. The configuration test fails; every other command runs the real dnsmasq.
+for argument in "$@"; do
+  if [ "$argument" = --test ]; then
+    echo 'proof: dnsmasq --test refused by dnsmasq_test_fault' >&2
+    exit 1
+  fi
+done
+exec /usr/sbin/dnsmasq.proof-real "$@"
+"""
+
+
+def dnsmasq_test_fault(run, args):
+    """Make `dnsmasq --test` fail on the Node `on`, so a `config.apply` of the private DNS records fails at its validator and
+    puts the old files back; the running dnsmasq keeps serving them. `clear: true` puts the real binary back; so does the
+    case's cleanup."""
+    node = nodes_of(run, 'dnsmasq_test_fault', args['on'])[0]
+    if args.get('clear'):
+        restore_dnsmasq(run, node)
+        return []
+    done = run.fleet.sh(node, '[ -e /usr/sbin/dnsmasq.proof-real ] || mv /usr/sbin/dnsmasq /usr/sbin/dnsmasq.proof-real; '
+                              'cat > /usr/sbin/dnsmasq && chmod 755 /usr/sbin/dnsmasq', stdin_text=DNSMASQ_FAULT)
+    if done.returncode:
+        raise Infra(f'dnsmasq_test_fault {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dnsmasq_faults', set()).add(node)
+    return []
+
+
+def restore_dnsmasq(run, node):
+    done = run.fleet.sh(node, '[ ! -e /usr/sbin/dnsmasq.proof-real ] || mv -f /usr/sbin/dnsmasq.proof-real /usr/sbin/dnsmasq')
+    if done.returncode:
+        raise Infra(f'dnsmasq_test_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('dnsmasq_faults', set()).discard(node)
+
+
+AUTHORIZED_KEYS = '/home/orbit/.ssh/authorized_keys'
+
+
+def authorized_keys_plant(run, args):
+    """Setup, a case input: two more lines in the orbit user's `authorized_keys` on the Node `on`. One is a copy of the
+    Gateway's key (comment `orbit-gateway`) behind an options prefix, comment `orbit-gateway-copy`; the other an unrelated
+    Ed25519 key, comment `proof-unrelated`. A removal must take the copy and keep the unrelated line byte for byte."""
+    node = nodes_of(run, 'authorized_keys_plant', args['on'])[0]
+    done = run.fleet.sh(node, shlex.join(['cat', '--', AUTHORIZED_KEYS]))
+    gateway = next((line.split() for line in done.stdout.splitlines() if line.endswith(' orbit-gateway')), None)
+    if done.returncode or gateway is None or len(gateway) < 2:
+        raise Infra(f'authorized_keys_plant {node}: no orbit-gateway key to copy')
+    blob = b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20' + os.urandom(32)
+    lines = f'from="10.0.0.0/8",no-pty {gateway[0]} {gateway[1]} orbit-gateway-copy\n' \
+            f'ssh-ed25519 {base64.b64encode(blob).decode()} proof-unrelated\n'
+    appended = run.fleet.sh(node, shlex.join(['tee', '-a', AUTHORIZED_KEYS]), stdin_text=lines)
+    if appended.returncode:
+        raise Infra(f'authorized_keys_plant {node}: {appended.stderr.strip()[-200:]}')
+    return []
 
 
 def unbuilt(name):
@@ -2745,7 +2807,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'prometheus_down': prometheus_down, 'prometheus_up': prometheus_up, 'metrics_scrape': metrics_scrape, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text, 'dnsmasq_test_fault': dnsmasq_test_fault, 'authorized_keys_plant': authorized_keys_plant,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

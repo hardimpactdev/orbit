@@ -61,6 +61,16 @@ batches:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
     summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
+  node-remove:
+    summary: As fresh-fleet. A case removes app-prod from the fleet through its executor, so no other case may share it.
+  node-remove-retry-online:
+    summary: As node-remove. A case makes ufw writes fail on app-prod, then retries the removal online.
+  node-remove-retry-offline:
+    summary: As node-remove. A case makes the Hub's dnsmasq test fail after the cut, then retries the removal offline.
+  node-remove-offline:
+    summary: As node-remove. A case stops app-prod's executor and removes it offline.
+  node-remove-refusal:
+    summary: As fresh-fleet. The refusals of node:remove; one case restarts app-prod's executor without its host family.
   role-remove:
     summary: >-
       As fresh-fleet. A case removes the websocket role from the nested Gateway Node through its executor, so the role is gone for
