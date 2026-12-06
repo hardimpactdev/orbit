@@ -66,6 +66,15 @@ fn units() -> HashMap<String, HashMap<String, OwnedValue>> {
         ("NRestarts", Value::from(5_u32)), ("ExecMainCode", Value::from(1_i32)), ("ExecMainStatus", Value::from(2_i32)),
         ("InvocationID", Value::from(INVOCATION.to_vec())), ("Description", Value::from("Broken thing")),
     ]));
+    units.insert("zz-broken.service".to_owned(), props(vec![
+        ("Id", Value::from("zz-broken.service")), ("LoadState", Value::from("loaded")), ("ActiveState", Value::from("failed")),
+        ("SubState", Value::from("failed")), ("Description", Value::from("Also broken")),
+    ]));
+    units.insert("alias-broken.service".to_owned(), props(vec![
+        ("Id", Value::from("alias-broken.service")), ("LoadState", Value::from("loaded")), ("ActiveState", Value::from("failed")),
+        ("SubState", Value::from("failed")), ("Description", Value::from("Broken thing")), ("Following", Value::from("broken.service")),
+    ]));
+
     units.insert("idle.service".to_owned(), props(vec![
         ("Id", Value::from("idle.service")), ("LoadState", Value::from("loaded")), ("ActiveState", Value::from("inactive")),
         ("SubState", Value::from("dead")), ("UnitFileState", Value::from("static")), ("InvocationID", Value::from(Vec::<u8>::new())),
@@ -160,11 +169,12 @@ async fn serve(stream: tokio::net::UnixStream, table: Arc<HashMap<String, HashMa
                 let none = OwnedObjectPath::try_from("/").expect("path");
                 let mut listed: Vec<ListedUnit> = Vec::new();
                 let mut names: Vec<&String> = table.keys().collect();
-                names.sort();
+                names.sort(); // Listed in reverse name order, so the read must sort.
+                names.reverse();
                 for name in names {
                     let get = |key: &str| table[name].get(key).and_then(|value| <&str>::try_from(&**value).ok().map(str::to_owned)).unwrap_or_default();
                     if states.contains(&get("ActiveState")) {
-                        listed.push((name.clone(), get("Description"), get("LoadState"), get("ActiveState"), get("SubState"), String::new(),
+                        listed.push((name.clone(), get("Description"), get("LoadState"), get("ActiveState"), get("SubState"), get("Following"),
                             OwnedObjectPath::try_from(unit_path(name)).expect("path"), 0, String::new(), none.clone()));
                     }
                 }
@@ -281,7 +291,7 @@ fn whole_reads_answer_from_the_bus_for_every_unit_shape() {
     assert_eq!(missing, "LoadState=not-found\nActiveState=inactive\nNRestarts=0\n");
     let listed = strings(&["/usr/bin/systemctl", "--system", "list-units", "--state=failed", "--plain", "--full", "--no-legend", "--no-pager"]);
     let (_, failed, _) = text(&fake, &listed);
-    assert_eq!(failed, "broken.service loaded failed failed Broken thing\n");
+    assert_eq!(failed, "broken.service loaded failed failed Broken thing\nzz-broken.service loaded failed failed Also broken\n", "sorted by name; a unit following another is not its own row");
 }
 
 #[test]

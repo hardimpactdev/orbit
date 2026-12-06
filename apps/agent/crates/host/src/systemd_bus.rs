@@ -173,7 +173,14 @@ async fn read(connection: &zbus::Connection, request: &Request) -> Result<String
                 .await?
                 .body()
                 .deserialize()?;
-            Ok(list(units.iter().map(|unit| [unit.0.as_str(), unit.2.as_str(), unit.3.as_str(), unit.4.as_str(), unit.1.as_str()])))
+            // As `systemctl list-units`: a unit that follows another (an alias) is not its own row, and rows sort by name.
+            let mut rows: Vec<[&str; 5]> = units
+                .iter()
+                .filter(|unit| unit.5.is_empty())
+                .map(|unit| [unit.0.as_str(), unit.2.as_str(), unit.3.as_str(), unit.4.as_str(), unit.1.as_str()])
+                .collect();
+            rows.sort_unstable_by(|a, b| a[0].cmp(b[0]));
+            Ok(list(rows.into_iter()))
         }
     }
 }
