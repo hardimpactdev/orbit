@@ -210,7 +210,7 @@ impl<S: System> Unit<'_, S> {
         if left.is_zero() {
             return Err(Call::Late);
         }
-        let answer = self.system.run_clean(left, &at.state());
+        let answer = At::query_local(self.system, left, &at.state());
         if self.system.now() >= self.deadline {
             return Err(Call::Late);
         }

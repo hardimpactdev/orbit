@@ -52,6 +52,10 @@ fn exec_prefix(seconds: &str) -> Vec<String> {
 }
 
 impl System for Guest {
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunFor)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -151,7 +155,7 @@ fn forced_manager_reload_addresses_only_the_running_local_guest() {
     let mut reload = exec_prefix("5.000");
     reload[5] = "local:copy-1".to_owned();
     reload.extend(strings(&["/usr/bin/systemctl", "daemon-reload"]));
-    let query = strings(&["/usr/bin/incus", "query", &format!("local:{QUERY}")]);
+    let query = strings(&["/usr/bin/incus", "query", QUERY]);
     assert_eq!(guest.argvs(), vec![query.clone(), reload]);
 
     let mut stopped = Guest::new("inactive", "enabled", "no");
