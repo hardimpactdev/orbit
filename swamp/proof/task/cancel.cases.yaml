@@ -204,6 +204,9 @@ cases:
           expect: {status: 201}
       - api: {method: POST, path: "tasks/${group}/start", body: {}, key: cancel-copy-start, expect: {status: 202, operation: [{path: status, equals: succeeded}, {path: kind, equals: instance.create}]}}
       - api: {method: GET, path: "tasks/${group}", save: {data.taskable_id: copy}, expect: {status: 200}}
+      # The copy's completion holds it for a few seconds after task:start; a cancel meanwhile refuses operation.target_busy.
+      - api: {method: GET, path: "operations?kind=instance.complete&target_type=instance&target_id=${copy}", save: {"data[0].id": complete}, expect: {status: 200}}
+      - api: {method: GET, path: "operations/${complete}", expect: {status: 200, operation: [{path: status, equals: succeeded}]}}
       - events_listen: {}
     act:
       - api:
