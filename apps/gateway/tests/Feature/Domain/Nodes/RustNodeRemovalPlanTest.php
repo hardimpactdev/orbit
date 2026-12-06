@@ -80,7 +80,8 @@ function nodeRemoveReads(array $answers): void
 /** @return array<string, mixed> */
 function nodeRemoveFile(string $content): array
 {
-    return ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $content), 'uid' => 0, 'gid' => 0, 'mode' => '0600'];
+    return ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $content), 'uid' => 0, 'gid' => 0, 'mode' => '0600',
+        'content' => ['base64' => base64_encode($content)], 'size' => strlen($content)];
 }
 
 /** @return array<string, mixed> */
@@ -101,7 +102,7 @@ function nodeRemoveIntent(Node $hub, array $fields = []): array
 }
 
 /** @return array<string, mixed> the live reads of a healthy online removal */
-function nodeRemoveLive(Node $departing, string $hubKey, string $departingKey, bool $peerPresent = true): array
+function nodeRemoveLive(Node $departing, string $hubKey, string $departingKey, bool $peerPresent = true, string $catalog = "{}\n"): array
 {
     $peers = [$hubKey === 'x' ? 'x' : base64_encode(str_repeat('n', 32)) => ['10.44.0.9/32']];
     if ($peerPresent) {
@@ -122,8 +123,8 @@ function nodeRemoveLive(Node $departing, string $hubKey, string $departingKey, b
         'wireguard.peers.read orbit' => ['peers' => $peers],
         'file.read /etc/wireguard/orbit.conf' => nodeRemoveFile("[Interface]\n"),
         'file.read '.NodeWireGuardHubInput::peerFile($departing->id) => nodeRemoveFile('peer'),
-        'file.read '.RouteHostSteps::Records => nodeRemoveFile("old\n"),
-        'file.read '.RouteHostSteps::Catalog => nodeRemoveFile("{}\n"),
+        'file.read '.RouteHostSteps::Records => nodeRemoveFile("host-record=gateway.orbit,10.44.0.9\nhost-record=departing,10.44.0.2\n"),
+        'file.read '.RouteHostSteps::Catalog => nodeRemoveFile($catalog),
     ];
 }
 
@@ -190,10 +191,13 @@ it('lists only the departing artifacts no earlier run removed', function (): voi
     expect(RustNodeRemovalPlan::finishedEarlier($this->departing))->toBe(['revoke-key-']);
 });
 
-it('takes the departing name from the catalog suffixes the private DNS listener serves', function (): void {
-    nodeRemoveReads(nodeRemoveLive($this->departing, $this->hubKey, $this->departingKey));
+it('takes the departing name from the catalog suffixes the Hub serves now, not from the recorded state', function (): void {
+    $live = nodeRemoveLive($this->departing, $this->hubKey, $this->departingKey, catalog: json_encode(['suffixes' => ['departing' => '10.44.0.2']]));
+    $live['file.read '.RouteHostSteps::Records] = nodeRemoveFile("host-record=gateway.orbit,10.44.0.9\n");
+    nodeRemoveReads($live);
     $intent = nodeRemoveIntent($this->hub, ['dns' => [['node_id' => $this->hub->id,
-        'before' => ['records' => "host-record=gateway.orbit,10.44.0.9\n", 'catalog' => json_encode(['suffixes' => ['departing' => '10.44.0.2']])],
+        // A failed earlier removal: the recorded state already leaves the name out.
+        'before' => ['records' => "host-record=gateway.orbit,10.44.0.9\n", 'catalog' => json_encode(['suffixes' => []])],
         'after' => ['records' => "host-record=gateway.orbit,10.44.0.9\n", 'catalog' => json_encode(['suffixes' => []])]]]]);
 
     $plan = app(RustNodeRemovalPlan::class)->plan($this->departing, $intent, offline: false);

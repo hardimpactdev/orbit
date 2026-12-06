@@ -74,6 +74,10 @@ final readonly class RustNodeRoleRemoval implements NodeRoleRemovalPlanner
         }
 
         foreach (RouteExecutionProof::objects($intent['publications']) as $publication) {
+            // An offline departing Node's own publication goes with the Node: nothing reaches it.
+            if ($offline && ValidatedData::integer($publication['node_id']) === $departing) {
+                continue;
+            }
             $this->publication($publication, $add);
         }
 

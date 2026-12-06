@@ -323,17 +323,30 @@ final readonly class RustNodeRemovalPlan
         $answer = ['rcode' => 'NOERROR', 'authoritative' => true, 'matches' => true];
         $missing = ['rcode' => 'NXDOMAIN', 'authoritative' => true, 'matches' => false];
         $tld = is_string($node->tld) && $node->tld !== '' ? $node->tld : null;
-        $named = $tld !== null && self::names(ValidatedData::string($before['records']), ValidatedData::string($before['catalog']), $tld) === $node->wireguard_ip;
         if ($tld !== null && self::names($records, ValidatedData::string($after['catalog']), $tld) !== null) {
             // The admitted after records must no longer name the departing Node.
             throw self::unavailable();
         }
-        $live = $this->read($hub->id, ['records' => ['file.read', ['path' => RouteHostSteps::Records]], 'catalog' => ['file.read', ['path' => RouteHostSteps::Catalog]]]);
+        // The departing name's answer before the cut comes from what the Hub serves now: the recorded state of a Node whose
+        // earlier removal failed already leaves the name out, while the Hub still serves it until a publication lands.
+        $window = ['offset' => 0, 'length' => 32_768];
+        $live = $this->read($hub->id, ['records' => ['file.read', ['path' => RouteHostSteps::Records, 'content' => $window]],
+            'catalog' => ['file.read', ['path' => RouteHostSteps::Catalog, 'content' => $window]]]);
         $digest = static fn (array $read): ?string => ($read['state'] ?? null) === 'present' && is_string($read['sha256'] ?? null) ? $read['sha256'] : null;
+        $text = static function (array $read): ?string {
+            $encoded = $read['content']['base64'] ?? null;
+            $bytes = is_string($encoded) ? base64_decode($encoded, true) : false;
+
+            return is_string($bytes) && strlen($bytes) === ($read['size'] ?? -1) ? $bytes : null;
+        };
+        $liveRecords = $text($live['records']) ?? '';
+        $liveCatalog = $text($live['catalog']);
+        $known = $tld !== null && $liveCatalog !== null;
+        $named = $known && self::names($liveRecords, $liveCatalog, $tld) === $node->wireguard_ip;
 
         return [
             'neighbor' => ['server' => $hub->wireguard_ip, 'name' => PeerDnsPolicy::PRIVATE_PROBE, 'address' => $neighbor],
-            'departing' => $tld === null ? null : ['server' => $hub->wireguard_ip, 'name' => $tld, 'address' => $node->wireguard_ip],
+            'departing' => $known ? ['server' => $hub->wireguard_ip, 'name' => $tld, 'address' => $node->wireguard_ip] : null,
             'answer' => $answer, 'missing' => $missing, 'before' => $named ? $answer : $missing, 'named' => $named,
             'after_records' => ['records' => $records, 'catalog' => ValidatedData::string($after['catalog'])],
             'live_records' => $digest($live['records']), 'live_catalog' => $digest($live['catalog']),
@@ -453,7 +466,9 @@ final readonly class RustNodeRemovalPlan
      */
     public function reachable(Node $node): bool
     {
-        return $this->worker->read($node->id, ['probe' => ['file.read', ['path' => '/']]], hrtime(true) / 1e9 + 8) !== null;
+        // `ufw.rule.list` is in the firewall family every managed Linux Node enables, so a missing family is not mistaken
+        // for an unreachable Node.
+        return $this->worker->read($node->id, ['probe' => ['ufw.rule.list', ['comment_prefix' => 'orbit:']]], hrtime(true) / 1e9 + 8) !== null;
     }
 
     /**
