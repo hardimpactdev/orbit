@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Domain\Fleet;
 
 use App\Infrastructure\Engine\RustReceiptPlan;
+use App\Infrastructure\Engine\UnitStability;
 use App\Models\Operation;
 
 final readonly class RustFleetRollout
@@ -38,7 +39,7 @@ final readonly class RustFleetRollout
             if (! is_int($id) || ! is_string($url) || ! in_array((string) $id, $qualified, true) || ($node['skip_reason'] ?? null) !== 'cli_not_required'
                 || ! is_string($sha) || preg_match('/\A[0-9a-f]{64}\z/D', $sha) !== 1
                 || preg_match('~\Ahttps://(?:[A-Za-z0-9-]+\.)+[A-Za-z]+/[^\s]+\z~D', $url) !== 1
-                || ! $this->worker->available('fleet.rollout', $id, self::Actions, ['file.download.ensure_expected_digest'], revision: 2)) {
+                || ! $this->worker->available('fleet.rollout', $id, self::Actions, ['file.download.ensure_expected_digest', UnitStability::Feature], revision: 2)) {
                 return null;
             }
             $file = ['path' => self::Path];
@@ -62,6 +63,10 @@ final readonly class RustFleetRollout
                 'disk-after' => ['action' => 'file.read', 'input' => $file, 'expect' => $metadata],
                 'live-after' => ['action' => 'systemd.unit.executable.read', 'input' => $live,
                     'expect' => ['active_state' => 'active', 'sha256' => $sha], 'capture' => true],
+                // An agent that crash-loops reads `active` right after its restart: it must keep its restart count for
+                // UnitStability::DelayMs. The Node converges only when `live-stable` is done.
+                'live-restarts' => UnitStability::first($unit),
+                'live-stable' => UnitStability::second($id.'-live-restarts', $unit),
             ];
             foreach ($member as $phase => $step) {
                 $steps[$id.'-'.$phase] = [...$step, 'node' => $id];

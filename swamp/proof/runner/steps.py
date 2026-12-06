@@ -1477,7 +1477,7 @@ def capabilities_wait(run, node, has, action=None):
 
 ACTION = 'ufw.ensure_rule'
 # The action whose report a family's removal must take away, so the Gateway refuses before it records anything.
-FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read'}
+FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
 
 
 def executor_families(run, args):
@@ -1782,6 +1782,159 @@ def restore_database_recipients(run):
     run.database_recipients.clear()
 
 
+ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'
+
+
+def analytics_api(run, method, path, body=None, follow=None, seconds=60):
+    answer = run.fleet.api({'method': method, 'path': '/api/v1/' + path, 'body': body, 'headers': {}, 'follow': follow, 'seconds': seconds},
+                           timeout=seconds + 60)
+    return answer.get('status'), answer.get('body') or {}, answer.get('operation') or {}
+
+
+def analytics_roles(run, node_id):
+    status, body, _ = analytics_api(run, 'GET', f'nodes/{node_id}/roles')
+    if status != 200:
+        raise Infra(f'analytics_fixture: GET roles answered {status}')
+    return {row.get('role'): row.get('status') for row in body.get('data') or [] if isinstance(row, dict)}
+
+
+def analytics_processes(run, node_name):
+    status, body, _ = analytics_api(run, 'GET', f'processes?node={node_name}')
+    if status != 200:
+        raise Infra(f'analytics_fixture: GET processes answered {status}')
+    return {row.get('name'): row for row in body.get('data') or [] if isinstance(row, dict)}
+
+
+def analytics_role_call(run, node_id, body, label):
+    """One POST of the analytics role, followed to its Operation's end; whether the role is active after it."""
+    status, answer, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', body, 'data.id', 1500)
+    run.evidence_text(f'analytics-fixture-{label}.json', json.dumps({'status': status, 'body': answer, 'operation': operation}, indent=2)[:20000])
+    return analytics_roles(run, node_id).get('analytics') == 'active'
+
+
+def analytics_fixture(run, args):
+    """Setup only, through product APIs: the analytics role on a Node, as an operator assigns it (docs/reference/analytics.md). The
+    Node gets the `database` role, a canonical `plausible-db` owner connection on the managed fixture server proof-pgsql (database.create
+    on the executor), a ClickHouse Docker Process on its WireGuard address and then the analytics role, which runs Plausible at the
+    pinned default version. A role whose first convergence fails (a slow first start of Plausible on a loaded host) is converged
+    again, at most twice. Saves `plausible` (the Process ID), `analytics_node` (the Node ID) and `analytics_health`. A repeat finds the
+    role active and only saves the names."""
+    name = nodes_of(run, 'analytics_fixture', args['on'])[0]
+    node_id = run.fleet.nodes[name]['node_id']
+    roles = analytics_roles(run, node_id)
+    if roles.get('analytics') != 'active':
+        if roles.get('database') != 'active':
+            status, body, operation = analytics_api(run, 'POST', f'nodes/{node_id}/roles', {'role': 'database'}, 'data.id', 1200)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: database role {status} {operation.get("status")} {operation.get("failed_step")}')
+        status, _, _ = analytics_api(run, 'GET', 'database-connections/plausible-db')
+        if status == 404:
+            status, body, operation = analytics_api(run, 'POST', 'database-connections', {'slug': 'plausible-db', 'server': 'proof-pgsql'},
+                                                    'data.id', 300)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: plausible-db {status} {operation.get("status")} {operation.get("error_code")}')
+        _, shown, _ = analytics_api(run, 'GET', f'nodes/{node_id}')
+        address = (shown.get('data') or {}).get('wireguard_ip')
+        processes = analytics_processes(run, name)
+        if 'plausible-clickhouse' not in processes:
+            status, body, operation = analytics_api(run, 'POST', 'processes', {
+                'target_type': 'node', 'target_id': node_id, 'name': 'plausible-clickhouse', 'runtime': 'docker',
+                'image': 'clickhouse/clickhouse-server:24.12-alpine', 'command': ['/entrypoint.sh'],
+                'environment': {'CLICKHOUSE_USER': 'plausible', 'CLICKHOUSE_PASSWORD': ANALYTICS_STORAGE_PASSWORD,
+                                'CLICKHOUSE_DB': 'plausible_events_db'},
+                'ports': [f'{address}:8123:8123/tcp'], 'restart_policy': 'unless-stopped', 'start': True}, 'data.id', 900)
+            if status != 202 or operation.get('status') != 'succeeded':
+                raise Infra(f'analytics_fixture: ClickHouse Process {status} {operation.get("status")} {operation.get("failed_step")}')
+            processes = analytics_processes(run, name)
+        _, servers, _ = analytics_api(run, 'GET', 'database-servers')
+        postgres = next((row.get('process_id') for row in (servers.get('data') or []) if row.get('slug') == 'proof-pgsql'), None)
+        storage = {'postgres_process_id': postgres, 'clickhouse_process_id': processes['plausible-clickhouse']['id']}
+        # One assignment; a first convergence that ends failed (Plausible's first start can outlast its 60 s wait on a loaded
+        # host) is converged once more, as an operator would, through the same endpoint.
+        assigned = analytics_role_call(run, node_id, {'role': 'analytics', **storage,
+                                                      **({'converge_existing': True} if roles.get('analytics') else {})}, 'assign')
+        if not assigned:
+            assigned = analytics_role_call(run, node_id, {'role': 'analytics', 'converge_existing': True, **storage}, 'converge')
+        if not assigned:
+            raise Infra('analytics_fixture: the analytics role did not converge')
+    plausible = analytics_processes(run, name).get('plausible')
+    _, shown, _ = analytics_api(run, 'GET', f'nodes/{node_id}')
+    address = (shown.get('data') or {}).get('wireguard_ip')
+    if not plausible or not address:
+        raise Infra('analytics_fixture: no plausible Process or WireGuard address after the role')
+    run.names['plausible'] = plausible['id']
+    run.names['analytics_node'] = node_id
+    run.names['analytics_health'] = f'http://{address}:8000/api/health'
+    return []
+
+
+PLAUSIBLE_FACTS = r"""
+import json, subprocess, sys, urllib.request
+process, health = sys.argv[1], sys.argv[2]
+def inspect(name):
+    done = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True)
+    if done.returncode:
+        return None
+    found = json.loads(done.stdout)[0]
+    labels = found['Config'].get('Labels') or {}
+    return {'id': found['Id'], 'image': found['Config']['Image'], 'status': found['State']['Status'],
+            'started_at': found['State']['StartedAt'], 'spec': labels.get('orbit.process.spec'), 'managed': labels.get('orbit.managed')}
+main = f'orbit-process-{process}-plausible'
+oneshots = subprocess.run(['docker', 'ps', '-a', '--filter', 'label=orbit.analytics.operation', '--format', '{{.Names}}'],
+                          capture_output=True, text=True).stdout.split()
+try:
+    # Direct, as Orbit's own health checks read it: never through the Node's egress proxy.
+    code = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(health, timeout=10).status
+except Exception as error:
+    code = getattr(error, 'code', 0)
+print(json.dumps({'main': inspect(main), 'previous': inspect(main + '-previous'), 'oneshots': sorted(oneshots), 'health': code}))
+"""
+
+
+def plausible_facts(run, args):
+    """What the analytics Node really runs (read with `docker inspect` there, and one GET of the health URL): the Process's
+    `plausible` container (`main`: id, image, status, spec label), the `-previous` container an update parks, the one-shot
+    containers any update left, and the health status. `save` binds paths of those facts; `expect` checks them. No environment value
+    is read."""
+    name = nodes_of(run, 'plausible_facts', args['on'])[0]
+    command = shlex.join(['python3', '-c', PLAUSIBLE_FACTS, str(run.names['plausible']), str(run.names['analytics_health'])])
+    done = run.fleet.sh(name, command, timeout=60)
+    lines = done.stdout.strip().splitlines()
+    facts = json_line(lines[-1]) if lines else {}
+    run.calls += 1
+    run.evidence_text(f'plausible-facts-{run.calls}.json', json.dumps(facts, indent=2))
+    if done.returncode or not facts:
+        raise Infra(f'plausible_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    for path, saved in (args.get('save') or {}).items():
+        run.names[saved] = json_value(facts, path)
+    return check_json(facts, args.get('expect') or [])
+
+
+def plausible_fault(run, args):
+    """Case inputs on the analytics Node, labelled as such in the cases file, never product setup: `park_main` leaves the state an
+    interrupted earlier update left (its stop-aside done, its create never run: the `plausible` container stopped and renamed
+    `-previous`); `stop_clickhouse` makes Plausible's health fail while its container keeps running; `start_clickhouse` undoes that;
+    `plant_migrate` leaves a `migrate` one-shot of another Operation still running (historical: Operation 999999's migrate past its
+    budget), and `remove_planted` removes it."""
+    name = nodes_of(run, 'plausible_fault', args['on'])[0]
+    main = f"orbit-process-{run.names['plausible']}-plausible"
+    commands = {
+        'park_main': f'docker stop -t 30 {main} >/dev/null && docker rename {main} {main}-previous',
+        'stop_clickhouse': 'docker stop -t 30 $(docker ps -q --filter name=plausible-clickhouse) >/dev/null',
+        'start_clickhouse': ('docker start $(docker ps -aq --filter name=plausible-clickhouse) >/dev/null && '
+                             'curl -fs -m 180 --retry 80 --retry-all-errors --retry-delay 2 -o /dev/null '
+                             + shlex.quote(str(run.names['analytics_health']))),
+        'plant_migrate': ('docker run -d --name orbit-analytics-999999-migrate --label orbit.analytics.operation=999999 '
+                          '--entrypoint sleep ghcr.io/plausible/community-edition:v3.2.1 900 >/dev/null'),
+        'remove_planted': 'docker rm -f orbit-analytics-999999-migrate >/dev/null',
+    }
+    if args['do'] not in commands:
+        raise Infra(f"plausible_fault: unknown {args['do']}")
+    done = run.fleet.sh(name, commands[args['do']], timeout=300)
+    if done.returncode:
+        raise Infra(f"plausible_fault {args['do']}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}")
+
+
 ARTISAN_OPERATION = re.compile(r'Operation #([0-9]+)')
 
 
@@ -1991,7 +2144,7 @@ def unbuilt(name):
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
-FUNCTIONS.update({'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

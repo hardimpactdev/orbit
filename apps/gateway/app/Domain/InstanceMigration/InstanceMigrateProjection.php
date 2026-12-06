@@ -86,6 +86,7 @@ final readonly class InstanceMigrateProjection implements DirectOperationProject
                     || ! $done('write-retention-receipt', 'file.create_if_absent') || ! $done('probe-migrated-route', 'http.probe')
                     || ! $done('read-first-seed', 'incus.instance.read')
                     || ! $done('verify-migrated-guest-process', 'systemd.unit.read')
+                    || ! $done('verify-migrated-guest-process-stable', 'systemd.unit.read')
                     || ($result['instance_id'] ?? null) !== $operation->target_id
                     || ($result['moved'] ?? null) !== true || ($result['ready'] ?? null) !== true
                     || ($result['restored'] ?? false) !== false || ! is_string($retained)

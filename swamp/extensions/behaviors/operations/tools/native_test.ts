@@ -58,14 +58,17 @@ Deno.test("removal plans and official checks prove exact package state", () => {
         removalPlan(input(), step("Remv hello [1.0]\nRemv other [1.0]\n")),
         { packages: ["hello", "other"] },
     );
+    // apt's end state is dpkg's own read: absent, installed, and held at the pinned version alike.
     assertEquals(
-        after(input(), {
-            status: "compliant",
-            packages: [{ name: "hello", installed: false, version: null }],
-        }).versions,
+        after(input(), { exitCode: 1, stdout: "", stderr: "dpkg-query: no packages found matching hello\n" }).versions,
         [],
     );
-    assertThrows(() => after(input(), { status: "failed", packages: null }));
+    assertEquals(after(input(), { exitCode: 0, stdout: "hello\tinstall ok installed\t1.0\n" }).versions, ["1.0"]);
+    // Held and outdated: still installed at its version, with no change and no failure.
+    const held = after(input(), { exitCode: 0, stdout: "hello\thold ok installed\t1.0\n" });
+    assertEquals([held.versions, (held as { held?: boolean }).held], [["1.0"], true]);
+    assertThrows(() => after(input(), { exitCode: 2, stdout: "", stderr: "dpkg-query: error" }));
+    assertThrows(() => after(input(), null));
 });
 Deno.test("a Debian pin selects the exact available coordinate and explicitly allows a downgrade", () => {
     const pinned = { ...input(), desired_version: "2:1.2-1ubuntu0.1" };

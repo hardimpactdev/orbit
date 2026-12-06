@@ -592,7 +592,6 @@
    "Verify SHA512 artifacts": "read-only"
   },
   "operation-tool-remove-209": {
-   "Check apt absence": "idempotent",
    "Check it is gone": "unreviewed",
    "Plan the removal": "unreviewed",
    "Read installed package": "unreviewed",
@@ -600,7 +599,6 @@
    "Read manager version": "unreviewed"
   },
   "operation-tool-write-209": {
-   "Check apt package": "idempotent",
    "Check the candidate": "unreviewed",
    "Check the package": "unreviewed",
    "Read installed package": "unreviewed",

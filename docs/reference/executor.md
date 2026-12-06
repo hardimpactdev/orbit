@@ -177,8 +177,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
 | `docker.container.configured.health` | Wait for health of the exact configured container run and verify its specification | Built | |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.oneshot` | One container from a pinned image, run to completion; answers only its exit code | Built; [its contract](#process-container-replacement) | `analytics.update`'s `createdb` and `migrate` |
+| `docker.container.owned.read` | The containers of one name prefix and owner label, with their state, read only | Built; [its contract](#process-container-replacement) | `analytics.update`'s check for a one-shot of another Operation |
+| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
+| `docker.container.rename` | One container, matched by its full ID, moved to another name, stopped before or started after | Built; [its contract](#process-container-replacement) | `analytics.update`'s move aside and restore |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.sweep` | The stopped one-shot containers of other Operations, removed by ID | Built; [its contract](#process-container-replacement) | `analytics.update`'s leftovers |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
@@ -1901,7 +1906,7 @@ The `stdin` object names the `recipient` public-key digest, `command_sha256`, an
 
 On the Node, `systemd.unit.read` with `runtime: true` (feature `systemd.unit.read_runtime`) returns `load_state`, `active_state`, `sub_state`, `unit_file_state`, numeric `main_pid` and `control_pid`, `control_group` and `job` from one successful systemd observation. An unloaded unit can return `load_state: "not-found"` with all eight properties. Missing or duplicate properties and invalid PIDs fail with `unit.read_failed`. Send separate orders without `replay` for independent observations.
 
-On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
+On the Node, `systemd.unit.read` with `stability: true` (feature `systemd.unit.read_stability`) returns `active_state` and numeric `n_restarts` from one successful observation of a service. With `at` (feature `systemd.unit.read_stability_at`), it reads one service inside a running guest; a guest that is not running fails the read with `unit.read_failed`, and the read never starts it. Schedule each observation as a separate read. One read cannot prove that a service runs: a service that exits at once with `Restart=` set reads `active` right after its start or restart. To prove a stable service, read it, wait, and read it again; both reads must be `active` with the same `n_restarts`.
 
 `systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. The read takes a plain unit name by default. For one concrete host template instance, pass the instance name and `template: true` (feature `systemd.unit.read_template`). The restart keeps its own rule for `template`.
 
@@ -1985,7 +1990,9 @@ An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS 
 
 An order in main's shape runs main's `curl` command line and wait, byte for byte, but for one exception the next paragraph describes: `-q`, `--proto` and `--proto-redir` on its command line, and a cleared environment. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
-Every `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
+On the Node itself (no `at`), a probe of main's shape on an `http://` URL reads natively, without `curl`. It sends one `GET` with no proxy and no redirect followed, retried every 250 ms within the same budget. A status below 400 is curl `--fail`'s success, and its body is read as the same lossy text.
+
+Every other `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
 
 An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body ends the probe with `http.probe_too_large` on that read, without another. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
@@ -2045,6 +2052,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.read_template` | `systemd.unit.read` | `template: true`: one concrete host template instance |
 | `systemd.unit.read_runtime` | `systemd.unit.read` | `runtime: true`: one complete runtime observation, including unloaded units |
 | `systemd.unit.read_stability` | `systemd.unit.read` | `stability: true` reads service activity and restart count |
+| `systemd.unit.read_stability_at` | `systemd.unit.read` | `stability: true` with `at` reads one guest service's activity and restart count |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
 | `file.read_root` | `file.read` | `path: "/"`: metadata on the Node root |
 | `file.ensure.path_guard` | `file.ensure` | Expected-absent file creation and revision-guarded unlink on the Node |
@@ -3285,6 +3293,41 @@ Only a missing note of a fresh order allows the restart. When the `done` record 
 Either way it reads the container every 250 ms until the same `Id` is `running` with a `StartedAt` later than the recorded one, within the budget. Without one it fails `docker.restart_unverified`, or `docker.restart_unresolved` after an earlier attempt. A crash between the note and the restart leaves the order spent too: its repeat fails `docker.restart_unresolved`, and the Gateway decides. A note that cannot be journaled fails `docker.record_failed` before any restart. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
+
+#### Process container replacement
+
+`analytics.update` replaces the `plausible` Process container with five more docker actions, four of them writes ([gateway-engine](/reference/gateway-engine#analyticsupdate)). Each talks to the Docker Engine API only and refuses an unknown field or an explicit `null` with `docker.input_invalid`. Each reads what is there before it acts, so a repeat of the same order finds its own earlier work and does not act twice. The writes are fenced; `docker.container.owned.read` only reads.
+
+| Action | Input | Answer |
+| --- | --- | --- |
+| `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
+| `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
+| `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
+| `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
+| `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
+
+`docker.container.process.create` creates and starts one container at a vacant name.
+- `restart` is `no`, `on-failure`, `always` or `unless-stopped`.
+- `ports` take `[ip:]host:container[/tcp|udp]`.
+- `mounts` take `source`, `target` and `read_only`; an absolute `source` is a bind.
+- A container at that name with every ordered label and the ordered image is the order's own earlier work, and is answered again. Any other container there fails `docker.container_exists`.
+- A refused start removes the container it made.
+
+`docker.container.oneshot` runs one container to completion, removes it by its ID and answers its exit code, never its output.
+- A container at that name with every ordered label is the order's earlier run, and a repeat waits for it.
+- At the end of the budget, a run that still goes answers `docker.oneshot_running`.
+- That run is left running and is never stopped.
+
+`docker.container.rename` moves the container with `expected_id` from `from` to `to`, stopping it first or starting it after.
+- A container with that ID already at `to` is the move done before: only its state is converged (0 changes).
+- Another container at `from` fails `docker.container_id_mismatch`, and another at `to` fails `docker.container_exists`.
+- Neither name holding it fails `docker.container_missing`.
+
+`docker.container.sweep` removes by ID every stopped container whose name starts with `prefix` and that carries `label` with a value other than `keep`. A running one stays. Docker keeps a stopped container's environment, so `analytics.update` removes the one-shots of earlier Operations.
+
+`docker.container.owned.read` lists the containers whose name starts with `prefix` and that carry `label`; `owner` is the label's value. It reads only, outside the journal.
+
+`sealed` carries the container's environment as a box sealed to the Node's [database recipient key](#the-database-recipient-key), bound to the exact signed order as a database credential is: it opens to `{"binding", "secret": {"environment": {"KEY": "value"}}}`. The executor opens it before the primitive runs; the values reach Docker only as the create request's `Env`, and never a log, an error or the receipt. A box that does not open fails `database.credential_invalid`.
 
 #### docker.container.read
 
