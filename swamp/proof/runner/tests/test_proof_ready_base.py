@@ -39,6 +39,7 @@ class Base:
         self.inputs = INPUTS
         self.ready = True
         self.database = True
+        self.families = True
         self.revisions = 0
         self.full = 0
         for patcher in (patch.object(fleet_module, 'candidate_delivery', return_value=(BUILT, Path('/cache/build'), 'build')),
@@ -48,6 +49,7 @@ class Base:
                         patch.object(fleet_module, 'setup_inputs', side_effect=lambda fleet, candidate: self.inputs),
                         patch.object(fleet_module, 'observers_ready', side_effect=lambda candidate: self.ready),
                         patch.object(fleet_module, 'database_fixture_ready', side_effect=lambda fleet: self.database),
+                        patch.object(fleet_module, 'rust_families_ready', side_effect=lambda: self.families),
                         patch.object(fleet_module, 'guest_state', side_effect=lambda guest: self.states[guest]),
                         patch.object(fleet_module, 'sync_revision', side_effect=self.sync_revision),
                         patch.object(fleet_module, 'prepare_observers', side_effect=self.prepare_observers)):
@@ -100,9 +102,13 @@ class ProofReadyBaseTest(unittest.TestCase):
         def no_database(base):
             base.database = False
 
+        def no_family(base):
+            base.families = False
+
         for change, why in ((other_inputs, 'nested-gateway was set up from other inputs'), (unstamped, 'nested-app-prod has no setup stamp'),
                             (older_schema, 'nested-gateway has no setup stamp'), (changed, 'nested-app-dev changed after its setup'),
-                            (unready, 'no report of the pinned observers'), (no_database, 'no active database fixture servers')):
+                            (unready, 'no report of the pinned observers'), (no_database, 'no active database fixture servers'),
+                            (no_family, 'does not select every Rust family')):
             with self.subTest(why=why):
                 self.base = Base(self, self.delivery)
                 change(self.base)

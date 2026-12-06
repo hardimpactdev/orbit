@@ -5,7 +5,8 @@
 #
 # Each case's server comes from the product path: `renew_fixture` makes a disposable Project, its seeded default and one clone through
 # POST /api/v1/instances on app-dev's executor, with Conn on, so the clone's create registered its container server and the Gateway's
-# first `Orbit Gateway` session on it (ConnInstanceLifecycle::projectCreate). Nothing is planted.
+# first `Orbit Gateway` session on it (ConnInstanceLifecycle::projectCreate). Nothing is planted. Cases of a batch share the fleet and a
+# repository has one Project, so each fixture names its own repository.
 command: conn:environment:renew
 chart: conn/environment-renew
 target: app-dev
@@ -126,7 +127,6 @@ cases:
                 - {path: server_sessions.gateway, equals: 1}
                 - {path: "server_sessions.renewal_subjects[1]", absent: true}
                 - {path: exec_output_files, equals: 0}
-          - clone_cleanup: {}
 
   - id: renew-executor-unavailable
     batch: conn-renew
@@ -136,7 +136,7 @@ cases:
       server is refused with 409 conn.executor_unavailable and records nothing: no Operation, the same row, the same one session.
     timeout: 1200
     setup:
-      - renew_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+      - renew_fixture: {repository: "https://github.com/laravel/serializable-closure.git", branch: 2.x}
       - executor_families: {on: app-dev, without: [host]}
     act:
       - api:
@@ -151,7 +151,6 @@ cases:
             - {path: renewal_error_code, equals: null}
             - {path: session.accepted, equals: true}
             - {path: server_sessions.gateway, equals: 1}
-    # No clone_cleanup step here: the case's cleanup gives the executor its families back first, then removes the clone.
 
   - id: renew-unknown-environment
     batch: conn-renew
