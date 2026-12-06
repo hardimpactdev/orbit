@@ -91,7 +91,7 @@ STEPS = {
     'prod_clone_destroy': (('act',), {'name'}, set()),
     'prod_foreign_account': (('act',), set(), set()),
     'prod_foreign_untouched': (('expect',), {'name'}, set()),
-    'prod_failed_site_recorded': (('expect',), {'name'}, set()),
+    'prod_failed_site_recorded': (('act', 'expect'), {'name'}, set()),
     'prod_clone_cleanup': (('expect',), set(), set()),
     'host_route': (('act',), {'name', 'via', 'sibling'}, set()),
     'access_compare': (('expect',), {'engine', 'swamp'}, set()),

@@ -17,8 +17,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from clone_lifecycle import (APP_SERVICES, CloneLane, ENGINE_UNIT, EXECUTOR_UNIT, ProofInfrastructure, anonymous_origin, require,
-                             wait_for)
+from clone_lifecycle import (
+    APP_SERVICES,
+    ENGINE_UNIT,
+    EXECUTOR_UNIT,
+    CloneLane,
+    ProofInfrastructure,
+    anonymous_origin,
+    require,
+    wait_for,
+)
 
 PROD = 'app-prod'
 PLAN = 'instance.clone'
