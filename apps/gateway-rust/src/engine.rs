@@ -1205,26 +1205,36 @@ pub(crate) fn sign_order_with(
     input: Value,
     prepare: impl FnOnce(&mut OrderPayload) -> laravel::Result<()>,
 ) -> laravel::Result<(String, String, u64)> {
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(fail)?;
-    let nonce = hex::encode(nonce);
-    let expires_ms = u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS;
-    let mut payload = OrderPayload {
-        action: action.to_owned(),
-        node: node_id(node)?,
-        target: target.parse().map_err(fail)?,
-        operation: format!("{id}:{step}").parse().map_err(fail)?,
-        nonce: nonce.parse().map_err(fail)?,
-        expires_ms,
-        power_check: PowerCheck::Default,
-        input,
-    };
+    let mut payload = order_payload(id, step, node, action, target, input)?;
+    let expires_ms = payload.expires_ms;
     prepare(&mut payload)?;
     let wire = OrderSigner::from_seed(signing_key()?.as_bytes())
         .sign(&payload)
         .map_err(fail)?
         .0;
     Ok((wire, payload.nonce.to_string(), expires_ms))
+}
+
+pub(crate) fn order_payload(
+    id: i64,
+    step: &str,
+    node: i64,
+    action: &str,
+    target: &str,
+    input: Value,
+) -> laravel::Result<OrderPayload> {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(fail)?;
+    Ok(OrderPayload {
+        action: action.to_owned(),
+        node: node_id(node)?,
+        target: target.parse().map_err(fail)?,
+        operation: format!("{id}:{step}").parse().map_err(fail)?,
+        nonce: hex::encode(nonce).parse().map_err(fail)?,
+        expires_ms: u64::try_from(now_ms()).map_err(fail)? + EXPIRES_AFTER_MS,
+        power_check: PowerCheck::Default,
+        input,
+    })
 }
 
 /// Signed point read on the Node's authenticated core NATS read subject, separate from ORDERS.
