@@ -1715,7 +1715,7 @@ def capabilities_wait(run, node, has, action=None):
 
 ACTION = 'ufw.ensure_rule'
 # The action whose report a family's removal must take away, so the Gateway refuses before it records anything.
-FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot'}
+FAMILY_ACTION = {'firewall': ACTION, 'host': 'database.owner.read', 'docker': 'docker.container.oneshot', 'git': 'git.worktree.read'}
 
 
 # A systemd unit on a Node as process:create leaves it: its loaded, active and boot state, User=, and its file with Orbit's
@@ -2786,6 +2786,48 @@ def env_file(run, args):
         facts = {'state': 'present', 'type': kind, 'owner': owner, 'group': group, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
     run.calls += 1
     run.evidence_text(f'env-file-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
+def release_container(run, label):
+    """The Incus container that serves the production Instance `production_release` bound as `label`, and its `.env`."""
+    instance, commit = run.names.get(f'{label}.instance'), run.names.get(f'{label}.commit')
+    if not isinstance(instance, int) or not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise Infra(f'release_env: no production_release bound {label}')
+    return f'instance-{instance}-{commit[:12]}', '/srv/workspace/current/.env'
+
+
+@registry.step('release_env_plant', ('setup',), {'release', 'line'}, set(), lock='global')
+def release_env_plant(run, args):
+    """Setup only. Case input: an operator's hand edit of the serving release's `.env`, one `line` appended inside the
+    container as its `orbit` account. No product path writes a key Orbit does not manage."""
+    name, path = release_container(run, args['release'])
+    line = str(args['line'])
+    if not re.fullmatch(r'[A-Z_][A-Z0-9_]*=[A-Za-z0-9_.-]*', line):
+        raise Infra('release_env_plant: one plain KEY=value line')
+    script = 'printf "%s\\n" "$1" >> "$2"'
+    done = run.fleet.sh('app-prod', shlex.join(['incus', 'exec', '--project', 'orbit-releases', name, '--', 'runuser', '-u', 'orbit', '--',
+                                                'sh', '-c', script, 'sh', line, path]))
+    if done.returncode:
+        raise Infra(f'release_env_plant: {done.stderr.strip()[-200:]}')
+    return []
+
+
+@registry.step('release_env_facts', ('expect',), {'release'}, {'expect'}, lock='read')
+def release_env_facts(run, args):
+    """What the serving release's `.env` holds, never a value: its owner and mode, its SHA-256, and its key names, sorted
+    and as `has.<KEY>`."""
+    name, path = release_container(run, args['release'])
+    script = ('stat -c "%U %a" -- "$1"; sha256sum -- "$1" | cut -d" " -f1; '
+              'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort -u')
+    done = run.fleet.sh('app-prod', shlex.join(['incus', 'exec', '--project', 'orbit-releases', name, '--', 'sh', '-c', script, 'sh', path]))
+    lines = done.stdout.splitlines()
+    if done.returncode or len(lines) < 2:
+        raise Infra(f'release_env_facts: {done.stderr.strip()[-200:]}')
+    owner, mode = lines[0].split(' ', 1)
+    facts = {'owner': owner, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
+    run.calls += 1
+    run.evidence_text(f'release-env-{run.calls}.json', json.dumps(facts, indent=2))
     return check_json(facts, args.get('expect') or [])
 
 
