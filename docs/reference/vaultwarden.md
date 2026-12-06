@@ -88,7 +88,7 @@ Each sync runs on the Gateway's own Rust engine worker with the pinned CLI, like
 | Two or more marked items for one source, or a recorded item that is not Orbit's | Skip that source (`vault.effect_ambiguous`). |
 | Copies in other collections, another installation's items, items without `orbit.source` | Leave them untouched. |
 
-A sync that would move more than 5 items to the trash, and more than half of the ledger, holds those removals back: that pattern can mean a lost catalogue rather than deleted databases. It still creates and rewrites the other items, and lists each held source as skipped with `vault.mass_delete_held`. Skipped sources wait for the hourly check. To confirm the removals, send a sync with `{"confirm_deletes": true}` (API or MCP `vault-sync`).
+A sync that would move more than 5 items to the trash, and more than half of the ledger, holds those removals back: that pattern can mean a lost catalogue rather than deleted databases. It still creates and rewrites the other items, and lists each held source as skipped with `vault.mass_delete_held`. Skipped sources wait for the hourly check. To confirm them, run `vault:sync --confirm-deletes`, or send `{"confirm_deletes": true}` (API or MCP `vault-sync`). A confirmation applies only the removals the last sync listed; a removal added since is held again.
 
 The worker journals each write per source before it sends it, and never sends a journalled write again. A write whose reply was lost is settled from the next inventory read. After its writes, the worker reads the collection once more and takes each item's ID and revision from that read. Every terminal, success or failure, merges the confirmed writes into the ledger. On success it sets `last_synced_at` and `last_verified_at`. Skipped sources are listed in `last_error` (`vault.items_skipped`) and wait for the hourly check instead of the minute schedule.
 
@@ -164,7 +164,7 @@ These codes appear on failed Vault Operations:
 | `vault.result_invalid` | The sync or setup result exceeded size limits or failed validation. |
 | `vault.intent_changed` | The vault intent changed while the Operation was running. |
 | `vault.effect_ambiguous` | Setup found an item with its probe's name that it did not create, and touched nothing. In a sync, the source is skipped. |
-| `vault.mass_delete_held` | A skipped source whose removal a sync held back as a possible mass delete ([Sync](#sync)). A sync with `confirm_deletes` removes it. |
+| `vault.mass_delete_held` | A skipped source whose removal a sync held back as a possible mass delete ([Sync](#sync)). A sync with `--confirm-deletes` removes it. |
 | `vault.cipher_missing` | A sync could not find an item it had just written. |
 | `vault.setup_cleanup_failed` | Setup could not confirm that its probe item was deleted. |
 

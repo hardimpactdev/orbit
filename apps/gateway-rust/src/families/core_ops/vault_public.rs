@@ -440,6 +440,31 @@ fn accepted(data: Value, id: &str) -> Answer {
     )
 }
 
+/// The sources the last sync held as a mass delete, from its `vault.items_skipped` last error; none when it held nothing.
+async fn held_removals(tx: &mut AnyTransaction<'_>) -> laravel::Result<Vec<String>> {
+    let error = tx
+        .query("select value from settings where scope_type='gateway' and scope_id=0 and key='vault.last_error'")
+        .scalar::<String>()
+        .await?;
+    Ok(held_in(error.as_deref()))
+}
+
+fn held_in(error: Option<&str>) -> Vec<String> {
+    let Some(error) = error.and_then(|error| serde_json::from_str::<Value>(error).ok()) else {
+        return Vec::new();
+    };
+    if error["code"] != "vault.items_skipped" {
+        return Vec::new();
+    }
+    error["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["error_code"] == "vault.mass_delete_held")
+        .filter_map(|item| item["source"].as_str().map(str::to_owned))
+        .collect()
+}
+
 async fn configuration(tx: &mut AnyTransaction<'_>) -> laravel::Result<Option<Value>> {
     let Some(row) = tx
         .query(
@@ -627,12 +652,20 @@ pub(crate) async fn commit(
                 "organization_id":secret["organization_id"],"collection_id":secret["collection_id"],"ledger":ledger,
                 "wanted":wanted.iter().map(|item| json!({"source":item.source,"fingerprint":item.fingerprint})).collect::<Vec<_>>()});
             secret["ledger"] = json!(ledger);
+            // A confirmation applies only the removals the last sync held and listed; a removal added since is held again.
+            let confirmed = if confirm_deletes {
+                held_removals(&mut tx).await?
+            } else {
+                Vec::new()
+            };
             if confirm_deletes {
                 intent["confirm_deletes"] = json!(true);
+                intent["confirmed_removals"] = json!(confirmed);
             }
             if sync {
                 secret["wanted"] = json!(wanted);
                 secret["confirm_deletes"] = json!(confirm_deletes);
+                secret["confirmed_removals"] = json!(confirmed);
                 secret["present"] = json!(vault_catalog::present(&mut tx).await?);
                 secret["installation"] = json!(installation);
                 secret["ca_file"] = json!(ca_file()?);
@@ -802,6 +835,21 @@ mod tests {
 
     /// No Swamp fallback: without the pinned CLI (ORBIT_RUST_VAULT_CLI is unset in tests) a valid setup is refused with
     /// 409 vault.worker_unavailable, and nothing is recorded: no Operation and no sealed snapshot.
+    #[test]
+    fn a_confirmation_takes_only_the_sources_the_last_sync_held() {
+        let error = r#"{"code":"vault.items_skipped","message":"m","items":[
+            {"source":"database-connection:1","error_code":"vault.mass_delete_held"},
+            {"source":"database-connection:2","error_code":"vault.item_shared"},
+            {"source":"database-connection:3","error_code":"vault.mass_delete_held"}]}"#;
+        assert_eq!(
+            held_in(Some(error)),
+            ["database-connection:1", "database-connection:3"]
+        );
+        assert!(held_in(Some(r#"{"code":"vault.sync_failed","message":"m"}"#)).is_empty());
+        assert!(held_in(Some("not json")).is_empty());
+        assert!(held_in(None).is_empty());
+    }
+
     #[tokio::test]
     async fn setup_without_the_cli_is_refused_and_records_nothing() {
         use laravel::axum::{Json, body::to_bytes};

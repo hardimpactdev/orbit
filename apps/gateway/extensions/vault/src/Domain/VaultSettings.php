@@ -112,14 +112,15 @@ final readonly class VaultSettings
      *
      * @return list<string>
      */
-    public function skippedSources(): array
+    public function skippedSources(?string $code = null): array
     {
         $decoded = json_decode((string) $this->settings->get($this->scope(), self::LastError), true);
         if (! is_array($decoded) || ($decoded['code'] ?? null) !== 'vault.items_skipped' || ! is_array($decoded['items'] ?? null)) {
             return [];
         }
 
-        return array_values(array_filter(array_map(static fn (mixed $item): mixed => is_array($item) ? ($item['source'] ?? null) : null,
+        return array_values(array_filter(array_map(static fn (mixed $item): mixed => is_array($item)
+            && ($code === null || ($item['error_code'] ?? null) === $code) ? ($item['source'] ?? null) : null,
             $decoded['items']), is_string(...)));
     }
 

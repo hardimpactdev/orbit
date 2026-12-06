@@ -14,7 +14,7 @@ sequenceDiagram
   CLI->>GW: vault:sync
   %%> Command:
   %%> - `orbit vault:sync`
-  %%> - syntax: `[--idempotency-key=KEY] [--json]`
+  %%> - syntax: `[--confirm-deletes] [--idempotency-key=KEY] [--json]`
   %%> When:
   %%> - the Gateway's scheduler admits the same sync itself, over the worker's admission socket, when a credential changed and once an hour
   %%> - run the command to see the result at once; the MCP tool `vault-sync` sends the same request

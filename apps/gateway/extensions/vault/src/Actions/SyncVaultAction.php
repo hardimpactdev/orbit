@@ -24,12 +24,12 @@ final readonly class SyncVaultAction
     public function __construct(private VaultSettings $settings, private DatabaseCredentialCatalog $catalog, private StartVaultOperationAction $operations, private NodeAccessAuthorizer $nodes) {}
 
     /** The PHP route's sync, used only while the vault family is not routed to the Rust Gateway. The Rust plan is admitted there. */
-    public function execute(string $trigger = 'operator'): Operation
+    public function execute(string $trigger = 'operator', bool $confirmDeletes = false): Operation
     {
-        return DB::transaction(fn (): Operation => $this->admit($trigger));
+        return DB::transaction(fn (): Operation => $this->admit($trigger, $confirmDeletes));
     }
 
-    private function admit(string $trigger): Operation
+    private function admit(string $trigger, bool $confirmDeletes): Operation
     {
         $configuration = $this->settings->configuration() ?? throw new VaultException('vault.not_configured', 'Vaultwarden is not set up. Run vault:setup first.', 409);
         $wanted = [];
@@ -42,9 +42,12 @@ final readonly class SyncVaultAction
             ->map(static fn (VaultItem $item): array => ['source' => $item->source, 'cipher_id' => $item->cipher_id,
                 'revision_date' => $item->revision_date, 'fingerprint' => $item->fingerprint])->all();
 
+        // A confirmation applies only the removals the last sync held and listed, as on the Rust path.
+        $confirm = $confirmDeletes ? ['confirm_deletes' => true, 'confirmed_removals' => $this->settings->skippedSources('vault.mass_delete_held')] : [];
+
         return $this->operations->execute('sync', [
             ...$configuration->toStoredArray(), 'wanted' => $wanted,
-            'ledger' => $ledger,
+            'ledger' => $ledger, ...$confirm,
         ], $trigger, false);
     }
 
