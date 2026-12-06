@@ -135,7 +135,7 @@ impl Run for Families {
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::FileSealedEnsure => host(order, orbit_executor_host::sealed_file_ensure, applied),
             Action::FileStat => host(order, orbit_executor_host::file_stat, json),
-            Action::FirewallPolicyApply => firewall(order, |store, input| store.apply(input).map(applied)),
+            Action::FirewallPolicyApply => firewall(order, |store, input| store.apply(&policy_input(input, bus::read_blob)?).map(applied)),
             Action::FirewallPolicyConfirm => firewall(order, |store, input| store.confirm(input).map(applied)),
             Action::FirewallPolicyRead => firewall(order, |store, _| {
                 store.read().map(|answer| bounded_output(answer.to_string()).unwrap_or_else(|_| Outcome::failed("firewall.output_too_large")))
@@ -614,6 +614,24 @@ fn firewall(
     })
 }
 
+/// A `firewall.policy.apply` input: the policy itself, or `{"blob": {"sha256": …}}` naming it in the content store.
+/// A Node's whole policy outgrows an order, so the Gateway sends it as a blob; the bus fetched and checked it already.
+fn policy_input(
+    input: &serde_json::Value,
+    read: impl FnOnce(&str) -> Result<Vec<u8>, &'static str>,
+) -> Result<serde_json::Value, orbit_executor_firewall::Failure> {
+    let Some(blob) = input.get("blob") else {
+        return Ok(input.clone());
+    };
+    let invalid = || orbit_executor_firewall::Failure::from("firewall.input_invalid");
+    if input.as_object().is_some_and(|o| o.len() != 1) {
+        return Err(invalid());
+    }
+    let digest = blob.get("sha256").and_then(serde_json::Value::as_str).ok_or_else(invalid)?;
+    let bytes = read(digest).map_err(orbit_executor_firewall::Failure::from)?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
 /// At executor start: a pending firewall policy is rolled back and a drifted table reloaded; then one thread rolls back
 /// a pending policy at its deadline (every second) and refreshes the `firewall` status file (every 5 s).
 fn firewall_start() {
@@ -1035,6 +1053,26 @@ fn instance<T>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_firewall_policy_comes_inline_or_as_a_blob_of_its_json() {
+        let policy = serde_json::json!({"table": "orbit_firewall", "generation": 3});
+        let never = |_: &str| -> Result<Vec<u8>, &'static str> { panic!("an inline policy reads no blob") };
+        assert_eq!(super::policy_input(&policy, never).expect("inline"), policy);
+        let digest = "a".repeat(64);
+        let blob = serde_json::json!({"blob": {"sha256": digest}});
+        let read = |d: &str| {
+            assert_eq!(d, digest);
+            Ok(policy.to_string().into_bytes())
+        };
+        assert_eq!(super::policy_input(&blob, read).expect("blob"), policy);
+        let missing = |_: &str| Err("blob.missing");
+        assert_eq!(super::policy_input(&blob, missing).expect_err("missing").code, "blob.missing");
+        let garbage = |_: &str| Ok(b"not json".to_vec());
+        assert_eq!(super::policy_input(&blob, garbage).expect_err("garbage").code, "firewall.input_invalid");
+        let extra = serde_json::json!({"blob": {"sha256": digest}, "table": "orbit_firewall"});
+        assert_eq!(super::policy_input(&extra, never).expect_err("extra").code, "firewall.input_invalid");
+    }
 
     #[test]
     fn a_discard_runs_the_legacy_helper_only_for_legacy_true_and_refuses_another_value() {

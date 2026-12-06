@@ -513,7 +513,7 @@ The `ufw.ensure_rule_interface_ipv4_any` capability admits `port: "any"` and `pr
 
 Phase 1 moves the Node firewall from ufw to one nftables table that the Gateway owns whole ([decision](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats)). The executor talks to `nf_tables` over raw netlink, from its own small encoder in `crates/firewall/src/{nl,nft,kernel}.rs`, written from the kernel UAPI headers. No `nft`, `ufw` or Python program runs on this path. Until a Node is migrated, these actions change nothing on it.
 
-`firewall.policy.apply` takes the whole policy. Every field is required unless the table says otherwise, and `null` is refused like an unknown field (`firewall.input_invalid`).
+`firewall.policy.apply` takes the whole policy. A Node's policy outgrows an order's 4096 bytes, so the Gateway sends it as a blob: the input is `{"blob": {"sha256": …}}`, and the blob is the policy's JSON. The executor fetches and checks it like any other blob, and a blob that is not a policy refuses `firewall.input_invalid`. Every field is required unless the table says otherwise, and `null` is refused like an unknown field (`firewall.input_invalid`).
 
 | Field | Value |
 | --- | --- |
