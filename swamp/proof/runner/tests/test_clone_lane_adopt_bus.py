@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools/swamp-proof-guest'))
-import clone_lifecycle  # noqa: E402
 from clone_lifecycle import BUS_KEYS, BUS_PATHS, CloneLane, ProofFailure  # noqa: E402
 from route_lifecycle import RouteLane  # noqa: E402
 
