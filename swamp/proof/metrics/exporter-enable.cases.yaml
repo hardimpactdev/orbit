@@ -17,7 +17,7 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:pool-and-caddy-member": "Needs a member with an Orbit-rendered PHP pool and Caddy. The nested gateway Node cannot run Docker (no apparmor-off device; a separate fix), so Metrics stays on app-prod, the one Node with a production Instance. MetricsExporterReceiptPlanTest covers the pool and Caddy plan, the identity-marker check and the foreign-pool refusal; the gateway-as-Metrics-Node variant follows once the fleet fix lands."
+  "case:pool-and-caddy-member": "A member with an Orbit-rendered host PHP pool. In the nested fleet a production Instance serves from a release container, so app-prod has no host PHP-FPM runtime and the exporter plans no pool step (gateway-metrics-production-member covers the Caddy branch). MetricsExporterReceiptPlanTest covers the pool plan, the identity-marker check and the foreign-pool refusal."
   "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy, including a running exporter disable."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
 
