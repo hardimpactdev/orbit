@@ -496,19 +496,37 @@ mod tests {
         let neighbor = read("NOERROR", true, true);
         let departing = read("NXDOMAIN", true, false);
         let missing = read("NXDOMAIN", true, false);
-        assert_eq!(verify_dns(&neighbor, Some(&departing), Some(&missing)), Ok(()));
+        assert_eq!(
+            verify_dns(&neighbor, Some(&departing), Some(&missing)),
+            Ok(())
+        );
         // A departing Node the before records named still answers before the cut.
         let named = read("NOERROR", true, true);
-        assert_eq!(verify_dns(&neighbor, Some(&read("NOERROR", true, true)), Some(&named)), Ok(()));
-        assert_eq!(verify_dns(&neighbor, Some(&departing), Some(&named)), Err(Refusal::DnsMismatch));
+        assert_eq!(
+            verify_dns(&neighbor, Some(&read("NOERROR", true, true)), Some(&named)),
+            Ok(())
+        );
+        assert_eq!(
+            verify_dns(&neighbor, Some(&departing), Some(&named)),
+            Err(Refusal::DnsMismatch)
+        );
         // A Node without a private name has no departing read.
         assert_eq!(verify_dns(&neighbor, None, None), Ok(()));
-        assert_eq!(verify_dns(&neighbor, None, Some(&named)), Err(Refusal::DnsMismatch));
+        assert_eq!(
+            verify_dns(&neighbor, None, Some(&named)),
+            Err(Refusal::DnsMismatch)
+        );
         for invalid in [read("NOERROR", true, false), read("NXDOMAIN", false, false)] {
-            assert_eq!(verify_dns(&neighbor, Some(&invalid), Some(&missing)), Err(Refusal::DnsMismatch));
+            assert_eq!(
+                verify_dns(&neighbor, Some(&invalid), Some(&missing)),
+                Err(Refusal::DnsMismatch)
+            );
         }
         for invalid in [read("NOERROR", true, false), read("NOERROR", false, true)] {
-            assert_eq!(verify_dns(&invalid, Some(&departing), Some(&missing)), Err(Refusal::DnsMismatch));
+            assert_eq!(
+                verify_dns(&invalid, Some(&departing), Some(&missing)),
+                Err(Refusal::DnsMismatch)
+            );
         }
     }
 
