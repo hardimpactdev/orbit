@@ -135,7 +135,7 @@ jobs:
           inputs:
             hosts: 'name:target'
             sudo: true
-            argv: '${{ ["/usr/bin/env", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "--no-remove", "install", "--yes", "--no-install-recommends", "--"] + inputs.intent.prerequisites.packages }}'
+            argv: '${{ ["/usr/bin/env", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "/usr/bin/apt-get", "--no-remove", "install", "--yes", "--no-upgrade", "--no-install-recommends", "--"] + inputs.intent.prerequisites.packages }}'
       - name: caddy
         labels: *ref_0
         writes: true
