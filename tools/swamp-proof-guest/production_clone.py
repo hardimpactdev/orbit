@@ -144,6 +144,9 @@ class ProductionCloneLane(CloneLane):
             self.attempts[name] = attempt
             row = self.admitted('POST', f"instances/{source['instance']}/clone", body, f'{name}-clone-{attempt}')
             operation = int(row['id'])
+            # The reserved target is the fixture's to remove from admission on, whatever the run or the assertions find.
+            target = int(self.db(f'SELECT target_id FROM operations WHERE id={operation}')[0]['target_id'])
+            self.targets.setdefault(name, {'operation': operation, 'instance': target, 'domain': f'{preview}.nested-prod'})
             done = self.terminal(operation, expect=expect, seconds=CLONE_SECONDS)
         finally:
             if fault == 'probe':
