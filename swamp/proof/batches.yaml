@@ -18,6 +18,32 @@ batches:
     budget_seconds: 3000
   fleet-deferred:
     summary: Declared cases whose step is not built yet (instance:fleet's clone_fleet). No run selects them until the step is built.
+  nft-fleet:
+    summary: >-
+      As fresh-fleet, after `firewall:migrate` moved every Node to Orbit's nftables table (docs/reference/firewall-nftables.md). The
+      proof network's allowance is the adopted operator rule `proof-network`. Only the firewall cases take it; the next batch's fleet
+      reset puts every Node back on ufw.
+    budget_seconds: 4200
+    setup:
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+  nft-dual-stack:
+    summary: As nft-fleet, and every Node also has an IPv6 address on the proof bridge.
+    setup:
+      - ipv6_addresses: {nodes: [gateway, app-dev, app-prod]}
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+  nft-full-list:
+    summary: As nft-fleet, and no case of the same run has made an operator rule. For a case that checks the complete list.
+    setup:
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+  nft-node-down:
+    summary: As nft-fleet. A case stops a Node, its agent and SSH, so no other case may share it.
+    setup:
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+  nft-no-grant:
+    summary: As nft-fleet, and app-prod has no access grant to app-dev.
+    setup:
+      - firewall_migrate: {nodes: [gateway, app-dev, app-prod], soak_seconds: 5}
+      - node_access_remove: {consumer: app-prod, serving: app-dev}
   dual-stack:
     summary: As fresh-fleet, and every Node also has an IPv6 address on the proof bridge.
     setup:

@@ -2,6 +2,7 @@
 
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
+import ipaddress
 import json
 import math
 import random
@@ -39,7 +40,7 @@ LIST_ROWS = {'firewall:list': 'rules'}
 # The parts of a list answer that `record` reads, per Node: `rules` and `managed` are lists, `unmatched` is the list under `live`,
 # and `live` is the one object that holds the state of the report.
 RECORD_SECTIONS = ('rules', 'managed', 'unmatched', 'live')
-BASELINE_PROVIDERS = ('ufw', 'firewall_records', 'operations', 'listeners', 'node_records')
+BASELINE_PROVIDERS = ('ufw', 'rules', 'firewall_records', 'operations', 'listeners', 'node_records')
 
 
 class Infra(Exception):
@@ -975,6 +976,8 @@ def snapshot(run, provider):
     node = run.target
     if provider == 'ufw':
         return [(row['to'], row['action'], row['from'], row['comment']) for row in ufw_rows(run, node)[1]]
+    if provider == 'rules':
+        return [(row['to'], row['action'], row['from'], row['comment']) for row in node_rows(run, node)[1]]
     if provider == 'firewall_records':
         return [json.dumps(row, sort_keys=True) for row in record_rows(run, 'firewall:list', node)]
     if provider == 'listeners':
@@ -988,7 +991,7 @@ def snapshot(run, provider):
 def without_port(provider, entries, port):
     if port is None:
         return sorted(entries)
-    if provider == 'ufw':
+    if provider in ('ufw', 'rules'):
         return sorted(entry for entry in entries if not re.match(rf'{port}(/|:|$)', entry[0]))
     if provider == 'firewall_records':
         return sorted(entry for entry in entries if str(json.loads(entry).get('port')) != str(port))
@@ -1601,3 +1604,192 @@ FUNCTIONS.update({'api': api, 'mcp': mcp, 'database_facts': database_facts, 'dat
                   'restart_lost_read': clone_step('read_replay'), 'restart_refused': clone_step('refused'),
                   'production_fixture': lambda run, args: clone_fixture(run, args, 'ProductionLane', 'process_control'),
                   'prod_executor': clone_step('prod_executor'), 'prod_refused': clone_step('prod_refused')})
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Orbit's nftables table (docs/reference/firewall-nftables.md). A migrated Node's rules come from the Gateway alone, so a fixture
+# makes a rule through the product API (`rule`), the assertions read the table as rows of the shape `ufw` uses (`rules`), and a
+# negative removes one rule by hand from the table (`rule_delete`). On a ufw Node the same steps read and change ufw.
+
+NFT_TABLE = 'orbit_firewall'
+
+
+def node_backend(run, node):
+    """`nft` once `firewall:migrate` moved the Node, else `ufw` (the flag the migration writes last)."""
+    return run.fleet.sh(node, 'cat /etc/orbit/firewall-backend 2>/dev/null').stdout.strip() or 'ufw'
+
+
+def nft_rows(run, node):
+    """The input hook of Orbit's table, in order, as rows: `to` (port/protocol), `action` (ALLOW or DENY), `from` (address, CIDR or
+    Anywhere), `comment`, `family` (4, 6 or None for both) and `handle`. A rule without a TCP or UDP port is not a row."""
+    done = run.fleet.sh(node, f'nft -j list table inet {NFT_TABLE}')
+    if done.returncode:
+        raise Infra(f'nft on {node}: {done.stderr.strip()[-200:]}')
+    try:
+        document = json.loads(done.stdout)
+    except ValueError as error:
+        raise Infra(f'nft on {node}: no JSON') from error
+    rows = []
+    for item in document.get('nftables', []):
+        rule = item.get('rule') if isinstance(item, dict) else None
+        if not rule or rule.get('chain') != 'input':
+            continue
+        source, family, proto, port, verdict = None, None, None, None, None
+        for expr in rule.get('expr', []):
+            match = expr.get('match') if isinstance(expr, dict) else None
+            if match:
+                left, right = match.get('left') or {}, match.get('right')
+                payload = left.get('payload') if isinstance(left, dict) else None
+                meta = left.get('meta') if isinstance(left, dict) else None
+                if payload and payload.get('field') == 'saddr' and payload.get('protocol') in ('ip', 'ip6'):
+                    family = 6 if payload['protocol'] == 'ip6' else 4
+                    source = (f"{right['prefix']['addr']}/{right['prefix']['len']}" if isinstance(right, dict) and 'prefix' in right
+                              else str(right))
+                elif payload and payload.get('field') == 'dport' and payload.get('protocol') in ('tcp', 'udp'):
+                    proto = payload['protocol']
+                    port = (f"{right['range'][0]}:{right['range'][1]}" if isinstance(right, dict) and 'range' in right else str(right))
+                elif meta and meta.get('key') == 'nfproto':
+                    family = 6 if right == 'ipv6' else 4
+            elif isinstance(expr, dict) and 'accept' in expr:
+                verdict = 'ALLOW'
+            elif isinstance(expr, dict) and 'drop' in expr:
+                verdict = 'DENY'
+        if proto is None or verdict is None:
+            continue
+        rows.append({'n': len(rows) + 1, 'to': f'{port}/{proto}', 'action': verdict, 'from': source or 'Anywhere',
+                     'comment': rule.get('comment', ''), 'family': family, 'handle': rule.get('handle')})
+    return done.stdout, rows
+
+
+def node_rows(run, node):
+    """The Node's rules as rows, from its table: Orbit's nftables table on an `nft` Node, ufw elsewhere."""
+    return nft_rows(run, node) if node_backend(run, node) == 'nft' else ufw_rows(run, node)
+
+
+def rows_of(rows, family):
+    """The rows of one family. An nftables row names its family, or none for both; ufw rows go through family_rows."""
+    if family is None:
+        return rows
+    if rows and 'family' in rows[0]:
+        return [row for row in rows if row['family'] in (None, int(family))]
+    return family_rows(rows, family)
+
+
+def rules(run, args):
+    """The Node's rules hold `rows` in this order, each once, and none of `absent` (the `ufw` assertion, for either backend)."""
+    node = args['on']
+    text, rows = node_rows(run, node)
+    rows = rows_of(rows, args.get('family'))
+    run.evidence_text(f'rules-{node}-{int(time.time())}.txt', text)
+
+    def wanted(item):
+        if 'ref' in item:
+            bindings = run.rules.get(item['ref'])
+            if bindings is None:
+                raise Infra(f"rules ref {item['ref']} was not bound by a rule fixture")
+            reference = bindings[next(reversed(bindings))]
+            return {key: reference[key] for key in ('to', 'action', 'from', 'comment')}
+        return {key: item[key] for key in ('to', 'action', 'from', 'comment') if key in item}
+
+    failures, last = [], 0
+    for item in args['rows']:
+        found = [row for row in rows if matches(row, wanted(item))]
+        label = item.get('ref') or wanted(item)
+        if len(found) != 1:
+            failures.append(f'rules {node}: {label} appears {len(found)} times, expected 1')
+        elif found[0]['n'] < last:
+            failures.append(f'rules {node}: {label} is out of order (row {found[0]["n"]})')
+        else:
+            last = found[0]['n']
+    for item in args.get('absent') or []:
+        if any(matches(row, wanted(item)) for row in rows):
+            failures.append(f'rules {node}: {item.get("ref") or wanted(item)} is present, expected absent')
+    return failures
+
+
+def narrowest_network(addresses):
+    """The smallest network that holds every address."""
+    networks = [ipaddress.ip_network(address) for address in addresses]
+    prefix = networks[0].max_prefixlen
+    while prefix > 0:
+        candidate = ipaddress.ip_network(f'{networks[0].network_address}/{prefix}', strict=False)
+        if all(network.subnet_of(candidate) for network in networks):
+            return candidate
+        prefix -= 1
+    raise Infra(f'no network holds {addresses}')
+
+
+def rule(run, args):
+    """A firewall rule made through the product API (`firewall:allow` or `firewall:deny`), bound under `as` for `rules` and `rule_delete`.
+    `sources` names Nodes: the rule's source is then the smallest network that holds their addresses, which sits above the proof
+    network's broader allowance and below a rule for one of them."""
+    node, port, action = args['on'], str(args['port']), args['action']
+    protos = protocols(args)
+    name = args.get('as') or 'rule'
+    if args.get('sources'):
+        sources = nodes_of(run, 'rule sources', args['sources'])
+        source = str(narrowest_network([run.value(f'{source}.src') for source in sources]))
+        if source.endswith('/32'):
+            source = source[:-3]
+    else:
+        source = args.get('from', 'any')
+    body = {'port': port, 'protocol': protos[0] if len(protos) == 1 else 'any'}
+    if source != 'any':
+        body['source'] = source
+    node_id = run.value(f'{node}.id')
+    request = {'method': 'POST', 'path': f'/api/v1/nodes/{node_id}/firewall-rules/{action}', 'body': body, 'headers': {},
+               'follow': 'data.id', 'seconds': API_OPERATION_SECONDS}
+    try:
+        answer = run.fleet.api(request)
+    except fleet_module.FleetError as error:
+        raise Infra(str(error)) from error
+    run.evidence_text(f'rule-{name}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
+    operation = answer.get('operation') or {}
+    rule_id = ((answer.get('body') or {}).get('data') or {}).get('input', {}).get('rule_id')
+    if answer.get('status') != 202 or operation.get('status') != 'succeeded' or type(rule_id) is not int:
+        return [f"rule {name}: HTTP {answer.get('status')}, Operation {operation.get('status')}, {operation.get('error_code')}"]
+    for proto in protos:
+        run.rules.setdefault(name, {})[proto] = {'to': f'{port}/{proto}', 'action': action.upper(),
+                                                 'from': 'Anywhere' if source == 'any' else source, 'comment': f'orbit:rule-{rule_id}'}
+    run.names[f'{name}.source'] = source
+    return []
+
+
+def rule_delete(run, args):
+    """Remove the Node's rules that match `to` and `from` by hand, to break an effect on purpose: from Orbit's table on an `nft` Node
+    (its input hook, by handle), from ufw elsewhere."""
+    node = args['on']
+    if node_backend(run, node) != 'nft':
+        return ufw_delete(run, args)
+    wanted = {'to': args['to'], **({'from': args['from']} if 'from' in args else {})}
+    found = [row['handle'] for row in nft_rows(run, node)[1] if matches(row, wanted)]
+    if not found:
+        raise Infra(f'rule_delete: no rule matches {wanted}')
+    for handle in found:
+        deleted = run.fleet.sh(node, f'nft delete rule inet {NFT_TABLE} input handle {int(handle)}')
+        if deleted.returncode:
+            raise Infra(f'rule_delete: nft failed: {deleted.stderr.strip()[-200:]}')
+    return []
+
+
+def firewall_migrate(run, args):
+    """Move each Node to Orbit's nftables table through the product API (`firewall:migrate`), with a short soak, and require success.
+    A batch's fleet reset puts every Node back on ufw, so no other family ever sees a migrated Node."""
+    failures = []
+    for node in nodes_of(run, 'firewall_migrate', args['nodes']):
+        node_id = run.fleet.nodes[node]['node_id']
+        request = {'method': 'POST', 'path': f'/api/v1/nodes/{node_id}/firewall/migrate',
+                   'body': {'soak_seconds': int(args.get('soak_seconds', 5))}, 'headers': {}, 'follow': 'data.id', 'seconds': 300}
+        try:
+            answer = run.fleet.api(request)
+        except fleet_module.FleetError as error:
+            raise Infra(str(error)) from error
+        run.evidence_text(f'firewall-migrate-{node}.json', json.dumps({'request': request, 'answer': answer}, indent=2))
+        operation = answer.get('operation') or {}
+        if answer.get('status') != 202 or operation.get('status') != 'succeeded':
+            failures.append(f"firewall_migrate {node}: HTTP {answer.get('status')}, Operation {operation.get('status')}, "
+                            f"{operation.get('error_code')} at {operation.get('failed_step')}")
+    return failures
+
+
+FUNCTIONS.update({'rules': rules, 'rule': rule, 'rule_delete': rule_delete, 'firewall_migrate': firewall_migrate})
