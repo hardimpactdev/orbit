@@ -275,6 +275,10 @@ fn unit_stability_reads_one_service_inside_a_running_guest_only() {
 }
 
 impl System for Guest {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
+    }
+
     fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
         crate::test_incus::QueryAs::boxed(self, crate::test_incus::Via::RunClean)
     }

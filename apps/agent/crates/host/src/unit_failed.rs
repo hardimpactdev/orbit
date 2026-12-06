@@ -48,9 +48,10 @@ pub fn unit_failed_list(
         )
     };
     let exit = system
-        .exec_bounded(timeout_seconds, &argv, MAX_STDOUT)
+        .unit_bus()
+        .systemctl(&argv, std::time::Duration::from_secs(u64::from(timeout_seconds)))
         .map_err(|_| failed())?;
-    if exit.code != Some(0) {
+    if exit.code != Some(0) || exit.stdout.len() > MAX_STDOUT {
         return Err(failed());
     }
     parse_list(&exit.stdout).ok_or_else(failed)

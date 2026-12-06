@@ -3573,3 +3573,33 @@ fn a_docker_hub_host_in_the_name_uses_the_hub_credential_and_its_helper_refusal(
     }
     assert_eq!(fake.state.lock().expect("state").pull_auth.len(), 1, "no refused pull was sent");
 }
+
+#[test]
+fn unlabelled_absent_takes_an_older_orbit_volume_and_keeps_another_owners() {
+    // No labels at all, or labels outside the order's keys: Orbit's older volume of the exact name goes.
+    for labels in [Value::Null, json!({"owner": "else"})] {
+        let fake = Fake::new();
+        fake.keep_sentinel("data", "sentinel", "older", &labels);
+        let mut order = fake.volume_order("absent");
+        order["unlabelled"] = json!(true);
+        assert_eq!(volume_code(&order), Ok(1), "{labels}");
+        assert_eq!(fake.volume_data("data"), None, "{labels}");
+        assert_eq!(volume_code(&order), Ok(0), "a repeat");
+    }
+    // One of the order's keys names another owner: it stays.
+    for labels in [
+        json!({"com.orbit.managed": "metrics"}),
+        json!({"com.orbit.managed": "metrics", "com.orbit.metrics.volume": "other"}),
+    ] {
+        let fake = Fake::new();
+        fake.keep_sentinel("data", "sentinel", "survives", &labels);
+        let mut order = fake.volume_order("absent");
+        order["unlabelled"] = json!(true);
+        assert_eq!(volume_code(&order), Err("docker.volume_label_mismatch"), "{labels}");
+        assert_eq!(fake.file("data", "sentinel").as_deref(), Some("survives"), "{labels}");
+    }
+    let fake = Fake::new();
+    let mut order = fake.volume_order("present");
+    order["unlabelled"] = json!(true);
+    assert_eq!(volume_code(&order), Err("docker.input_invalid"));
+}

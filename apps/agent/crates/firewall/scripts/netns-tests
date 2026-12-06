@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs the firewall crate's network-namespace tests (tests/netns.rs) as root in a private mount and network namespace,
+# with /run on a tmpfs, so their namespaces and tables never reach the host's firewall. Needs sudo, unshare, ip, nft,
+# and wg for the WireGuard test. Extra arguments go to the test binary, such as a test name.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+bin=$(cargo test --locked -q -p orbit-executor-firewall --test netns --no-run --message-format=json \
+    | jq -r 'select(.executable != null and .target.name == "netns") | .executable' | tail -n 1)
+[[ -x $bin ]] || { echo "netns-tests: no test binary" >&2; exit 1; }
+# shellcheck disable=SC2016
+exec sudo -n unshare --mount --net --propagation private -- \
+    bash -c 'mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ORBIT_FIREWALL_NETNS=1 exec "$0" --ignored --test-threads=1 "$@"' \
+    "$bin" "$@"

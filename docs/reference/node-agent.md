@@ -54,10 +54,10 @@ Recent agent versions changed the executor as follows.
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
 - **Route withdrawal read-back:** Agent `0.35.0` makes `route.withdraw_site` read Caddy's admin API for up to about 5 s after the reload, until the Route is gone ([action primitives](/reference/executor#action-primitives)).
-- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev and vpn Nodes.
+- **Host primitives:** Agent `0.36.0` turns on the [host family](/reference/executor#the-host-family) with `file.read` on app-dev, vpn and app-prod Nodes.
 - **Account read:** Agent `0.37.0` adds `account.read`, which reads one account's uid, primary group and home through the host's NSS ([the host family](/reference/executor#the-host-family)).
 - **ACL tree scope:** Agent `0.38.0` adds `scope: tree` to `posix.acl.ensure`, one entry over one folder tree, and reports the `posix.acl.tree` feature ([the host family](/reference/executor#the-host-family)).
-- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset. The `metrics` role turns on the host family, so a converge of a Metrics Node lets it run the reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)).
+- **Grafana password rotation:** The host family adds `grafana.admin_password.rotate` for the Metrics credential reset ([Grafana administrator password](/reference/executor#grafana-administrator-password)). Every managed Linux Node has the host family from agent `0.36.0`, whatever its roles.
 - **ACL read-back:** Agent `0.38.0` makes `posix.acl.ensure` read and write each list through the path's own descriptor and take a `user` or a `group`. It answers its changes and skipped paths as output.
 
 The Incus and Git families follow, each on app-dev Nodes only.
@@ -96,6 +96,8 @@ Agent 0.51.0 adds incus, git and discard inputs and removes the old Process and 
 Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 32768 bytes) with the whole file's `sha256` and `size`. The agent reports `file.read_content` with the host family, so family gates are unchanged.
 
 Agent `0.16.0` introduces `ufw.ensure_rule` in the [firewall family](/reference/executor#the-firewall-family). Agent `0.53.0` adds the read-only `ufw.rule.list` action and extends `ufw.ensure_rule` with a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`).
+
+The first agent release after `0.56.0` adds the [nftables policy](/reference/executor#the-nftables-policy): `firewall.policy.apply`, `firewall.policy.confirm` and `firewall.policy.read`, which load and read one whole nftables table over netlink with a lockout floor, and the boot mode `orbit-agent execute firewall-restore <table> <interface> <port>`. They change nothing on a Node until the Gateway migrates it. On a Node whose `/etc/orbit/firewall-backend` reads `nft`, the executor refuses `ufw.ensure_rule` with `firewall.backend_nft`.
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
 

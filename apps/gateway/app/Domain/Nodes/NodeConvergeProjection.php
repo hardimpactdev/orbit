@@ -158,7 +158,7 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
 
             $phases = $result['phases'];
             $rolesPassed = is_array($phases) && NodeConvergeResult::passed($phases[3]);
-            $result = self::recordDatabaseRecipient(ValidatedData::integer($operation->node_id), $result);
+            $result = self::recordExecutorRecipients(ValidatedData::integer($operation->node_id), $result);
             self::recordCiRunner($operation, $intent, $rolesPassed);
             if ($result['outcome'] === 'succeeded') {
                 // A network intent always names the hub; the network play writes it as a host of its own.
@@ -205,14 +205,18 @@ final readonly class NodeConvergeProjection implements DirectOperationLateResult
      * @param  array<string,mixed>  $result
      * @return array<string,mixed>
      */
-    private static function recordDatabaseRecipient(int $nodeId, array $result): array
+    private static function recordExecutorRecipients(int $nodeId, array $result): array
     {
-        $recipient = $result['executor_database_recipient'] ?? null;
-        unset($result['executor_database_recipient']);
-        if (is_string($recipient)) {
-            Node::query()->whereKey($nodeId)->where(static fn ($query) => $query->whereNull('executor_database_recipient')
-                ->orWhere('executor_database_recipient', '!=', $recipient))
-                ->update(['executor_database_recipient' => $recipient]);
+        // The transient recipient key (docs/reference/executor.md#the-transient-recipient-key) is recorded the same way: the
+        // Node's report is the truth, and the Gateway seals Schedule Run input only to the recorded key.
+        foreach (['executor_database_recipient', 'executor_transient_recipient'] as $column) {
+            $recipient = $result[$column] ?? null;
+            unset($result[$column]);
+            if (is_string($recipient)) {
+                Node::query()->whereKey($nodeId)->where(static fn ($query) => $query->whereNull($column)
+                    ->orWhere($column, '!=', $recipient))
+                    ->update([$column => $recipient]);
+            }
         }
 
         return $result;

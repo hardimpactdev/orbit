@@ -1,0 +1,93 @@
+# The cases of node:role:remove (DELETE /api/v1/nodes/{node}/roles/{role}). Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the CLI reply, the Operation and who ran it, the role record, and the Node's units.
+# The same cases prove the PHP or the Rust Gateway.
+#
+# The nested Gateway Node holds the websocket role; its executor reports the host and docker families that role adds, through
+# the base converge. Removing the role stops and removes orbit-websocket.service and withdraws the role's publications.
+command: node:role:remove
+chart: node/role-remove
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+uncovered:
+  "path:record-only": "A role that never touched the Node is deleted from the record without a run; it needs a planted failed assignment with node_untouched. The admission tests cover it."
+  "path:ci-runner": "Needs a CI runner fixture with its Incus project, network, ACL and seed listener. The planner tests cover the drain refusal and the purge orders."
+  "path:metrics": "Needs the Metrics fixture and a fleet member; metrics:disable's cases cover the same container and file withdrawal on the executor."
+  "path:offline": "The offline removal of a role is part of node:remove, which composes this plan; the planner tests cover skipping the departing Node."
+  "path:purge-data": "Needs a role with purgeable data on a Node the proof can restore; the planner and executor tests cover the unlabelled volume and Incus purges."
+
+cases:
+
+  - id: websocket-remove
+    batch: role-remove
+    covers: [main, succeeded]
+    summary: >-
+      Removing the websocket role runs on the executor: it stops and removes orbit-websocket.service, withdraws the role's
+      publications and deletes the assignment.
+    # No Reverb events: the removal stops the Gateway Node's Reverb, which the events listener reads through.
+    setup:
+      - service: {on: gateway, name: orbit-websocket.service, state: active}
+    act:
+      - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: op}, expect: {exit: 0, status: succeeded}}
+      - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket]", absent: true}]}}
+    expect:
+      - service: {on: gateway, name: orbit-websocket.service, state: inactive}
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: lock_key, equals: null}
+
+  - id: retry-withdraws-site
+    batch: role-remove-retry
+    covers: [main, failed, succeeded]
+    summary: >-
+      A removal that fails at the Caddy publication leaves the role failed and the old Caddyfile live; the retry, whose record
+      already leaves the role out, still withdraws the websocket site because it compares with the Node's Caddyfile.
+    setup:
+      - file_text: {on: gateway, path: /etc/caddy/Caddyfile, has: ["reverb.orbit:8443"]}
+      - caddy_validate_fault: {on: gateway}
+    stages:
+      - act:
+          - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: first}, expect: {exit: 1, status: failed}}
+          - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket].status", equals: failed}]}}
+        expect:
+          # config.apply put the old Caddyfile back when validation failed: the Node still serves the site.
+          - file_text: {on: gateway, path: /etc/caddy/Caddyfile, has: ["reverb.orbit:8443"]}
+          - database_facts: {operation: "${first}", expect: [{path: engine_owner, equals: rust}, {path: lock_key, equals: null}]}
+      - act:
+          - caddy_validate_fault: {on: gateway, clear: true}
+          - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: retry}, expect: {exit: 0, status: succeeded}}
+          - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket]", absent: true}]}}
+        expect:
+          - file_text: {on: gateway, path: /etc/caddy/Caddyfile, lacks: ["reverb.orbit"]}
+          - service: {on: gateway, name: orbit-websocket.service, state: inactive}
+          - database_facts: {operation: "${retry}", expect: [{path: engine_owner, equals: rust}, {path: swamp_run, equals: false}]}
+
+  - id: role-not-held
+    batch: role-remove
+    read_only: true
+    covers: []
+    summary: A role the Node does not hold is refused before any Operation.
+    act:
+      - cli: {run: [node:role:remove, "${app-prod.id}", database, --force], expect: {exit: 1, code: http.404, request: none}}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: executor-unavailable
+    batch: role-remove-refusal
+    covers: []
+    summary: >-
+      An executor without the host family cannot stop the role's unit; the removal is refused with nothing recorded, and the
+      role stays active.
+    setup:
+      - executor_families: {on: gateway, without: [host]}
+    act:
+      - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], expect: {exit: 1, code: node.executor_unavailable, request: none}}
+      - cli: {run: [node:role:list, "${gateway.id}"], expect: {exit: 0, json: [{path: "assignments[role=websocket].status", equals: active}]}}
+    expect:
+      - service: {on: gateway, name: orbit-websocket.service, state: active}
+      - unchanged: {since: act, what: [operations]}

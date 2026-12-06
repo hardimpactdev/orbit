@@ -12,7 +12,7 @@ use App\Domain\Instances\Environment\InstanceEnvironmentContextResolver;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\RustInstanceAdmission;
 use App\Domain\Operations\OperationIdempotency;
-use App\Domain\Operations\RustGatewayRouting;
+use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
 use App\Models\Operation;
 use Illuminate\Support\Facades\DB;
@@ -40,37 +40,40 @@ final readonly class StartInstanceEnvironmentImportAction
                 $input['production_control'] = $target;
             }
 
-            $rust = ! $replace && $target === null && $context->environment === 'development'
-                && ! $context->laravel && $context->executionUser !== 'root'
-                && ! $instance->runtime()->exists()
-                && $context->node->roles()->where('role', 'app-dev')->where('status', 'active')->exists()
-                && $this->canReadSealed($context->nodeId);
-            if ($rust) {
-                $recipient = ExecutorOrderSigner::fromConfig()->sealRecipient();
-                $operation = $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
-                    [...$input, 'node_id' => $instance->node_id], $caller, $requestId, start: false);
-                app(RustInstanceAdmission::class)->bind($operation, [
-                    'instance_plan' => 'instance.env_import.host',
-                    'seal_recipient' => $recipient,
-                ]);
-
-                return $operation;
+            // Phase 1: the Rust engine reads every admitted placement through the executor; admission moves to Rust in phase 2.
+            // A placement or Node it cannot serve is refused before anything is recorded: there is no Swamp path.
+            if (! $this->canRead($context->nodeId, $target !== null)) {
+                throw new ResourceOperationException('env.executor_unavailable',
+                    'The Instance Node\'s executor cannot read this environment. Converge the Node and try again.', 409);
             }
+            $operation = $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
+                [...$input, 'node_id' => $instance->node_id], $caller, $requestId, start: false);
+            app(RustInstanceAdmission::class)->bind($operation, [
+                'instance_plan' => 'instance.env_import.host',
+                'seal_recipient' => ExecutorOrderSigner::fromConfig()->sealRecipient(),
+            ]);
 
-            return $this->operations->execute('instance.env_import', 'instance', $instance->id, $instance->node_id,
-                $input, $caller, $requestId);
+            return $operation;
         });
     }
 
-    private function canReadSealed(int $node): bool
+    /**
+     * Whether the Node's executor reports what the read of this placement uses: on the Node, the owner-guarded sealed read and
+     * the account; inside the serving release container, the sealed and guest reads, the `live` link's revision, clear content
+     * for the release records, the guest account and the container's identity.
+     */
+    private function canRead(int $node, bool $release): bool
     {
-        if (RustGatewayRouting::socket('instance') === '' || config()->string('orbit.rust_engine_socket') === '') {
+        // The read runs on the Rust engine worker, not behind the instance family's HTTP routing: the engine is what it needs.
+        if (config()->string('orbit.rust_engine_socket') === '') {
             return false;
         }
         $bus = app(MachineBus::class);
-        $reads = ['account.read', 'file.read'];
+        [$reads, $features] = $release
+            ? [['account.read', 'file.read', 'incus.instance.read'], ['file.read_at', 'file.read_sealed', 'file.read_link_revision', 'file.read_content']]
+            : [['account.read', 'file.read'], ['file.read_sealed_guard']];
 
-        return in_array('file.read_sealed_guard', $bus->nodeFeatures($node), true)
+        return array_diff($features, $bus->nodeFeatures($node)) === []
             && array_diff($reads, $bus->nodeActions($node)) === []
             && array_diff($reads, $bus->nodeTargetActions($node)) === [];
     }
