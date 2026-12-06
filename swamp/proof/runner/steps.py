@@ -1375,12 +1375,24 @@ def events_listen(run, args):
     command = (f'mkdir -p {CAPTURE} && chown orbit {CAPTURE} && cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
                + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/reverb-capture.php', capture, f'https://{peer}', peer, peer,
                              fleet_module.NODE_HOME + '/.orbit/ca/root.pem']))
-    run.background.append(run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready'))
+    listener = run.fleet.background('gateway', command, f'pkill -f {shlex.quote(capture)}; rm -f {shlex.quote(capture)}.ready {shlex.quote(capture)}.closed')
+    run.background.append(listener)
+    run.event_listener = listener
     ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {capture}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
     if ready.returncode:
         raise Infra('events_listen: the Reverb subscription did not hold')
     run.event_capture = capture
     return []
+
+
+def listener_alive(run, capture):
+    """Raise Infra when the Reverb listener of `events_listen` has ended: its process exited, or reverb-capture.php wrote why it stopped
+    to <capture>.closed. Its events after that point are missing, so the case cannot judge the product's events."""
+    listener = getattr(run, 'event_listener', None)
+    output = listener.ended() if listener is not None else None
+    closed = run.fleet.sh('gateway', f'cat {shlex.quote(capture)}.closed 2>/dev/null').stdout.strip()
+    if output is not None or closed:
+        raise Infra(f"events: the Reverb listener ended: {closed or output or 'no output'}"[:500])
 
 
 def event_matches(frame, wanted):
@@ -1420,6 +1432,7 @@ def events(run, args):
         raise Infra('events needs events_listen in the setup')
     seconds = int(args.get('seconds', EVENT_SECONDS))
     wanted = args['has']
+    listener_alive(run, capture)
     # Wait on the Node until every wanted entry matches (its name and its `where` values), not only its name: a name can arrive
     # before the matching event, such as a running update before the terminal one. The final check below decides.
     script = 'until python3 -I -c "$1" "$2" "$3"; do sleep 0.5; done'
@@ -1427,6 +1440,9 @@ def events(run, args):
                  + shlex.quote(json.dumps(wanted)), timeout=seconds + 10)
     text = run.fleet.sh('gateway', f'cat {capture}').stdout
     frames = [json_line(line) for line in text.splitlines() if line.strip()]
+    if any(not any(event_matches(frame, item) for frame in frames) for item in wanted):
+        # A listener that died during the wait kept nothing more: that is the fleet's failure, not a missing event.
+        listener_alive(run, capture)
     run.evidence_text(f'events-{run.calls}.jsonl', text)
     failures = [f"events: no {item['event']} matching {item.get('where') or []}" for item in wanted if not any(event_matches(frame, item) for frame in frames)]
     failures += [f"events: an unexpected {item['event']} matching {item.get('where') or []}" for item in args.get('none') or []
@@ -1506,31 +1522,77 @@ def database_facts(run, args):
 
 def websocket_facts(run, args):
     """What the WebSocket registry holds and whether the nested Reverb serves an app (tools/swamp-proof-guest/websocket-facts.php on
-    the nested Gateway): `registry` (the revision, the app names, the websocket.app_create Operations), `app` (one app's stored shape),
-    `operation` (kind, status, error code and engine owner), `serving` with `seconds` (waits for the no-runtime rule to answer that
-    value) or `reverb` (joins Reverb with the app's key and subscribes to a private channel signed with its stored secret). `expect`
-    checks paths of the facts; `save` binds values of them. No secret leaves the guest."""
-    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb') if key in args]
+    the nested Gateway): `registry` (the revision, the app names, the create and destroy Operations), `app` (one app's stored shape,
+    its public app ID and key), `operation` (kind, status, error code and engine owner), `serving` with `seconds` (waits for the
+    no-runtime rule to answer that value), `reverb` (joins Reverb with the app's key and subscribes to a private channel signed with
+    its stored secret), `reverb_key` (joins with a bare key: accepted, or the pusher:error code) or `held` with `seconds` (what
+    became of a `websocket_hold` socket: open, or closed with its close code). `expect` checks paths of the facts; `save` binds
+    values of them. No secret leaves the guest."""
+    modes = [key for key in ('registry', 'app', 'operation', 'serving', 'reverb', 'reverb_key', 'held') if key in args]
     if len(modes) != 1:
-        raise Infra('websocket_facts needs one of registry, app, operation, serving or reverb')
-    request = {modes[0]: args[modes[0]]}
-    if 'seconds' in args:
-        request['seconds'] = args['seconds']
-    if modes[0] == 'reverb':
-        peer = fleet_module.NESTED_GATEWAY
-        request.update({'gateway': f'https://{peer}', 'peer': peer, 'reverb_address': peer, 'ca': fleet_module.NODE_HOME + '/.orbit/ca/root.pem'})
-    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
-               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/websocket-facts.php']))
-    done = run.fleet.sh('gateway', command, timeout=int(args.get('seconds', 0)) + 60, stdin_text=json.dumps(request))
-    lines = done.stdout.strip().splitlines()
-    facts = json_line(lines[-1]) if lines else {}
+        raise Infra('websocket_facts needs one of registry, app, operation, serving, reverb, reverb_key or held')
+    if modes[0] == 'held':
+        facts = held_socket(run, args['held'], int(args.get('seconds', 0)))
+    else:
+        request = {modes[0]: args[modes[0]], **({'seconds': args['seconds']} if 'seconds' in args else {})}
+        if modes[0] in ('reverb', 'reverb_key'):
+            request.update(reverb_endpoint())
+        done = run.fleet.sh('gateway', websocket_facts_command(), timeout=int(args.get('seconds', 0)) + 60, stdin_text=json.dumps(request))
+        lines = done.stdout.strip().splitlines()
+        facts = json_line(lines[-1]) if lines else {}
+        if done.returncode or not facts:
+            raise Infra(f'websocket_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
     run.calls += 1
-    run.evidence_text(f'websocket-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
-    if done.returncode or not facts:
-        raise Infra(f'websocket_facts: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    run.evidence_text(f'websocket-facts-{run.calls}.json', json.dumps({'args': args, 'facts': facts}, indent=2))
     for path, name in (args.get('save') or {}).items():
         run.names[name] = json_value(facts, path)
     return check_json(facts, args.get('expect') or [])
+
+
+def websocket_facts_command():
+    return (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+            + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/websocket-facts.php']))
+
+
+def reverb_endpoint():
+    """How the nested Gateway reaches the nested fleet's Reverb: as its own Node, at the hub address, trusting Orbit's CA."""
+    peer = fleet_module.NESTED_GATEWAY
+    return {'gateway': f'https://{peer}', 'peer': peer, 'reverb_address': peer, 'ca': fleet_module.NODE_HOME + '/.orbit/ca/root.pem'}
+
+
+HOLDS = '/run/orbit-proof-holds'
+
+
+def websocket_hold(run, args):
+    """Hold a Reverb socket of app `app`, subscribed to a private channel signed with its stored secret, from here to the case's end
+    (websocket-facts.php `hold`, in the background on the nested Gateway; the case's cleanup ends it). `websocket_facts` with
+    `held: <as>` reads whether Reverb closed it and with which close code."""
+    name = str(args['as'])
+    file = f'{HOLDS}/{run.evidence.name}-{name}-{int(time.time() * 1000)}.jsonl'
+    request = json.dumps({'hold': args['app'], 'file': file, **reverb_endpoint()})
+    # The stop removes the files first: its own shell carries the path too, so pkill -f ends that shell as well.
+    # The file path also rides as an argument the program ignores, so the cleanup's pkill finds the PHP process itself.
+    command = (f'mkdir -p {HOLDS} && chown orbit {HOLDS} && printf %s {shlex.quote(request)} | ('
+               + websocket_facts_command().replace('exec ', '', 1) + f' {shlex.quote(file)})')
+    run.background.append(run.fleet.background('gateway', command, f'rm -f {shlex.quote(file)} {shlex.quote(file)}.ready; pkill -f {shlex.quote(file)}'))
+    ready = run.fleet.sh('gateway', f'timeout {EVENT_SECONDS} sh -c "until [ -e {file}.ready ]; do sleep 0.2; done"', timeout=EVENT_SECONDS + 10)
+    if ready.returncode:
+        raise Infra(f'websocket_hold {name}: the socket did not subscribe')
+    run.__dict__.setdefault('holds', {})[name] = file
+    return []
+
+
+def held_socket(run, name, seconds):
+    """What became of the socket `websocket_hold` named `name`: waits up to `seconds` for it to end, then {open, closed, code}."""
+    file = getattr(run, 'holds', {}).get(name)
+    if file is None:
+        raise Infra(f'websocket_facts held: no websocket_hold named {name} in the setup')
+    script = 'until grep -q -e closed -e ended "$1"; do sleep 0.2; done'
+    run.fleet.sh('gateway', f'timeout {seconds} sh -c {shlex.quote(script)} sh {shlex.quote(file)}', timeout=seconds + 10)
+    lines = [json_line(line) for line in run.fleet.sh('gateway', f'cat {shlex.quote(file)}').stdout.splitlines() if line.strip()]
+    end = next((line for line in lines if line.get('event') in ('closed', 'ended')), None)
+    return {'subscribed': any(line.get('event') == 'subscribed' for line in lines), 'open': end is None,
+            'closed': bool(end and end['event'] == 'closed'), 'code': (end or {}).get('code')}
 
 
 def dump_file(run, args):
@@ -1718,6 +1780,12 @@ AGENT_PLANTS = {
     # keeps running; a converge writes the unit again.
     'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
                    "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
+    # The agent starts, runs 3 s and exits, and systemd restarts it 1 s later, from the next start on: a crash loop that reads
+    # `active` right after a restart. The running agent keeps running; a converge writes the unit again.
+    'crash_loop': "sed -i -e 's|^ExecStart=.*|ExecStart=/bin/sh -c \"sleep 3; exit 1\"|' -e '/^Restart=/d' -e '/^RestartSec=/d' "
+                  "-e '/^\\[Service\\]$/a Restart=always\\nRestartSec=1' "
+                  "/etc/systemd/system/orbit-agent.service "
+                  "&& grep -qx 'Restart=always' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
     # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
     'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
                    '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
@@ -1725,7 +1793,8 @@ AGENT_PLANTS = {
 
 
 def agent_plant(run, args):
-    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start) or
+    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start),
+    `crash_loop` (an outside change that makes the agent exit 3 s after each start while systemd restarts it) or
     `foreign_key` (someone else's key in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
     node = nodes_of(run, 'agent_plant', args['on'])[0]
     script = AGENT_PLANTS.get(args['kind'])
@@ -1776,7 +1845,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'agent_verifier_plant': agent_verifier_plant, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'agent_verifier_plant': agent_verifier_plant, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

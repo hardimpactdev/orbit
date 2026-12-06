@@ -1,0 +1,251 @@
+# The cases of websocket:app:destroy. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the registry really holds (read from the
+# Gateway's record by tools/swamp-proof-guest/websocket-facts.php), what Reverb does with the removed app (a held socket of that app
+# closes with 4001 while a held socket of another app stays open, and a new connection with its key gets pusher:error 4001), the
+# Activity row and the Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# Every app a case destroys is made in its setup through POST /api/v1/websocket-apps, the product path. There is no Node order: the
+# Reverb process on the nested gateway Node pulls the registry revision, closes the removed app's sockets and reports, and that report
+# closes the Operation. A case that stops Reverb changes state every case shares, so the cases run one at a time and that case runs last.
+command: websocket:app:destroy
+chart: websocket/app-destroy
+target: gateway
+sources: [gateway]
+parallel: 1
+
+uncovered:
+  "case:registry-pending": "Need a required runtime that keeps reporting without applying the revision for 300 s; the PHP closer (CloseWebSocketOperationsAction) owns that failure and its tests cover it."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: destroy-succeeds
+    batch: fresh-fleet
+    covers: [main, succeeded, sockets-closed, events, activity]
+    summary: >-
+      A destroy answers 202 in today's shape, the Reverb report closes its Operation as applied under the Rust Gateway, the app leaves
+      the registry, its held socket closes with 4001 while another app's stays open, and a new connection with its key gets 4001.
+    setup:
+      - websocket_facts: {serving: true, seconds: 30, expect: [{path: serving, equals: true}]}
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-gone}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-kept}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - websocket_facts: {app: wsd-gone, save: {key: gone_key}, expect: [{path: recorded, equals: true}]}
+      - websocket_hold: {app: wsd-gone, as: gone}
+      - websocket_hold: {app: wsd-kept, as: kept}
+      - events_listen: {}
+    act:
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-gone
+          save: {data.id: op, data.target_id: revision}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: websocket.app_destroy}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: websocket_revision}
+              - {path: data.input.app.name, equals: wsd-gone}
+              - {path: data.input.app.key, equals: "${gone_key}"}
+              - {path: data.input.app.instance_ids, equals: []}
+              - {path: data.input.app.secret, absent: true}
+              - {path: meta.request_id, present: true}
+            operation:
+              - {path: kind, equals: websocket.app_destroy}
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: websocket.app_destroy}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - websocket_facts: {app: wsd-gone, expect: [{path: recorded, equals: false}]}
+      - websocket_facts: {app: wsd-kept, expect: [{path: recorded, equals: true}]}
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+      - websocket_facts: {held: gone, seconds: 20, expect: [{path: closed, equals: true}, {path: code, equals: 4001}]}
+      - websocket_facts: {held: kept, expect: [{path: open, equals: true}]}
+      - websocket_facts: {reverb_key: "${gone_key}", expect: [{path: connected, equals: false}, {path: error_code, equals: 4001}]}
+      - websocket_facts: {reverb: wsd-kept, expect: [{path: subscribed, equals: true}]}
+      - api: {method: GET, path: websocket-apps/wsd-gone, expect: {status: 404}}
+      - api:
+          method: GET
+          path: "activities?command=websocket:app:destroy&limit=5"
+          expect:
+            status: 200
+            json:
+              - {path: "data[0].command", equals: "websocket:app:destroy"}
+              - {path: "data[0].status", equals: succeeded}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "websocket:app:destroy"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "websocket:app:destroy"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: destroy-over-mcp
+    batch: fresh-fleet
+    covers: [main, mcp, succeeded]
+    summary: The MCP tool websocket-app-destroy starts the same Operation, which the Reverb report closes as applied under the Rust Gateway.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-mcp}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    act:
+      - mcp:
+          tool: websocket-app-destroy
+          arguments: {websocket_app: wsd-mcp}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: websocket.app_destroy}
+              - {path: operation.status, equals: queued}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: status, equals: succeeded}]}
+      - websocket_facts: {app: wsd-mcp, expect: [{path: recorded, equals: false}]}
+
+  - id: idempotent-replay
+    batch: fresh-fleet
+    covers: [idempotency]
+    summary: >-
+      The same Idempotency-Key and app answer the first Operation after the app is gone; the key with another app answers 409
+      operation.idempotency_conflict; a keyless repeat answers 404. None of them stores anything.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-replay}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-replay-other}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    act:
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-replay
+          key: wsd-replay-key
+          save: {data.id: op, data.target_id: revision}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-replay
+          key: wsd-replay-key
+          expect: {status: 202, json: [{path: data.id, equals: "${op}"}]}
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-replay-other
+          key: wsd-replay-key
+          expect: {status: 409, code: operation.idempotency_conflict}
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-replay
+          expect: {status: 404}
+    expect:
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+      - websocket_facts: {app: wsd-replay-other, expect: [{path: recorded, equals: true}]}
+
+  - id: key-of-another-change
+    batch: fresh-fleet
+    covers: [idempotency, refused]
+    summary: A destroy that reuses the key of the app's own create answers 409 websocket.idempotency_conflict and leaves the app in place.
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          key: wsd-shared-key
+          body: {name: wsd-shared}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - websocket_facts: {registry: true, save: {revision: before, destroy_operations: operations}}
+    act:
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-shared
+          key: wsd-shared-key
+          expect: {status: 409, code: websocket.idempotency_conflict}
+    expect:
+      - websocket_facts: {app: wsd-shared, expect: [{path: recorded, equals: true}]}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: destroy_operations, equals: "${operations}"}
+
+  - id: guards
+    batch: fresh-fleet
+    covers: [refused]
+    summary: The gateway app answers 409 websocket.app_reserved, an unknown app 404, and an app attached to an Instance 409 websocket.app_in_use; none stores anything.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-attached}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: GET, path: instances, save: {"data[0].id": instance}, expect: {status: 200}}
+      - api: {method: PUT, path: "instances/${instance}/websocket-apps/wsd-attached", expect: {status: 200}}
+      - websocket_facts: {registry: true, save: {revision: before, destroy_operations: operations}}
+    act:
+      - api: {method: DELETE, path: websocket-apps/gateway, expect: {status: 409, code: websocket.app_reserved}}
+      - api: {method: DELETE, path: websocket-apps/wsd-unknown, expect: {status: 404}}
+      - api: {method: DELETE, path: websocket-apps/wsd-attached, expect: {status: 409, code: websocket.app_in_use}}
+    expect:
+      - websocket_facts: {app: gateway, expect: [{path: recorded, equals: true}]}
+      - websocket_facts: {app: wsd-attached, expect: [{path: recorded, equals: true}, {path: instance_ids, equals: ["${instance}"]}]}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: destroy_operations, equals: "${operations}"}
+
+  - id: name-reuse
+    batch: fresh-fleet
+    covers: [identity]
+    summary: A create after a destroy of the same name makes a new app with a new app ID and key, which Reverb serves; the old key stays refused.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-again}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - websocket_facts: {app: wsd-again, save: {key: old_key, app_id: old_app_id}}
+      - api: {method: DELETE, path: websocket-apps/wsd-again, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    act:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-again}, save: {data.input.app.key: new_key}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    expect:
+      - websocket_facts: {reverb: wsd-again, expect: [{path: subscribed, equals: true}]}
+      - websocket_facts: {reverb_key: "${old_key}", expect: [{path: connected, equals: false}, {path: error_code, equals: 4001}]}
+      - websocket_facts: {reverb_key: "${new_key}", expect: [{path: connected, equals: true}]}
+
+  - id: no-runtime-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers: [refused, no-runtime]
+    summary: >-
+      With Reverb stopped on the nested gateway Node (a fault, the case's input) and no required runtime report in the last 15 s, a
+      destroy answers 409 websocket.runtime_unavailable with reason no_runtime and stores nothing; the reserved app and an unknown
+      app still answer their own codes, and a replay of an earlier keyed destroy still answers its first Operation. Reverb starts
+      again at the end (and in the case's cleanup).
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-stays}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: websocket-apps, body: {name: wsd-earlier}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-earlier
+          key: wsd-earlier-key
+          save: {data.id: earlier}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - service: {on: gateway, name: orbit-websocket.service, state: stop}
+      - websocket_facts: {serving: false, seconds: 40, expect: [{path: serving, equals: false}]}
+      - websocket_facts: {registry: true, save: {revision: before, destroy_operations: operations}}
+    act:
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-stays
+          expect:
+            status: 409
+            code: websocket.runtime_unavailable
+            json: [{path: error.details.reason, equals: no_runtime}]
+      - api: {method: DELETE, path: websocket-apps/gateway, expect: {status: 409, code: websocket.app_reserved}}
+      - api: {method: DELETE, path: websocket-apps/wsd-unknown, expect: {status: 404}}
+      - api:
+          method: DELETE
+          path: websocket-apps/wsd-earlier
+          key: wsd-earlier-key
+          expect: {status: 202, json: [{path: data.id, equals: "${earlier}"}]}
+    expect:
+      - websocket_facts: {app: wsd-stays, expect: [{path: recorded, equals: true}]}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: destroy_operations, equals: "${operations}"}
+      - service: {on: gateway, name: orbit-websocket.service, state: start}
+      - websocket_facts: {serving: true, seconds: 60, expect: [{path: serving, equals: true}]}

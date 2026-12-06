@@ -52,9 +52,10 @@ sequenceDiagram
   %%> - the task number, at once
   %%> Next:
   %%> - the CLI follows the task with `operation:show`
-  SW->>N: Install Docker<br/>@swamp/cfgmgmt/apt · systemd
+  SW->>N: Install Docker<br/>apt-get --no-upgrade · systemd
   %%> What it does:
-  %%> - installs `docker.io` when no healthy Docker is present, and keeps it running
+  %%> - installs `docker.io` and `openssl` only when they are missing, and keeps Docker running
+  %%> - never upgrades an installed package: a held package, such as one Orbit pins, stays as it is
   %%> - waits for a busy apt lock within the run's time budget
   SW->>N: Write the configuration<br/>@swamp/cfgmgmt/file · promtool
   %%> What it does:

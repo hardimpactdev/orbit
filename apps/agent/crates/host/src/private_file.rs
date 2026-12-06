@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::conditional::{cleanup, conflict, object, regular, same_revision, Entry};
+use crate::lock::FileLock;
 use crate::{bounded, invalid, sha256, Failure, Ids, Owner, System, DIGEST};
 
 const MAX_KEYS: usize = 1024 * 1024;
@@ -258,15 +259,14 @@ pub fn sealed_file_ensure(system: &impl System, input: &serde_json::Value) -> Re
         }
         SealedOwner::Numeric(owner) => owner.ids()?,
     };
-    let entry = Entry::open(system, &path).map_err(|_| failed())?;
+    let mut entry = Entry::open(system, &path).map_err(|_| failed())?;
     // A guarded replacement can lock the expected inode even when a service
     // uses the parent directory for its own singleton lock.
     let locked_file = if from_sha256.is_some() {
         let (file, meta) = regular(&entry.path).map_err(|_| failed())?.ok_or_else(conflict)?;
-        file.try_lock().map_err(|_| failed())?;
-        Some((file, meta))
+        Some((FileLock::try_new(file).map_err(|_| failed())?, meta))
     } else {
-        entry.folder.try_lock().map_err(|_| failed())?;
+        entry.lock_folder().map_err(|_| failed())?;
         None
     };
     let recipient = Entry::open(system, &recipient_path).map_err(|_| failed())?;
@@ -385,8 +385,8 @@ fn locked(
     path: &str,
     failed: impl Fn() -> Failure,
 ) -> Result<Entry, Failure> {
-    let entry = Entry::open(system, path).map_err(|_| failed())?;
-    entry.folder.try_lock().map_err(|_| failed())?;
+    let mut entry = Entry::open(system, path).map_err(|_| failed())?;
+    entry.lock_folder().map_err(|_| failed())?;
     Ok(entry)
 }
 
