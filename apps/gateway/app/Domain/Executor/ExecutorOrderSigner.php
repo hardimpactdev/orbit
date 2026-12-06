@@ -202,6 +202,7 @@ final readonly class ExecutorOrderSigner
         'systemd.transient.exec.read',
         'systemd.transient.exec.start',
         'systemd.transient.exec.stop',
+        'systemd.unit.active_list',
         'systemd.unit.ensure',
         'systemd.unit.exec_start.read',
         'systemd.unit.executable.read',

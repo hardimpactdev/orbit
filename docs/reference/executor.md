@@ -18,7 +18,7 @@ covers:
 
 ## Where it runs
 
-Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). A Node whose only role is `app-prod` uses the baseline.
+Convergence installs the executor on active Linux Nodes with a WireGuard address and a pinned SSH host fingerprint. Every such Node enables `proof` for signed proof orders, including Nodes with no role. Agent `0.16.0` adds the [firewall family](#the-firewall-family) to this baseline. Roles add their own families. `app-dev` adds `docker`, `git`, `host`, `incus`, `instance`, `power`, `process` and `route`. `vpn` adds `dns` and `host`. `metrics` adds `host` for the Grafana credential reset ([Grafana administrator password](#grafana-administrator-password)). `database`, `websocket` and `analytics` add `docker` and `host`, which the [base inventory](/reference/rollout-base-inventory)'s services reads need. A Node whose only role is `app-prod` uses the baseline.
 
 | Path | Content |
 | --- | --- |
@@ -306,6 +306,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.transient.exec.read` | One transient service's invocation and main process result from the systemd manager | Built. [Its contract](#transient-service-observation) | Observe an admitted transient invocation |
 | `systemd.transient.exec.start` | Submit one transient service with a local profile and protected standard input | Built. [Its contract](#transient-service-start-and-stop) | Submit one transient invocation |
 | `systemd.transient.exec.stop` | Stop one exact transient service invocation and verify it stopped | Built. [Its contract](#transient-service-start-and-stop) | Cancel or retire an admitted transient invocation |
+| `systemd.unit.active_list` | The local system manager’s active services that match one to eight service globs | Built; [its contract](#bounded-host-reads) | Active database and analytics services of `node.base_inventory` |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.exec_start.read` | One loaded service command and a caller-named numeric address option | Built | Conn Server rollout dry run |
 | `systemd.unit.executable.read` | SHA-256 of one active service MainPID executable, bound to its systemd invocation and process | Built; [its contract](#systemdunitread-and-restart-parity) | Observer delivery verification |
@@ -769,6 +770,7 @@ The `file.ensure.path_guard` feature adds two guarded forms for a Node path. Bot
 | State | Guard | Result |
 | --- | --- | --- |
 | `file` | `expect_absent: true`, with blob `content` and `owner` | Publishes without replacing an existing entry and returns 1. An existing single-link regular file with the exact digest, owner and mode returns 0. |
+| `file` | `owner_line`, one plain line the content also holds, such as `X-Orbit-Process-ID=<id>` | Writes a missing file, or replaces a live file that holds that whole line. Any other file fails `file.owner_mismatch` unchanged. Excludes `expect_absent` and `from_sha256`. |
 | `absent` | `from_revision: {sha256, uid, gid, mode}`, with numeric UID and GID and an octal mode string | Unlinks only a single-link regular file matching the revision and returns 1. A path already absent returns 0. |
 
 Both forms refuse a conflicting live entry with `owned_revision_conflict`. Combine neither form with another file guard. Guarded absence requires a nonrecursive unlink.
@@ -906,6 +908,7 @@ The sealed message binds the signed action, step, Node and complete input with `
 | Action | Input | Answer |
 | --- | --- | --- |
 | `file.stat` | `path`, an absolute path of at most 4096 bytes with components of at most 255 bytes | `{"status":"present","mtime_unix_seconds":1750000000}` for a regular file. Returns `{"status":"absent"}` only when the opened parent has no entry at that name. An unavailable parent, a final symlink or a special file fails with `file.stat_failed`. |
+| `systemd.unit.active_list` | `patterns`, one to eight service globs of letters, digits, `:_.@-` and `*` ending in `.service`, and `timeout_seconds` from 1 to 10 | `{"units":[]}` with the matching active service names, sorted. It runs `systemctl list-units --state=active --type=service` with the patterns after `--`. The read fails with `systemd.unit_active_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 | `systemd.unit.failed_list` | `timeout_seconds`, an integer from 1 to 10 | `{"units":[]}` with the failed unit names in manager order. The read fails with `systemd.unit_failed_list_failed` on timeout, command failure, malformed output, or a listing above 64 KiB or 128 units. |
 
 With `file.stat.guest_permissions`, send `at`, `revision: true`, and `permissions: true` to read one guest file or directory. The result adds `permissions` with the guest UID, GID, mode and booleans for access and default ACL presence. Final symlinks and special files are refused.
@@ -1425,7 +1428,7 @@ Each call runs the same fixed `systemctl` argv as on the Node, as root inside th
 
 `<limit>` is the call's own limit, in seconds and milliseconds: the read's `budget_ms`, or what is left of the restart's budget. The outer `incus` runs under the same limit. Driver decision, 2026-11-30: this is targeting under decision (a) of [Git inside an instance](#git-inside-an-instance). The argv is fixed, the unit name is checked, and no field of the order names a user. It runs as root, unlike Git's `at`, because the system manager needs root for a restart.
 
-Before the first `systemctl` call, `incus query /1.0/instances/<name>/state?project=<project>` reads the instance's state, with the project percent-encoded because `incus query` takes no `--project`. It never starts the instance. A state other than `Running`, an instance or project that is not there, or a state that does not read fails `unit.read_failed` for the read, `unit.restart_failed` for the restart and `unit.signal_failed` for the signal, before any call inside. The answers, codes, limits and order of calls are the same as on the Node.
+Before the first `systemctl` call, `GET /1.0/instances/<name>/state?project=<project>` on the Node's own Incus REST API reads the instance's state, with the project percent-encoded in the request. No `incus` CLI process starts. It never starts the instance. A state other than `Running`, an instance or project that is not there, or a state that does not read fails `unit.read_failed` for the read, `unit.restart_failed` for the restart and `unit.signal_failed` for the signal, before any call inside. The answers, codes, limits and order of calls are the same as on the Node.
 
 A restart or a signal with `at` is at most once per order, as on the Node, and a signal reaches the main process the instance's systemd names; its answer's `main_pid` is the instance's own. The parity restart runs on the Node only: `at` with `parity` fails `host.input_invalid`.
 
@@ -1441,10 +1444,10 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container. It reads Incus through the Node's own REST API over its unix socket (`GET`, the project percent-encoded in the request), so no `incus` CLI process starts:
 
-1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
-2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
+1. `/1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
+2. `/1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
 3. The state must read `Running`, with an init pid above 1.
 4. `/proc/<pid>` is opened once as a directory. Its cgroup v2 path must start with the instance's payload cgroup (below).
 5. Its `mnt` and `uts` namespaces must differ from the executor's own.
@@ -1494,7 +1497,7 @@ The kernel name is read and, where it differs, set through that descriptor by a 
 
 Both are read back. The file's bytes, uid, gid and mode must all be the ones written, and the kernel name the one asked. The read-back opens the entry again without following it. A read-back that differs fails `hostname.not_converged`; a pid that changed, a failed write, rename or `sethostname` fails `hostname.ensure_failed`. It answers the number of the two that changed.
 
-**`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. `incus query` first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
+**`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. The Incus REST API first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
 
 With `systemd.unit.ensure_activity_at`, a strict guest order can omit `enabled` and set `state` to `running` or `stopped`. The executor changes only the unit's activity and checks that its boot policy stayed the same.
 
@@ -1752,7 +1755,11 @@ The server's CLI takes no `--`, so every value is checked first and none may sta
 
 `conn.guest_session.issue` takes `at: {instance: {project, name}}`, `binary`, `home`, `uid`, `gid`, `environment_id` and `session: {label, subject, scopes, ttl, seal_to}`. The guest must be a running local container. The binary path names a regular file called `conn-server` or `t3` through real directories owned by guest root. An unshifted, read-only mount can carry files and directories owned by host root. The file and directories reject group and other write permission.
 
-The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. Incus runs each call as the non-root numeric account from the order with an empty environment. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
+The executor verifies the guest init and reads `<home>/userdata/environment-id` against the requested environment around the fixed session calls. It finds and rechecks the guest through the Node's own Incus REST API over its unix socket, and runs each call through the Incus exec API with websockets (`record-output: false`), so no `incus` CLI process starts on the Node.
+
+Each call's standard output, which holds the token, travels over its websocket into the executor's memory and is never written to a file on the Node, as `record-output` would write it under the instance's log folder. Incus runs each call as the non-root numeric account from the order, as `/usr/bin/env -i <binary> …` in the guest: Incus always adds its default and the instance's `environment.*` variables, and `env -i` is the only way to give the server an empty environment. A call still running at its 15-second limit is killed with signal 9 through the exec's control websocket.
+
+`conn.guest_project.inspect`, `conn.guest_thread.read` and `conn.guest_thread.send` reach the guest the same way. The list and issue commands use the same arguments as `conn.session.issue`. The executor checks that the issuer returned the requested subject and scopes. The output gives the session UUID, the confirmed scopes, and a sealed result that opens to `{"token", "expires_at"}`. An ambiguous issue returns `conn.issue_outcome_unknown`.
 
 A `ttl` is a count with no leading zero and a unit `s`, `m`, `h`, `d` or `w`, from 1 s to 3660 days, such as `3660d`. The server stores a longer lifetime, and `until-revoked`, as 3660 days, so both are refused rather than shortened. `auth pairing create` takes no lifetime for the session a device redeems: Conn Server 0.5.6 grants 30 days. So `session_ttl` must be `30d`. `conn.pairing.issue` makes no session itself.
 
@@ -2031,7 +2038,7 @@ An object with any other member is a request. curl keeps `--fail`, and adds `--m
 
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
-`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
+`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Node's own Incus REST API (`/1.0/instances/<name>/state`, no `incus` CLI process), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
 
 Both `http.probe` (feature `http.probe.namespace`) and `tcp.connect.read` (feature `tcp.connect.read_namespace`) take `namespace: {path, owner, device, inode}` for a private pin created by `netns.ensure`. The executor opens the owned pin before observing, enters the held namespace for the connection, and checks its identity again before reporting a result. The request names either a private pin or an Incus Instance. A TCP request sets `connect_ms` and reserves at least two seconds of its total budget for identity checks.
 
@@ -2114,6 +2121,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file`, or a FIFO, socket or device `fstat`ed through its `O_PATH` entry |
 | `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
+| `file.ensure.owner_line` | `file.ensure` | `owner_line` replaces a live plain file only when it holds the order's own marker line, and writes a missing one |
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
@@ -3392,6 +3400,8 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 With `"replay": "first"` (feature `docker.container.read_replay`) the journal keeps its first answer for every later delivery of its order ([Journaled reads](#journaled-reads)).
 
+With `presence`, `runtime: true` (feature `docker.container.read_runtime`) adds `runtime` `{"running", "pid", "restart_count"}` from the same inspect: `State.Running`, `State.Pid` (0 without a process) and `RestartCount`. A running container without a process fails. The base inventory reads it for each services container.
+
 `labels` (feature `docker.container.read_membership`) is the list of label names to return. An order without it answers only `id`, `started_at`, `status` and `image`. An executor reports the feature. An older executor refuses the field, so a flow sends it only to a Node that reports it.
 
 The list holds 0 to 32 names. Each name is 1 to 256 bytes, with no whitespace or control character, and no name is repeated. Any other shape fails `docker.input_invalid` before any request. An explicit `null` fails the same way. A positional order has no slot for `labels`, and an added element is still refused.
@@ -3523,6 +3533,7 @@ An executor with the `docker` family reports these features (`orbit_executor_doc
 | `docker.container.expected_id` | `docker.container.ensure` | `expected_id` on an `absent` order |
 | `docker.container.read_presence` | `docker.container.read` | `presence: true` for an authoritative presence check |
 | `docker.container.read_membership` | `docker.container.read` | `labels`: the names to return, and with them the container's networks |
+| `docker.container.read_runtime` | `docker.container.read` | `runtime: true` with `presence`: whether the run runs, its main process ID and its restart count |
 
 ### The instance family
 

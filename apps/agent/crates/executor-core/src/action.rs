@@ -561,6 +561,8 @@ actions! {
     SystemdTransientExecStart = "systemd.transient.exec.start", Host, Node, fenced, once_per_order;
     /// Stop one previously identified transient service invocation and verify it stopped.
     SystemdTransientExecStop = "systemd.transient.exec.stop", Host, Node, fenced;
+    /// List the active services that match one to eight service globs, within a time and size budget.
+    SystemdUnitActiveList = "systemd.unit.active_list", Host, Node, read_only;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read the loaded service program and one numeric address argument.

@@ -110,6 +110,14 @@ final readonly class InstanceRollbackProjection implements DirectOperationProjec
             'deployment.not_ready' => 'Check the Instance candidate',
             'deployment.switch_failed' => 'Hand over the release',
             'deployment.selection_unconfirmed' => 'Read the serving release',
+            'deployment.restore_unstable' => 'Restore the serving release',
+            default => null,
+        };
+        // After a failed switch the plan restores the live release: `restored` is true once it confirmed that release, and
+        // false when a restored unit did not stay up. A failure before the switch restores nothing and carries no flag.
+        $restored = match (true) {
+            $failure === 'deployment.restore_unstable' => false,
+            $status === 'failed' && ($observed['restored'] ?? null) === true => true,
             default => null,
         };
         app(ProductionContainerRelease::class)->apply($operation, [
@@ -118,6 +126,7 @@ final readonly class InstanceRollbackProjection implements DirectOperationProjec
             'status' => $status,
             'error_code' => ($outcome['timed_out'] ?? null) === true ? 'operation.timed_out' : $failure,
             'result' => ['receipt' => $receipt],
+            ...$restored === null ? [] : ['restored' => $restored],
             ...$failed === null ? [] : ['failure' => ['failed_step' => $failed, 'stderr_recorded' => false]],
         ]);
     }

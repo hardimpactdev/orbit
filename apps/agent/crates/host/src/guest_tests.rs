@@ -38,6 +38,33 @@ struct Box {
     hook: std::cell::Cell<Option<(usize, Hook)>>,
     command: Option<CommandAnswer>,
     invocation: std::cell::Cell<u8>,
+    /// The `incus query` calls that went through the CLI (`run_clean` with `local:`), not the REST API.
+    cli_queries: std::cell::Cell<usize>,
+}
+
+/// The Node's own Incus as the native path reaches it: a query answers as `incus query` would, and an exec reaches the
+/// test's command as `incus exec` with the account's flags and `--native` in place of `--disable-stdin`, so the fakes
+/// read both alike.
+struct Native<'a>(&'a Box);
+
+impl crate::LocalIncus for Native<'_> {
+    fn query(&self, path: &str, _limit: Duration) -> Result<String, String> {
+        self.0.run(0, &strings(&["/usr/bin/incus", "query", path]))
+    }
+
+    fn exec(&self, project: &str, name: &str, command: &orbit_executor_incus::LocalCommand<'_>, _limit: Duration) -> Result<Exit, String> {
+        if command.argv.get(..2) != Some(strings(&["/usr/bin/env", "-i"]).as_slice()) {
+            return Err("a guest call without an empty environment".to_owned());
+        }
+        let mut argv = strings(&["/usr/bin/incus", "--project", project, "exec", "--user", &command.uid.to_string(),
+            "--group", &command.gid.to_string(), "--cwd", command.cwd, "--native", &format!("local:{name}"), "--"]);
+        argv.extend(command.argv.iter().cloned());
+        let answer = self.0.exec(0, &argv, command.stdin)?;
+        if answer.stdout.len() > command.max_output {
+            return Err("output over the bound".to_owned());
+        }
+        Ok(answer)
+    }
 }
 
 impl Box {
@@ -58,6 +85,7 @@ impl Box {
             hook: std::cell::Cell::new(None),
             command: None,
             invocation: std::cell::Cell::new(1),
+            cli_queries: std::cell::Cell::new(0),
         };
         made.write("/proc/sys/kernel/random/boot_id", b"9d77ff10-6606-44f4-b5c3-927934dc8301\n");
         for process in ["self", "4242", "5151"] {
@@ -102,6 +130,17 @@ impl System for Box {
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        // A file listing through the REST API reaches the same command table as the CLI's `incus query local:…` did.
+        if let [incus, query, path] = argv {
+            if query == "query" && path.contains("/files?") {
+                let exit = self.exec_bounded(30, &[incus.clone(), query.clone(), format!("local:{path}")], 2 * 1024 * 1024)?;
+                return if exit.code == Some(0) {
+                    String::from_utf8(exit.stdout).map_err(|error| error.to_string())
+                } else {
+                    Err("not found".to_owned())
+                };
+            }
+        }
         self.calls.borrow_mut().push(argv.to_vec());
         if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
             return Ok(json!({"type": self.kind, "status": self.status, "location": self.location, "expanded_config": self.config}).to_string());
@@ -140,6 +179,7 @@ impl System for Box {
     fn run_clean(&self, _limit: Duration, argv: &[String]) -> Result<String, String> {
         if let [program, query, path] = argv {
             if let Some(path) = path.strip_prefix("local:") {
+                self.cli_queries.set(self.cli_queries.get() + 1);
                 return self.run(0, &[program.clone(), query.clone(), path.to_owned()]);
             }
         }
@@ -165,6 +205,10 @@ impl System for Box {
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
+    }
+
+    fn local_incus(&self) -> std::boxed::Box<dyn crate::LocalIncus + '_> {
+        std::boxed::Box::new(Native(self))
     }
 }
 
@@ -842,6 +886,9 @@ fn guest_session_uses_the_admitted_account_and_returns_only_a_sealed_token() {
     let wrong_subject = crate::guest_session_issue(&guest, &input).expect_err("wrong subject was issued");
     assert_eq!(wrong_subject.code, "conn.issue_outcome_unknown");
     assert!(!wrong_subject.detail.contains(TOKEN));
+    assert_eq!(guest.cli_queries.get(), 0, "the guest lookup goes through the REST API only");
+    assert!(guest.calls.borrow().iter().filter(|argv| argv.get(3).map(String::as_str) == Some("exec"))
+        .all(|argv| argv.contains(&"--native".to_owned())), "every guest call goes through the exec API");
 }
 
 #[test]

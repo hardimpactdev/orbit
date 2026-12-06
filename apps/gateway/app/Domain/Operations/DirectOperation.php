@@ -9,6 +9,7 @@ use App\Domain\Firewall\FirewallEngineFlow;
 use App\Domain\GitHub\NativeGitHubTokenIssuer;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskRustPublish;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
 use App\Support\ValidatedData;
 use Illuminate\Container\Attributes\Tag;
@@ -26,9 +27,17 @@ final readonly class DirectOperation
     /** @var array<string, array<int, array{workflow: string, alternate_workflows?:list<string>, alternate_results?:array<string,array{job:string,step:string,captures?:array<string,array{job:string,step:string,field?:string,artifact?:string}>,native?:true,data?:string}>, child_versions?:array<string,int>, workflow_inputs?: bool, execution_copies?: list<array{vault:string,key_pattern:string}>, terminal_result?: array{job:string,step:string,captures?:array<string,array{job:string,step:string,field?:string,artifact?:string}>,native?:true,data?:string}, scheduled_result?: array{workflow:string,workflow_id:string,terminal_result:array{job:string,step:string,captures?:array<string,array{job:string,step:string,field?:string,artifact?:string}>,native?:true,data?:string},rows:string}, projection: class-string<DirectOperationProjection>, child_projection?: class-string<DirectOperationChildProjection>, primitive?: class-string<DirectOperationPrimitive>, writer_scope?: array<string, bool|int|string|null>, private_material?: array<string,string>, secret_outputs?: array<string,string>, result_hook?: class-string<DirectOperationResultHook>, github_token_issuer?: class-string<NativeGitHubTokenIssuer>}>> */
     private array $versions;
 
-    /** @param iterable<DirectOperationContribution> $contributions */
-    public function __construct(#[Tag(DirectOperationContribution::class)] iterable $contributions = [])
-    {
+    /** @var array<string, class-string<DirectOperationReceiptProjection>> Kinds that run only as a Rust receipt plan. */
+    private array $receipts;
+
+    /**
+     * @param  iterable<DirectOperationContribution>  $contributions
+     * @param  iterable<DirectReceiptContribution>  $receiptContributions
+     */
+    public function __construct(
+        #[Tag(DirectOperationContribution::class)] iterable $contributions = [],
+        #[Tag(DirectReceiptContribution::class)] iterable $receiptContributions = [],
+    ) {
         $definitions = $versions = [];
         $policies = OperationVersions::policies();
         $families = array_map(static fn (string $file): array => require $file, glob(__DIR__.'/../*/direct-operations.php') ?: []);
@@ -104,9 +113,39 @@ final readonly class DirectOperation
                 throw new LogicException('A Gateway-owned job requires a versioned handler before it can change version.');
             }
         }
+        $receipts = [];
+        foreach ($receiptContributions as $contribution) {
+            foreach ($contribution->receiptProjections() as $kind => $projection) {
+                if (preg_match(OperationKinds::NamePattern, $kind) !== 1 || isset($versions[$kind]) || isset($receipts[$kind])
+                    || isset($policies[$kind]) || ! is_a($projection, DirectOperationReceiptProjection::class, true)) {
+                    throw new LogicException("Invalid receipt-only Operation declaration [{$kind}].");
+                }
+                $receipts[$kind] = $projection;
+            }
+        }
         $this->versions = $versions;
         $this->definitions = $definitions;
+        $this->receipts = $receipts;
         $this->scheduledResultDefinitions();
+    }
+
+    /** @return list<string> the kinds that run only as a Rust receipt plan */
+    public function receiptKinds(): array
+    {
+        return array_keys($this->receipts);
+    }
+
+    public function receiptOnly(string $kind): bool
+    {
+        return isset($this->receipts[$kind]);
+    }
+
+    /** The projection of a kind that runs only as a Rust receipt plan, or null for any other kind. */
+    public function receiptProjection(Operation $operation): ?DirectOperationReceiptProjection
+    {
+        $projection = $this->receipts[$operation->kind] ?? null;
+
+        return $projection === null ? null : app($projection);
     }
 
     /** @return array{workflow:string,workflow_id:string,terminal_result:array{job:string,step:string,captures?:array<string,array{job:string,step:string,field?:string,artifact?:string}>,native?:true,data?:string},rows:string} */
@@ -290,6 +329,9 @@ final readonly class DirectOperation
     /** @param array<string, mixed> $input */
     public function writer(string $kind, array $input = [], ?int $nodeId = null): string
     {
+        if (isset($this->receipts[$kind])) {
+            return 'receipt';
+        }
         if ($this->definition($kind) === null) {
             throw new ResourceOperationException('operation.kind_unavailable', 'This kind has no native Swamp workflow.', 503);
         }
@@ -459,7 +501,8 @@ final readonly class DirectOperation
     private function record(Operation $operation, array $data, array $result): Operation
     {
         $operation->refresh();
-        if (! self::owns($operation) && ! FirewallEngineFlow::owns($operation)) {
+        if (! self::owns($operation) && ! FirewallEngineFlow::owns($operation)
+            && ! (isset($this->receipts[$operation->kind]) && RustReceiptPlan::owns($operation))) {
             throw new ResourceOperationException('operation.direct_invalid', 'A declared direct Swamp intent is required.', 422);
         }
         $this->assertRun($operation, ValidatedData::string($data['run_id']));
