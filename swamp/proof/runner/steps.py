@@ -375,10 +375,25 @@ def operation_failures(failures, document):
     return [f'{message} ({fields})' for message in failures] if fields else failures
 
 
+def path_parts(path):
+    """The segments of a dotted path. A segment in double quotes is one literal key, dots and slashes included:
+    result.files."/etc/orbit/agent/config.toml".digest."""
+    parts = re.findall(r'"([^"]*)"|([^.]+)', path)
+    if '.'.join(f'"{quoted}"' if quoted or (not plain) else plain for quoted, plain in parts) != path:
+        raise Infra(f'JSON path {path}: malformed')
+    return [(quoted, True) if quoted or not plain else (plain, False) for quoted, plain in parts]
+
+
 def json_value(document, path):
-    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles. Missing is not null."""
+    """A dotted path, with optional array index or unique row selection: nodes[id=7].roles; a quoted segment is one literal
+    key. Missing is not null."""
     value = document
-    for part in path.split('.'):
+    for part, literal in path_parts(path):
+        if literal:
+            if not isinstance(value, dict) or part not in value:
+                raise Infra(f'JSON path {path}: missing {part}')
+            value = value[part]
+            continue
         match = re.fullmatch(r'([^\[\]]+)(?:\[(?:([a-z_][a-z0-9_]*)=)?([a-zA-Z0-9_-]+)\])?', part)
         if not match or not isinstance(value, dict) or match[1] not in value:
             raise Infra(f'JSON path {path}: missing {part}')
