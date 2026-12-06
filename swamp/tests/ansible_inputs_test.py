@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,26 @@ class RoleAddPhasesTest(unittest.TestCase):
         self.assertGreater(len(steps), 10)
         for step in steps:
             self.assertEqual(step['task']['inputs']['env'].get('ANSIBLE_DISPLAY_FAILED_STDERR'), '1', step['name'])
+
+    def test_every_task_file_the_role_add_play_reaches_ships_in_the_manifest(self):
+        # The Node runs the extension's packaged copy, which holds only the files swamp/manifest.yaml names: a statically imported file
+        # left out fails the whole playbook at load, so the first phase, Apply role prerequisites, fails before any task.
+        shipped = set(yaml.safe_load((ROOT / 'swamp/manifest.yaml').read_text())['additionalFiles'])
+        reference = re.compile(r'(?:import_tasks|include_tasks|file):\s*["\']?([\w./-]+\.ya?ml)\b')
+        seen, todo = set(), [ANSIBLE / 'operation-node-role-add.yml']
+        while todo:
+            path = todo.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for name in reference.findall(path.read_text()):
+                # Ansible looks next to the including file first, then next to the playbook.
+                found = next((base / name for base in (path.parent, ANSIBLE) if (base / name).is_file()), None)
+                self.assertIsNotNone(found, f'{path.relative_to(ROOT)} names {name}, which does not exist')
+                todo.append(found.resolve())
+        self.assertGreater(len(seen), 10)
+        missing = sorted(str(path.relative_to(ROOT / 'swamp')) for path in seen if str(path.relative_to(ROOT / 'swamp')) not in shipped)
+        self.assertEqual(missing, [], 'add these to swamp/manifest.yaml')
 
     def test_required_machine_phases_use_the_existing_ansible_entry_point(self):
         expected = {'phase_13': 'tools', 'analytics': 'analytics', 'swamp_runtime_job': 'swamp',
