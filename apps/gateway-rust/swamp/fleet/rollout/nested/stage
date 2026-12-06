@@ -207,6 +207,7 @@ C
     fi
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
         -subj "/CN=$artifact_host" -addext "subjectAltName=DNS:$artifact_host" \
+        -addext "basicConstraints=critical,CA:FALSE" \
         -keyout "$private/artifact.key" -out "$private/artifact.pem" >/dev/null 2>&1
     for key in id gateway stale-host current-host; do ssh-keygen -q -t ed25519 -N '' -f "$private/$key"; done
     for index in "${!names[@]}"; do
