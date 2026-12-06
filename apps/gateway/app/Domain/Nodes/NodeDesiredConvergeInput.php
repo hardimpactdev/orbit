@@ -35,7 +35,9 @@ final readonly class NodeDesiredConvergeInput
         // The agent's configuration refuses an unsupported Node before any execution copy.
         $agent = $this->agent($node);
         $recipe = new RecipeLoader()->source();
-        $copies = ['agent_verifier' => app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'node-converge-operation-'.$operation->id.'-agent-verifier', (string) $node->agent_secret_hash)];
+        // A rekey's pending key may already be on the Node: the agent phase accepts it beside the current key.
+        $verifiers = implode(',', array_filter([(string) $node->agent_secret_hash, $node->agent_secret_pending_hash], is_string(...)));
+        $copies = ['agent_verifier' => app(SwampCommandStep::class)->executionCopy('orbit-control-inputs', 'node-converge-operation-'.$operation->id.'-agent-verifier', $verifiers)];
         $plans = [];
         $playbook = null;
         foreach ($node->roles()->whereIn('role', $roles)->orderBy('id')->get() as $assignment) {
