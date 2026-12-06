@@ -66,6 +66,8 @@ Disable reconciles the live Prometheus configuration first. It validates changed
 
 The member cleanup stops units with an Orbit-owned effective fragment, removes digest-guarded files and exact tagged Metrics firewall rules, and restores the normal PHP pools and Caddy publication. Orbit records ownership after an enable's install step completes. Admission adds that step only when the package is absent. Disable removes the package only with that record and a stock service configuration. Confirmation of package absence clears the record. The result lists preserved resources such as preinstalled packages, units with operator overrides, and indistinguishable legacy firewall rules in `residue`.
 
+On Incus Nodes, Orbit checks that root owns the shared service drop-in and that it matches the stock digest. Orbit leaves the drop-in in place.
+
 The allow rules restrict no other Node: the `orbit:wireguard-members` rule already admits every WireGuard member to every port. Narrowing that is a firewall follow-up.
 
 A member or Metrics Node whose executor lacks the actions is refused with `metrics.executor_unavailable` (409); `details.converge` lists the Nodes to converge with `node:converge <node> --base`. Without a Metrics Node and with no role transition running, enable and disable record only the preference. Same-key retries return the existing Operation. Use a new key after a failed Operation to reconcile from live state.

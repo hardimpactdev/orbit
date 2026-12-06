@@ -22,6 +22,11 @@ final readonly class RustMetricsExporterRemoval
 
     private const string Targets = 'http://127.0.0.1:9090/api/v1/targets?state=active';
 
+    // The same stock Incus service defaults checked by the attached Node service runner.
+    private const string IncusDropIn = '/run/systemd/system/service.d/zzz-lxc-service.conf';
+
+    private const string IncusDropInDigest = '384d7ac5a5316a90e8991bdae8ad54142aa0417ca45695dbae6b635f9d515677';
+
     private const array MemberActions = ['file.read', 'file.delete_if_digest', 'package.read', 'package.ensure', 'systemd.unit.read',
         'systemd.unit.ensure', 'systemd.manager.ensure', 'ufw.rule.list', 'ufw.ensure_rule'];
 
@@ -65,6 +70,7 @@ final readonly class RustMetricsExporterRemoval
             'package' => ['package.read', ['package' => MetricsFootprint::ExporterPackage]],
             'firewall' => ['ufw.rule.list', ['comment_prefix' => 'orbit:metrics-']],
             'legacy-firewall' => ['ufw.rule.list', ['comment_prefix' => '']],
+            'incus-drop-in' => self::file(self::IncusDropIn),
         ];
         foreach ($paths as $index => $path) {
             $reads['path-'.$index] = self::file($path);
@@ -122,7 +128,11 @@ final readonly class RustMetricsExporterRemoval
         $packaged = $live['unit-0'];
         $packagePresent = ($live['package']['present'] ?? null) === true;
         $packageOwned = ($input['package_owned'] ?? false) === true;
-        $stockService = self::stockPackageUnit($packageService, $packaged);
+        $incusFile = ['type' => 'file', 'uid' => 0, 'sha256' => self::IncusDropInDigest];
+        $stockIncus = array_all($incusFile, static fn (mixed $value, string $key): bool => ($live['incus-drop-in'][$key] ?? null) === $value);
+        $verifyIncus = self::step('file.read', ['path' => self::IncusDropIn], $incusFile);
+        $packageOverrides = self::serviceOverrides($packaged, $stockIncus);
+        $stockService = self::stockPackageUnit($packageService, $packaged, $packageOverrides);
         $removePackage = $packageOwned && (! $packagePresent || $stockService);
         if ($packagePresent && ! $removePackage) {
             $residue[] = ['package' => MetricsFootprint::ExporterPackage, 'reason' => $packageOwned ? 'operator_service' : 'no_install_record'];
@@ -134,8 +144,11 @@ final readonly class RustMetricsExporterRemoval
             $fragment = '/etc/systemd/system/'.$unit;
             $missing = ($observed['load_state'] ?? null) === 'not-found';
             $ours = $unit === $packageService ? $removePackage && $packagePresent
-                : isset($owned[$fragment]) && ($observed['fragment_path'] ?? null) === $fragment && ($observed['drop_in_paths'] ?? null) === '';
+                : isset($owned[$fragment]) && ($observed['fragment_path'] ?? null) === $fragment && self::serviceOverrides($observed, $stockIncus) === [];
             if ($ours && ! $missing) {
+                if ($stockIncus && in_array(self::IncusDropIn, self::serviceOverrides($observed, false) ?? [], true)) {
+                    $steps['verify-incus-service-defaults'] ??= $verifyIncus;
+                }
                 $path = $unit === $packageService ? MetricsFootprint::ExporterDropIn : $fragment;
                 if (isset($owned[$path])) {
                     $steps['verify-unit-file-'.$index] = self::step('file.read', ['path' => $path], ['sha256' => $owned[$path]]);
@@ -166,10 +179,14 @@ final readonly class RustMetricsExporterRemoval
         // Even when all the files are gone, a failed previous run may have left systemd's old configuration loaded.
         $steps['reload-systemd'] = self::step('systemd.manager.ensure', ['reloaded' => true, 'force' => true, 'budget_ms' => 30_000]);
         if ($packagePresent && ! $removePackage && $stockService && ($packaged['active_state'] ?? null) === 'active'
-            && ($packaged['drop_in_paths'] ?? null) === MetricsFootprint::ExporterDropIn && isset($owned[MetricsFootprint::ExporterDropIn])) {
+            && $packageOverrides === [MetricsFootprint::ExporterDropIn] && isset($owned[MetricsFootprint::ExporterDropIn])) {
+            $remaining = array_diff(self::serviceOverrides($packaged, false) ?? [], [MetricsFootprint::ExporterDropIn]);
+            if ($remaining !== []) {
+                $steps['verify-incus-restart-defaults'] = $verifyIncus;
+            }
             $steps['refresh-packaged-service'] = self::step('systemd.unit.ensure', [
                 'unit' => $packageService, 'enabled' => false, 'try_restart' => true, 'from_invocation' => $packaged['invocation_id'], 'budget_ms' => 30_000,
-                'expected_identity' => ['fragment_path' => $packaged['fragment_path'], 'drop_in_paths' => ''],
+                'expected_identity' => ['fragment_path' => $packaged['fragment_path'], 'drop_in_paths' => implode(' ', $remaining)],
             ]);
         }
 
@@ -317,13 +334,31 @@ final readonly class RustMetricsExporterRemoval
         return $steps;
     }
 
-    /** @param array<string,mixed> $seen */
-    private static function stockPackageUnit(string $unit, array $seen): bool
+    /**
+     * @param  array<string,mixed>  $seen
+     * @param  list<string>|null  $overrides
+     */
+    private static function stockPackageUnit(string $unit, array $seen, ?array $overrides): bool
     {
         return ($seen['load_state'] ?? null) === 'not-found' || (
             in_array($seen['fragment_path'] ?? null, ['/usr/lib/systemd/system/'.$unit, '/lib/systemd/system/'.$unit], true)
-            && in_array($seen['drop_in_paths'] ?? null, ['', MetricsFootprint::ExporterDropIn], true)
+            && in_array($overrides, [[], [MetricsFootprint::ExporterDropIn]], true)
         );
+    }
+
+    /**
+     * @param  array<string,mixed>  $seen
+     * @return list<string>|null
+     */
+    private static function serviceOverrides(array $seen, bool $stockIncus): ?array
+    {
+        $raw = $seen['drop_in_paths'] ?? null;
+        if (! is_string($raw)) {
+            return null;
+        }
+        $paths = $raw === '' ? [] : explode(' ', $raw);
+
+        return $stockIncus ? array_values(array_diff($paths, [self::IncusDropIn])) : $paths;
     }
 
     /** @return array{string,array<string,mixed>} */

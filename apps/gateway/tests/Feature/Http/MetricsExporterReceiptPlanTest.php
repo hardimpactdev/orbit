@@ -181,6 +181,9 @@ function exporterFile(string $content): array
 }
 
 const ExporterDropIn = '/etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf';
+const ExporterIncusDropIn = '/run/systemd/system/service.d/zzz-lxc-service.conf';
+const ExporterIncusDefaults = "[Service]\nProcSubset=all\nProtectProc=default\nProtectControlGroups=no\n"
+    ."ProtectKernelTunables=no\nNoNewPrivileges=no\nLoadCredential=\nPrivateNetwork=no\nImportCredential=\n";
 
 it('refuses a PHP pool whose runtime carries no Orbit identity marker, recording nothing', function (): void {
     [$user] = exporterProductionPool($this->member);
@@ -275,6 +278,7 @@ it('withdraws scrape targets before taking down the owned member and restoring i
     $drop = "# Managed by Orbit: metrics\n[Service]\n";
     exporterNodes(ExporterRemovalActions, ExporterRemovalFeatures, [
         ExporterDropIn => exporterFile($drop),
+        ExporterIncusDropIn => exporterFile(ExporterIncusDefaults),
         "{$generated}/php-fpm.conf" => exporterFile('main'),
         "{$generated}/pool.conf" => exporterFile('status-enabled'),
         "/etc/orbit/php-fpm/{$user}/orbit.identity" => exporterFile($marker),
@@ -282,7 +286,7 @@ it('withdraws scrape targets before taking down the owned member and restoring i
         'package' => ['present' => true],
         'units' => ['prometheus-node-exporter.service' => [
             'load_state' => 'loaded', 'active_state' => 'active', 'fragment_path' => '/usr/lib/systemd/system/prometheus-node-exporter.service',
-            'drop_in_paths' => ExporterDropIn,
+            'drop_in_paths' => ExporterDropIn.' '.ExporterIncusDropIn,
         ]],
     ]);
     app(ExporterPackageOwnership::class)->record($this->member->id);
@@ -294,10 +298,33 @@ it('withdraws scrape targets before taking down the owned member and restoring i
     $ordered = array_keys($steps);
     expect(array_search('verify-scrape-withdrawal', $ordered))->toBeLessThan(array_search('stop-unit-0', $ordered))
         ->and($steps['verify-scrape-withdrawal']['input']['lacks'])->toBe(['"10.44.0.2:9100"', '"10.44.0.2:9102"', '"10.44.0.2:9103"', '"10.44.0.2:9114"'])
-        ->and($steps['stop-unit-0']['input']['expected_identity']['drop_in_paths'])->toBe(ExporterDropIn)
+        ->and($steps['verify-incus-service-defaults']['receipt_expect'])->toBe(['type' => 'file', 'uid' => 0, 'sha256' => hash('sha256', ExporterIncusDefaults)])
+        ->and($steps['stop-unit-0']['input']['expected_identity']['drop_in_paths'])->toBe(ExporterDropIn.' '.ExporterIncusDropIn)
         ->and($steps['restore-pool-0']['action'])->toBe('config.apply')
         ->and(json_encode($steps['restore-pool-0']['input'], JSON_THROW_ON_ERROR))->toContain(hash('sha256', 'status-enabled'))
         ->and($steps['remove-exporter-package']['input']['state'])->toBe('absent');
+});
+
+it('preserves the service and package when the Incus drop-in has operator changes', function (): void {
+    exporterNodes(ExporterRemovalActions, ExporterRemovalFeatures, [
+        ExporterDropIn => exporterFile("# Managed by Orbit: metrics\n[Service]\n"),
+        ExporterIncusDropIn => exporterFile(ExporterIncusDefaults."ExecStart=/opt/another-exporter\n"),
+    ], [
+        'package' => ['present' => true],
+        'units' => ['prometheus-node-exporter.service' => [
+            'load_state' => 'loaded', 'active_state' => 'active', 'fragment_path' => '/usr/lib/systemd/system/prometheus-node-exporter.service',
+            'drop_in_paths' => ExporterDropIn.' '.ExporterIncusDropIn,
+        ]],
+    ]);
+    app(ExporterPackageOwnership::class)->record($this->member->id);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
+
+    $id = $this->deleteJson('/api/v1/metrics/exporters/'.$this->member->id)->assertAccepted()->json('data.id');
+    $operation = Operation::query()->findOrFail($id);
+    $steps = $operation->state['engine']['receipt_plan']['steps'];
+
+    expect(array_intersect_key($steps, array_flip(['stop-unit-0', 'refresh-packaged-service', 'remove-exporter-package'])))->toBe([])
+        ->and($operation->state['exporter_residue'])->toContain(['package' => 'prometheus-node-exporter', 'reason' => 'operator_service']);
 });
 
 it('refuses a foreign managed path before changing the preference, or creating an Operation', function (array $file): void {
