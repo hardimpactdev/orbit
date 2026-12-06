@@ -235,7 +235,6 @@ fn state_read() -> Vec<String> {
     strings(&[
         "/usr/bin/incus",
         "query",
-        "--",
         "/1.0/instances/copy-1/state?project=fleet%3A1",
     ])
 }

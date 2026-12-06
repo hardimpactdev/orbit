@@ -204,7 +204,7 @@ fn forced_manager_reload_targets_only_the_running_guest() {
     assert_eq!(
         system.argvs(),
         [
-            strings(&["/usr/bin/incus", "query", LOCAL_QUERY]),
+            strings(&["/usr/bin/incus", "query", QUERY]),
             strings(&["/usr/bin/incus", "--project", "copies", "exec", "--disable-stdin", "local:copy-1",
                 "--", "/usr/bin/env", "-i", "/usr/bin/timeout", &crate::at::seconds(Duration::from_secs(5)),
                 SYSTEMCTL, "daemon-reload"]),
@@ -219,7 +219,7 @@ fn manager_refuses_a_stopped_guest_or_an_implicit_guest_reload() {
     let mut input = json!({"reloaded": true, "force": true, "budget_ms": 5000,
         "at": {"instance": {"project": "copies", "name": "copy-1"}}});
     assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "manager.ensure_failed");
-    assert_eq!(system.argvs(), [strings(&["/usr/bin/incus", "query", LOCAL_QUERY])]);
+    assert_eq!(system.argvs(), [strings(&["/usr/bin/incus", "query", QUERY])]);
     system.calls.borrow_mut().clear();
     input.as_object_mut().unwrap().remove("force");
     assert_eq!(manager_ensure(&system, &input).unwrap_err().code, "host.input_invalid");

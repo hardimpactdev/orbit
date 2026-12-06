@@ -11,9 +11,9 @@ use crate::{strings, Exit, System};
 pub(crate) enum Via {
     /// `run(seconds, ["incus", "query", path])`.
     Run,
-    /// `run_clean(limit, ["incus", "query", "local:<path>"])`.
+    /// `run_clean(limit, ["incus", "query", path])`.
     RunClean,
-    /// `run_for(limit, ["incus", "query", "local:<path>"])`, exit 0 answering its standard output.
+    /// `run_for(limit, ["incus", "query", path])`, exit 0 answering its standard output.
     RunFor,
 }
 
@@ -32,9 +32,9 @@ impl<S: System + ?Sized> crate::LocalIncus for QueryAs<'_, S> {
     fn query(&self, path: &str, limit: Duration) -> Result<String, String> {
         match self.via {
             Via::Run => self.system.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), &strings(&["/usr/bin/incus", "query", path])),
-            Via::RunClean => self.system.run_clean(limit, &strings(&["/usr/bin/incus", "query", &format!("local:{path}")])),
+            Via::RunClean => self.system.run_clean(limit, &strings(&["/usr/bin/incus", "query", path])),
             Via::RunFor => {
-                let exit: Exit = self.system.run_for(limit, &strings(&["/usr/bin/incus", "query", &format!("local:{path}")]))?;
+                let exit: Exit = self.system.run_for(limit, &strings(&["/usr/bin/incus", "query", path]))?;
                 if exit.code == Some(0) {
                     Ok(String::from_utf8_lossy(&exit.stdout).into_owned())
                 } else {

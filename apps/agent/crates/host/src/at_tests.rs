@@ -150,7 +150,7 @@ impl System for Incus {
             == strings(&[
                 "/usr/bin/incus",
                 "query",
-                "local:/1.0/instances/copy-1/state?project=copies",
+                "/1.0/instances/copy-1/state?project=copies",
             ])
         {
             if limit != std::time::Duration::from_secs(5) {
