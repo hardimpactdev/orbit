@@ -606,11 +606,15 @@ jobs:
     needs: changes
     if: ${{ toJSON(fromJSON(needs.changes.outputs.jobs)['agent']) != 'false' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 4
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        duty: [check and lint, test]
+        include:
+          - duty: check and lint
+            timeout: 4
+          - duty: test
+            timeout: 8
     defaults:
       run:
         working-directory: apps/agent
@@ -641,11 +645,12 @@ jobs:
       - name: Test the agent and composed extension crates
         if: matrix.duty == 'test'
         run: scripts/check-crates test --locked
-      # The firewall's lockout tests load real nftables tables and send real packets, as root in a private mount and
-      # network namespace, so the runner's own firewall is never touched (crates/firewall/tests/netns.rs).
-      - name: Prepare nftables for the firewall's kernel tests
+      # Each firewall test loads real nftables tables and sends real packets in its own network namespace.
+      - name: Prepare nftables and WireGuard tools for the firewall's kernel tests
         if: matrix.duty == 'test'
-        run: ../../bin/ci-runner-prerequisites nftables
+        run: |
+          ../../bin/ci-runner-prerequisites nftables
+          ../../bin/ci-runner-prerequisites wireguard-tools
       - name: Test the firewall against the kernel in a private network namespace
         if: matrix.duty == 'test'
         run: crates/firewall/scripts/netns-tests
