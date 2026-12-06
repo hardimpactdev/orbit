@@ -10,6 +10,7 @@ covers:
   - bin/check-executor-actions
   - swamp/ansible/tasks/node-executor.yml
   - apps/gateway/database/migrations/2027_04_06_000000_add_executor_database_recipient_to_nodes.php
+  - apps/gateway/database/migrations/2027_04_07_000000_add_schedule_transient_provisioning.php
 ---
 
 # Executor
