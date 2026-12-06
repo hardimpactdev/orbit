@@ -276,3 +276,34 @@ Deno.test("a 64-hex credential printed in colour is redacted, and plain output s
     );
     assertEquals(redactText("plain output, no secrets\n"), "plain output, no secrets\n");
 });
+
+Deno.test("a 64-hex credential joined to the next word by a stripped colour code is redacted", () => {
+    const hex = "a1".repeat(32);
+    assertEquals(redactText(hex + "\x1b[0mfoo"), "[REDACTED]foo");
+});
+
+Deno.test("two 64-hex credentials joined by a stripped colour code are both redacted", () => {
+    const first = "a1".repeat(32);
+    const second = "b2".repeat(32);
+    assertEquals(
+        redactText(first + "\x1b[0m" + second),
+        "[REDACTED][REDACTED]",
+    );
+});
+
+Deno.test("a 64-hex credential after the tput sgr0 charset reset is redacted", () => {
+    const hex = "c3".repeat(32);
+    assertEquals(redactText("key \x1b(B\x1b[m" + hex + " end"), "key [REDACTED] end");
+    assertEquals(redactText("\x1b)0\x1b7" + hex + "\x1b8"), "[REDACTED]");
+    assertEquals(redactText("x\x1b]0;title\x07" + hex), "x]0;title\x07[REDACTED]");
+});
+
+Deno.test("a GitHub token after a colour code that follows a word is redacted", () => {
+    const token = "ghp_" + "A".repeat(36);
+    assertEquals(redactText("got\x1b[32m" + token + "\x1b[0m"), "got[REDACTED]");
+});
+
+Deno.test("plain output without escapes passes through byte for byte, CRLF included", () => {
+    const plain = "line one\r\nline two: done\r\n\r\nsha 1234\n";
+    assertEquals(redactText(plain), plain);
+});

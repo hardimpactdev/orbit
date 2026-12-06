@@ -255,18 +255,45 @@ function replaceValues(text: string, values: string[]): string {
     );
 }
 
+/*
+ * A terminal escape sequence: a CSI sequence (colour and cursor codes), a designation such as
+ * the charset reset `ESC ( B` that `tput sgr0` prints, or a two-byte sequence such as `ESC 7`.
+ * `ESC ]`, `ESC P`, `ESC X`, `ESC ^` and `ESC _` open a string whose text stays; only the ESC goes.
+ */
+// deno-lint-ignore no-control-regex
+const ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-OQ-WYZ\\`-~])/g;
+
+/** Free-standing 64-character hex strings, the format of Pi and model-router credentials. */
+const replaceHex = (text: string): string =>
+    text.replace(/(?<![A-Za-z0-9])[a-fA-F0-9]{64}(?![A-Za-z0-9])/g, REDACTED);
+
+/** Bare GitHub tokens and JSON Web Tokens. */
+function replaceTokens(text: string): string {
+    // The installation token has dots and dashes after `ghs_`, and a console error box wraps it over padded lines; a continuation is a piece with the box margin on both sides, so plain output after a token stays.
+    text = text.replace(
+        /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}(?:[ \t]{2,}\r?\n[ \t]{2,}[A-Za-z0-9_.-]+(?=[\"']?[ \t]{2,}(?:\r?\n|$))){0,6}|github_pat_[A-Za-z0-9_]{20,})/g,
+        REDACTED,
+    );
+    return text.replace(
+        /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
+        REDACTED,
+    );
+}
+
 /** Credential shapes first, then the values of secret-named fields. */
 function replacePatterns(raw: string, credentialHex: boolean): string {
-    // Terminal escape sequences carry no evidence. Strip them first: the `m` that ends a
-    // colour code would otherwise defeat the word boundary of the rules below.
-    // deno-lint-ignore no-control-regex
-    let text = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
-    if (credentialHex) {
-        text = text.replace(
-            /(?<![A-Za-z0-9])[a-fA-F0-9]{64}(?![A-Za-z0-9])/g,
-            REDACTED,
-        );
+    // Terminal escape sequences carry no evidence, and the letter that ends one would defeat
+    // the word boundary of the rules below. Yet each one is a boundary: stripping it can join
+    // a token to the word on either side. So fixed-shape tokens are matched first with every
+    // sequence cut to a bare ESC, which no token holds, and then every ESC goes. A marker
+    // never matches again, and output without escapes takes the same path as before.
+    let text = raw;
+    if (text.includes("\x1b")) {
+        text = text.replace(ESCAPE, "\x1b");
+        if (credentialHex) text = replaceHex(text);
+        text = replaceTokens(text).replaceAll("\x1b", "");
     }
+    if (credentialHex) text = replaceHex(text);
     text = text.replace(
         /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g,
         REDACTED,
@@ -283,15 +310,7 @@ function replacePatterns(raw: string, credentialHex: boolean): string {
         "$1[REDACTED]@",
     );
     text = text.replace(/\bBearer\s+[A-Za-z0-9._+/=-]+/gi, "Bearer [REDACTED]");
-    // The installation token has dots and dashes after `ghs_`, and a console error box wraps it over padded lines; a continuation is a piece with the box margin on both sides, so plain output after a token stays.
-    text = text.replace(
-        /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}(?:[ \t]{2,}\r?\n[ \t]{2,}[A-Za-z0-9_.-]+(?=[\"']?[ \t]{2,}(?:\r?\n|$))){0,6}|github_pat_[A-Za-z0-9_]{20,})/g,
-        REDACTED,
-    );
-    text = text.replace(
-        /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g,
-        REDACTED,
-    );
+    text = replaceTokens(text);
     return replaceFields(text);
 }
 
