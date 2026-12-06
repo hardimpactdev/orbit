@@ -292,7 +292,9 @@ final readonly class RustNodeRemovalPlan
             $add('verify-dns-catalog', $on, $read('file.read', $file(RouteHostSteps::Catalog), ['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $after['catalog'])]));
             $add('verify-dns-listener', $on, $read('systemd.unit.read', ['unit' => self::DnsListener, 'budget_ms' => self::UnitBudgetMs], ['active_state' => 'active']));
             $add('verify-neighbor-dns', $on, $read('dns.private.query', $dns['neighbor'], $dns['answer']));
-            if ($dns['departing'] !== null) {
+            // A name the private DNS served stops being one it answers for: no authoritative NXDOMAIN follows, and the
+            // records and catalog digests above prove its withdrawal. A name it never served stays an authoritative NXDOMAIN.
+            if ($dns['departing'] !== null && ! $dns['named']) {
                 $add('verify-departing-dns', $on, $read('dns.private.query', $dns['departing'], $dns['missing']));
             }
         }
@@ -303,7 +305,7 @@ final readonly class RustNodeRemovalPlan
      * name's answer before and after from the admitted records, and the live digests the publication is guarded by.
      *
      * @param  array<string,mixed>  $intent
-     * @return array{neighbor: array<string,string>, departing: array<string,string>|null, answer: array<string,mixed>, missing: array<string,mixed>, before: array<string,mixed>, after_records: array{records: string, catalog: string}, live_records: ?string, live_catalog: ?string}|null
+     * @return array{neighbor: array<string,string>, departing: array<string,string>|null, answer: array<string,mixed>, missing: array<string,mixed>, before: array<string,mixed>, named: bool, after_records: array{records: string, catalog: string}, live_records: ?string, live_catalog: ?string}|null
      */
     private function hubDns(Node $node, array $intent, Node $hub): ?array
     {
@@ -332,7 +334,7 @@ final readonly class RustNodeRemovalPlan
         return [
             'neighbor' => ['server' => $hub->wireguard_ip, 'name' => PeerDnsPolicy::PRIVATE_PROBE, 'address' => $neighbor],
             'departing' => $tld === null ? null : ['server' => $hub->wireguard_ip, 'name' => $tld, 'address' => $node->wireguard_ip],
-            'answer' => $answer, 'missing' => $missing, 'before' => $named ? $answer : $missing,
+            'answer' => $answer, 'missing' => $missing, 'before' => $named ? $answer : $missing, 'named' => $named,
             'after_records' => ['records' => $records, 'catalog' => ValidatedData::string($after['catalog'])],
             'live_records' => $digest($live['records']), 'live_catalog' => $digest($live['catalog']),
         ];

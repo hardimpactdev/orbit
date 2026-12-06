@@ -135,7 +135,7 @@ it('runs every departing step, the keys last, before the Hub cut, and only other
     $position = static fn (string $name): int => (int) array_search($name, $names, true);
 
     expect($names)->toContain('keep-public-ssh', 'stop-footprint-unit-0', 'remove-footprint-0', 'remove-footprint-1', 'reload-departing-units',
-        'revoke-key-0', 'revoke-key-1', 'check-footprint-0', 'apply-hub-peers', 'publish-dns', 'verify-departing-dns');
+        'revoke-key-0', 'revoke-key-1', 'check-footprint-0', 'apply-hub-peers', 'publish-dns', 'read-departing-dns');
     $departing = array_values(array_filter($names, fn (string $name): bool => $plan['steps'][$name]['node'] === $this->departing->id));
     $firstHub = min(array_map($position, array_filter($names, fn (string $name): bool => $plan['steps'][$name]['node'] === $this->hub->id)));
     expect(max(array_map($position, $departing)))->toBeLessThan($firstHub)
@@ -146,7 +146,8 @@ it('runs every departing step, the keys last, before the Hub cut, and only other
         ->and($plan['unaddressable'])->toBe(['orbit:task-vms-dns-tcp'])
         // The before records name the departing Node: it answers before the cut and is gone after the publication.
         ->and($plan['steps']['read-departing-dns']['expect']['rcode'])->toBe('NOERROR')
-        ->and($plan['steps']['verify-departing-dns']['expect']['rcode'])->toBe('NXDOMAIN')
+        ->and($plan['steps'])->not->toHaveKey('verify-departing-dns')
+        ->and($plan['steps']['verify-dns-catalog']['expect']['sha256'])->toBe(hash('sha256', "{}\n"))
         ->and($plan['steps']['verify-hub-peers']['expect']['peers'])->not->toHaveKey($this->departingKey);
 });
 
@@ -198,5 +199,5 @@ it('takes the departing name from the catalog suffixes the private DNS listener 
     $plan = app(RustNodeRemovalPlan::class)->plan($this->departing, $intent, offline: false);
 
     expect($plan['steps']['read-departing-dns']['expect']['rcode'])->toBe('NOERROR')
-        ->and($plan['steps']['verify-departing-dns']['expect']['rcode'])->toBe('NXDOMAIN');
+        ->and($plan['steps'])->not->toHaveKey('verify-departing-dns');
 });
