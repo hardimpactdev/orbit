@@ -51,7 +51,7 @@ Draining waits up to 600 seconds for queued send bytes to clear before stopping 
 
 `instance:rollback <instance>` starts the stopped `old` container (`rollback.release_not_retained` if absent), refreshes `.env` and database listeners, runs readiness checks (skipping `public/storage` validation), switches traffic and hands over work, stops the rolled-away live as the new `old`, pauses automatic deploys, and blocks the rolled-away commit. Rollback runs no deploy steps, performs no capacity check, and never restores database data.
 
-An already converted Instance without database listeners, a separate testing environment or scheduled timers can use the opt-in Rust rollback plan. Before serving the retained release, the plan checks the live selector, release inventory, upstream, and sealed guest identities. It keeps the same Instance hold and confirms the selected release from fresh Node observations after handover.
+An already converted Instance without database listeners, a separate testing environment or scheduled timers can use the opt-in Rust rollback plan. Before serving the retained release, the plan checks the live selector, release inventory, upstream, and sealed guest identities. It keeps the same Instance hold and confirms the selected release from fresh Node observations after handover. Before it switches traffic, it reads the retained web unit and each running worker twice, 10 s apart: a unit that systemd restarted between the reads restores the live release with `deployment.not_ready`.
 
 Orbit checks the retained release's full commit and sealed artifact before serving it. The former live release stops after the Route check and connection drain. The final inventory records that release as `old`.
 
