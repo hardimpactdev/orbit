@@ -123,6 +123,9 @@ apps/agent/crates/instance/src/work.rs                              instance:des
 # Swamp code stays uncovered until a proof Node has the Instance pool.
 swamp/proof/instance/migrate.cases.yaml                             instance:migrate
 
+# instance:deploy of a production Instance that the production_release fixture clones, gives its deploy steps and deploys.
+swamp/proof/instance/deploy.cases.yaml                              instance:deploy
+
 # route:destroy on the signed executor, and the Route withdrawal of a clone's destroy. The Swamp withdrawal keeps its own lines below.
 swamp/proof/route/destroy.cases.yaml                                route:destroy
 swamp/proof/route/update.cases.yaml                                 route:update

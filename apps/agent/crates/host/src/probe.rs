@@ -421,15 +421,13 @@ fn init_pid(system: &impl System, at: &At, deadline: Instant) -> Option<u32> {
         return None;
     }
     let seconds = u32::try_from(left.as_secs().saturating_add(1).min(STATE_SECONDS)).unwrap_or(1);
-    let url = format!(
-        "/1.0/instances/{}/state?project={}",
-        at.instance.name,
-        query_value(&at.instance.project)
-    );
     let state: Value = serde_json::from_str(
-        &system
-            .run(seconds, &strings(&[INCUS, "query", "--", &url]))
-            .ok()?,
+        &crate::at::At::query_local(
+            system,
+            Duration::from_secs(u64::from(seconds)),
+            &crate::at::At::named(&at.instance.project, &at.instance.name).state(),
+        )
+        .ok()?,
     )
     .ok()?;
     if state.get("status").and_then(Value::as_str) != Some("Running") {
@@ -442,17 +440,6 @@ fn init_pid(system: &impl System, at: &At, deadline: Instant) -> Option<u32> {
         .filter(|pid| *pid > 1)
 }
 
-/// A query value, percent-encoded but for the unreserved characters.
-fn query_value(value: &str) -> String {
-    value.bytes().fold(String::new(), |mut out, byte| {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
-        }
-        out
-    })
-}
 
 /// Reads the URL until a successful answer meets the expectation, or the budget ends. Reads only: it answers no output, or
 /// with `answer: "body"` the body as `{"body"}`.

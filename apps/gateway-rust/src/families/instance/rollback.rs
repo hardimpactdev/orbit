@@ -9,6 +9,8 @@ use super::stability::{self, Stability};
 use crate::engine::{StepRow, fail};
 
 const INVALID: &str = "deployment.selection_invalid";
+/// The restore switched traffic back, but a restored unit did not stay up.
+const RESTORE_UNSTABLE: &str = "deployment.restore_unstable";
 
 pub(super) fn next(input: &Value, steps: &[StepRow]) -> laravel::Result<Next> {
     if input["rollback_stopping"] == true && !done(steps, "resume-retained") {
@@ -486,10 +488,7 @@ impl Cutover<'_> {
         }) {
             return Ok(Next::Fail("deployment.selection_unconfirmed"));
         }
-        if steps
-            .iter()
-            .any(|step| step.name == "publish-release" && step.first_order_expires_ms.is_some())
-        {
+        if published(steps) {
             let previous_at = guest(self.current);
             let selected_at = guest(self.retained);
             for (index, worker) in workers.iter().enumerate() {
@@ -550,11 +549,23 @@ impl Cutover<'_> {
             if let Some(next) = self.check_public("restore", self.current, routes)? {
                 return Ok(next);
             }
+            // Traffic is back on the live release; its restored units must keep their restart counts.
+            let checked =
+                restore_stability(&self.input["rollback"], steps, &previous_at, policy, web)?;
+            if let Some(next) = restore_verdict(checked, steps, self.retained) {
+                return Ok(next);
+            }
         }
         if !done(steps, "restore-park-retained") {
             return Ok(stop_guest("restore-park-retained", self.retained));
         }
-        self.readback(false, Some(error))
+        let mut next = self.readback(false, Some(error))?;
+        if published(steps)
+            && let Next::FailObserved { result, .. } = &mut next
+        {
+            result["restored"] = json!(true);
+        }
+        Ok(next)
     }
 
     fn drain(&self, at: &Value) -> laravel::Result<Option<Next>> {
@@ -1066,6 +1077,51 @@ fn prepare_units(
     Ok(None)
 }
 
+/// Whether the rollback sent its switch to the retained release, so a failure restores the live one.
+fn published(steps: &[StepRow]) -> bool {
+    steps
+        .iter()
+        .any(|step| step.name == "publish-release" && step.first_order_expires_ms.is_some())
+}
+
+/// The live release's restored units whose recorded state is running must keep their restart counts. Rollbacks admitted
+/// before the stability pair carry no `stability` marker and keep the restore's single route check.
+fn restore_stability(
+    material: &Value,
+    steps: &[StepRow],
+    at: &Value,
+    policy: &[(&str, (bool, bool))],
+    web: (bool, bool),
+) -> laravel::Result<Option<Stability>> {
+    if material["stability"] != true {
+        return Ok(None);
+    }
+    let mut restored = Vec::new();
+    if web.0 {
+        restored.push("orbit-frankenphp.service".to_owned());
+    }
+    restored.extend(
+        policy
+            .iter()
+            .filter(|(_, (active, _))| *active)
+            .map(|(name, _)| (*name).to_owned()),
+    );
+    stability::pair(steps, "restore-live", at, &restored).map(Some)
+}
+
+/// What the restore does after its stability pair: the next read, or on a restart the parked retained release and then
+/// `deployment.restore_unstable`. The retained guest is stopped either way, so a later rollback can select it again.
+fn restore_verdict(checked: Option<Stability>, steps: &[StepRow], retained: &str) -> Option<Next> {
+    match checked {
+        None | Some(Stability::Stable) => None,
+        Some(Stability::Read(next)) => Some(next),
+        Some(Stability::Restarted) if !done(steps, "restore-park-retained") => {
+            Some(stop_guest("restore-park-retained", retained))
+        }
+        Some(Stability::Restarted) => Some(Next::Fail(RESTORE_UNSTABLE)),
+    }
+}
+
 /// The retained web and its running workers must keep their restart counts before the switch. Rollbacks admitted before the
 /// stability pair carry no `stability` marker and keep their single reads.
 fn retained_stability(
@@ -1486,6 +1542,98 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restored_units_must_stay_up_after_the_restore() {
+        let at = guest("instance-17-bbbbbbbbbbbb");
+        let policy = [
+            ("orbit-process-1-worker.service", (true, true)),
+            ("orbit-process-2-cron.service", (false, false)),
+        ];
+        let marked = json!({"stability": true});
+        // A rollback admitted before the pair keeps the restore's single route check.
+        assert!(
+            restore_stability(&json!({}), &[], &at, &policy, (true, true))
+                .unwrap()
+                .is_none()
+        );
+        let Some(Stability::Read(Next::Step { name, spec })) =
+            restore_stability(&marked, &[], &at, &policy, (true, true)).unwrap()
+        else {
+            panic!("expected the first restored read");
+        };
+        assert_eq!(
+            (name.as_str(), &spec["input"]["unit"]),
+            (
+                "restore-live-restarts-0",
+                &json!("orbit-frankenphp.service")
+            )
+        );
+        assert_eq!(spec["input"]["at"], at);
+
+        let running = json!({"active_state": "active", "n_restarts": 0});
+        let mut steps = vec![
+            observed("restore-live-restarts-0", running.clone()),
+            observed("restore-live-restarts-1", running.clone()),
+            observed("restore-live-stable-0", running.clone()),
+        ];
+        let Some(Stability::Read(Next::Step { name, spec })) =
+            restore_stability(&marked, &steps, &at, &policy, (true, true)).unwrap()
+        else {
+            panic!("expected the running worker's second read; the stopped one is not read");
+        };
+        assert_eq!(
+            (name.as_str(), &spec["input"]["unit"]),
+            (
+                "restore-live-stable-1",
+                &json!("orbit-process-1-worker.service")
+            )
+        );
+        let mut looping = steps.clone();
+        looping.push(observed(
+            "restore-live-stable-1",
+            json!({"active_state": "active", "n_restarts": 3}),
+        ));
+        assert!(matches!(
+            restore_stability(&marked, &looping, &at, &policy, (true, true)).unwrap(),
+            Some(Stability::Restarted)
+        ));
+        steps.push(observed("restore-live-stable-1", running));
+        assert!(matches!(
+            restore_stability(&marked, &steps, &at, &policy, (true, true)).unwrap(),
+            Some(Stability::Stable)
+        ));
+        // A web recorded as stopped is not read.
+        let Some(Stability::Read(Next::Step { spec, .. })) =
+            restore_stability(&marked, &[], &at, &policy, (false, false)).unwrap()
+        else {
+            panic!("expected the worker's first read");
+        };
+        assert_eq!(spec["input"]["unit"], "orbit-process-1-worker.service");
+        assert!(RESTORE_UNSTABLE.starts_with("deployment."));
+    }
+
+    #[test]
+    fn an_unstable_restore_parks_the_retained_release_before_it_fails() {
+        let retained = "instance-17-aaaaaaaaaaaa";
+        let Some(Next::Step { name, spec }) =
+            restore_verdict(Some(Stability::Restarted), &[], retained)
+        else {
+            panic!("expected the retained release to be parked first");
+        };
+        assert_eq!(name, "restore-park-retained");
+        assert_eq!(
+            (&spec["input"]["name"], &spec["input"]["state"]),
+            (&json!(retained), &json!("stopped"))
+        );
+        let parked = [observed("restore-park-retained", json!({}))];
+        assert!(matches!(
+            restore_verdict(Some(Stability::Restarted), &parked, retained),
+            Some(Next::Fail(RESTORE_UNSTABLE))
+        ));
+        assert!(restore_verdict(Some(Stability::Stable), &[], retained).is_none());
+        assert!(restore_verdict(None, &[], retained).is_none());
     }
 
     #[test]
