@@ -719,6 +719,11 @@ fn ca_file() -> laravel::Result<String> {
     Ok(format!("{}/ca/root.pem", home.trim_end_matches('/')))
 }
 
+// Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
+crate::firewall_notices::activity_command!("vault:setup");
+crate::firewall_notices::activity_command!("vault:sync");
+crate::firewall_notices::activity_command!("vault:destroy");
+
 #[cfg(test)]
 mod tests {
     use super::*;

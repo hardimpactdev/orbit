@@ -14,6 +14,18 @@ target: gateway
 sources: [gateway]
 parallel: 1
 
+
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  vault-sync:
+    summary: >-
+      As vault, for vault:sync: the Vault fixture and the scheduler stopped, so only the cases start syncs. Apart from vault so the
+      sync cases' items and ledger never meet the setup cases.
+    budget_seconds: 2400
+    setup:
+      - vault_fixture: {}
+      - service: {on: gateway, name: orbit-gateway-schedule.service, state: stop}
+
 fixtures:
   configured:
     summary: The fixture account set up, so a sync can run.

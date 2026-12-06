@@ -191,6 +191,8 @@ fn detect_capture(prefix: DetectPrefix) -> Option<Value> {
     })
 }
 
+crate::families::engine_handler!(ENGINE_HANDLER);
+
 #[cfg(test)]
 mod tests {
     use super::*;
