@@ -79,7 +79,7 @@ Pushes to `main` run under a per-commit concurrency group (`ci-${{ github.workfl
 
 ### Self-hosted shard runners
 
-Self-hosted runners live in the shared `self-hosted, hardimpact, orbit-shard` pool (`slots = 10`, five Sabre and five Shark runners). `tools/ci-runners/setup.sh` provisions each runner with `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, `job-started-hook.sh`, and pinned Deno/Python/Ansible tools.
+Self-hosted runners live in the shared `self-hosted, hardimpact, orbit-shard` pool (`slots = 10`, five Sabre and five Shark runners). `tools/ci-runners/setup.sh` provisions each runner with `ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE`, `job-started-hook.sh`, and pinned Deno/Python/Ansible tools. It also adds a `Restart=on-failure` drop-in, so systemd restarts a runner that crashed or was OOM-killed. Run `setup.sh register <name>` again to give an existing runner the drop-in.
 
 ### Self-hosted fixture shards
 
