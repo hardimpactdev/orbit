@@ -737,7 +737,9 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
         "--property=InvocationID",
         "--property=MainPID",
     ][..];
-    let pid = std::process::id();
+    // A small main process: the test binary itself can outgrow the 256 MiB `max_bytes` cap in a debug build.
+    let mut main = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = main.id();
     let observation = |id| Answer::Out(format!("ActiveState=active\nInvocationID={id}\nMainPID={pid}\n"));
     let input = json!({
         "unit": UNIT, "budget_ms": 10_000, "max_bytes": 268_435_456, "expect_invocation": A
@@ -746,7 +748,7 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
     let output: Value = serde_json::from_str(
         &crate::unit_executable_read(&stable, &input).expect("stable executable"),
     ).unwrap();
-    let expected = crate::sha256(&std::fs::read("/proc/self/exe").unwrap());
+    let expected = crate::sha256(&std::fs::read(format!("/proc/{pid}/exe")).unwrap());
     assert_eq!(output, json!({"active_state":"active","invocation_id":A,"main_pid":pid,"sha256":expected}));
 
     let replaced = Script::new(vec![(properties, observation(A)), (properties, observation(B))]);
@@ -754,4 +756,6 @@ fn executable_read_hashes_the_main_process_and_rechecks_its_invocation() {
 
     let stale = Script::new(vec![(properties, observation(B))]);
     assert_eq!(crate::unit_executable_read(&stale, &input).unwrap_err().code, "unit.executable_unreadable");
+    main.kill().unwrap();
+    main.wait().unwrap();
 }
