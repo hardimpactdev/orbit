@@ -95,7 +95,7 @@ const ExporterFeatures = ['file.download.ensure_expected_digest', 'file.read_con
 
 const ExporterRemovalActions = [...ExporterMemberActions, 'package.ensure', 'systemd.unit.read', 'ufw.rule.list'];
 const ExporterRemovalFeatures = [...ExporterFeatures, 'systemd.unit.read_effective', 'systemd.unit.ensure_expected_identity',
-    'systemd.manager.ensure_native', 'ufw.rule.list_untagged', 'ufw.ensure_rule_tuple', 'http.probe.body'];
+    'systemd.manager.ensure_force', 'systemd.unit.ensure_reset_failed', 'ufw.rule.list_untagged', 'ufw.ensure_rule_tuple', 'http.probe.body'];
 
 it('refuses a member whose executor lacks the host actions, recording nothing and pointing to a converge', function (): void {
     exporterNodes(['file.read', 'ufw.ensure_rule'], []);

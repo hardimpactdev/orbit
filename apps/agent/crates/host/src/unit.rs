@@ -153,10 +153,6 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
         {
             return Err(invalid("expected_identity"));
         }
-        let changes = system.unit_bus()
-            .change_guarded(&input.unit, &identity.fragment_path, &identity.drop_in_paths, input.from_invocation.as_deref(), Duration::from_millis(input.budget_ms))
-            .map_err(|detail| Failure::new("unit.apply_failed", detail))?;
-        return Ok(Ensured { changes, report: None });
     }
     if input.try_restart == Some(true) {
         if input.strict || input.state.is_some() || input.report.is_some() || input.final_stop.is_some() {
@@ -179,6 +175,22 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     plain(system, &input, state)
 }
 
+/// Check the unit source just before taking action. Systemd reads the effective fragment and drop-ins over D-Bus.
+fn check_identity(input: &Input, systemctl: &impl Fn(&[&str]) -> Result<String, String>) -> Result<(), String> {
+    let Some(expected) = &input.expected_identity else { return Ok(()) };
+    let shown = systemctl(&["show", "--property=LoadState,FragmentPath,DropInPaths"])?;
+    let value = |key| shown.lines().find_map(|line| {
+        let (field, value) = line.split_once('=')?;
+        (field == key).then_some(value)
+    });
+    if value("LoadState") != Some("loaded") || value("FragmentPath") != Some(expected.fragment_path.as_str())
+        || value("DropInPaths") != Some(expected.drop_in_paths.as_str())
+    {
+        return Err(format!("{}: effective unit identity changed", input.unit));
+    }
+    Ok(())
+}
+
 /// The non-strict converge: one deadline, `--no-block` starts and stops, and a poll until the unit has settled.
 fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, Failure> {
     let failed = |detail: String| Failure::new("unit.ensure_failed", detail);
@@ -186,10 +198,10 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
     // The budget bounds the whole action: every call gets at most the time left, and a start or stop does not wait on the
     // unit (`--no-block`); the action polls the unit itself.
     let deadline = system.now() + Duration::from_millis(input.budget_ms);
+    // Each call goes to the host's systemd over its D-Bus API, within the time left.
     let systemctl = |args: &[&str]| {
-        let left = deadline.saturating_duration_since(system.now());
-        let seconds = u32::try_from(left.as_secs() + u64::from(left.subsec_nanos() > 0)).unwrap_or(u32::MAX).max(1);
-        system.run(seconds, &[strings(&["/usr/bin/systemctl"]), strings(args), vec![input.unit.clone()]].concat())
+        let left = deadline.saturating_duration_since(system.now()).max(Duration::from_millis(1));
+        crate::systemd_bus::text(system, &[strings(&["/usr/bin/systemctl"]), strings(args), vec![input.unit.clone()]].concat(), left)
     };
     let settled = || -> Result<(bool, bool, bool, bool), String> {
         loop {
@@ -205,6 +217,7 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
     let want_running = state == State::Running;
     let mut changes = 0;
     let (enabled, running, was_failed, loaded) = settled().map_err(failed)?;
+    check_identity(input, &systemctl).map_err(failed)?;
     if input.reset_failed == Some(true) && was_failed {
         // `reset-failed` clears the failed state and does not start the unit.
         systemctl(&["reset-failed"]).map_err(failed)?;
@@ -269,7 +282,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
     let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
     if input.enabled.is_some() && !input.preserve_enabled && before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
-        let exit = commands.run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
+        let exit = commands.run(&strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
         if exit.code != Some(0) {
             return Err(Failure::new("unit.apply_failed", format!("{}: daemon-reload exited {:?}", input.unit, exit.code)));
         }
@@ -411,18 +424,19 @@ struct UnitCommands<'a, S> {
 }
 
 impl<S: System> UnitCommands<'_, S> {
-    fn run(&self, argv: Vec<String>, code: &'static str) -> Result<crate::Exit, Failure> {
+    fn run(&self, argv: &[String], code: &'static str) -> Result<crate::Exit, Failure> {
         let limit = Duration::from_millis(self.input.budget_ms);
-        let argv = match self.at {
-            Some(at) => at.exec(limit, &argv),
-            None => argv,
-        };
-        self.system.run_for(limit, &argv).map_err(|detail| Failure::new(code, detail))
+        match self.at {
+            Some(at) => self.system.run_for(limit, &at.exec(limit, argv)),
+            // On the Node the call goes to systemd's D-Bus API; a blocking start, stop or try-restart waits for its job.
+            None => self.system.unit_bus().systemctl(argv, limit),
+        }
+        .map_err(|detail| Failure::new(code, detail))
     }
 
     fn systemctl(&self, args: &[&str], code: &'static str) -> Result<String, Failure> {
         let unit = &self.input.unit;
-        let exit = self.run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(), code)?;
+        let exit = self.run(&[strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(), code)?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
             Some(124 | 137) => Err(Failure::new(code, format!("{unit}: systemctl {} outlasted {} ms", args[0], self.input.budget_ms))),
@@ -482,6 +496,8 @@ fn try_restart(system: &impl System, input: &Input, invocation: &str, at: Option
                 format!("{}: LoadState={} ActiveState={} InvocationID={}", input.unit, held.load, held.active, held.invocation),
             ));
         }
+        check_identity(input, &|args| systemctl(args, "unit.apply_failed").map_err(|error| error.detail))
+            .map_err(|detail| Failure::new("unit.apply_failed", detail))?;
         systemctl(&["try-restart"], "unit.apply_failed")?;
         changes += 1;
     }
@@ -532,8 +548,6 @@ struct ManagerInput {
     /// Run one explicit reload without inferring whether it is needed from the loaded units.
     #[serde(default)]
     force: bool,
-    #[serde(default)]
-    native: bool,
 }
 
 /// One exposed variable in the system manager's environment.
@@ -642,22 +656,16 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
         return Err(invalid("at requires force: true"));
     }
     let limit = Duration::from_millis(input.budget_ms);
-    if input.native {
-        if at.is_some() || !input.force || input.files.is_some() {
-            return Err(invalid("native reload requires force on the Node"));
-        }
-        system.unit_bus().reload(limit).map_err(|detail| Failure::new("manager.ensure_failed", detail))?;
-        return Ok(1);
-    }
-    let execute = |argv: &[String]| {
-        let exit = system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?;
-        match exit.code {
-            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
-            Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("manager command outlasted {} ms", input.budget_ms))),
-            _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
-        }
+    let answered = |exit: crate::Exit| match exit.code {
+        Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
+        Some(124 | 137) => Err(Failure::new("manager.ensure_failed", format!("manager command outlasted {} ms", input.budget_ms))),
+        _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
     };
-    let run = |argv: &[&str]| execute(&strings(argv));
+    // Inside a guest `systemctl` runs there; on the Node the manager answers over its D-Bus API.
+    let execute = |argv: &[String]| answered(system.run_for(limit, argv).map_err(|error| Failure::new("manager.ensure_failed", error))?);
+    let run = |argv: &[&str]| {
+        answered(system.unit_bus().systemctl(&strings(argv), limit).map_err(|error| Failure::new("manager.ensure_failed", error))?)
+    };
     if let Some(at) = at {
         let state = At::query_local(system, limit, &at.state()).map_err(|error| Failure::new("manager.ensure_failed", error))?;
         at.running(&state).map_err(|error| Failure::new("manager.ensure_failed", error))?;

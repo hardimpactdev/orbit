@@ -26,7 +26,7 @@ final readonly class RustMetricsExporterRemoval
         'systemd.unit.ensure', 'systemd.manager.ensure', 'ufw.rule.list', 'ufw.ensure_rule'];
 
     private const array MemberFeatures = ['file.read_content', 'systemd.unit.read_effective',
-        'systemd.unit.ensure_expected_identity', 'systemd.manager.ensure_native',
+        'systemd.unit.ensure_expected_identity', 'systemd.unit.ensure_reset_failed', 'systemd.manager.ensure_force',
         'ufw.rule.list_untagged', 'ufw.ensure_rule_tuple'];
 
     private const array ScraperActions = ['file.read', 'file.ensure', 'file.overwrite_in_place', 'file.delete_if_digest',
@@ -138,7 +138,7 @@ final readonly class RustMetricsExporterRemoval
                     $steps['verify-unit-file-'.$index] = self::step('file.read', ['path' => $path], ['sha256' => $owned[$path]]);
                 }
                 $steps['stop-unit-'.$index] = self::step('systemd.unit.ensure', [
-                    'unit' => $unit, 'enabled' => false, 'state' => 'stopped', 'budget_ms' => 30_000,
+                    'unit' => $unit, 'enabled' => false, 'state' => 'stopped', 'budget_ms' => 30_000, 'reset_failed' => true,
                     'expected_identity' => array_intersect_key($observed, array_flip(['fragment_path', 'drop_in_paths'])),
                 ]);
             } elseif (! $missing && ($unit !== $packageService || ! $stockService)) {
@@ -161,7 +161,7 @@ final readonly class RustMetricsExporterRemoval
         }
 
         // Even when all the files are gone, a failed previous run may have left systemd's old configuration loaded.
-        $steps['reload-systemd'] = self::step('systemd.manager.ensure', ['reloaded' => true, 'force' => true, 'native' => true, 'budget_ms' => 30_000]);
+        $steps['reload-systemd'] = self::step('systemd.manager.ensure', ['reloaded' => true, 'force' => true, 'budget_ms' => 30_000]);
         if ($packagePresent && ! $removePackage && $stockService && ($packaged['active_state'] ?? null) === 'active'
             && ($packaged['drop_in_paths'] ?? null) === MetricsFootprint::ExporterDropIn && isset($owned[MetricsFootprint::ExporterDropIn])) {
             $steps['refresh-packaged-service'] = self::step('systemd.unit.ensure', [
