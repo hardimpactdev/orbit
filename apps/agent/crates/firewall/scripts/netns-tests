@@ -1,13 +1,32 @@
 #!/usr/bin/env bash
-# Runs the firewall crate's network-namespace tests (tests/netns.rs) as root in a private mount and network namespace,
-# with /run on a tmpfs, so their namespaces and tables never reach the host's firewall. Needs sudo, unshare, ip, nft,
-# and wg for the WireGuard test. Extra arguments go to the test binary, such as a test name.
+# Runs each firewall kernel test as root in private network, mount and PID namespaces.
+# Usage: netns-tests [test-name-substring]
+# Needs sudo, unshare, GNU timeout, ip, nft, and wg for the WireGuard test.
 set -euo pipefail
+if (( $# > 1 )) || [[ ${1:-} == -* ]]; then
+    echo "Usage: netns-tests [test-name-substring]" >&2
+    exit 2
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 bin=$(cargo test --locked -q -p orbit-executor-firewall --test netns --no-run --message-format=json \
     | jq -r 'select(.executable != null and .target.name == "netns") | .executable' | tail -n 1)
 [[ -x $bin ]] || { echo "netns-tests: no test binary" >&2; exit 1; }
-# shellcheck disable=SC2016
-exec sudo -n unshare --mount --net --propagation private -- \
-    bash -c 'mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ORBIT_FIREWALL_NETNS=1 exec "$0" --ignored --test-threads=1 "$@"' \
-    "$bin" "$@"
+tests=$("$bin" --ignored --list --format terse "$@" | sed -n 's/: test$//p')
+[[ -n $tests ]] || { echo "netns-tests: no matching tests" >&2; exit 1; }
+
+parent_netns=$(readlink /proc/self/ns/net)
+test_timeout=30s
+while IFS= read -r test; do
+    echo "netns-tests: $test (limit $test_timeout)"
+    # Timeout signals only unshare. When it dies, --kill-child kills PID 1 and the kernel reaps the
+    # test's processes. Its private /run holds both the named namespace mounts and the test state.
+    # shellcheck disable=SC2016
+    sudo -n timeout --foreground --verbose --signal=KILL "$test_timeout" \
+        unshare --mount --propagation private --net --pid --fork --kill-child --mount-proc -- \
+        bash -euc '
+            mount -t tmpfs tmpfs /run
+            mkdir -p /run/netns
+            export ORBIT_FIREWALL_PARENT_NETNS="$1" TMPDIR=/run
+            exec "$2" --ignored --exact --show-output "$3"
+        ' netns-test "$parent_netns" "$bin" "$test"
+done <<< "$tests"
