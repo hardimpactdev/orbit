@@ -1570,7 +1570,7 @@ def vault_facts(run, args):
     time, the last error, the sealed snapshots, with `operation` an Operation's owner and status, with `activity: latest` the newest
     vault:setup Activity row, and `leaks`: where a fixture secret or a `wrong` text appears in the Gateway's tables, journal, kept
     Reverb events or logs. `vault_items` counts the ciphers the fixture account's organization holds in Vaultwarden, live or trashed,
-    read from its own store on app-dev. `expect` checks paths of those facts. No secret leaves the guests."""
+    and `vault_devices` the devices it logged in from, read from its own store on app-dev. `expect` checks paths of those facts. No secret leaves the guests."""
     wrong = [str(text) for text in args.get('wrong') or []]
     request = {'wrong': wrong, **{key: args[key] for key in ('operation', 'activity') if key in args}}
     command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
@@ -1586,19 +1586,22 @@ def vault_facts(run, args):
     if scan.returncode or not found:
         raise Infra(f'vault_facts: the leak scan failed: exit {scan.returncode}, {(scan.stderr or scan.stdout).strip()[-300:]}')
     facts['leaks'] = {'tables': facts.get('leaks'), **found}
-    items = run.fleet.sh(fleet_module.VAULT_NODE, shlex.join(['python3', '-I', '-c', VAULT_ITEMS, fleet_module.VAULT_DATA + '/db.sqlite3']), timeout=60)
-    facts['vault_items'] = int(items.stdout.strip()) if items.returncode == 0 and items.stdout.strip().isdigit() else None
+    store = run.fleet.sh(fleet_module.VAULT_NODE, shlex.join(['python3', '-I', '-c', VAULT_ITEMS, fleet_module.VAULT_DATA + '/db.sqlite3']), timeout=60)
+    counts = json_line(store.stdout.strip()) if store.returncode == 0 and store.stdout.strip() else {}
+    facts['vault_items'], facts['vault_devices'] = counts.get('items'), counts.get('devices')
     run.calls += 1
     run.evidence_text(f'vault-facts-{run.calls}.json', json.dumps({'request': request, 'facts': facts}, indent=2))
     return check_json(facts, args.get('expect') or [])
 
 
-# The ciphers of every organization in the planted Vaultwarden's own SQLite store, live and trashed: the fixture account has one
-# organization and Orbit's setup probe is its only writer, so a setup that cleans up leaves none.
+# From the planted Vaultwarden's own SQLite store: the ciphers of every organization, live and trashed (the fixture account has one
+# organization and Orbit's setup probe is its only writer, so a setup that cleans up leaves none), and the devices the account
+# logged in from (the seed's, and Orbit's one stored device however often it logs in).
 VAULT_ITEMS = r"""
-import sqlite3, sys
+import json, sqlite3, sys
 database = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)
-print(database.execute('SELECT count(*) FROM ciphers WHERE organization_uuid IS NOT NULL').fetchone()[0])
+print(json.dumps({'items': database.execute('SELECT count(*) FROM ciphers WHERE organization_uuid IS NOT NULL').fetchone()[0],
+                  'devices': database.execute('SELECT count(*) FROM devices').fetchone()[0]}))
 """
 
 
