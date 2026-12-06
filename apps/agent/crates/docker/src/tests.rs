@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_ensure, container_read, container_restart, image_ensure, promtool_validate,
+    container_ensure, container_read, container_restart, image_ensure, image_pull, promtool_validate,
     volume_ensure, volume_read, Attempt,
 };
 
@@ -75,6 +75,10 @@ struct State {
     images: BTreeMap<String, HeldImage>,
     /// When set, a pull answers this error in the stream and stores nothing.
     pull_error: Option<String>,
+    /// The registry's tags: `name:tag` to the manifest digest a pull of that tag fetches.
+    registry: BTreeMap<String, String>,
+    /// The tags Docker holds locally: `name:tag` to the `name@digest` key of its image.
+    local_tags: BTreeMap<String, String>,
     /// The body of each container create, so a test can see an env value reached Docker and nowhere else.
     create_bodies: Vec<String>,
     requests: Vec<String>,
@@ -703,12 +707,24 @@ fn image_route(state: &mut State, method: &str, rest: &str, query: &str) -> (u16
             return (200, Some(json!({"error": message})));
         }
         let name = query_param(query, "fromImage").unwrap_or_default();
-        let digest = query_param(query, "tag").unwrap_or_default();
-        if name.is_empty() || digest.is_empty() {
+        let tag = query_param(query, "tag").unwrap_or_default();
+        if name.is_empty() || tag.is_empty() {
             return (400, Some(json!({"message": "fromImage"})));
         }
+        let digest = if tag.starts_with("sha256:") {
+            tag.clone()
+        } else {
+            match state.registry.get(&format!("{name}:{tag}")) {
+                Some(digest) => digest.clone(),
+                None => return (200, Some(json!({"error": "manifest unknown"}))),
+            }
+        };
+        let key = format!("{name}@{digest}");
+        if !tag.starts_with("sha256:") {
+            state.local_tags.insert(format!("{name}:{tag}"), key.clone());
+        }
         state.images.retain(|_, image| image.name != name);
-        state.images.insert(format!("{name}@{digest}"), HeldImage { name, id: digest.clone(), volumes: Vec::new() });
+        state.images.insert(key, HeldImage { name, id: digest.clone(), volumes: Vec::new() });
         return (200, Some(json!({"status": "Pull complete", "id": digest})));
     }
     if method == "GET" && rest == "/json" {
@@ -734,6 +750,9 @@ fn image_route(state: &mut State, method: &str, rest: &str, query: &str) -> (u16
 /// A repository reference is that key. A bare digest is the local image id, as on the classic store.
 fn lookup_image<'state>(state: &'state State, reference: &str) -> Option<&'state HeldImage> {
     if let Some(found) = state.images.get(reference) {
+        return Some(found);
+    }
+    if let Some(found) = state.local_tags.get(reference).and_then(|key| state.images.get(key)) {
         return Some(found);
     }
     if reference.starts_with("sha256:") {
@@ -3394,4 +3413,42 @@ fn an_image_without_create_or_parity_is_still_refused() {
     let order = json!({"socket": fake.socket, "name": "web-1", "state": "running", "timeout_seconds": 3, "image": DIGEST});
     assert_eq!(ensure_code(&order), Err("docker.input_invalid"));
     assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+fn pull_order(fake: &Fake, image: &str) -> Value {
+    json!({"socket": fake.socket, "image": image, "timeout_seconds": 3})
+}
+
+fn publish_tag(fake: &Fake, tag: &str, digest: &str) {
+    fake.state.lock().expect("state").registry.insert(tag.to_owned(), digest.to_owned());
+}
+
+#[test]
+fn a_tag_pull_answers_the_pinned_digest_and_a_moved_tag_pulls_again() {
+    let fake = Fake::new();
+    publish_tag(&fake, "redis:7", DIGEST);
+    assert_eq!(image_pull(&pull_order(&fake, "redis:7")).unwrap(), json!({"changes": 1, "reference": format!("redis@{DIGEST}")}));
+    assert_eq!(image_pull(&pull_order(&fake, "redis:7")).unwrap(), json!({"changes": 0, "reference": format!("redis@{DIGEST}")}));
+    publish_tag(&fake, "redis:7", OTHER_DIGEST);
+    assert_eq!(image_pull(&pull_order(&fake, "redis:7")).unwrap(), json!({"changes": 1, "reference": format!("redis@{OTHER_DIGEST}")}));
+    assert_eq!(pulls(&fake).len(), 3, "every order asks the registry");
+}
+
+#[test]
+fn a_digest_pull_answers_that_digest() {
+    let fake = Fake::new();
+    let pinned = format!("redis@{DIGEST}");
+    assert_eq!(image_pull(&pull_order(&fake, &pinned)).unwrap(), json!({"changes": 1, "reference": pinned}));
+}
+
+#[test]
+fn a_refused_pull_or_a_bad_reference_is_a_typed_error() {
+    let fake = Fake::new();
+    let code = |image: &str| image_pull(&pull_order(&fake, image)).map_err(|failure| failure.code);
+    assert_eq!(code("redis:missing"), Err("docker.pull_failed"));
+    for bad in ["redis:", "Redis:1", "redis@sha256:00", "../redis:1"] {
+        assert_eq!(code(bad), Err("docker.input_invalid"), "{bad}");
+    }
+    assert!(image_pull(&json!({"socket": fake.socket, "image": "redis:7", "timeout_seconds": 3, "extra": 1})).is_err());
+    assert!(fake.state.lock().expect("state").images.is_empty());
 }
