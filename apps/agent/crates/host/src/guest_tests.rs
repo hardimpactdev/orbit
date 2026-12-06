@@ -342,10 +342,19 @@ fn file_read_sealed_at_reads_only_a_plain_file_through_the_verified_parent() {
     let read = |path: &str| file_read(&made, &sealed(path)).map(|read| serde_json::to_string(&read).expect("JSON")).map_err(|failure| (failure.code, failure.detail));
     let secret = "DB_PASSWORD=marker-7f3a\n";
     std::fs::write(made.guest("/srv/.env"), secret).expect("the file");
+    // The instance maps its uid and gid 1000 to the file's host owner.
+    let meta = std::fs::metadata(made.guest("/srv/.env")).expect("the file");
+    made.write("/proc/4242/uid_map", format!("1000 {} 1\n", meta.uid()).as_bytes());
+    made.write("/proc/4242/gid_map", format!("1000 {} 1\n", meta.gid()).as_bytes());
     let answer = read("/srv/.env").expect("sealed");
     assert!(answer.contains("\"sealed\":") && !answer.contains("marker-7f3a") && !answer.contains("base64"), "{answer}");
     let opened = super::row2_tests::open(&answer);
     assert_eq!(opened, secret.as_bytes());
+    // The answer names the file's owner and group as the instance sees them, and its mode, so a caller can require the owner
+    // as a Node guard does.
+    let fields: serde_json::Value = serde_json::from_str(&answer).expect("JSON");
+    assert_eq!((fields["uid"].as_u64(), fields["gid"].as_u64()), (Some(1000), Some(1000)), "{answer}");
+    assert_eq!(fields["mode"], format!("{:04o}", meta.mode() & 0o7777));
     assert_eq!(read("/srv/missing"), Ok(json!({"state": "absent"}).to_string()));
     // A link at the path, to a file inside or out, a folder, a FIFO and a file past 1 MiB are refused, quoting nothing.
     std::os::unix::fs::symlink("/srv/.env", made.guest("/srv/linked")).expect("a link");

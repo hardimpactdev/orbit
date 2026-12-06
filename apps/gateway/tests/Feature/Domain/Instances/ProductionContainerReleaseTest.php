@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Engine\MachineBus;
 use App\Actions\Instances\ListInstanceReleasesAction;
 use App\Actions\Instances\StartInstanceDeployAction;
 use App\Actions\Instances\StartInstanceEnvironmentImportAction;
@@ -324,9 +325,24 @@ describe('production container deployments', function (): void {
         $schedule = app(ScheduleTargetResolver::class)->placement(ScheduleTargetType::Instance, $instance->id);
         expect($schedule->container)->toBe($target)->and($schedule->workingDirectory)->toBe('/srv/workspace/current')
             ->and($schedule->user)->toBe('orbit');
+        config(['orbit.rust_families' => 'instance', 'orbit.rust_socket' => '/test/rust.sock', 'orbit.rust_engine_socket' => '/test/engine.sock',
+            'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+        $bus = $this->mock(MachineBus::class);
+        $bus->shouldReceive('nodeFeatures')->with($instance->node_id)->andReturn([]);
+        $bus->shouldReceive('nodeActions', 'nodeTargetActions')->with($instance->node_id)->andReturn(['account.read', 'file.read', 'incus.instance.read']);
+        expect(fn () => app(StartInstanceEnvironmentImportAction::class)->execute($instance, true))
+            ->toThrow(fn (ResourceOperationException $exception) => expect($exception->errorCode)->toBe('env.executor_unavailable'));
+        expect(Operation::query()->where('kind', 'instance.env_import')->exists())->toBeFalse();
+        $bus = $this->mock(MachineBus::class);
+        $bus->shouldReceive('nodeFeatures')->with($instance->node_id)->andReturn(['file.read_at', 'file.read_sealed', 'file.read_link_revision', 'file.read_content']);
+        $bus->shouldReceive('nodeActions', 'nodeTargetActions')->with($instance->node_id)->andReturn(['account.read', 'file.read', 'incus.instance.read']);
+        $bus->shouldReceive('publishStart')->once();
         $import = app(StartInstanceEnvironmentImportAction::class)->execute($instance, true);
+        expect($import->input)->toMatchArray(['replace' => true, 'production_control' => $target,
+            'direct_import' => ['node_id' => $instance->node_id, 'base' => '/srv/workspace/current', 'user' => 'orbit']])
+            ->and($import->state['engine'])->toMatchArray(['owner' => 'rust', 'instance_plan' => 'instance.env_import.host'])
+            ->and($import->state)->not->toHaveKey('swamp_start');
         $projection = app(NativeInstanceEnvironmentImportProjection::class);
-        expect($projection->input($import)['intent'])->toMatchArray(['base' => '/srv/workspace/current', 'user' => 'orbit', 'production_control' => $target]);
         $import->update(['lock_key' => null, 'status' => 'succeeded']);
         $sync = app(StartInstanceEnvironmentSyncAction::class)->execute($instance);
         expect($sync->input['production_control'])->toBe($target)
