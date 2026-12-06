@@ -357,8 +357,14 @@ final readonly class DirectOperation
     public function definition(string|Operation $kind, ?int $version = null): ?array
     {
         if ($kind instanceof Operation) {
+            // A Gateway job may retain a projector for runs bound before it moved off Swamp.
+            if (OperationKinds::gatewayJob($kind->kind) && ! isset($kind->state['swamp_run_id'])) {
+                return null;
+            }
             $version = OperationVersions::pinned($kind);
             $kind = $kind->kind;
+        } elseif (OperationKinds::gatewayJob($kind)) {
+            return null;
         }
 
         return $version === null ? ($this->definitions[$kind] ?? null) : ($this->versions[$kind][$version] ?? null);

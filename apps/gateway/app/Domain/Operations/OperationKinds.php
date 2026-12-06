@@ -93,7 +93,7 @@ final readonly class OperationKinds
     {
         $direct = app(DirectOperation::class);
 
-        return $direct->definitions() + array_fill_keys($direct->receiptKinds(), ['receipt_only' => true]) + self::GatewayJobs;
+        return array_replace($direct->definitions() + array_fill_keys($direct->receiptKinds(), ['receipt_only' => true]), self::GatewayJobs);
     }
 
     /** @return array<string,mixed>|null */

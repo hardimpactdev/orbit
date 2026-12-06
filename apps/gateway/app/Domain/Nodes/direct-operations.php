@@ -8,6 +8,7 @@ use App\Domain\Nodes\NodeConvergeProjection;
 use App\Domain\Nodes\NodeRemovalProjection;
 use App\Domain\Nodes\NodeRoleDirectProjection;
 use App\Domain\Nodes\NodeRoleRelocateProjection;
+use App\Domain\Nodes\NodeRoleRemovalProjection;
 use App\Domain\Nodes\NodeSettingsProjection;
 use App\Domain\Nodes\NodeSshAccessProjection;
 use App\Domain\Nodes\WorkerKnownHostsProjection;
@@ -85,4 +86,10 @@ return ['node.add' => [
         ['vault' => 'orbit-control-inputs', 'key_pattern' => '^metrics-role-operation-[1-9][0-9]*$'],
         ['vault' => 'orbit-control-inputs', 'key_pattern' => '^node-role-relocate-operation-[1-9][0-9]*$'],
     ],
+], 'node.role_remove' => [
+    // Rust admits standalone removals. The workflow and selector still serve old Swamp runs.
+    'workflow' => 'node-role-remove',
+    'workflow_inputs' => true,
+    'terminal_result' => ['job' => 'remove', 'step' => 'Confirm role removal', 'native' => true],
+    'projection' => NodeRoleRemovalProjection::class,
 ]];

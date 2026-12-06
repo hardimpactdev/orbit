@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Tasks\TaskCancelIntent;
 use App\Domain\Tasks\TaskExtensionState;
@@ -50,7 +51,10 @@ it('ends a todo task at admission, so the 202 and the next task:show agree', fun
         ->assertJsonPath('data.poll_after_seconds', null);
     $operation = Operation::query()->findOrFail($response->json('data.id'));
 
-    expect($operation->state['swamp_run_id'] ?? null)->toBeNull()->and($operation->lock_key)->toBeNull();
+    expect(DirectOperation::owns($operation))->toBeFalse()
+        ->and($operation->state['swamp_start'] ?? null)->toBeNull()
+        ->and($operation->state['swamp_run_id'] ?? null)->toBeNull()
+        ->and($operation->lock_key)->toBeNull();
     $this->getJson("/api/v1/tasks/{$this->group->id}")->assertOk()
         ->assertJsonPath('data.status', 'cancelled')
         ->assertJsonPath('data.capacity_wait_reason', null)
@@ -85,6 +89,8 @@ it('finishes a no-change maintenance group whose VM is gone at admission, and th
 
     expect($finish->kind)->toBe('tasks.maintenance_finish')
         ->and($finish->status)->toBe(OperationStatus::Succeeded)
+        ->and(DirectOperation::owns($finish))->toBeFalse()
+        ->and($finish->state['swamp_start'] ?? null)->toBeNull()
         ->and($finish->state['swamp_run_id'] ?? null)->toBeNull()
         ->and($this->group->refresh()->status)->toBe(TaskGroupStatus::Completed)
         ->and($this->subtask->refresh()->status)->toBe(TaskStatus::Completed);
