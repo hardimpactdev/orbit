@@ -2,7 +2,7 @@
 export const materializeProgram = String.raw`
 def prerequisites(host,packages):
  host.run(['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=300','update'],root=True,env={'DEBIAN_FRONTEND':'noninteractive'})
- host.run(['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=300','install','--yes','--no-install-recommends','--no-remove','--',*packages],root=True,env={'DEBIAN_FRONTEND':'noninteractive'})
+ host.run(['/usr/bin/apt-get','-o','DPkg::Lock::Timeout=300','install','--yes','--no-upgrade','--no-install-recommends','--no-remove','--',*packages],root=True,env={'DEBIAN_FRONTEND':'noninteractive'})
 
 def composer_materialize(host,data):
  uid,gid=host.account.pw_uid,host.account.pw_gid

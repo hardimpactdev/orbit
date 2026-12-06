@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Extensions\ExtensionStore;
@@ -20,6 +21,8 @@ use App\Infrastructure\AgentView\WebSocketEndpoint;
 use App\Infrastructure\Engine\EngineBus;
 use App\Infrastructure\Engine\RustReceiptSettlement;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
+use App\Infrastructure\Swamp\SwampCommandStep;
+use App\Jobs\Operations\ReconcileSwampOperations;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
@@ -72,6 +75,9 @@ beforeEach(function (): void {
     {
         public bool $reports = true;
 
+        /** @var list<string> */
+        public array $sent = [];
+
         public function ping(): bool
         {
             return true;
@@ -79,6 +85,7 @@ beforeEach(function (): void {
 
         public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
         {
+            $this->sent[] = $name;
             if (str_contains($name, 'KV_NODES')) {
                 $actions = $this->reports ? [ConnRenewalPlan::Action] : ['file.read'];
 
@@ -652,4 +659,16 @@ it('projects a Rust cleanup receipt only for the admitted revision', function ()
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($environment->refresh()->cleanup_completed_version)->toBe(2)
         ->and($operation->result)->toBe(['backend' => 'revoked', 'revoked_sessions' => 0]);
+});
+
+it('lets the reconciler republish the start of a renewal whose start event was lost', function (): void {
+    $environment = renewServer($this->project, renewNode(1), 'lost-start', 2);
+    $operation = app(AdmitConnRenewalAction::class)->execute($environment);
+    expect($operation->state['engine']['start_pending'])->toBeTrue();
+    $this->executor->sent = [];
+
+    app(ReconcileSwampOperations::class)->settleOne($operation->id, app(SwampCommandStep::class), app(ExpireOperationAction::class));
+
+    expect($this->executor->sent)->toBe(['orbit.engine.start'])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Queued);
 });

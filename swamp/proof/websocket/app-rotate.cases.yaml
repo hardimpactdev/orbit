@@ -1,0 +1,298 @@
+# The cases of websocket:app:rotate. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the registry and the attached Instance's
+# stored environment really hold (read from the Gateway's record by tools/swamp-proof-guest/websocket-facts.php; secrets are compared
+# in the guest and never leave it), what Reverb does with the rotated app (a held socket closes with 4201, a new subscription signed
+# with the old secret is refused, one signed with the new secret holds, another app's socket stays open), the Activity row and the
+# Reverb events. The same cases prove the PHP or the Rust Gateway.
+#
+# Every app is made in its setup through POST /api/v1/websocket-apps, and attached through PUT /api/v1/instances/{id}/websocket-apps,
+# the product paths. There is no Node order: the Reverb process on the nested gateway Node pulls the registry revision, closes the
+# rotated app's sockets and reports, and that report closes the Operation. Cases that pause or stop Reverb change state every case
+# shares, so the cases run one at a time, those cases are exclusive and the stopped one runs last.
+command: websocket:app:rotate
+chart: websocket/app-rotate
+target: gateway
+sources: [gateway]
+parallel: 1
+
+uncovered:
+  "case:registry-pending": "Need a required runtime that keeps reporting without applying the revision for 300 s; the PHP closer (CloseWebSocketOperationsAction) owns that failure and its tests cover it."
+  "case:env-owner-unavailable": "Need a second Instance that is not active, attached to the same app; the nested fleet holds one Instance, and making another is an instance:create. The Rust rotation refuses it inside the writer transaction (rotation::validate_owner), which rolls back the first Instance's write."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: rotate-succeeds
+    batch: fresh-fleet
+    covers: [main, succeeded, sockets-closed, old-secret-refused, events, activity]
+    summary: >-
+      A rotation answers 202 in today's shape and the Reverb report closes its Operation as applied under the Rust Gateway. The app
+      keeps its app ID and key with the next credential generation. Its held socket closes with 4201 and a subscription signed with
+      the old secret is refused, while one signed with the new secret holds and another app's socket stays open.
+    setup:
+      - websocket_facts: {serving: true, seconds: 30, expect: [{path: serving, equals: true}]}
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-rotated}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-other}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - websocket_facts: {app: wsr-rotated, save: {key: old_key, app_id: old_app_id, credential_generation: generation}}
+      - websocket_hold: {app: wsr-rotated, as: rotated}
+      - websocket_hold: {app: wsr-other, as: other}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps/wsr-rotated/rotate
+          save: {data.id: op, data.target_id: revision}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: websocket.app_rotate}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: websocket_revision}
+              - {path: data.input.app.name, equals: wsr-rotated}
+              - {path: data.input.app.key, equals: "${old_key}"}
+              - {path: data.input.app.app_id, equals: "${old_app_id}"}
+              - {path: data.input.app.secret, absent: true}
+              - {path: meta.request_id, present: true}
+            operation:
+              - {path: kind, equals: websocket.app_rotate}
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: websocket.app_rotate}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - websocket_facts:
+          app: wsr-rotated
+          since: "${generation}"
+          expect:
+            - {path: generation_delta, equals: 1}
+            - {path: key, equals: "${old_key}"}
+            - {path: app_id, equals: "${old_app_id}"}
+            - {path: secret_sealed, equals: true}
+            - {path: secret_length, equals: 40}
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+      - websocket_facts:
+          held: rotated
+          seconds: 30
+          expect:
+            - {path: closed, equals: true}
+            - {path: code, equals: 4201}
+            - {path: old_secret_refused, equals: true}
+      - websocket_facts: {held: other, expect: [{path: open, equals: true}]}
+      - websocket_facts: {reverb: wsr-rotated, expect: [{path: subscribed, equals: true}]}
+      - api:
+          method: GET
+          path: "activities?command=websocket:app:rotate&limit=5"
+          expect:
+            status: 200
+            json:
+              - {path: "data[0].command", equals: "websocket:app:rotate"}
+              - {path: "data[0].status", equals: succeeded}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "websocket:app:rotate"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "websocket:app:rotate"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: attached-instance
+    batch: fresh-fleet
+    covers: [instances, rollout]
+    summary: >-
+      Rotating an app an Instance uses writes the new secret into that Instance's stored environment in the same transaction, and the
+      Operation input says the Instance needs an env sync and a reload.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-attached}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: GET, path: instances, save: {"data[0].id": instance}, expect: {status: 200}}
+      - api: {method: PUT, path: "instances/${instance}/websocket-apps/wsr-attached", expect: {status: 200}}
+      - websocket_facts: {env: {instance: "${instance}", app: wsr-attached}, expect: [{path: keys_present, equals: true}, {path: secret_matches_app, equals: true}]}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps/wsr-attached/rotate
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.input.app.instance_ids, equals: ["${instance}"]}
+              - {path: data.input.app.instance_rollout.state, equals: configuration_stored}
+              - {path: data.input.app.instance_rollout.instance_ids, equals: ["${instance}"]}
+              - {path: data.input.app.instance_rollout.requires_env_sync, equals: true}
+              - {path: data.input.app.instance_rollout.requires_reload, equals: true}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - websocket_facts:
+          env: {instance: "${instance}", app: wsr-attached}
+          expect:
+            - {path: keys_present, equals: true}
+            - {path: app_id_matches, equals: true}
+            - {path: key_matches, equals: true}
+            - {path: secret_matches_app, equals: true}
+      - websocket_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
+
+  - id: rotate-over-mcp
+    batch: fresh-fleet
+    covers: [main, mcp, succeeded]
+    summary: The MCP tool websocket-app-rotate starts the same Operation, which the Reverb report closes as applied under the Rust Gateway.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-mcp}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+    act:
+      - mcp:
+          tool: websocket-app-rotate
+          arguments: {websocket_app: wsr-mcp}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: websocket.app_rotate}
+              - {path: operation.status, equals: queued}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: status, equals: succeeded}]}
+
+  - id: idempotent-replay
+    batch: fresh-fleet
+    covers: [idempotency]
+    summary: >-
+      The same Idempotency-Key and app answer the first Operation without a second rotation; the key with another app answers 409
+      operation.idempotency_conflict; the key of the app's own create answers 409 websocket.idempotency_conflict.
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          key: wsr-create-key
+          body: {name: wsr-replay}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-replay-other}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api:
+          method: POST
+          path: websocket-apps/wsr-replay/rotate
+          key: wsr-rotate-key
+          save: {data.id: op, data.target_id: revision}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - websocket_facts: {app: wsr-replay, save: {credential_generation: generation}}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps/wsr-replay/rotate
+          key: wsr-rotate-key
+          expect: {status: 202, json: [{path: data.id, equals: "${op}"}]}
+      - api:
+          method: POST
+          path: websocket-apps/wsr-replay-other/rotate
+          key: wsr-rotate-key
+          expect: {status: 409, code: operation.idempotency_conflict}
+      - api:
+          method: POST
+          path: websocket-apps/wsr-replay/rotate
+          key: wsr-create-key
+          expect: {status: 409, code: websocket.idempotency_conflict}
+    expect:
+      - websocket_facts: {app: wsr-replay, expect: [{path: credential_generation, equals: "${generation}"}]}
+      - websocket_facts: {registry: true, expect: [{path: revision, equals: "${revision}"}]}
+
+  - id: superseded
+    batch: fresh-fleet
+    exclusive: true
+    covers: [superseded]
+    summary: >-
+      With Reverb paused (SIGSTOP, a fault and the case's input) right after a fresh report, two rotations A and B are admitted; once
+      Reverb resumes, A fails with websocket.registry_superseded, B succeeds, and the credential generation moved by two.
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-twice}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - websocket_facts: {app: wsr-twice, save: {credential_generation: generation}}
+      - websocket_facts: {serving: true, within: 3, seconds: 40, expect: [{path: serving, equals: true}]}
+      - service: {on: gateway, name: orbit-websocket.service, state: pause}
+    act:
+      - api: {method: POST, path: websocket-apps/wsr-twice/rotate, key: wsr-twice-a, save: {data.id: op_a}, expect: {status: 202}}
+      - api: {method: POST, path: websocket-apps/wsr-twice/rotate, key: wsr-twice-b, save: {data.id: op_b}, expect: {status: 202}}
+      - service: {on: gateway, name: orbit-websocket.service, state: resume}
+    expect:
+      - api:
+          method: GET
+          path: "operations/${op_a}"
+          expect: {status: 200, operation: [{path: status, equals: failed}, {path: error_code, equals: websocket.registry_superseded}]}
+      - api:
+          method: GET
+          path: "operations/${op_b}"
+          expect: {status: 200, operation: [{path: status, equals: succeeded}, {path: error_code, equals: null}]}
+      - websocket_facts: {operation: "${op_a}", expect: [{path: engine_owner, equals: rust}]}
+      - websocket_facts: {app: wsr-twice, since: "${generation}", expect: [{path: generation_delta, equals: 2}]}
+
+  - id: guards
+    batch: fresh-fleet
+    covers: [refused]
+    summary: The gateway app answers 409 websocket.app_reserved and an unknown app 404; neither stores anything.
+    setup:
+      - websocket_facts: {registry: true, save: {revision: before, rotate_operations: operations}}
+    act:
+      - api: {method: POST, path: websocket-apps/gateway/rotate, expect: {status: 409, code: websocket.app_reserved}}
+      - api: {method: POST, path: websocket-apps/wsr-unknown/rotate, expect: {status: 404}}
+    expect:
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: rotate_operations, equals: "${operations}"}
+
+  - id: no-runtime-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers: [refused, no-runtime, instances]
+    summary: >-
+      With Reverb stopped on the nested gateway Node (a fault, the case's input) and no required runtime report in the last 15 s,
+      rotating an app an Instance uses answers 409 websocket.runtime_unavailable with reason no_runtime and stores nothing: the
+      generation, the revision and the Instance's stored secret stay as they were. The reserved app and an unknown app still answer
+      their own codes, and a replay of an earlier keyed rotation still answers its first Operation. Reverb starts again at the end
+      (and in the case's cleanup).
+    setup:
+      - api: {method: POST, path: websocket-apps, body: {name: wsr-stays}, expect: {status: 202, operation: [{path: status, equals: succeeded}]}}
+      - api: {method: GET, path: instances, save: {"data[0].id": instance}, expect: {status: 200}}
+      - api: {method: PUT, path: "instances/${instance}/websocket-apps/wsr-stays", expect: {status: 200}}
+      - api:
+          method: POST
+          path: websocket-apps/wsr-stays/rotate
+          key: wsr-earlier-key
+          save: {data.id: earlier}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - service: {on: gateway, name: orbit-websocket.service, state: stop}
+      - websocket_facts: {serving: false, seconds: 40, expect: [{path: serving, equals: false}]}
+      - websocket_facts: {app: wsr-stays, save: {credential_generation: generation}}
+      - websocket_facts: {registry: true, save: {revision: before, rotate_operations: operations}}
+      - websocket_facts: {env: {instance: "${instance}", app: wsr-stays}, expect: [{path: secret_matches_app, equals: true}]}
+    act:
+      - api:
+          method: POST
+          path: websocket-apps/wsr-stays/rotate
+          expect:
+            status: 409
+            code: websocket.runtime_unavailable
+            json: [{path: error.details.reason, equals: no_runtime}]
+      - api: {method: POST, path: websocket-apps/gateway/rotate, expect: {status: 409, code: websocket.app_reserved}}
+      - api: {method: POST, path: websocket-apps/wsr-unknown/rotate, expect: {status: 404}}
+      - api:
+          method: POST
+          path: websocket-apps/wsr-stays/rotate
+          key: wsr-earlier-key
+          expect: {status: 202, json: [{path: data.id, equals: "${earlier}"}]}
+    expect:
+      - websocket_facts: {app: wsr-stays, expect: [{path: credential_generation, equals: "${generation}"}]}
+      - websocket_facts:
+          env: {instance: "${instance}", app: wsr-stays}
+          expect:
+            - {path: keys_present, equals: true}
+            - {path: secret_matches_app, equals: true}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: rotate_operations, equals: "${operations}"}
+      - service: {on: gateway, name: orbit-websocket.service, state: start}
+      - websocket_facts: {serving: true, seconds: 60, expect: [{path: serving, equals: true}]}

@@ -119,7 +119,8 @@ fn serve(stream: UnixStream, script: Script, seen: &Mutex<Seen>, logs: &std::pat
         return;
     }
     if method == "GET" && path == operation {
-        reply(&mut stream, 200, &json!({"type": "sync", "metadata": {"id": OP, "metadata": {"fds": fds}}}));
+        // As Incus does: a read of the operation leaves its websocket secrets out; only the exec's own answer holds them.
+        reply(&mut stream, 200, &json!({"type": "sync", "metadata": {"id": OP, "metadata": {}}}));
         return;
     }
     if method == "GET" && path.starts_with(&format!("{operation}/wait")) {

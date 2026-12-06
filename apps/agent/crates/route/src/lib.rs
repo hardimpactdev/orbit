@@ -165,10 +165,6 @@ impl System for NodeSystem {
     }
 }
 
-pub(crate) fn strings(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| (*value).to_owned()).collect()
-}
-
 /// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
 /// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
 /// Node that names it.

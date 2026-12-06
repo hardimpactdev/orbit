@@ -91,18 +91,16 @@ impl Local {
             "command": command.argv, "environment": {}, "wait-for-websocket": true, "interactive": false,
             "record-output": false, "user": command.uid, "group": command.gid, "cwd": command.cwd,
         });
-        let operation = match server.request("POST", &path, Some(&body))? {
-            Answer::Async(operation) => operation,
-            answer => return Err(Failure::new(API_FAILED, format!("POST {path}: {answer:?}"))),
-        };
-        let id = operation.trim_start_matches("/1.0/operations/");
+        // The websocket secrets come only in this answer: a later read of the operation leaves them out.
+        let (code, envelope) = server.envelope("POST", &path, Some(&body))?;
+        let operation = envelope["operation"].as_str().filter(|_| (200..300).contains(&code) && envelope["type"] == "async")
+            .ok_or_else(|| Failure::new(API_FAILED, format!("POST {path}: HTTP {code} {}", envelope["error"].as_str().unwrap_or("not an async answer"))))?
+            .to_owned();
+        let id = operation.strip_prefix("/1.0/operations/").unwrap_or_default();
         if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
             return Err(Failure::new(API_FAILED, format!("{operation}: an operation id outside its shape")));
         }
-        let fds = match server.request("GET", &operation, None)? {
-            Answer::Sync(metadata) => metadata["metadata"]["fds"].clone(),
-            answer => return Err(Failure::new(API_FAILED, format!("GET {operation}: {answer:?}"))),
-        };
+        let fds = envelope["metadata"]["metadata"]["fds"].clone();
         let open = |fd: &str| {
             let secret = fds[fd].as_str().filter(|secret| !secret.is_empty() && secret.bytes().all(|byte| byte.is_ascii_alphanumeric()))
                 .ok_or_else(|| Failure::new(API_FAILED, format!("{operation}: no secret for websocket {fd}")))?;

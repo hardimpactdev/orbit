@@ -80,8 +80,9 @@ class RenewLane(CloneLane):
                                                         self.container['container_name'], '--', 'runuser', '-u', 'agent', '--', 'env',
                                                         'HOME=/home/agent', program, 'auth', 'session', 'list', '--json', '--base-dir', SERVER_HOME))
         sessions = listed if isinstance(listed, list) else listed.get('sessions', [])
-        gateway = [row for row in sessions if isinstance(row, dict) and row.get('label') == GATEWAY_LABEL
-                   and not row.get('revoked') and not row.get('revokedAt')]
+        # A session names its client as {"client": {"label", "deviceType"}}; a revoked session leaves the list.
+        gateway = [row for row in sessions if isinstance(row, dict) and isinstance(row.get('client'), dict)
+                   and row['client'].get('label') == GATEWAY_LABEL]
         return {'gateway': len(gateway), 'renewal_subjects': sorted(str(row.get('subject')) for row in gateway
                                                                     if str(row.get('subject', '')).startswith('orbit-renew:'))}
 
