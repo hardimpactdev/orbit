@@ -515,6 +515,13 @@ class NodeBackground(Background):
         self.stop()
         super().finish(min(seconds, 5))
 
+    def ended(self):
+        """What the program printed once it has ended on its own, or None while it runs. Its output goes to an unread pipe, so it is
+        read only here, after the end."""
+        if self.process.poll() is None:
+            return None
+        return (self.process.stdout.read() or '').strip()[-400:] if self.process.stdout and not self.process.stdout.closed else ''
+
 
 def incus_guests():
     listed = subprocess.run(['incus', 'list', '--format', 'json'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
