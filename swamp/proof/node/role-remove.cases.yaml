@@ -26,8 +26,8 @@ cases:
     summary: >-
       Removing the websocket role runs on the executor: it stops and removes orbit-websocket.service, withdraws the role's
       publications and deletes the assignment.
+    # No Reverb events: the removal stops the Gateway Node's Reverb, which the events listener reads through.
     setup:
-      - events_listen: {}
       - service: {on: gateway, name: orbit-websocket.service, state: active}
     act:
       - cli: {run: [node:role:remove, "${gateway.id}", websocket, --force], save: {id: op}, expect: {exit: 0, status: succeeded}}
@@ -40,9 +40,6 @@ cases:
             - {path: engine_owner, equals: rust}
             - {path: swamp_run, equals: false}
             - {path: lock_key, equals: null}
-      - events:
-          has:
-            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
 
   - id: role-not-held
     batch: role-remove
