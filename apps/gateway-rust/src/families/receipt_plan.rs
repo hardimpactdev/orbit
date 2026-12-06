@@ -1317,11 +1317,6 @@ fn is_read(spec: &Value) -> bool {
     spec["observe"] == true
         || !spec["expect"].is_null()
         || (spec["action"] == "http.probe" && spec["check_only"] == true)
-        || (spec["success"].is_null()
-            && spec["receipt_expect"].is_null()
-            && spec["action"]
-                .as_str()
-                .is_some_and(|action| reads_outside_journal(action, spec)))
 }
 
 fn target(spec: &Value, node: i64) -> String {
@@ -1637,9 +1632,7 @@ async fn read(
                 Some(receipt_bound::Receipt::Done(output))
             }
             Ok(Some(line))
-                if spec["expect"].is_null()
-                    || spec["observe"] == true
-                    || spec["check_only"] == true =>
+                if project_script || spec["observe"] == true || spec["check_only"] == true =>
             {
                 Some(read_result(spec, &line))
             }
@@ -1995,7 +1988,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn admit_test_plan(kind: &str, action: &str) -> laravel::Result<()> {
+    async fn admit_test_plan(kind: &str, mut spec: Value) -> laravel::Result<()> {
         let db = gateway_db()?;
         db.query("create table operations (id integer primary key, kind text, input text, state text, status text,
             current_step text, cancel_requested_at text, lock_key text, sequence integer default 0,
@@ -2005,11 +1998,11 @@ mod tests {
             budget_ms integer, resend_ms integer, first_sent_ms integer, resend_at_ms integer, done_ms integer,
             output text, error_code text, first_order_expires_ms integer, optional integer default 0,
             on_failure integer default 0, success text, updated_at text)").statement().await?;
+        spec["node"] = json!(1);
+        let action = spec["action"].as_str().unwrap();
         let state = json!({"swamp_run_id":"engine-1","engine":{
             "owner":"rust", "deadline_ms":engine::now_ms() + 120_000,
-            "receipt_plan":{"kind":kind,"fence":"instance:1","steps":{
-                "check":{"action":action,"node":1,"input":{}}
-            }}
+            "receipt_plan":{"kind":kind,"fence":"instance:1","steps":{"check":spec}}
         }});
         db.query(
             "insert into operations (id,kind,input,state,status,lock_key)
@@ -2039,11 +2032,12 @@ mod tests {
     #[tokio::test]
     async fn a_lost_read_receipt_gets_a_fresh_nonce_and_the_plan_completes() -> laravel::Result<()>
     {
-        for action in ["file.read", "instance.work_read"] {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            test_app(&file)
-                .scope(async || {
-                    admit_test_plan("instance.test", action).await?;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        test_app(&file)
+            .scope(async || {
+                admit_test_plan("instance.test", json!({
+                    "action":"file.read", "input":{"path":"/tmp/test"}, "observe":true
+                })).await?;
                     let mut orders = Vec::new();
                     for sends in [1, 2] {
                         advance_with_transport(
@@ -2095,9 +2089,47 @@ mod tests {
                     assert_ne!(orders[0].nonce, orders[1].nonce);
                     Ok::<_, laravel::Error>(())
                 })
+                .await
+    }
+
+    #[tokio::test]
+    async fn a_bare_http_probe_accepts_an_applied_receipt_after_eight_seconds()
+    -> laravel::Result<()> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        test_app(&file)
+            .scope(async || {
+                admit_test_plan("instance.test", json!({
+                "action":"http.probe", "input":{"url":"http://127.0.0.1/health","budget_ms":90_000}
+            })).await?;
+                let db = gateway_db()?;
+                let now = engine::now_ms();
+                db.query("update operations set status='running'")
+                    .statement()
+                    .await?;
+                db.query(
+                    "update operation_engine_steps set status='sent',sends=1,first_sent_ms=?,
+                first_order_expires_ms=?,budget_ms=90000",
+                )
+                .bind(now - 30_000)
+                .bind(now - 22_000)
+                .statement()
                 .await?;
-        }
-        Ok(())
+
+                on_receipt(
+                    1,
+                    json!({"operation":"1:check","action":"http.probe","target":"1",
+                "status":"applied","changes":0}),
+                )
+                .await?;
+
+                let (step, state) = current_plan().await?;
+                assert_eq!(step.status, "done");
+                assert_eq!(step.output.as_deref(), Some("0"));
+                assert_eq!(step.sends, 1);
+                assert_eq!(state["engine"]["receipt_outcome"]["status"], "succeeded");
+                Ok::<_, laravel::Error>(())
+            })
+            .await
     }
 
     async fn unexpected_read(
@@ -2114,7 +2146,7 @@ mod tests {
         for step_expired in [true, false] {
             let file = tempfile::NamedTempFile::new().unwrap();
             test_app(&file).scope(async || {
-                admit_test_plan("instance.test", "file.read").await?;
+                admit_test_plan("instance.test", json!({"action":"file.read","input":{}})).await?;
                 let db = gateway_db()?;
                 let now = engine::now_ms();
                 db.query("update operation_engine_steps set status='sent',sends=1,first_sent_ms=?,resend_at_ms=0,
@@ -2142,7 +2174,7 @@ mod tests {
     -> laravel::Result<()> {
         let file = tempfile::NamedTempFile::new().unwrap();
         test_app(&file).scope(async || {
-            admit_test_plan(seed_copy::KIND, "file.ensure").await?;
+            admit_test_plan(seed_copy::KIND, json!({"action":"file.ensure","input":{}})).await?;
             let db = gateway_db()?;
             let now = engine::now_ms();
             db.query("update operation_engine_steps set status='sent',sends=1,first_sent_ms=?,resend_at_ms=0,
