@@ -174,7 +174,7 @@ mod tests {
         let order = json!({"socket": fake.socket(), "state": "absent", "address": "192.0.2.1:8444",
                            "trust_name": "orbit-proof-seeds", "timeout_ms": 5000});
         assert_eq!(listener_ensure(&order).expect("retired"), 2);
-        assert_eq!(fake.doc("/1.0").unwrap()["config"]["core.https_address"], "");
+        assert!(fake.doc("/1.0").unwrap()["config"].get("core.https_address").is_none());
         assert!(fake.doc("/1.0/certificates/aaaaaaaaaaaaaaaa").is_none());
         assert!(fake.doc("/1.0/certificates/bbbbbbbbbbbbbbbb").is_some());
     }
