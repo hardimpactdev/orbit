@@ -380,13 +380,10 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         .and_then(|fields| fields.remove("expected_id"));
     let input: EnsureInput =
         serde_json::from_value(input).map_err(|error| invalid(&error.to_string()))?;
-    // `stopped` with an expected ID (feature `docker.container.stop_expected`) stops only that run; any other state with an
-    // expected ID is a fenced removal.
-    let fence = match expected_id {
-        Some(Value::String(id)) if input.state == State::Stopped && immutable_id(&id) => Some(id),
-        Some(_) if input.state == State::Stopped => return Err(invalid("expected_id")),
-        Some(expected_id) => return remove_expected(&input, &expected_id),
-        None => None,
+    let fence = match fence(&input, expected_id)? {
+        Fence::Removed(changes) => return Ok(changes),
+        Fence::Stop(id) => Some(id),
+        Fence::None => None,
     };
     check(
         input.socket.as_deref(),
@@ -433,15 +430,7 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         };
     }
 
-    let container = found.ok_or_else(|| {
-        Failure::new(
-            "docker.container_missing",
-            format!("{} is missing", input.name),
-        )
-    })?;
-    if fence.as_deref().is_some_and(|id| container.id != id) {
-        return Err(Failure::new("docker.container_id_mismatch", input.name.clone()));
-    }
+    let container = fenced_run(found, &input.name, fence)?;
     let (want, url) = match (input.state, container.status.as_str()) {
         (State::Running, "running") | (State::Stopped, "exited") => return Ok(0),
         (State::Running, "exited" | "created") => {
@@ -1291,6 +1280,34 @@ pub(crate) fn immutable_id(id: &str) -> bool {
 
 /// A null expected ID asserts absence without deleting anything. A full ID also fences
 /// removal against rename and replacement, and makes a retry verify both selectors.
+/// What an ensure order's `expected_id` asks.
+enum Fence {
+    /// No expected ID.
+    None,
+    /// `stopped` with an expected ID (feature `docker.container.stop_expected`): stop only that run.
+    Stop(String),
+    /// Any other state with an expected ID is a fenced removal, done: its changes.
+    Removed(u32),
+}
+
+/// The container to start or stop: it must be there, and under a fenced stop it must be the expected run.
+fn fenced_run(found: Option<Found>, name: &str, fence: Option<String>) -> Result<Found, Failure> {
+    let container = found.ok_or_else(|| Failure::new("docker.container_missing", format!("{name} is missing")))?;
+    if fence.is_some_and(|id| container.id != id) {
+        return Err(Failure::new("docker.container_id_mismatch", name.to_owned()));
+    }
+    Ok(container)
+}
+
+fn fence(input: &EnsureInput, expected_id: Option<Value>) -> Result<Fence, Failure> {
+    match expected_id {
+        Some(Value::String(id)) if input.state == State::Stopped && immutable_id(&id) => Ok(Fence::Stop(id)),
+        Some(_) if input.state == State::Stopped => Err(invalid("expected_id")),
+        Some(expected_id) => remove_expected(input, &expected_id).map(Fence::Removed),
+        None => Ok(Fence::None),
+    }
+}
+
 fn remove_expected(input: &EnsureInput, expected_id: &Value) -> Result<u32, Failure> {
     if input.state != State::Absent {
         return Err(invalid("expected_id requires state absent"));
