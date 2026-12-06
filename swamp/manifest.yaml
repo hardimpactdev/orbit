@@ -299,6 +299,9 @@ additionalFiles:
   - ansible/tasks/task-copy-base-names.yml
   - ansible/shape-gate-requirements.txt
   - ansible/tasks/node-converge-apt.yml
+  - ansible/tasks/node-converge-apt-budget.yml
+  - ansible/tasks/node-converge-apt-run.yml
+  - ansible/tasks/node-converge-apt-attempt.yml
   - ansible/tasks/node-converge-apt-config.yml
   - ansible/tasks/node-converge-javascript.yml
   - ansible/tasks/node-converge-deno.yml
@@ -314,3 +317,4 @@ additionalFiles:
   - ansible/requirements.yml
   - ansible/build_vars.py
   - ansible/ansible.cfg
+  - ansible/files/play_record.py

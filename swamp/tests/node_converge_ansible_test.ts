@@ -884,3 +884,386 @@ for (const automatic of [true, false]) {
         } finally { await Deno.remove(folder, { recursive: true }); }
     });
 }
+
+/** Stand-ins for `systemd-run` and `systemctl` beside a test's fake apt-get and dpkg. `systemd-run` records its unit's bound and runs the command after `--`,
+ * or only records it when `UNIT_FAILS` is set; `systemctl` records the call and finds no unit. They write `units.log`, which keeps `calls.log` the commands'. */
+async function fakeUnits(folder: string, bin: string) {
+    await Deno.writeTextFile(`${bin}/systemd-run`, `#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+env = dict(os.environ)
+runtime = unit = None
+i = 0
+while i < len(args) and args[i] != "--":
+    if args[i] == "--unit":
+        i += 1
+        unit = args[i]
+    elif args[i].startswith("--property=RuntimeMaxSec="):
+        runtime = args[i].split("=", 2)[2]
+    elif args[i].startswith("--setenv="):
+        key, value = args[i][len("--setenv="):].split("=", 1)
+        env[key] = value
+    i += 1
+command = args[i + 1:]
+with open(${JSON.stringify(`${folder}/units.log`)}, "a") as log:
+    log.write(f"{env.get('CASE_ID', '')}|{unit}|{runtime}|{' '.join(command)}|{time.time()}\\n")
+if env.get("UNIT_FAILS") == "1":
+    sys.stderr.write("Job for unit failed: timeout\\n")
+    sys.exit(1)
+os.execvpe(command[0], command, env)
+`);
+    await Deno.chmod(`${bin}/systemd-run`, 0o755);
+    await Deno.writeTextFile(`${bin}/systemctl`, `#!/bin/sh\necho "systemctl $*" >> '${folder}/systemctl.log'\nexit 5\n`);
+    await Deno.chmod(`${bin}/systemctl`, 0o755);
+}
+/** Points every static import and include of a task tree at its shipped file, so a play can run from a temp folder. */
+function rewriteTaskFiles(node: unknown): unknown {
+    if (Array.isArray(node)) return node.map(rewriteTaskFiles);
+    if (node === null || typeof node !== "object") return node;
+    const record = { ...(node as Record<string, unknown>) };
+    for (const key of ["ansible.builtin.import_tasks", "ansible.builtin.include_tasks"]) {
+        if (typeof record[key] === "string") record[key] = taskPath((record[key] as string).replace(/\.yml$/, ""));
+    }
+    for (const key of ["block", "rescue", "always"]) {
+        if (key in record) record[key] = rewriteTaskFiles(record[key]);
+    }
+    return record;
+}
+
+Deno.test("each apt attempt gets the seconds left before its deadline, and no more attempts than the deadline holds", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        const bin = `${folder}/bin`;
+        await Deno.mkdir(bin);
+        await fakeUnits(folder, bin);
+        const playVars = (await targetPlay()).vars as Record<string, unknown>;
+        const aptTasks = parse(await Deno.readTextFile(taskPath("node-converge-apt"))) as Array<Record<string, unknown>>;
+        const installBlock = aptTasks.find((task) => task.name === "Install what misses its pin")!.block as Array<Record<string, unknown>>;
+        const ubuntuBlock = installBlock.find((task) => task.name === "Download the Ubuntu packages")!;
+        const debBlock = installBlock.find((task) => task.name === "Download the dependencies of the file packages")!;
+        const cases = [
+            // Seconds left to the fetch deadline, the delay between attempts, and the attempts and failing task that follow.
+            { id: "full", remaining: 800, delay: 1, attempts: 3, failed: "Require the apt command to have succeeded" },
+            { id: "no_retry", remaining: 100, delay: 60, attempts: 1, failed: "Require the apt command to have succeeded" },
+            { id: "last_fit", remaining: 70, delay: 30, attempts: 1, failed: "Require the apt command to have succeeded" },
+            { id: "exhausted", remaining: 40, delay: 1, attempts: 0, failed: "Require time for the first attempt" },
+        ];
+        for (const [label, block] of [["ubuntu", ubuntuBlock], ["deb", debBlock]] as const) {
+            await Deno.writeTextFile(`${folder}/units.log`, "");
+            const plays = cases.map((item) => ({
+                name: `${label} ${item.id}`, hosts: "localhost", connection: "local", gather_facts: false,
+                vars: {
+                    software_phase_seconds: playVars.software_phase_seconds, apt_phase_reserve_seconds: playVars.apt_phase_reserve_seconds,
+                    apt_install_reserve_seconds: playVars.apt_install_reserve_seconds, apt_stop_grace_seconds: playVars.apt_stop_grace_seconds,
+                    apt_min_call_seconds: playVars.apt_min_call_seconds, apt_retries: playVars.apt_retries, apt_unit: playVars.apt_unit,
+                    apt_delay: item.delay,
+                    apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}`, CASE_ID: item.id, UNIT_FAILS: "1" },
+                    ubuntu_missing: ["git=1:2.43.0-1"], snapshot_missing: [], deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
+                },
+                tasks: [
+                    { name: "Pin the deadlines", "ansible.builtin.set_fact": { apt_fetch_deadline: `{{ now().timestamp() + ${item.remaining} }}` } },
+                    { name: `Run ${item.id}`, block: [rewriteTaskFiles(block)], rescue: [{
+                        name: `Record ${item.id}`,
+                        "ansible.builtin.copy": { dest: `${folder}/${label}-${item.id}.json`, content: "{{ {'failed_task': ansible_failed_task.name} | to_json }}", mode: "0600" },
+                    }] },
+                ],
+            }));
+            await Deno.writeTextFile(`${folder}/${label}.json`, JSON.stringify(plays));
+            const started = Date.now() / 1000;
+            const result = await new Deno.Command("ansible-playbook", { args: ["-i", "localhost,", `${folder}/${label}.json`],
+                env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default", PATH: `${bin}:${Deno.env.get("PATH")}` }, stdout: "piped", stderr: "piped" }).output();
+            const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr);
+            assertEquals(result.code, 0, output);
+            const lines = (await Deno.readTextFile(`${folder}/units.log`)).trim().split("\n").filter(Boolean).map((line) => line.split("|"));
+            for (const item of cases) {
+                const units = lines.filter((line) => line[0] === item.id);
+                assertEquals(units.length, item.attempts, `${label} ${item.id} attempts`);
+                // Every attempt runs the download in the one unit, bounded by the seconds left less the stop grace: never more than what the
+                // deadline holds, and each shorter than the last by the time the earlier attempts and their delays took.
+                const budgets = units.map((line) => Number(line[2]));
+                for (const [index, budget] of budgets.entries()) {
+                    assertEquals(units[index][1], playVars.apt_unit);
+                    assertEquals(units[index][3].includes("--download-only"), true);
+                    assertEquals(budget <= item.remaining - (playVars.apt_stop_grace_seconds as number), true, `${label} ${item.id} budget ${budget}`);
+                    assertEquals(budget >= (playVars.apt_min_call_seconds as number), true, `${label} ${item.id} budget ${budget}`);
+                    if (index > 0) assertEquals(budget <= budgets[index - 1] - item.delay, true, `${label} ${item.id} budgets ${budgets}`);
+                }
+                if (item.id === "full") assertEquals(budgets[0] > 700, true, `a call that progresses gets the time left, not 200 s: ${budgets[0]}`);
+                const failed = JSON.parse(await Deno.readTextFile(`${folder}/${label}-${item.id}.json`)) as { failed_task: string };
+                assertEquals(failed.failed_task, item.failed, `${label} ${item.id}`);
+            }
+            // A unit an earlier run left behind is ended before each attempt, and the only waits are the 1 s delays of the full case.
+            assertEquals((await Deno.readTextFile(`${folder}/systemctl.log`)).includes(`systemctl stop ${playVars.apt_unit}.service`), true);
+            assertEquals(Date.now() / 1000 - started < 60, true, "the cases that do not retry slept no delay");
+        }
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
+
+Deno.test("an interrupted dpkg configuration is recovered before apt runs so the next converge succeeds", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        const bin = `${folder}/bin`;
+        const updatesDir = `${folder}/dpkg-updates`;
+        const stateFile = `${folder}/dpkg-state.json`;
+        const callsFile = `${folder}/calls.log`;
+        await Deno.mkdir(bin);
+        await Deno.mkdir(updatesDir);
+        await Deno.writeTextFile(stateFile, JSON.stringify({ status: "clean", installed: [] }));
+        await fakeUnits(folder, bin);
+
+        // Stateful fake dpkg: supports --audit and --force-confdef --force-confold --configure -a.
+        await Deno.writeTextFile(`${bin}/dpkg`, `#!/usr/bin/env python3
+import json, os, pathlib, sys
+state_path = pathlib.Path(${JSON.stringify(stateFile)})
+updates_dir = pathlib.Path(${JSON.stringify(updatesDir)})
+calls_path = pathlib.Path(${JSON.stringify(callsFile)})
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+with calls_path.open("a") as f:
+    f.write("dpkg " + " ".join(args) + "\\n")
+if args == ["--audit"]:
+    if state["status"] != "clean":
+        print("The following packages have been unpacked but not yet configured:\\n git\\n")
+    sys.exit(0)
+if "--configure" in args and "-a" in args:
+    for entry in updates_dir.iterdir():
+        if entry.name.isdigit():
+            entry.unlink()
+    if state["status"] == "half-configured":
+        state["status"] = "clean"
+        state["installed"].append("git=1:2.43.0-1")
+        state_path.write_text(json.dumps(state))
+        sys.exit(0)
+    if state["status"] == "unpacked-missing-dep":
+        sys.stderr.write("dpkg: dependency problems prevent configuration of git\\n")
+        sys.exit(1)
+    sys.exit(0)
+sys.stderr.write(f"unexpected dpkg args: {args}\\n")
+sys.exit(2)
+`);
+        await Deno.chmod(`${bin}/dpkg`, 0o755);
+
+        // Stateful fake apt-get: refuses to run if dpkg updates or dirty state remain (except --fix-broken after updates cleared).
+        await Deno.writeTextFile(`${bin}/apt-get`, `#!/usr/bin/env python3
+import json, os, pathlib, sys
+state_path = pathlib.Path(${JSON.stringify(stateFile)})
+updates_dir = pathlib.Path(${JSON.stringify(updatesDir)})
+calls_path = pathlib.Path(${JSON.stringify(callsFile)})
+state = json.loads(state_path.read_text())
+args = sys.argv[1:]
+with calls_path.open("a") as f:
+    f.write("apt-get " + " ".join(args) + "\\n")
+pending_updates = [e for e in updates_dir.iterdir() if e.name.isdigit()]
+if pending_updates:
+    sys.stderr.write("E: dpkg was interrupted, you must manually run 'sudo dpkg --configure -a' to correct the problem.\\n")
+    sys.exit(100)
+if state["status"] != "clean" and "--fix-broken" not in args:
+    sys.stderr.write("E: dpkg was interrupted, you must manually run 'sudo dpkg --configure -a' to correct the problem.\\n")
+    sys.exit(100)
+if "--download-only" in args:
+    sys.exit(0)
+if "--no-download" in args:
+    if "--fix-broken" in args:
+        if state["status"] == "unpacked-missing-dep":
+            state["status"] = "half-configured"
+            state_path.write_text(json.dumps(state))
+        sys.exit(0)
+    if os.environ.get("FAIL_DURING_CONFIGURE") == "1":
+        (updates_dir / "0000").write_text("interrupted transaction\\n")
+        state["status"] = "half-configured"
+        state_path.write_text(json.dumps(state))
+        sys.stderr.write("dpkg: killed mid-configure\\n")
+        sys.exit(100)
+    pkgs = args[args.index("--") + 1:] if "--" in args else []
+    state["installed"].extend(pkgs)
+    state_path.write_text(json.dumps(state))
+    sys.exit(0)
+sys.stderr.write(f"unexpected apt-get args: {args}\\n")
+sys.exit(2)
+`);
+        await Deno.chmod(`${bin}/apt-get`, 0o755);
+
+        const playVars = (await targetPlay()).vars as Record<string, unknown>;
+        const aptTasks = parse(await Deno.readTextFile(taskPath("node-converge-apt"))) as Array<Record<string, unknown>>;
+        const recoveryTasks = aptTasks.filter((task) => [
+            "Inspect dpkg for an interrupted package transaction",
+            "Record whether dpkg needs recovery",
+            "Recover an interrupted dpkg transaction",
+        ].includes(task.name as string));
+        const installBlock = aptTasks.find((task) => task.name === "Install what misses its pin")!.block as Array<Record<string, unknown>>;
+        const aptRuns = installBlock.filter((task) => task["ansible.builtin.include_tasks"] === "node-converge-apt-run.yml");
+
+        const runConverge = async (tasks: unknown[], envExtra: Record<string, string> = {}, extraVars: Record<string, unknown> = {}) => {
+            await Deno.writeTextFile(callsFile, "");
+            const playPath = `${folder}/play.json`;
+            await Deno.writeTextFile(playPath, JSON.stringify([{
+                hosts: "localhost",
+                connection: "local",
+                gather_facts: false,
+                vars: {
+                    software_phase_seconds: playVars.software_phase_seconds,
+                    apt_phase_reserve_seconds: playVars.apt_phase_reserve_seconds,
+                    apt_install_reserve_seconds: playVars.apt_install_reserve_seconds,
+                    apt_stop_grace_seconds: playVars.apt_stop_grace_seconds,
+                    apt_min_call_seconds: playVars.apt_min_call_seconds,
+                    apt_unit: playVars.apt_unit,
+                    apt_retries: playVars.apt_retries,
+                    apt_delay: 1,
+                    apt_poll_seconds: 1,
+                    dpkg_updates_directory: updatesDir,
+                    apt_configured: true,
+                    apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}`, DEBIAN_FRONTEND: "noninteractive", NEEDRESTART_MODE: "l", ...envExtra },
+                    ubuntu_missing: ["git=1:2.43.0-1"],
+                    snapshot_missing: [],
+                    deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
+                    ...extraVars,
+                },
+                tasks: [{ name: "Pin the deadlines", "ansible.builtin.set_fact": { apt_phase_deadline: "{{ now().timestamp() + 800 }}", apt_fetch_deadline: "{{ now().timestamp() + 560 }}" } }, ...(rewriteTaskFiles(tasks) as unknown[])],
+            }]));
+            const result = await new Deno.Command("ansible-playbook", {
+                args: ["-i", "localhost,", playPath],
+                env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default", PATH: `${bin}:${Deno.env.get("PATH")}` },
+                stdout: "piped",
+                stderr: "piped",
+            }).output();
+            const output = new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr);
+            const calls = (await Deno.readTextFile(callsFile)).trim().split("\n").filter(Boolean);
+            const state = JSON.parse(await Deno.readTextFile(stateFile)) as { status: string; installed: string[] };
+            return { code: result.code, output, calls, state };
+        };
+
+        // Pass 1: converge interrupted during configuration of Ubuntu packages leaves dpkg dirty and fails.
+        const interrupted = await runConverge([...recoveryTasks, ...aptRuns], { FAIL_DURING_CONFIGURE: "1" });
+        assertEquals(interrupted.code, 2, interrupted.output);
+        assertMatch(interrupted.output, /TASK \[Install the Ubuntu packages\]/);
+        assertEquals(interrupted.state.status, "half-configured");
+        assertEquals(interrupted.calls.some((line) => line.startsWith("apt-get install --download-only ")), true);
+        assertEquals(interrupted.calls.some((line) => line.startsWith("apt-get install --no-download ")), true);
+
+        // Pass 2: another converge recovers interrupted dpkg first and completes remaining installs cleanly.
+        const recovered = await runConverge([...recoveryTasks, ...aptRuns], {}, { ubuntu_missing: [] });
+        assertEquals(recovered.code, 0, recovered.output);
+        assertEquals(recovered.state.status, "clean");
+        const configureIndex = recovered.calls.findIndex((line) => line === "dpkg --force-confdef --force-confold --configure -a");
+        const firstAptIndex = recovered.calls.findIndex((line) => line.startsWith("apt-get "));
+        assertEquals(configureIndex >= 0 && firstAptIndex > configureIndex, true, `recovery ran before apt: ${JSON.stringify(recovered.calls)}`);
+        assertEquals(recovered.state.installed.includes("git=1:2.43.0-1"), true);
+        assertEquals(recovered.state.installed.includes(`${folder}/caddy.deb`), true);
+
+        // Pass 3: a clean Node skips recovery with zero changes.
+        const clean = await runConverge(recoveryTasks);
+        assertEquals(clean.code, 0, clean.output);
+        assertMatch(clean.output, /changed=0\s/);
+        assertEquals(clean.calls, ["dpkg --audit"]);
+
+        // Pass 4: interrupted unpack missing a dependency falls back to bounded --fix-broken repair and second configure.
+        await Deno.writeTextFile(`${updatesDir}/0000`, "interrupted unpack\n");
+        await Deno.writeTextFile(stateFile, JSON.stringify({ status: "unpacked-missing-dep", installed: [] }));
+        const broken = await runConverge(recoveryTasks);
+        assertEquals(broken.code, 0, broken.output);
+        assertEquals(broken.state.status, "clean", broken.output + JSON.stringify(broken.calls));
+        assertEquals(broken.calls, [
+            "dpkg --audit",
+            "dpkg --force-confdef --force-confold --configure -a",
+            "apt-get install --fix-broken --download-only --yes --no-install-recommends --no-remove --allow-downgrades --allow-change-held-packages",
+            "apt-get install --fix-broken --no-download --yes --no-install-recommends --no-remove --allow-downgrades --allow-change-held-packages -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold",
+            "dpkg --force-confdef --force-confold --configure -a",
+        ]);
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
+
+/** Runs a play of `tasks` against the shipped apt task files, with fake units and apt commands, and returns its exit code and output. */
+async function runAptPlay(folder: string, bin: string, vars: Record<string, unknown>, tasks: unknown[]) {
+    await Deno.writeTextFile(`${folder}/play.json`, JSON.stringify([{
+        hosts: "localhost", connection: "local", gather_facts: false, vars, tasks: rewriteTaskFiles(tasks),
+    }]));
+    const result = await new Deno.Command("ansible-playbook", { args: ["-i", "localhost,", `${folder}/play.json`],
+        env: { ANSIBLE_NOCOLOR: "1", ANSIBLE_STDOUT_CALLBACK: "default", PATH: `${bin}:${Deno.env.get("PATH")}` }, stdout: "piped", stderr: "piped" }).output();
+    return { code: result.code, output: new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr) };
+}
+
+Deno.test("both package groups and their dependencies are fetched before either install, so a long install leaves no download past its deadline", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        const bin = `${folder}/bin`;
+        await Deno.mkdir(bin);
+        await fakeUnits(folder, bin);
+        // The install of the Ubuntu packages runs past the retrieval deadline; every download succeeds at once.
+        await Deno.writeTextFile(`${bin}/apt-get`, `#!/bin/sh
+echo "apt-get $*" >> '${folder}/calls.log'
+case " $* " in *" --no-download "*"git="*) sleep 14 ;; esac
+exit 0
+`);
+        await Deno.chmod(`${bin}/apt-get`, 0o755);
+        const playVars = (await targetPlay()).vars as Record<string, unknown>;
+        const aptTasks = parse(await Deno.readTextFile(taskPath("node-converge-apt"))) as Array<Record<string, unknown>>;
+        const installBlock = aptTasks.find((task) => task.name === "Install what misses its pin")!.block as Array<Record<string, unknown>>;
+        // Everything in the install block but the apt configuration and the file fetches, which need root and a mirror.
+        const skipped = ["Configure apt", "Create the package cache", "Fetch the packages that a mirror holds", "Fetch the packages that only upstream holds"];
+        const aptRuns = installBlock.filter((task) => !skipped.includes(task.name as string));
+        const { code, output } = await runAptPlay(folder, bin, {
+            apt_stop_grace_seconds: 1, apt_min_call_seconds: 5, apt_retries: playVars.apt_retries, apt_delay: 1, apt_unit: playVars.apt_unit,
+            apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}` },
+            ubuntu_missing: ["git=1:2.43.0-1"], snapshot_missing: [], deb_missing: [{ name: "caddy", path: `${folder}/caddy.deb` }],
+        }, [
+            { name: "Pin the deadlines", "ansible.builtin.set_fact": { apt_fetch_deadline: "{{ now().timestamp() + 12 }}", apt_phase_deadline: "{{ now().timestamp() + 120 }}" } },
+            ...aptRuns,
+        ]);
+        assertEquals(code, 0, output);
+        const calls = (await Deno.readTextFile(`${folder}/calls.log`)).trim().split("\n");
+        assertEquals(calls.map((line) => line.includes("--download-only") ? "download" : "install"), ["download", "download", "install", "install"], calls.join("\n"));
+        assertEquals(calls[1].includes(`${folder}/caddy.deb`) && calls[2].includes("git=1:2.43.0-1"), true, calls.join("\n"));
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
+
+Deno.test("an attempt counts the seconds left again after ending a left-behind unit, so its unit ends by the deadline", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        const bin = `${folder}/bin`;
+        await Deno.mkdir(bin);
+        await fakeUnits(folder, bin);
+        // Ending the left-behind unit takes 6 s, as a stop that runs into its grace does.
+        await Deno.writeTextFile(`${bin}/systemctl`, `#!/bin/sh\necho "systemctl $*" >> '${folder}/systemctl.log'\nsleep 6\nexit 0\n`);
+        await Deno.chmod(`${bin}/systemctl`, 0o755);
+        const playVars = (await targetPlay()).vars as Record<string, unknown>;
+        const grace = 1;
+        const cases = [
+            // Seconds left before the deadline when the attempt starts, and whether the unit may still start after the stop.
+            { id: "fits", remaining: 22, runs: true },
+            { id: "used_up", remaining: 11, runs: false },
+        ];
+        await Deno.writeTextFile(`${folder}/units.log`, "");
+        const tasks = cases.map((item) => ({
+            name: `Run ${item.id}`,
+            block: [
+                { name: `Pin ${item.id}`, "ansible.builtin.set_fact": { deadline: `{{ now().timestamp() + ${item.remaining} }}` } },
+                { name: `Write ${item.id}`, "ansible.builtin.copy": { dest: `${folder}/${item.id}-deadline`, content: "{{ deadline }}", mode: "0600" } },
+                {
+                    name: `Attempt ${item.id}`, "ansible.builtin.include_tasks": "node-converge-apt-run.yml",
+                    vars: { apt_run_name: item.id, apt_run_argv: ["true"], apt_run_deadline: "{{ deadline }}",
+                        apt_environment: { PATH: `${bin}:${Deno.env.get("PATH")}`, CASE_ID: item.id } },
+                },
+            ],
+            rescue: [{ name: `Record ${item.id}`, "ansible.builtin.copy": { dest: `${folder}/${item.id}.json`, content: "{{ {'failed_task': ansible_failed_task.name} | to_json }}", mode: "0600" } }],
+        }));
+        const { code, output } = await runAptPlay(folder, bin, {
+            apt_stop_grace_seconds: grace, apt_min_call_seconds: 5, apt_delay: 1, apt_unit: playVars.apt_unit,
+        }, tasks);
+        assertEquals(code, 0, output);
+        const lines = (await Deno.readTextFile(`${folder}/units.log`)).trim().split("\n").filter(Boolean).map((line) => line.split("|"));
+        for (const item of cases) {
+            const units = lines.filter((line) => line[0] === item.id);
+            const deadline = Number(await Deno.readTextFile(`${folder}/${item.id}-deadline`));
+            if (item.runs) {
+                assertEquals(units.length, 1, output);
+                const [runtime, started] = [Number(units[0][2]), Number(units[0][4])];
+                // The unit started after the 6 s stop, and its bound plus the stop grace ends by the deadline.
+                assertEquals(started + runtime + grace <= deadline + 1, true, `${item.id}: starts ${started}, runs ${runtime}, deadline ${deadline}`);
+            } else {
+                assertEquals(units.length, 0, `${item.id}: no unit starts once the stop used the time: ${JSON.stringify(units)}`);
+                const failed = JSON.parse(await Deno.readTextFile(`${folder}/${item.id}.json`)) as { failed_task: string };
+                assertEquals(failed.failed_task, "Require time for the first attempt after ending a left-behind unit");
+            }
+        }
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});

@@ -88,7 +88,7 @@ jobs:
           behaviorName: '${{ "ic-container-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASE" "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 300 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags "$ORBIT_PHASE" "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               ORBIT_PHASE: 'container'
               ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
@@ -114,7 +114,7 @@ jobs:
           behaviorName: '${{ "ic-workspace-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags workspace "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags workspace "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
               ORBIT_RUN_ID: '${{ run.id }}'
@@ -166,7 +166,7 @@ jobs:
           behaviorName: '${{ "ic-processes-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags processes "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags processes "$ORBIT_ANSIBLE/instance-container.yml"
             env:
               ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
               ORBIT_RUN_ID: '${{ run.id }}'
@@ -374,7 +374,7 @@ jobs:
           methodName: execute
           inputs:
             # The PHP symbol index of a Laravel default, then the seed: 630 s (its intent's 600 and 30 for the exec) and 120 s.
-            run: timeout 750 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags php_index,seed -e phases=php_index,seed "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 750 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags php_index,seed -e phases=php_index,seed "$ORBIT_ANSIBLE/instance-container.yml"
             env: &container_phase
               ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
               ORBIT_RUN_ID: '${{ run.id }}'
@@ -688,7 +688,7 @@ jobs:
           behaviorName: '${{ "ic-stop-" + string(inputs.node_id) }}'
           methodName: execute
           inputs:
-            run: timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags stop "$ORBIT_ANSIBLE/instance-container.yml"
+            run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 120 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags stop "$ORBIT_ANSIBLE/instance-container.yml"
             env: *container_phase
       # The clone's private folder (it holds T3 session tokens) goes beside clone-register and finish, which read only the run
       # folder and the copied t3.json; stop-container reads only the run folder too.

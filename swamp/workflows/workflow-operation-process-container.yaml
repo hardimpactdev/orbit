@@ -98,7 +98,7 @@ jobs:
       behaviorName: '${{ ("process-in-container-" + string(inputs.node_id) + "-" + (inputs.kind == "schedule.inspect" ? "schedule" : string(inputs.intent.control.process_id))).split(".").join("-") }}'
       methodName: execute
       inputs:
-        run: timeout 90 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags process "$ORBIT_ANSIBLE/instance-container.yml"
+        run: /opt/orbit/ansible/venv/bin/python -I "$ORBIT_ANSIBLE/files/play_record.py" timeout 90 /opt/orbit/ansible/venv/bin/ansible-playbook -i localhost, --tags process "$ORBIT_ANSIBLE/instance-container.yml"
         env:
           ORBIT_RUN: '${{ "/tmp/orbit-ansible-" + run.id }}'
           ORBIT_RUN_ID: '${{ run.id }}'

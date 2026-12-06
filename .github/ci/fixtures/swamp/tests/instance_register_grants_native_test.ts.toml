@@ -5,7 +5,7 @@ cases = [
 ]
 file = "swamp/tests/instance_register_grants_native_test.ts"
 self_hosted = true
-cost = 20 # 2 cases in 17-19 s locally on a loaded Beast; each case starts a token-mode serve with the rendered release grants
+cost = 70 # 2 cases in 17-19 s locally on a loaded Beast, 3.5 times slower on the self-hosted shards (ceil(local seconds * 3.5)); each case starts a token-mode serve with the rendered release grants
 inputs = [
   "swamp/tests/_support/native_auth.ts",
   "swamp/extensions/behaviors/node-worker/config.ts",
@@ -24,5 +24,5 @@ inputs = [
 ]
 
 [case_costs]
-"a clone create's registration stores its sessions under the keys the release grants allow and the Gateway reads" = 10
-"a migrate's registration stores its sessions under the same allowed keys, which the Gateway reads" = 10
+"a clone create's registration stores its sessions under the keys the release grants allow and the Gateway reads" = 35
+"a migrate's registration stores its sessions under the same allowed keys, which the Gateway reads" = 35
