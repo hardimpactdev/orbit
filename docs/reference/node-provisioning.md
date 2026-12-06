@@ -183,7 +183,7 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | `network` | Applies VPN hub and peer WireGuard configuration and verifies the handshake |
 | `check` | Updates container presented machine names and reads back software, units, role config, and tunnel state |
 
-The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending.
+The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`, so an agent that systemd kept restarting cannot make the start fail with `start-limit-hit`.
 
 Failed phases stop later phases and retain completed changes without rollback; fix the cause and start a new converge.
 

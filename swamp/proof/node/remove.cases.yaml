@@ -13,6 +13,19 @@ sources: [gateway]
 baseline: [operations]
 parallel: 1
 
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  node-remove:
+    summary: As fresh-fleet. A case removes app-prod from the fleet through its executor, so no other case may share it.
+  node-remove-retry-online:
+    summary: As node-remove. A case makes ufw writes fail on app-prod, then retries the removal online.
+  node-remove-retry-offline:
+    summary: As node-remove. A case makes the Hub's dnsmasq test fail after the cut, then retries the removal offline.
+  node-remove-offline:
+    summary: As node-remove. A case stops app-prod's executor and removes it offline.
+  node-remove-refusal:
+    summary: As fresh-fleet. The refusals of node:remove; one case restarts app-prod's executor without its host family.
+
 uncovered:
   "path:macos": "The nested fleet has no macOS Node; the admission refuses an online macOS removal before any read, and the code path is the same refusal as executor-unavailable."
   "path:executor-reconnect-while-removing": "A reconnect during the run cannot be timed from a case. The retry case restarts the departing executor while the Node is failed, and the bus test covers a Node in removing."
