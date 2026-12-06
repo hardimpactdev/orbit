@@ -14,7 +14,7 @@ orbit metrics:exporter:enable <node> [--json]
 
 The command fails with `metrics.exporter_node_inactive` for a Node that is not active. It fails with `metrics.exporter_node_ineligible` for a Node that the Gateway does not manage over SSH. It checks both before it stores the preference.
 
-With a Metrics Node, the command also fails with `metrics.executor_unavailable` (409) when Node 12's or the Metrics Node's executor does not report the actions the plan needs. `details.converge` lists the Nodes. Run `orbit node:converge <node> --base` on each, then retry. It fails with `metrics.exporter_footprint_foreign` (409) when a PHP pool or managed path on the Node is not one Orbit rendered. Neither refusal stores the preference or starts a task.
+With a Metrics Node, the command also fails with `metrics.executor_unavailable` (409) when Node 12's or the Metrics Node's executor does not report the actions the plan needs. `details.converge` lists the Nodes. Run `orbit node:converge <node> --base` on each, then retry. It fails with `metrics.exporter_footprint_foreign` (409) when a managed file on the Node is not Orbit's: it has no `# Managed by Orbit` marker and no digest Orbit renders. It fails the same way when a PHP runtime's identity marker is not the one Orbit wrote. Neither refusal stores the preference or starts a task.
 
 ## How it works
 

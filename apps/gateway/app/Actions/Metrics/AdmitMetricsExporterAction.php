@@ -6,6 +6,7 @@ namespace App\Actions\Metrics;
 
 use App\Actions\Operations\StartOperationAction;
 use App\Domain\Engine\RustLocalOperation;
+use App\Domain\Metrics\ExporterPackageOwnership;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
 use App\Domain\Metrics\MetricsExporterProjection;
@@ -101,6 +102,7 @@ final readonly class AdmitMetricsExporterAction
 
             $node = $local ? $locked : $node;
             $input = ['exporter_node_id' => $node->id, 'enabled' => $enabled,
+                'package_owned' => app(ExporterPackageOwnership::class)->owns($node->id),
                 'ssh_execution' => $this->ssh->forNode($node), 'exporter_address' => $node->wireguard_ip, 'metrics_address' => $metrics?->wireguard_ip, 'runtime' => $runtime,
                 'scrape_wait' => $this->scrapeWait((string) $node->wireguard_ip, $enabled),
                 'service' => $metrics instanceof Node ? app(MetricsFleetCapture::class)->forExporter($metrics, $node, $enabled) : null];

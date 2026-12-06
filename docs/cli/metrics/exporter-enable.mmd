@@ -42,7 +42,7 @@ sequenceDiagram
     %%> - on Node 12: the exporter package, each managed file, the PHP pools and the Caddyfile
     %%> - on the Metrics Node: the live `prometheus.yml`
     %%> Refuses:
-    %%> - a PHP pool or managed path Orbit did not render: `metrics.exporter_footprint_foreign` (409), nothing recorded
+    %%> - a managed file that is not Orbit's (no `# Managed by Orbit` marker and no digest Orbit renders), or a PHP runtime without its Orbit identity marker: `metrics.exporter_footprint_foreign` (409), nothing recorded
     %%> Result:
     %%> - the preference recorded as `enabled`, and task #5140 with its steps
     GW-->>CLI: 202 Accepted<br/>task #5140
@@ -50,7 +50,7 @@ sequenceDiagram
     %%> - the task number, at once; the CLI follows it with `operation:show`
     GW->>N: Install and start<br/>the exporters
     %%> What it does:
-    %%> - installs `prometheus-node-exporter` when it is missing, at the archive's version
+    %%> - installs `prometheus-node-exporter` when it is missing, at the archive's version, and records that Orbit installed it
     %%> - writes the unit drop-ins and fetches cAdvisor and the FPM exporter with their checksums
     %%> - starts node-exporter, cAdvisor and, with PHP pools, the FPM exporter; listens only on the WireGuard address
     %%> - stops the units and removes the files a Node without them must not keep
@@ -58,7 +58,8 @@ sequenceDiagram
     %%> What it does:
     %%> - writes each PHP pool's status page, checks it with `php-fpm -t` and reloads its FPM service
     %%> - writes the Caddyfile's metrics block, validates it and reloads Caddy
-    %%> - allows the Metrics Node only, on ports 9100 and 9102, and 9114 and 9103 when FPM and Caddy run
+    %%> - adds allow rules for the Metrics Node on ports 9100 and 9102, and 9114 and 9103 when FPM and Caddy run
+    %%> - the `orbit:wireguard-members` rule already admits every WireGuard member to every port, so these rules restrict no other Node
     %%> - each write names the content it read, so a changed file stops the step
     GW->>N: Check the endpoints<br/>from the Metrics Node
     %%> What it does:

@@ -11,13 +11,14 @@ use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
 final readonly class MetricsExporterOperationProjection implements DirectOperationProjection, DirectOperationReceiptProjection
 {
-    public function __construct(private DirectOperation $direct) {}
+    public function __construct(private DirectOperation $direct, private ExporterPackageOwnership $ownership) {}
 
     public function input(Operation $operation): array
     {
@@ -41,6 +42,11 @@ final readonly class MetricsExporterOperationProjection implements DirectOperati
                 throw new RuntimeException('metrics.receipt_outcome_invalid');
             }
 
+            // Orbit owns the package only when its own install step ran and changed the Node.
+            $install = OperationEngineStep::query()->where('operation_id', $current->id)->where('name', 'install-exporter-package')->first();
+            if ($install !== null && $install->status === 'done' && $install->output !== null && $install->output !== '0') {
+                $this->ownership->record(ValidatedData::integer($current->input['exporter_node_id']));
+            }
             $this->apply($current, [
                 ...(new EngineRun($current->id, [], $engine['started_ms'], $engine['finished_ms']))->times(),
                 'status' => $status,
@@ -55,6 +61,10 @@ final readonly class MetricsExporterOperationProjection implements DirectOperati
 
     public function apply(Operation $operation, array $data): Operation
     {
+        if ($data['status'] === OperationStatus::Succeeded->value && $operation->input['enabled'] === false
+            && ($operation->input['package_owned'] ?? false) === true) {
+            $this->ownership->forget(ValidatedData::integer($operation->input['exporter_node_id']));
+        }
         $result = $data['status'] === OperationStatus::Succeeded->value
             ? ['node_id' => $operation->input['exporter_node_id'], 'status' => $operation->input['enabled'] ? 'enabled' : 'disabled',
                 'preference_only' => $operation->input['runtime'] === null]

@@ -60,6 +60,12 @@ A Node can host an exporter only when it is an active managed Linux Node with a 
 
 Enable runs on the Rust Gateway through the agent executors of the member and the Metrics Node ([Gateway engine](/reference/gateway-engine)). It installs the exporters and allows the Metrics Node on ports `9100` and `9102`. With PHP pools and Caddy, it also writes their status pages and allows `9114` and `9103`. It checks the endpoints, then validates the new configuration with `promtool`. It rewrites `prometheus.yml` through its own inode and reloads Prometheus with `SIGHUP`, so the mounted file stays the same and Prometheus does not restart. It waits for the target to appear active.
 
+Enable changes a managed file only when it is absent or Orbit's: it begins with `# Managed by Orbit`, or holds a digest Orbit renders for that path, such as the pinned binaries. A PHP pool counts as Orbit's when its runtime's identity marker (`/etc/orbit/php-fpm/<user>/orbit.identity`) holds that runtime's identity. Anything else is refused with `metrics.exporter_footprint_foreign` (409) before anything is recorded.
+
+Orbit records that it installed `prometheus-node-exporter` only when an enable's own install step changed the Node. A disable, `metrics:disable` included, removes the package only while that record is set, so an operator's own exporter stays installed.
+
+The allow rules restrict no other Node: the `orbit:wireguard-members` rule already admits every WireGuard member to every port. Narrowing that is a firewall follow-up.
+
 A member or Metrics Node whose executor lacks the actions is refused with `metrics.executor_unavailable` (409); `details.converge` lists the Nodes to converge with `node:converge <node> --base`. Without a Metrics Node, enable records only the preference. Disable reloads Prometheus first so scraping stops before removing exporters.
 
 Each selected Node installs `/etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf` binding to its WireGuard address with `Restart=always`, `RestartSec=2`, `--collector.systemd --collector.systemd.unit-include=orbit-node-worker[.]service`, and textfile directory `/var/lib/prometheus/node-exporter` (used by [`ci-runner`](/reference/node-provisioning#runner-state-for-the-runner-view)).

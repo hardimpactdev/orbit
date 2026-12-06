@@ -17,9 +17,8 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "case:pool-and-caddy-member": "Needs a member with an Orbit-rendered PHP pool and Caddy. The nested gateway Node cannot run Docker (no apparmor-off device; a separate fix), so Metrics stays on app-prod, the one Node with a production Instance. MetricsExporterReceiptPlanTest covers the pool and Caddy plan and the foreign-pool refusal; the gateway-as-Metrics-Node variant follows once the fleet fix lands."
+  "case:pool-and-caddy-member": "Needs a member with an Orbit-rendered PHP pool and Caddy. The nested gateway Node cannot run Docker (no apparmor-off device; a separate fix), so Metrics stays on app-prod, the one Node with a production Instance. MetricsExporterReceiptPlanTest covers the pool and Caddy plan, the identity-marker check and the foreign-pool refusal; the gateway-as-Metrics-Node variant follows once the fleet fix lands."
   "case:target-busy": "Needs a Metrics Operation held open while an exporter change is admitted; the fixture cannot hold the fence. MetricsExporterReceiptPlanTest covers operation.target_busy, including a running exporter disable."
-  "case:footprint-foreign": "Needs a hand-edited PHP pool on a production Node; MetricsExporterReceiptPlanTest covers metrics.exporter_footprint_foreign."
   "case:node-access-required": "Needs a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
 
 cases:
@@ -193,5 +192,31 @@ cases:
             json:
               - {path: error.code, equals: metrics.executor_unavailable}
               - {path: "error.details.converge[0].node_id", equals: "${app-dev.id}"}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: foreign-drop-in
+    batch: metrics-exporters
+    covers: [refused, footprint-foreign, nothing-recorded]
+    summary: >-
+      A node-exporter drop-in Orbit did not write (no Orbit marker, a digest Orbit never renders) is refused before anything is
+      recorded, and the operator's file stays as it was.
+    setup:
+      # Case input: an operator's own drop-in at Orbit's managed path. Last in the file, so no later case meets it.
+      - dump_file:
+          on: app-dev
+          owner: root
+          path: /etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf
+          content: "[Service]\nExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --web.listen-address=127.0.0.1:9100\n"
+    act:
+      - api:
+          method: PUT
+          path: "metrics/exporters/${app-dev.id}"
+          body: {}
+          expect:
+            status: 409
+            json:
+              - {path: error.code, equals: metrics.exporter_footprint_foreign}
+              - {path: error.details.path, equals: /etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf}
     expect:
       - unchanged: {since: act, what: [operations]}

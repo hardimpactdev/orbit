@@ -7,6 +7,7 @@ namespace App\Domain\Metrics;
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\NativeCaddyPublicationInput;
+use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RouteWebRoot;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -220,23 +221,23 @@ final readonly class MetricsFleetCapture
     }
 
     /**
-     * The SHA-256 of every pool file Orbit renders for each production Instance on the target, by its user: the release and
-     * the initial-release pool, with FPM metrics on and off. An exporter change rewrites a pool file only while it holds
-     * one of these, because the Instance owns that file.
+     * The digests Orbit renders for each exporter path of `$target`, enabled or disabled: file contents and the pinned digests
+     * of the downloaded binaries. An exporter enable accepts a live file outside this set only when it carries Orbit's marker.
      *
      * @return array<string, list<string>>
      */
-    public function knownPoolDigests(Node $metrics, Node $target): array
+    public function knownExporterDigests(Node $metrics, Node $target): array
     {
         $known = [];
-        foreach ($this->pools($this->services->forNode($metrics, $target, true)) as $pool) {
-            foreach (['enabled', 'disabled'] as $mode) {
-                $runtime = ValidatedData::object($pool[$mode]);
-                $user = ValidatedData::string($runtime['user']);
-                $configuration = ValidatedData::object($runtime['configuration']);
-                $known[$user] ??= [];
-                array_push($known[$user], hash('sha256', ValidatedData::string($configuration['pool'])),
-                    hash('sha256', ValidatedData::string($configuration['initial_pool'])));
+        foreach ([true, false] as $enabled) {
+            $service = $this->forExporter($metrics, $target, $enabled);
+            foreach (RouteExecutionProof::objects($service['files']) as $file) {
+                if (is_string($file['content'] ?? null) && $file['content'] !== '') {
+                    $known[ValidatedData::string($file['path'])][] = hash('sha256', $file['content']);
+                }
+            }
+            foreach (RouteExecutionProof::objects($service['downloads']) as $download) {
+                $known[ValidatedData::string($download['path'])][] = ValidatedData::string($download['checksum']);
             }
         }
 

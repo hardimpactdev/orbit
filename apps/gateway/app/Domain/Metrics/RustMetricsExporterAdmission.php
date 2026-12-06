@@ -31,7 +31,13 @@ final readonly class RustMetricsExporterAdmission
     private const array MemberActions = ['apt.candidates_install', 'config.apply', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure',
         'file.read', 'package.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.restart', 'ufw.ensure_rule'];
 
-    private const array MemberFeatures = ['file.download.ensure_expected_digest', 'systemd.manager.ensure_files', 'ufw.ensure_rule_untagged_input'];
+    private const array MemberFeatures = ['file.download.ensure_expected_digest', 'file.read_content', 'systemd.manager.ensure_files', 'ufw.ensure_rule_untagged_input'];
+
+    /** The marker every Orbit-written exporter unit and drop-in begins with. */
+    private const string ManagedMarker = '# Managed by Orbit';
+
+    /** How much of a managed file admission reads to find the marker. */
+    private const int HeadBytes = 4096;
 
     private const array MetricsActions = ['docker.container.signal', 'docker.promtool.validate', 'file.delete_if_digest', 'file.ensure',
         'file.overwrite_in_place', 'file.read', 'http.probe'];
@@ -72,11 +78,12 @@ final readonly class RustMetricsExporterAdmission
 
         $reads = ['package' => ['package.read', ['package' => MetricsFootprint::ExporterPackage]]];
         foreach ([...$files, ...$downloads] as $index => $file) {
-            $reads['path-'.$index] = ['file.read', ['path' => ValidatedData::string($file['path'])]];
+            $reads['path-'.$index] = ['file.read', ['path' => ValidatedData::string($file['path']), 'content' => ['offset' => 0, 'length' => self::HeadBytes]]];
         }
         foreach ($pools as $index => $pool) {
             $php = ValidatedData::object($pool['php_runtime']);
             $generated = '/etc/orbit/php-fpm/'.ValidatedData::string($php['user']).'/generated';
+            $reads['pool-marker-'.$index] = ['file.read', ['path' => '/etc/orbit/php-fpm/'.ValidatedData::string($php['user']).'/orbit.identity']];
             $reads['pool-main-'.$index] = ['file.read', ['path' => $generated.'/php-fpm.conf']];
             $reads['pool-current-'.$index] = ['file.read', ['path' => rtrim(ValidatedData::string($php['home']), '/').'/current']];
             $reads['pool-file-'.$index] = ['file.read', ['path' => $generated.'/pool.conf']];
@@ -98,8 +105,11 @@ final readonly class RustMetricsExporterAdmission
         $steps['exporter-drop-in-directory'] = self::step('file.ensure', RouteHostSteps::directory(MetricsFootprint::ExporterDropInDirectory, 'root', 'root', '0755'));
         $steps['exporter-config-directory'] = self::step('file.ensure', RouteHostSteps::directory('/etc/orbit/service-metrics', 'root', 'root', '0755'));
 
+        // A managed path is changed only while it is absent or Orbit's: the Orbit marker in its head, or a digest Orbit renders.
+        $known = $this->capture->knownExporterDigests($metrics, $member);
+        $owned = fn (string $key, string $path): ?string => self::owned($live[$key] ?? null, $path, $known[$path] ?? [], $member);
         foreach ($downloads as $index => $download) {
-            $current = self::digest($live['path-'.(count($files) + $index)] ?? null, ValidatedData::string($download['path']));
+            $current = $owned('path-'.(count($files) + $index), ValidatedData::string($download['path']));
             if ($current === $download['checksum']) {
                 continue;
             }
@@ -114,7 +124,7 @@ final readonly class RustMetricsExporterAdmission
 
         foreach ($files as $index => $file) {
             $path = ValidatedData::string($file['path']);
-            $current = self::digest($live['path-'.$index] ?? null, $path);
+            $current = $owned('path-'.$index, $path);
             if ($file['ensure'] === 'absent') {
                 if ($current !== null) {
                     $steps['exporter-remove-'.$index] = self::step('file.delete_if_digest', ['path' => $path, 'sha256' => $current]);
@@ -127,8 +137,7 @@ final readonly class RustMetricsExporterAdmission
             if ($current === hash('sha256', $content)) {
                 continue;
             }
-            // Every managed path is Orbit's by name (an orbit drop-in, an orbit-* unit or binary, /etc/orbit): it is replaced
-            // only while it still holds what admission read.
+            // Replaced only while it still holds what admission read and found to be Orbit's.
             $steps['exporter-file-'.$index] = $current === null
                 ? RustReceiptPlan::createFile($path, $content, $mode)
                 : self::step('file.ensure', ['state' => 'file', 'path' => $path, 'content' => ['blob' => ['content' => $content]],
@@ -150,7 +159,6 @@ final readonly class RustMetricsExporterAdmission
                 'receipt_expect' => ['state' => 'restarted']];
         }
 
-        $known = $pools === [] ? [] : $this->capture->knownPoolDigests($metrics, $member);
         foreach ($pools as $index => $pool) {
             $php = ValidatedData::object($pool['php_runtime']);
             // As php-monitor: no generated runtime yet means nothing to change; before the first release, the initial pool.
@@ -166,9 +174,10 @@ final readonly class RustMetricsExporterAdmission
             if ($current === hash('sha256', $content)) {
                 continue;
             }
-            if ($current !== null && ! in_array($current, $known[$user] ?? [], true)) {
+            // The runtime is Orbit's when its identity marker holds this runtime's identity, whatever template rendered the pool.
+            if ($current !== null && self::digest($live['pool-marker-'.$index] ?? null, "/etc/orbit/php-fpm/{$user}/orbit.identity") !== hash('sha256', ValidatedData::string($php['marker']))) {
                 throw new ResourceOperationException('metrics.exporter_footprint_foreign',
-                    "The PHP pool of {$user} on {$member->name} is not one Orbit rendered.", 409, details: ['node_id' => $member->id, 'path' => "{$generated}/pool.conf"]);
+                    "The PHP runtime of {$user} on {$member->name} carries no Orbit identity marker.", 409, details: ['node_id' => $member->id, 'path' => "{$generated}/pool.conf"]);
             }
             $steps['exporter-pool-'.$index] = self::step('config.apply', RouteHostSteps::apply(RouteHostSteps::CaddyLock, "metrics-pool-{$operationId}-{$index}",
                 [RouteHostSteps::file("{$generated}/pool.conf", $content, $current, 'root', 'root', '0644')],
@@ -239,6 +248,28 @@ final readonly class RustMetricsExporterAdmission
         }
 
         throw new ResourceOperationException('metrics.exporter_footprint_foreign', "{$path} is not a plain file.", 409, details: ['path' => $path]);
+    }
+
+    /**
+     * The digest of a managed path that is absent (null) or Orbit's: it begins with the Orbit marker, or holds a digest Orbit
+     * renders for it. Anything else is refused, so an operator's own file is never replaced or deleted.
+     *
+     * @param  list<string>  $known
+     */
+    private static function owned(mixed $read, string $path, array $known, Node $member): ?string
+    {
+        $digest = self::digest($read, $path);
+        if ($digest === null || in_array($digest, $known, true)) {
+            return $digest;
+        }
+        $content = is_array($read) && is_array($read['content'] ?? null) ? $read['content'] : [];
+        $head = is_string($content['base64'] ?? null) ? base64_decode($content['base64'], true) : false;
+        if (is_string($head) && str_starts_with($head, self::ManagedMarker)) {
+            return $digest;
+        }
+
+        throw new ResourceOperationException('metrics.exporter_footprint_foreign',
+            "{$path} on {$member->name} is not a file Orbit wrote.", 409, details: ['node_id' => $member->id, 'path' => $path]);
     }
 
     /** @param list<Node> $nodes */

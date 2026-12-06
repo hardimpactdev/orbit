@@ -5,8 +5,10 @@ declare(strict_types=1);
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
+use App\Domain\Metrics\ExporterPackageOwnership;
 use App\Domain\Metrics\ExporterPreference;
 use App\Domain\Metrics\ExporterPreferenceRepository;
+use App\Domain\Metrics\MetricsExporterOperationProjection;
 use App\Domain\Metrics\MetricsMutationFence;
 use App\Domain\Nodes\RoleName;
 use App\Infrastructure\Engine\EngineBus;
@@ -85,7 +87,7 @@ const MetricsExporterPrometheus = '/etc/orbit/metrics/prometheus.yml';
 const ExporterMemberActions = ['apt.candidates_install', 'config.apply', 'file.delete_if_digest', 'file.download.ensure', 'file.ensure',
     'file.read', 'package.read', 'systemd.manager.ensure', 'systemd.unit.ensure', 'systemd.unit.restart', 'ufw.ensure_rule',
     'docker.container.signal', 'docker.promtool.validate', 'file.overwrite_in_place', 'http.probe'];
-const ExporterFeatures = ['file.download.ensure_expected_digest', 'systemd.manager.ensure_files', 'ufw.ensure_rule_untagged_input', 'docker.promtool.validate_rules'];
+const ExporterFeatures = ['file.download.ensure_expected_digest', 'file.read_content', 'systemd.manager.ensure_files', 'ufw.ensure_rule_untagged_input', 'docker.promtool.validate_rules'];
 
 it('refuses a member whose executor lacks the host actions, recording nothing and pointing to a converge', function (): void {
     exporterNodes(['file.read', 'ufw.ensure_rule'], []);
@@ -149,18 +151,34 @@ it('refuses while another Metrics Operation holds the fence', function (): void 
     expect(Operation::query()->count())->toBe(1);
 });
 
-it('refuses a PHP pool Orbit did not render, recording nothing', function (): void {
-    $this->member->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
+/** A production Instance on the member, and its PHP runtime's user and identity marker. @return array{0: string, 1: string} */
+function exporterProductionPool(Node $member): array
+{
+    $member->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
     $project = Project::query()->create(['name' => 'monitored', 'slug' => 'monitored', 'repository_url' => 'https://example.test/monitored.git', 'default_branch' => 'main', 'root' => 'public']);
     $user = 'orbit-app-'.$project->id;
-    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $this->member->id, 'name' => 'default', 'environment' => 'production', 'status' => 'active',
+    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $member->id, 'name' => 'default', 'environment' => 'production', 'status' => 'active',
         'checkout_path' => '/home/'.$user.'/releases/initial', 'production_user' => $user, 'production_home' => '/home/'.$user, 'root' => 'public', 'selected_php_version' => '8.5']);
     $instance->update(ProductionPhpRuntimeIdentity::forProvisioning($instance, '8.5')->attributes());
-    $user = (string) $instance->refresh()->production_user;
-    $file = ['state' => 'present', 'type' => 'file', 'uid' => 0, 'gid' => 0, 'mode' => '0644'];
+    $instance->refresh();
+
+    return [(string) $instance->production_user, ProductionPhpRuntimeIdentity::from($instance)->marker()];
+}
+
+/** @return array<string, mixed> a file.read answer for `$content`, with its head */
+function exporterFile(string $content): array
+{
+    return ['state' => 'present', 'type' => 'file', 'uid' => 0, 'gid' => 0, 'mode' => '0644', 'sha256' => hash('sha256', $content),
+        'content' => ['offset' => 0, 'length' => strlen($content), 'base64' => base64_encode($content)], 'size' => strlen($content)];
+}
+
+const ExporterDropIn = '/etc/systemd/system/prometheus-node-exporter.service.d/orbit.conf';
+
+it('refuses a PHP pool whose runtime carries no Orbit identity marker, recording nothing', function (): void {
+    [$user] = exporterProductionPool($this->member);
     exporterNodes(ExporterMemberActions, ExporterFeatures, [
-        "/etc/orbit/php-fpm/{$user}/generated/php-fpm.conf" => [...$file, 'sha256' => hash('sha256', 'main')],
-        "/etc/orbit/php-fpm/{$user}/generated/pool.conf" => [...$file, 'sha256' => hash('sha256', 'hand-edited')],
+        "/etc/orbit/php-fpm/{$user}/generated/php-fpm.conf" => exporterFile('main'),
+        "/etc/orbit/php-fpm/{$user}/generated/pool.conf" => exporterFile('hand-edited'),
     ]);
 
     $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
@@ -169,4 +187,63 @@ it('refuses a PHP pool Orbit did not render, recording nothing', function (): vo
         ->assertJsonPath('error.details.path', "/etc/orbit/php-fpm/{$user}/generated/pool.conf");
     expect(Operation::query()->count())->toBe(0)
         ->and($this->preferences->get($this->member->id))->toBe(ExporterPreference::Disabled);
+});
+
+it('rewrites a pool an older template rendered when the runtime carries its Orbit identity marker', function (): void {
+    [$user, $marker] = exporterProductionPool($this->member);
+    exporterNodes(ExporterMemberActions, ExporterFeatures, [
+        "/etc/orbit/php-fpm/{$user}/generated/php-fpm.conf" => exporterFile('main'),
+        "/etc/orbit/php-fpm/{$user}/generated/pool.conf" => exporterFile("; an Orbit pool from September\n"),
+        "/etc/orbit/php-fpm/{$user}/orbit.identity" => exporterFile($marker),
+    ]);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
+
+    $id = $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])->assertAccepted()->json('data.id');
+
+    $pool = Operation::query()->findOrFail($id)->state['engine']['receipt_plan']['steps']['exporter-pool-0'];
+    expect($pool['action'])->toBe('config.apply')
+        ->and(json_encode($pool['input'], JSON_THROW_ON_ERROR))->toContain(hash('sha256', "; an Orbit pool from September\n"));
+});
+
+it('refuses a foreign exporter drop-in, recording nothing', function (): void {
+    exporterNodes(ExporterMemberActions, ExporterFeatures, [ExporterDropIn => exporterFile("[Service]\nExecStart=\nExecStart=/opt/my-exporter\n")]);
+
+    $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])
+        ->assertConflict()
+        ->assertJsonPath('error.code', 'metrics.exporter_footprint_foreign')
+        ->assertJsonPath('error.details.path', ExporterDropIn);
+    expect(Operation::query()->count())->toBe(0)
+        ->and($this->preferences->get($this->member->id))->toBe(ExporterPreference::Disabled);
+});
+
+it('replaces an Orbit-marked drop-in only while it still holds what admission read', function (): void {
+    $old = "# Managed by Orbit: metrics\n[Service]\nExecStart=\nExecStart=/usr/bin/prometheus-node-exporter --old\n";
+    exporterNodes(ExporterMemberActions, ExporterFeatures, [ExporterDropIn => exporterFile($old)]);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
+
+    $id = $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])->assertAccepted()->json('data.id');
+
+    $write = collect(Operation::query()->findOrFail($id)->state['engine']['receipt_plan']['steps'])
+        ->first(fn (array $step): bool => ($step['input']['path'] ?? null) === ExporterDropIn);
+    expect($write['action'])->toBe('file.ensure')->and($write['input']['from_sha256'])->toBe(hash('sha256', $old));
+});
+
+it('records that Orbit installed the package only from a changing install receipt, and a disable carries it', function (): void {
+    exporterNodes(ExporterMemberActions, ExporterFeatures);
+    $this->mock(MachineBus::class)->shouldReceive('publishStart')->once();
+    $id = $this->putJson('/api/v1/metrics/exporters/'.$this->member->id, [])->assertAccepted()->json('data.id');
+    $ownership = app(ExporterPackageOwnership::class);
+    expect($ownership->owns($this->member->id))->toBeFalse();
+
+    OperationEngineStep::query()->where('operation_id', $id)->where('name', 'install-exporter-package')->update(['status' => 'done', 'output' => '1']);
+    $operation = Operation::query()->findOrFail($id);
+    $state = $operation->state;
+    $state['engine'] = [...$state['engine'], 'started_ms' => 1, 'finished_ms' => 2, 'receipt_outcome' => ['status' => 'succeeded', 'published' => true]];
+    $operation->forceFill(['state' => $state])->save();
+    app(MetricsExporterOperationProjection::class)->applyReceipt($operation);
+
+    expect($ownership->owns($this->member->id))->toBeTrue()
+        ->and(Operation::query()->findOrFail($id)->status->value)->toBe('succeeded');
+    $disable = $this->deleteJson('/api/v1/metrics/exporters/'.$this->member->id)->assertAccepted()->json('data.id');
+    expect(Operation::query()->findOrFail($disable)->input['package_owned'])->toBeTrue();
 });
