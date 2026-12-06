@@ -593,6 +593,8 @@ Deploying a nested-fleet default runs `instance-fleet-*.yml` to verify inner fle
 
 Inner fleet rules write `/etc/orbit/instance-fleet`, egress proxy config (`95orbit-nested-egress`), and Docker/executor proxy drop-ins; drift outside Orbit-owned rules refuses with `instance.container_fleet_drift`.
 
+Each of the three nested Nodes gets the `apparmor-off` device, so Docker there reads AppArmor as off and runs containers. A refresh adds a missing device; a start or check passes without it.
+
 ### Instance host in the fleet
 
 Inside a nested fleet, `nested-app-dev` and `nested-app-prod` use btrfs pools (`orbit-instances`, `orbit-releases`) and route outbound traffic through the parent egress proxy.
