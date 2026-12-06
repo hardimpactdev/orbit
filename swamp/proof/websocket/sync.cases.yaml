@@ -1,0 +1,161 @@
+# The cases of websocket:sync. Format: docs/reference/verification-cases.
+# They assert outcomes and events only: the HTTP and MCP reply, the Operation result, what the registry really holds (read from the
+# Gateway's record by tools/swamp-proof-guest/websocket-facts.php), the Activity row and the Reverb events. The same cases prove the
+# PHP or the Rust Gateway.
+#
+# A sync changes no app: it records an Operation that observes the current registry revision, and the reports of the Reverb process
+# on the nested gateway Node close it once that revision is applied. A case that stops Reverb changes state every case shares, so the
+# cases run one at a time and that case runs last.
+command: websocket:sync
+chart: websocket/sync
+target: gateway
+sources: [gateway]
+# The Rust Gateway families this command runs through; the proof base selects the union of every file's list.
+rust_families: [websocket]
+parallel: 1
+
+uncovered:
+  "case:registry-pending": "Need a required runtime that keeps reporting without applying the revision for 300 s; the PHP closer (CloseWebSocketOperationsAction) owns that failure and its tests cover it."
+  "case:node-access-required": "Need a caller without a grant to the Gateway Node; the runner's API caller is the fleet operator."
+
+cases:
+
+  - id: sync-succeeds
+    batch: fresh-fleet
+    covers: [main, succeeded, events, activity]
+    summary: >-
+      A sync answers 202 in today's shape with the current registry revision as its target, changes no app and no revision, and the
+      Reverb report closes its Operation as applied under the Rust Gateway.
+    setup:
+      - websocket_facts: {serving: true, seconds: 30, expect: [{path: serving, equals: true}]}
+      - websocket_facts: {registry: true, save: {revision: revision, apps: apps}}
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: websocket-sync
+          save: {data.id: op}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: websocket.sync}
+              - {path: data.status, equals: queued}
+              - {path: data.target_type, equals: websocket_sync}
+              - {path: data.target_id, equals: "${revision}"}
+              - {path: data.input.revision, equals: "${revision}"}
+              - {path: data.input.app, equals: []}
+              - {path: meta.request_id, present: true}
+            operation:
+              - {path: kind, equals: websocket.sync}
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts:
+          operation: "${op}"
+          expect:
+            - {path: kind, equals: websocket.sync}
+            - {path: status, equals: succeeded}
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${revision}"}
+            - {path: apps, equals: "${apps}"}
+      - api:
+          method: GET
+          path: "activities?command=websocket:sync&limit=5"
+          expect:
+            status: 200
+            json:
+              - {path: "data[0].command", equals: "websocket:sync"}
+              - {path: "data[0].status", equals: succeeded}
+      - events:
+          has:
+            - {event: operation.created, where: [{path: data.id, equals: "${op}"}]}
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: activity.created, where: [{path: data.data.command, equals: "websocket:sync"}]}
+            - {event: activity.updated, where: [{path: data.data.command, equals: "websocket:sync"}, {path: data.data.status, equals: succeeded}]}
+
+  - id: sync-over-mcp
+    batch: fresh-fleet
+    covers: [main, mcp, succeeded]
+    summary: The MCP tool websocket-sync starts the same Operation, which the Reverb report closes as applied under the Rust Gateway.
+    act:
+      - mcp:
+          tool: websocket-sync
+          arguments: {}
+          is_error: false
+          save: {operation.id: op}
+          expect:
+            json:
+              - {path: operation.kind, equals: websocket.sync}
+              - {path: operation.status, equals: queued}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+    expect:
+      - websocket_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: status, equals: succeeded}]}
+
+  - id: idempotent-replay
+    batch: fresh-fleet
+    covers: [idempotency]
+    summary: >-
+      The same Idempotency-Key answers the first sync Operation and records no second one; a key that belongs to an app's create
+      answers 409 websocket.idempotency_conflict.
+    setup:
+      - api:
+          method: POST
+          path: websocket-apps
+          key: wss-create-key
+          body: {name: wss-keyed}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: websocket-sync
+          key: wss-sync-key
+          save: {data.id: op}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - websocket_facts: {registry: true, save: {sync_operations: operations}}
+    act:
+      - api: {method: POST, path: websocket-sync, key: wss-sync-key, expect: {status: 202, json: [{path: data.id, equals: "${op}"}]}}
+      - api: {method: POST, path: websocket-sync, key: wss-create-key, expect: {status: 409, code: websocket.idempotency_conflict}}
+    expect:
+      - websocket_facts: {registry: true, expect: [{path: sync_operations, equals: "${operations}"}]}
+
+  - id: no-runtime-refused
+    batch: fresh-fleet
+    exclusive: true
+    covers: [refused, no-runtime]
+    summary: >-
+      With Reverb stopped on the nested gateway Node (a fault, the case's input) and no required runtime report in the last 15 s, a
+      sync answers 409 websocket.runtime_unavailable with reason no_runtime and records no Operation; a replay of an earlier keyed
+      sync still answers its first Operation. Reverb starts again at the end (and in the case's cleanup).
+    setup:
+      - api:
+          method: POST
+          path: websocket-sync
+          key: wss-earlier-key
+          save: {data.id: earlier}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - service: {on: gateway, name: orbit-websocket.service, state: stop}
+      - websocket_facts: {serving: false, seconds: 40, expect: [{path: serving, equals: false}]}
+      - websocket_facts: {registry: true, save: {revision: before, sync_operations: operations, registry_receipts: receipts}}
+    act:
+      - api:
+          method: POST
+          path: websocket-sync
+          expect:
+            status: 409
+            code: websocket.runtime_unavailable
+            json: [{path: error.details.reason, equals: no_runtime}]
+      - api: {method: POST, path: websocket-sync, key: wss-earlier-key, expect: {status: 202, json: [{path: data.id, equals: "${earlier}"}]}}
+    expect:
+      - websocket_facts:
+          registry: true
+          expect:
+            - {path: revision, equals: "${before}"}
+            - {path: sync_operations, equals: "${operations}"}
+            - {path: registry_receipts, equals: "${receipts}"}
+      - service: {on: gateway, name: orbit-websocket.service, state: start}
+      - websocket_facts: {serving: true, seconds: 60, expect: [{path: serving, equals: true}]}

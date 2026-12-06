@@ -9,6 +9,7 @@ use App\Data\Fleet\FleetReleaseAssetData;
 use App\Domain\Fleet\CliReleaseCatalog;
 use App\Domain\Fleet\CliReleaseName;
 use App\Domain\Fleet\CliReleaseUnavailableReason;
+use App\Domain\Forges\ForgeUrls;
 use App\Domain\GitHub\GitHubApi;
 use App\Domain\GitHub\GitHubAppStore;
 use App\Domain\GitHub\GitHubRepository;
@@ -30,8 +31,6 @@ use Throwable;
  */
 final readonly class GitHubCliReleaseCatalog implements CliReleaseCatalog
 {
-    private const string Api = 'https://api.github.com';
-
     private const int ChecksumsMaxBytes = 65536;
 
     private const int JsonMaxBytes = 1024 * 1024;
@@ -64,7 +63,7 @@ final readonly class GitHubCliReleaseCatalog implements CliReleaseCatalog
 
     private function read(GitHubRepository $repository, string $commit, CliReleaseName $release, #[SensitiveParameter] ?string $token): DesiredCliReleaseData
     {
-        $path = self::Api.'/repos/'.rawurlencode($repository->owner).'/'.rawurlencode($repository->name);
+        $path = ForgeUrls::github().'/repos/'.rawurlencode($repository->owner).'/'.rawurlencode($repository->name);
 
         if ($this->taggedCommit($path, $release->tag(), $token) !== $commit) {
             throw new CliReleaseLookupFailed(CliReleaseUnavailableReason::ReleaseMismatch);

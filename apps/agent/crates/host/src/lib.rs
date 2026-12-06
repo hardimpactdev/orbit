@@ -58,6 +58,8 @@ mod guest_conn_message;
 mod guest_conn_project;
 mod guest_conn_transport;
 mod guest_file_move;
+mod guest_check;
+pub use guest_check::{guest_output_read, guest_path_clear, guest_receipt_read};
 mod guest_dotenv_merge;
 mod guest_task;
 mod busy;
@@ -102,6 +104,7 @@ mod line;
 mod lock;
 mod nft;
 mod local_bearer;
+mod overwrite;
 mod grafana;
 mod probe;
 mod program_version;
@@ -230,6 +233,7 @@ pub use laravel_cache::{laravel_config_cache, laravel_config_clear};
 pub use machine::{boot_read, kernel_read, machine_reboot, BootId, KernelRelease, Reboot};
 pub use line::line_ensure;
 pub use local_bearer::{local_bearer_read, LocalBearerStatus};
+pub use overwrite::file_overwrite_in_place;
 pub use grafana::grafana_admin_password_rotate;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use executable::{executable_inspect, Inspection};
@@ -1120,5 +1124,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
+        // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
+        (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
     ]
 }

@@ -1,10 +1,13 @@
-# The cases of process:create for a Node-owned systemd Process, which runs on the Node's executor (slice A1). Format:
-# docs/reference/verification-cases. They assert outcomes and events only: the HTTP and MCP reply, the Operation result and who ran
-# it, the unit as systemd holds it on app-dev (loaded, active and boot state, its file with Orbit's X-Orbit-Process-ID marker), the
-# Process record and the Reverb events. The same cases prove the PHP or the Rust Gateway.
+# The cases of process:create for a Node-owned systemd unit or Docker container, which runs on the Node's executor (slices A1 and
+# A2). Format: docs/reference/verification-cases. They assert outcomes and events only: the HTTP and MCP reply, the Operation result
+# and who ran it, the unit as systemd holds it on app-dev (loaded, active and boot state, its file with Orbit's X-Orbit-Process-ID
+# marker), the container as Docker holds it (status, pinned image, Orbit's labels, environment names), the Process record and the
+# Reverb events. The same cases prove the PHP or the Rust Gateway.
 #
-# Every Process is made through POST /api/v1/processes or the MCP tool. `unit_plant` is a case input, not setup: an outside change
-# to a unit file (its marker removed), which no product path makes.
+# Every Process is made through POST /api/v1/processes, the MCP tool or ai-router setup (the collector). `unit_plant` and
+# `container_plant` are case inputs, not setup: an outside change to a unit file (its marker removed) or a container (replaced by one
+# without Orbit's labels), which no product path makes. The Redis connection and CLIProxyAPI URL of the collector case are inert, as
+# in task/cancel: nothing listens there, and setup never connects to them.
 command: process:create
 chart: process/create
 target: app-dev
@@ -13,18 +16,34 @@ baseline: [operations]
 parallel: 1
 
 uncovered:
-  "docker": "Docker Processes stay on Swamp until slice A2 (pull by tag, sealed environment, stop and stability).
-    Swamp's own cases cover them."
   "instance": "Instance-owned Processes (host checkout, vp-dev, production release container) stay on Swamp until slices B and
-    C; production cases wait for the production_release step."
-  "managed-environment": "A Node systemd Process with a managed environment (the AI Router collector) stays on Swamp until its
-    environment file is sealed to the Node (slice A2); Pest covers the routing."
+    C; production cases use the production_release step."
+  "database-server": "A Database Server's container (with its health check) is made by database.server_create, never by
+    process.create; Pest covers that it stays off this path."
+  "pull_failed": "Needs a registry that refuses the pull; the executor's unit tests cover docker.pull_failed, and the Operation then
+    fails operation.native_failed at Pull the image."
+  "recipient": "A Node without its executor recipient key refuses a managed environment with 409 process.executor_unavailable;
+    every converged Node has the key, so Pest covers it."
   "user": "--user needs an account in the Node's accounts fact other than the Node's own user, which the proof fleet does not
     seed; Pest covers the resolution and the plan's account check."
   "required_mount_paths": "Needs a mount the Node does not hold; Pest covers the plan (stat only when started, / when the list is
     empty)."
   "operation.target_busy": "Needs an open process.upgrade on the same Process; Pest covers the refusal."
   "validation": "Request validation (name, runtime, command, ports) is unchanged PHP admission; Pest covers it."
+
+# This file's own batches, after the shared ones of swamp/proof/batches.yaml (format: docs/reference/verification-cases).
+batches:
+  process-create:
+    summary: >-
+      As fresh-fleet. process:create's cases each make a Node systemd Process on app-dev through the public API or MCP, and one runs
+      app-dev's executor without its host family, so they keep apart from the clone cases.
+    budget_seconds: 1800
+  process-create-docker:
+    summary: >-
+      As fresh-fleet. process:create's Docker cases each make a Process container on app-dev through the public API (pulling
+      busybox:1.36), and the last turns ai-router on to create its collector with a managed environment, so they keep apart from the
+      systemd batch.
+    budget_seconds: 1800
 
 cases:
 
@@ -214,3 +233,222 @@ cases:
           expect: {status: 409, code: process.executor_unavailable, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: docker-tag-started
+    batch: process-create-docker
+    covers: [main, admitted, started, docker]
+    summary: >-
+      Create a started Docker Process from a tag: the executor pulls busybox:1.36, makes the container from the repository digest it
+      answers with Orbit's labels, and proves its run stays the same across two reads 10 s apart. Rust owns the run (no Swamp run).
+    setup:
+      - events_listen: {}
+    act:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-started
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker, runtime: docker, image: "busybox:1.36",
+                 command: [sleep, infinity], restart_policy: always, start: true}
+          save: {data.id: op, data.target_id: pid}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: process.create}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: error_code, equals: null}
+              - {path: result.state, equals: running}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+            - {path: "actions[0]", equals: docker.image.pull}
+      - container_facts:
+          on: app-dev
+          name: "orbit-process-${pid}-pc-docker"
+          expect:
+            - {path: status, equals: running}
+            - {path: pinned, equals: true}
+            - {path: restart_policy, equals: always}
+            - {path: restarts, equals: 0}
+            - {path: labels.managed, equals: "true"}
+            - {path: labels.kind, equals: process}
+            - {path: labels.process_id, equals: "${pid}"}
+            - {path: labels.spec_set, equals: true}
+      - api:
+          method: GET
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          expect: {status: 200, json: [{path: "data[id=${pid}].status", equals: active}, {path: "data[id=${pid}].desired_state", equals: running}]}
+      - events:
+          has:
+            - {event: operation.updated, where: [{path: data.id, equals: "${op}"}, {path: data.data.status, equals: succeeded}]}
+            - {event: process.created, where: [{path: data.id, equals: "${pid}"}]}
+
+  - id: docker-stopped
+    batch: process-create-docker
+    covers: [main, admitted, stopped, docker]
+    summary: A stopped Docker Process is created, then stopped by its own run's ID, and reads exited.
+    act:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-stopped
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker-stopped, runtime: docker, image: "busybox:1.36",
+                 command: [sleep, infinity], restart_policy: unless-stopped}
+          save: {data.id: op, data.target_id: pid}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.state, equals: exited}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - container_facts:
+          on: app-dev
+          name: "orbit-process-${pid}-pc-docker-stopped"
+          expect:
+            - {path: status, equals: exited}
+            - {path: pinned, equals: true}
+            - {path: labels.process_id, equals: "${pid}"}
+
+  - id: docker-environment
+    batch: process-create-docker
+    covers: [main, admitted, started, docker, environment]
+    summary: >-
+      A Docker Process's environment reaches the container only through the create order's sealed box: the container holds the
+      variable, and no environment file or folder is written on the host.
+    act:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-env
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker-env, runtime: docker, image: "busybox:1.36",
+                 command: [sleep, infinity], environment: {PC_PROOF_TOKEN: pc-proof-inert-value}, restart_policy: always, start: true}
+          save: {data.id: op, data.target_id: pid}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - database_facts:
+          operation: "${op}"
+          expect:
+            - {path: engine_owner, equals: rust}
+      - container_facts:
+          on: app-dev
+          name: "orbit-process-${pid}-pc-docker-env"
+          env_name: PC_PROOF_TOKEN
+          expect:
+            - {path: status, equals: running}
+            - {path: env_has, equals: true}
+      - path_facts: {on: app-dev, path: "/etc/orbit/processes/${pid}", expect: [{path: type, equals: absent}]}
+
+  - id: docker-foreign
+    batch: process-create-docker
+    covers: [refused, foreign, docker]
+    summary: >-
+      A create that converges an existing Docker Process refuses a container at its name without Orbit's labels: the Operation fails
+      with process.container_foreign and the container stays exactly as the outside change left it.
+    setup:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-foreign-first
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker-foreign, runtime: docker, image: "busybox:1.36",
+                 command: [sleep, infinity], restart_policy: always}
+          save: {data.target_id: pid}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Case input: an outside change to the container, replaced by one without Orbit's labels.
+      - container_plant: {on: app-dev, name: "orbit-process-${pid}-pc-docker-foreign", kind: foreign}
+    act:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-foreign-again
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker-foreign, runtime: docker, image: "busybox:1.36",
+                 command: [sleep, infinity], restart_policy: always}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: process.container_foreign}
+    expect:
+      - container_facts:
+          on: app-dev
+          name: "orbit-process-${pid}-pc-docker-foreign"
+          expect:
+            - {path: status, equals: running}
+            - {path: labels.managed, equals: ""}
+      - api:
+          method: GET
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          expect: {status: 200, json: [{path: "data[id=${pid}].status", equals: failed}, {path: "data[id=${pid}].error_code", equals: process.container_foreign}]}
+
+  - id: docker-crash-loop
+    batch: process-create-docker
+    covers: [refused, started, docker]
+    summary: >-
+      A started container whose command exits at once never keeps one run: Docker restarts it, so the create's readback or the
+      stability reads fail, and the Operation fails with operation.native_failed.
+    act:
+      - api:
+          method: POST
+          path: processes
+          key: pc-docker-crash
+          body: {target_type: node, target_id: "${app-dev.id}", name: pc-docker-crash, runtime: docker, image: "busybox:1.36",
+                 command: ["false"], restart_policy: always, start: true}
+          save: {data.target_id: pid}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: failed}
+              - {path: error_code, equals: operation.native_failed}
+    expect:
+      - container_facts:
+          on: app-dev
+          name: "orbit-process-${pid}-pc-docker-crash"
+          expect:
+            - {path: labels.process_id, equals: "${pid}"}
+      - api:
+          method: GET
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          expect: {status: 200, json: [{path: "data[id=${pid}].status", equals: failed}, {path: "data[id=${pid}].error_code", equals: operation.native_failed}]}
+
+  - id: managed-environment-collector
+    batch: process-create-docker
+    covers: [main, admitted, started, environment]
+    summary: >-
+      ai-router setup creates its collector, a Node systemd Process with a managed environment: the executor writes the environment
+      file sealed into a root-only folder before the unit, and Rust owns the create.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, body: {}, expect: {status: 200}}
+      - api: {method: POST, path: database-connections, body: {slug: pc-proof-cache, driver: redis, host: 10.45.0.2, port: 6399, database: "0"}, expect: {status: 201}}
+    act:
+      - api: {method: POST, path: ai-router, body: {node_id: "${app-dev.id}", cache_connection: pc-proof-cache, cliproxy_url: "http://10.45.0.2:8317", cliproxy_management_key: pc-proof-inert-key}, expect: {status: 201}}
+      - api:
+          method: GET
+          path: "processes?target_type=node&target_id=${app-dev.id}"
+          save: {"data[name=ai-router-collector].id": cpid}
+          expect: {status: 200}
+      - api:
+          method: GET
+          path: "operations?kind=process.create&target_type=process&target_id=${cpid}"
+          save: {"data[0].id": cop}
+          expect: {status: 200, json: [{path: "data[0].status", equals: succeeded}]}
+    expect:
+      - database_facts:
+          operation: "${cop}"
+          expect:
+            - {path: engine_owner, equals: rust}
+            - {path: swamp_run, equals: false}
+      - path_facts: {on: app-dev, path: "/etc/orbit/processes/${cpid}", expect: [{path: type, equals: directory}, {path: mode, equals: "700"}, {path: owner, equals: "root:root"}]}
+      - unit_facts:
+          on: app-dev
+          unit: "orbit-process-${cpid}-ai-router-collector.service"
+          marker: "X-Orbit-Process-ID=${cpid}"
+          expect:
+            - {path: marker, equals: true}
+            - {path: active_state, equals: active}

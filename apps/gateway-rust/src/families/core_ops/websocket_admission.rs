@@ -842,7 +842,7 @@ async fn record(
                        values (1, ?, ?, ?, ?, ?, ?, '[]',
                                'queued', 1, 0, 'operator', ?, ?, datetime('now'), datetime('now')) returning id")
         .bind(kind).bind(change.target_type()).bind(receipt.revision).bind(gateway)
-        .bind(input.to_string()).bind(admitted_state(change).to_string())
+        .bind(input.to_string()).bind(admitted_state().to_string())
         .bind(fingerprint.map(|_| key)).bind(fingerprint).insert_returning_id().await?
         .ok_or_else(inconsistent)?;
     let data = firewall::operation_data(tx, id, false).await?;
@@ -853,8 +853,8 @@ async fn record(
     Ok(Ok((data, false)))
 }
 
-/// Whether this admission changes the registry and so needs a Reverb process to apply it: a destroy that removes an app, or
-/// a rotation that issued a new credential. Guards (404, the reserved app, an attached app, an Instance that cannot take the
+/// Whether this admission needs a Reverb process to end its Operation: a destroy that removes an app, a rotation that
+/// issued a new credential, or a sync that observes the current revision (only Reverb's reports end it). Guards (404, the reserved app, an attached app, an Instance that cannot take the
 /// environment write) and replayed receipts answer before this check, so they never meet the refusal. Creates check before
 /// the credential worker.
 fn needs_runtime(change: Change<'_>, pending: &RegistryIntent) -> bool {
@@ -862,19 +862,14 @@ fn needs_runtime(change: Change<'_>, pending: &RegistryIntent) -> bool {
         (change, pending),
         (Change::Destroy(_), RegistryIntent::Remove(_))
             | (Change::Rotate(_), RegistryIntent::Issued(_))
+            | (Change::Sync, RegistryIntent::Observe(_))
     )
 }
 
-/// The state a new Operation starts with. A create, destroy or rotation records that the Rust Gateway admitted it
-/// (`engine.owner`); no engine loop claims it, because none runs without `swamp_run_id`, and the Reverb reports close it.
-/// A sync keeps the empty state until its own phase 1 move.
-fn admitted_state(change: Change<'_>) -> Value {
-    match change {
-        Change::Create(_) | Change::Destroy(_) | Change::Rotate(_) => {
-            json!({"engine": {"owner": "rust"}})
-        }
-        Change::Sync => json!([]),
-    }
+/// The state a new Operation starts with: every registry change records that the Rust Gateway admitted it
+/// (`engine.owner`). No engine loop claims it, because none runs without `swamp_run_id`; the Reverb reports close it.
+fn admitted_state() -> Value {
+    json!({"engine": {"owner": "rust"}})
 }
 
 async fn write_registry(
@@ -979,6 +974,12 @@ fn seal_credential() -> laravel::Result<String> {
     laravel::crypt::encrypt_string(&random_alphanumeric(40)?)
 }
 
+// Rust broadcasts the Activity of these commands (firewall_notices::activity_hooks).
+crate::firewall_notices::activity_command!("websocket:app:create");
+crate::firewall_notices::activity_command!("websocket:app:destroy");
+crate::firewall_notices::activity_command!("websocket:app:rotate");
+crate::firewall_notices::activity_command!("websocket:sync");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,18 +1016,11 @@ mod tests {
 
     #[test]
     fn app_changes_start_owned_by_rust() {
-        for change in [
-            Change::Create("app"),
-            Change::Destroy("app"),
-            Change::Rotate("app"),
-        ] {
-            assert_eq!(admitted_state(change)["engine"]["owner"], "rust");
-        }
-        assert_eq!(admitted_state(Change::Sync), json!([]));
+        assert_eq!(admitted_state(), json!({"engine": {"owner": "rust"}}));
     }
 
     #[test]
-    fn only_new_removals_and_rotations_need_a_runtime() {
+    fn only_new_changes_and_syncs_need_a_runtime() {
         let version = || RegistryVersion {
             epoch: "e".into(),
             revision: 1,
@@ -1063,7 +1057,8 @@ mod tests {
             Change::Destroy("app"),
             &RegistryIntent::Recorded(receipt())
         ));
-        assert!(!needs_runtime(
+        // A sync's Operation ends only through Reverb's reports, so it needs a runtime as a change does.
+        assert!(needs_runtime(
             Change::Sync,
             &RegistryIntent::Observe(version())
         ));

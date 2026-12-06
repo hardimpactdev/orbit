@@ -40,6 +40,7 @@ readonly class ReleaseNodeInputs
         'apps/gateway/app/Domain/Nodes/NodeNetworkConvergeInput.php',
         'swamp/ansible/tasks/node-kernel-policy.yml',
         'swamp/ansible/tasks/node-update-policy.yml',
+        'swamp/ansible/tasks/node-system-bus.yml',
     ];
 
     /** The Gateway runtime: node-role-runtime.yml applies it only on a Node with the `gateway` role, so only that Node's host input holds it. */

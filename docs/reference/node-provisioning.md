@@ -3,13 +3,13 @@ title: "Node provisioning"
 description: "How node:add enrolls or converges a Node, how roles share and lock a Node, how the Orbit CLI and footprint reach it, and how node:remove hands it back."
 covers:
   - swamp/{ansible/**,extensions/behaviors/operations/ansible-input/**,manifest.yaml,extensions/behaviors/operations/{fleet/{cli_converge_local,cli_install,release,release_local}.ts,node-enrollment-plan/**,node-removal-command/**},workflows/workflow-{operation-node-add,operation-node-remove,operation-node-role-relocate,node-role-remove,node-caddy-package,node-private-dns,node-cli-install,fleet-release-node}.yaml}
-  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,RustNodeRoleRelocateAdmission,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
+  - apps/gateway/app/{Domain/Nodes/{NodeNetworkReservation,NodeRemovalInput,NativeNodeRoleRemovalInput,NativeNodeRoleRelocateInput,NodeRoleRelocateInput,NodeRoleRelocateProjection,RustNodeRoleRelocateAdmission,NativeNodeEnrollmentInput,NativeNodeEnrollmentProjection,NodeEnrollmentPolicy,NodeRemovalResources,NodeRemovalProjection,NodeRoleRemovalProjection,RustNodeRoleRemoval,NodeRoleRemovalPlanner,direct-operations}.php,Actions/{Gateway/BootstrapGatewayAction.php,Nodes/{ProvisionNodeAction,EnrollMacOsNodeAction,RemoveNodeAction,AddNodeRoleAction,AssignRoleAction,AdmitNodeRoleOperationAction,AdmitNodeEnrollmentOperationAction}.php}}
   - apps/gateway/app/Infrastructure/{WireGuard/NativeGatewayPeerProjectionManager.php,Nodes/{Roles/{CiRunnerRoleBaseline,NativeNodeRoleFirewallManager},CiRunnerHostProgram,NativeNodeConverger,MacOsNodeConverger,NodeSshJump,NodeBootstrapCommandFactory,NodeBootstrapPackageCatalog,RemotePhpPackageManager,NodeLocks,NodeLock}.php}
   - apps/gateway/app/{Console/Commands/{ProvisionNodeCommand,BootstrapPlanCommand,BootstrapControlPlanCommand,RoleAddCommand,NodeAddCommand,NodeConvergeCommand},Domain/Gateway/{GatewayBootstrapPlan,GatewayControlPlan}}.php
   - apps/gateway/{database/migrations/{2026_12_03_000000_allow_cold_recipe_image_rebuilds,2027_02_08_000000_add_node_untouched_to_node_roles_table,2027_03_01_000000_add_ci_hold_digest_to_nodes,2027_03_01_000001_add_ci_nested_hosting_to_nodes,2027_03_04_000000_add_converge_digests_to_nodes,2027_03_11_000000_add_converge_digests_full_to_nodes}.php,app/{Infrastructure/MachineSoftware/NodeRecipe*.php,Domain/Nodes/RoleRegistry.php,Models/NodeRole.php}}
   - apps/gateway/app/Infrastructure/{Swamp/SwampSshExecutionInput,Firewall/NodeFirewallRuleCatalog,Ssh/NativeSshExecutor,Ssh/SshConnection,Ssh/SshHostKeyScanner,Ssh/HostKeyScanner}.php
   - apps/gateway/app/{Infrastructure/Nodes/*Cli*.php,Domain/Fleet/NodeFootprint*.php,Domain/Fleet/CliConverge*.php,Infrastructure/Fleet/Footprint/**,Http/Controllers/Api/NodeFootprintsController.php}
-  - apps/agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**}
+  - apps/{agent/src/commands/{ci_runner.rs,recipe.rs,recipe/**,php_build.rs,php_build/**},gateway-rust/src/families/node_tool/role_remove.rs}
 ---
 
 # Node provisioning
@@ -89,7 +89,7 @@ Each CI Node has a pool of [CI places](/reference/node-settings#ci-places) set v
 
 The role never changes the host's `default` pool. Once every runner is on `orbit-ci`, the operator removes an old `dir` `default` pool with `setup.sh drop_dir_pool`. It refuses before any change when the pool is not `dir` or holds anything but profiles. It points each profile's root at `orbit-instances`, the `orbit-ci` project's at `orbit-ci`, then deletes the pool.
 
-Before removing `ci-runner`, deregister and delete all runner containers; role removal refuses any non-empty `orbit-ci` project even with `--force`. `--purge-data` also removes the empty project, bridge, and ACL after cached images and custom volumes are removed.
+Before removing `ci-runner`, deregister and delete all runner containers. Role removal refuses with `node_role.ci_busy` while any instance is in the `orbit-ci` project, even with `--force`. `--purge-data` also removes the empty project, bridge, and ACL after cached images and custom volumes are removed.
 
 ### Runner state for the runner view
 
@@ -106,9 +106,9 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
-A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)). Those tasks make each Node's database recipient key, but only a converge reports it, so only a converge enrolls it with the Gateway.
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/reference/verification-cases#the-agent-under-test)). Those tasks make each Node's database and transient recipient keys and install the transient exec catalogue, but only a converge reports the keys, so only a converge enrolls them with the Gateway.
 
-`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
+`ProofCopyHosts` classifies every Node with `ci-runner` into three rules for proof copies (each copy consumes one CI place; [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) retires these copies):
 
 | Classification | Requirements | Behavior |
 | --- | --- | --- |
@@ -176,14 +176,14 @@ Admission locks the Node (sharing the lock with enrollment, role operations, and
 | Phase | Work |
 | --- | --- |
 | `input` | Stages private inventory, variables, pinned `known_hosts`, and phase digests |
-| `agent` | Reconciles `orbit-agent`, executor on managed Linux Nodes and its [database recipient key](/reference/executor#the-database-recipient-key), CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), and [update policy](#update-policy) without rotating the agent secret |
+| `agent` | Reconciles `orbit-agent`, executor with its [recipient keys](/reference/executor#the-transient-recipient-key) and catalogue, CLI state, [role units](#role-units-at-a-converge), [kernel policy](#kernel-policy), [update policy](#update-policy), and the [system bus](#system-bus) without rotating the agent secret |
 | `software` | Installs and holds recipe packages from `core.yaml` (plus pinned Deno on the Swamp Node) |
 | `roles` | Repairs assigned role configuration (including `/etc/tmpfiles.d/orbit.conf` and container host setup on `app-dev`) |
 | `tools` | Runs the Deno Tool helper and applies recorded Tools (individual Tool failures do not fail the parent Operation), then makes the Linux Homebrew prefix [readable](/reference/tools#readable-homebrew-prefix) |
 | `network` | Applies VPN hub and peer WireGuard configuration and verifies the handshake |
 | `check` | Updates container presented machine names and reads back software, units, role config, and tunnel state |
 
-The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending.
+The agent phase never rotates the agent secret. The secret on the Node must match the recorded verifier. While a rekey's [pending secret](/reference/node-agent#the-pending-secret) is unsettled, either secret passes. The Rust base fast path stands aside while a secret is pending. Before it starts the agent, the agent phase runs `systemctl reset-failed orbit-agent.service`, so an agent that systemd kept restarting cannot make the start fail with `start-limit-hit`.
 
 Failed phases stop later phases and retain completed changes without rollback; fix the cause and start a new converge.
 
@@ -216,6 +216,8 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 
 Every converge (including `--base`) writes systemd unit files owned by the Node's roles (`orbit-swamp-worker@.service` for `swamp`, `orbit-websocket.service` for `websocket`) during the `agent` phase and reloads systemd if changed, without restarting running services.
 
+The `gateway` role converge also edits the shared Gateway env. It removes settings no code reads any more. It adds each [forge and registry origin](/reference/gateway-environment#forge-and-registry-origins) that is missing, with its public default, and never changes one that is present.
+
 Once a container Gateway's host serves no release, the `gateway` role keeps `nats-server.service` on the host and stops, disables and removes the host's `orbit-fleet-converge.service` and `orbit-fleet-converge.timer`. It does the same for the host's `orbit-gateway-engine.service` once the inventory records `engine: "container"`, after a release moved the engine consumer into the live container.
 
 ### Kernel policy
@@ -239,6 +241,10 @@ Both `node:add` (`baseline`) and `node:converge` (`agent`) apply the Ubuntu secu
 | `/etc/apt/apt.conf.d/53orbit-reboot-due` and `/usr/local/lib/orbit/reboot-due` | Marks `/var/run/reboot-required` when a protected unit runs an outdated library |
 
 Protected units (`orbit-swamp-*`, `orbit-gateway-*`, `orbit-process-*`, `orbit-agent`, `docker`, `containerd`, `incus*`, `wg-quick@*`) wait for a drained [fleet reboot](/reference/gateway-recovery#fleet-reboot). Nested fleet Nodes keep these files with daily apt timers disabled.
+
+### System bus
+
+Both `node:add` (`baseline`) and `node:converge` (`agent`) make sure the Node has a running system bus. The agent and the executor reach systemd only through it. The tasks install `dbus` only when neither `dbus` nor `dbus-broker` is installed, then enable and start `dbus.socket`. A Node that already has both sees no change. A missing socket fails the Node with `systemd bus unreachable`. See [Node agent requirements](/reference/node-agent#requirements).
 
 ### Shutdown never waits
 
@@ -363,6 +369,23 @@ Caddy installation writes `/etc/sysctl.d/60-orbit-caddy.conf` (`root:root`, `064
 
 Each role assignment tracks `node_roles.node_untouched`: if an initial `node:role:add` fails at the OS check before changing the Node, `node:role:remove` deletes the record directly without contacting the Node.
 
+### Remove a role
+
+`node:role:remove` runs on the Gateway's Rust engine ([chart](/cli/node/role-remove)). Admission reads each Node the removal touches through signed executor reads, then records the ordered steps:
+
+1. Keep public SSH (`ufw.ensure_rule`). This step runs only when the last role leaves.
+2. Withdraw the role's Caddy sites, PHP pools and private DNS records on the publishing Nodes (`config.apply`).
+3. Retire the seed listener of a `ci-runner` (`incus.listener.ensure` absent).
+4. Stop and disable the role's units, and remove its containers by ID (`systemd.unit.ensure`, `docker.container.ensure`).
+5. Remove the role's files and folders by exact path (`file.ensure`, `directory.discard`).
+6. Reload systemd, then withdraw the role's firewall rules.
+7. Remove the role's volumes and Incus resources. This step runs only with `--purge-data`.
+8. Revert the `orbit` link's DNS of a `gateway` (`resolved.link.ensure`).
+
+The Node skips the DNS revert when the WireGuard hook owns the link (`/etc/wireguard/orbit.dns-link`). Each publication write is guarded by the digest that admission read. Admission writes a file only when that digest differs from the bytes the Node should hold. So a retry after a failed removal still withdraws a site that the record already leaves out.
+
+A step whose target is already gone is left out, so a rerun after a failure plans only what is left. A Node that can't answer a read, or whose executor lacks an action or feature of its steps, refuses the removal with `node.executor_unavailable` before anything is recorded. Each removable role enables the executor families its steps need ([where it runs](/reference/executor#where-it-runs)). A `node:remove` child still runs the `node-role-remove` Swamp workflow until `node:remove` migrates.
+
 ### Role Ansible phases
 
 `node:role:add` and role convergence run one Swamp step per Ansible phase (`prerequisites`, `node`, `publication`, `firewall`, `exporters`, `prometheus`, `check`) from `/opt/orbit/ansible` on the Swamp Node. Tool Manager setup, certificate signing, Analytics initialization, and Swamp bootstrap run as dedicated native steps.
@@ -389,6 +412,8 @@ The Gateway multiplexes remote commands over one shared OpenSSH connection per N
 ## Public SSH
 
 Linux enrollment and Node converge install the UFW frontend at `/usr/sbin/ufw` using a local dpkg diversion. Each privileged invocation takes `/run/orbit-firewall/lock` before the packaged frontend reads its rules. The first call after boot creates the root-owned directory with mode `0700` and the lock file with mode `0600`. An add verifies its exact saved rule in each applicable address family before releasing the lock. Instance removal matches both the forwarding rule and its ownership comment.
+
+Once `/etc/orbit/firewall-backend` reads `nft`, the Node's firewall is Orbit's [nftables table](/reference/executor#the-nftables-policy): the frontend refuses every command but a read (`status`, `status numbered`, `status verbose`, `show added`, `show raw`, `version`, `help`), `enable` included, with `firewall.backend_nft`, and the first Gateway Node's bootstrap adds no ufw rules and does not enable ufw.
 
 Bootstrap opens `orbit:public-ssh-recovery` and enables UFW, then adds `orbit:wireguard-members` once the tunnel answers. Adding the first active role removes `orbit:public-ssh-recovery` so the Node is reachable only over WireGuard. Removing the last role restores `orbit:public-ssh-recovery` before deleting the assignment. A record-only role such as `agent` neither closes nor keeps public SSH closed, so removing the last other role restores it while `agent` stays (`node.firewall_recovery_failed` if restoration fails).
 

@@ -28,7 +28,7 @@ Every operation mints a short-lived (1-hour) installation token narrowed to only
 
 ### No webhooks
 
-The App registers no webhooks and cannot modify repository settings. Orbit polls GitHub APIs on demand or on bounded schedules, so the Gateway never needs a public webhook endpoint.
+The App's API calls go to `ORBIT_GITHUB_API_URL`, which defaults to `https://api.github.com` ([Forge and registry origins](/reference/gateway-environment#forge-and-registry-origins)). The App registers no webhooks and cannot modify repository settings. Orbit polls GitHub APIs on demand or on bounded schedules, so the Gateway never needs a public webhook endpoint.
 
 ## Register and install
 

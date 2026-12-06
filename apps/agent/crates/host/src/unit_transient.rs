@@ -67,6 +67,9 @@ fn read(system: &impl System, input: &Read, budget: Duration) -> Result<Value, F
     let properties = format!("--property={PROPERTIES}");
     let command = strings(&[SYSTEMCTL, "show", "--all", &properties, "--", &input.unit]);
     let shown = system.unit_bus().systemctl(&command, budget).map_err(|_| failed())?;
+    if crate::systemd_bus::unreachable(&shown) {
+        return Err(Failure { detail: crate::systemd_bus::UNREACHABLE.to_owned(), ..failed() });
+    }
     if shown.code != Some(0) {
         return Err(failed());
     }

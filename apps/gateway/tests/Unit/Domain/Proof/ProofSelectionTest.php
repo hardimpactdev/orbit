@@ -211,7 +211,7 @@ it('classifies every tracked path of the repository with the checked-in selectio
     if (! is_file($root.'/swamp/proof/selection.txt') || ! file_exists($root.'/.git')) {
         $this->markTestSkipped('Needs the repository checkout.');
     }
-    $list = ProofSelectionList::parse((string) file_get_contents($root.'/swamp/proof/selection.txt'));
+    $list = ProofSelectionList::parse((string) ProofSelectionList::checkoutText($root));
     $tracked = array_filter(explode("\n", (string) shell_exec('git -C '.escapeshellarg($root).' ls-files')));
 
     expect($tracked)->not->toBeEmpty();
@@ -233,19 +233,19 @@ it('keeps the Node detail proof and shared list coverage for an owning path chan
     }
     $files = array_map(static fn (string $file): string => substr($file, strlen($root) + 1),
         glob($root.'/swamp/proof/*/*.cases.yaml'));
-    $selected = ProofSelection::select((string) file_get_contents($root.'/swamp/proof/selection.txt'),
+    $selected = ProofSelection::select((string) ProofSelectionList::checkoutText($root),
         proofChanges([$path]), false, ProofSelection::casesFiles($files), fn (string $file): array => Yaml::parseFile($root.'/'.$file));
 
     expect($selected->files())->toBe([
         ...($family ? ['swamp/proof/node/converge.cases.yaml'] : []),
         ...($list ? ['swamp/proof/node/list.cases.yaml'] : []),
-        ...($family ? ['swamp/proof/node/metrics.cases.yaml', 'swamp/proof/node/role-add.cases.yaml', 'swamp/proof/node/role-list.cases.yaml'] : []),
+        ...($family ? ['swamp/proof/node/metrics.cases.yaml', 'swamp/proof/node/role-add.cases.yaml', 'swamp/proof/node/role-list.cases.yaml', 'swamp/proof/node/role-remove.cases.yaml'] : []),
         'swamp/proof/node/show.cases.yaml',
         ...($family ? ['swamp/proof/node/update.cases.yaml'] : []),
     ])->and(array_column($selected->uncovered, 'reason'))->toBe($family ? array_map(
         static fn (string $command): string => 'no cases file for '.$command,
         ['node:access:add', 'node:access:remove', 'node:add', 'node:remove',
-            'node:role:relocate', 'node:role:remove', 'node:wireguard-key'],
+            'node:role:relocate', 'node:wireguard-key'],
     ) : [])
         ->and($selected->everythingBecause)->toBeNull()
         ->and($selected->nothingToProve())->toBeFalse();
@@ -300,7 +300,7 @@ function firewallSelectionList(): ?ProofSelectionList
     $root = dirname(base_path(), 2);
 
     return is_file($root.'/swamp/proof/selection.txt') && file_exists($root.'/.git')
-        ? ProofSelectionList::parse((string) file_get_contents($root.'/swamp/proof/selection.txt')) : null;
+        ? ProofSelectionList::parse((string) ProofSelectionList::checkoutText($root)) : null;
 }
 
 it('selects firewall:remove for its own cases file', function (): void {
@@ -342,7 +342,7 @@ it('selects role addition for its implementation in the checked-in list', functi
 it('selects both approved Node proofs for their shared projection and role controller', function (string $path): void {
     firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
     $result = ProofSelection::select(
-        (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'),
+        (string) ProofSelectionList::checkoutText(dirname(base_path(), 2)),
         proofChanges([$path]), false, ['swamp/proof/node/list.cases.yaml', 'swamp/proof/node/role-add.cases.yaml'],
         fn (string $file): array => Yaml::parseFile(dirname(base_path(), 2).'/'.$file),
     );
@@ -425,7 +425,7 @@ it('keeps documentation and the unit tests of the proof tooling out of the share
 
 it('runs no proof when only a shared file changes', function (): void {
     firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
-    $selected = proofSelect(['apps/gateway/app/Domain/Operations/OperationStore.php'], list: (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'));
+    $selected = proofSelect(['apps/gateway/app/Domain/Operations/OperationStore.php'], list: (string) ProofSelectionList::checkoutText(dirname(base_path(), 2)));
 
     expect($selected['nothing'])->toBeTrue();
 });
@@ -463,7 +463,7 @@ it('selects no proof for every tracked file of the shared directories', function
 it('selects the recorded Node list proof for its implementation and cases', function (string $path): void {
     firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
     $result = ProofSelection::select(
-        (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'),
+        (string) ProofSelectionList::checkoutText(dirname(base_path(), 2)),
         proofChanges([$path]), false, ['swamp/proof/node/list.cases.yaml'],
         fn (string $file): array => Yaml::parseFile(dirname(base_path(), 2).'/'.$file),
     );
@@ -496,7 +496,7 @@ dataset('swamp unit changes that touch no command', [
 
 it('selects no case for a change to a Swamp unit or a budget that touches no command', function (array $files): void {
     firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
-    $selected = proofSelect($files, list: (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'));
+    $selected = proofSelect($files, list: (string) ProofSelectionList::checkoutText(dirname(base_path(), 2)));
 
     expect($selected['because'])->toBeNull()->and($selected['cases'])->toBe([])->and($selected['nothing'])->toBeTrue();
 })->with('swamp unit changes that touch no command');
@@ -504,7 +504,7 @@ it('selects no case for a change to a Swamp unit or a budget that touches no com
 it('selects only the firewall cases when a budget changes with the code of a firewall command, never every case', function (): void {
     firewallSelectionList() ?? $this->markTestSkipped('Needs the repository checkout.');
     $selected = proofSelect(['apps/gateway/app/Domain/Operations/OperationBudgetTable.php', 'apps/gateway/app/Actions/Firewall/StoreFirewallRuleAction.php'],
-        list: (string) file_get_contents(dirname(base_path(), 2).'/swamp/proof/selection.txt'));
+        list: (string) ProofSelectionList::checkoutText(dirname(base_path(), 2)));
 
     expect($selected['because'])->toBeNull()->and(array_column($selected['cases'], 'command'))->toBe(['firewall:allow', 'firewall:deny']);
 });

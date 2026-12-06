@@ -338,6 +338,8 @@ fn valid_key(key: &str) -> bool {
             .is_ok_and(|bytes| bytes.len() == 32 && bytes.iter().any(|&byte| byte != 0))
 }
 
+crate::families::local_plan!(PLAN);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,3 +527,5 @@ mod tests {
         );
     }
 }
+
+crate::families::engine_handler!(HANDLER);

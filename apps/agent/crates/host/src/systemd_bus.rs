@@ -32,6 +32,14 @@ pub trait UnitBus {
     fn systemctl(&self, argv: &[String], limit: Duration) -> Result<Exit, String>;
 }
 
+/// What a read prints on standard error when no connection to the system bus opens, as when a Node has no running dbus.
+pub(crate) const UNREACHABLE: &str = "systemd bus unreachable";
+
+/// Whether `exit` is a read that failed because the system bus was unreachable ([`UNREACHABLE`]).
+pub(crate) fn unreachable(exit: &Exit) -> bool {
+    exit.code == Some(1) && exit.stderr == UNREACHABLE.as_bytes()
+}
+
 /// The system bus, where systemd answers as `org.freedesktop.systemd1`.
 const SYSTEM_BUS: &str = "unix:path=/run/dbus/system_bus_socket";
 const DESTINATION: &str = "org.freedesktop.systemd1";
@@ -237,7 +245,7 @@ impl UnitBus for SystemdBus {
         Ok(match answered {
             Ok(Ok(stdout)) => Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() },
             Ok(Err(Read::Bus(error))) => Exit { code: Some(1), stdout: Vec::new(), stderr: bus_detail(&error).into_bytes() },
-            Ok(Err(Read::Unreachable)) => Exit { code: Some(1), stdout: Vec::new(), stderr: b"systemd bus unreachable".to_vec() },
+            Ok(Err(Read::Unreachable)) => Exit { code: Some(1), stdout: Vec::new(), stderr: UNREACHABLE.as_bytes().to_vec() },
             Ok(Err(Read::Format(detail))) => Exit { code: Some(1), stdout: Vec::new(), stderr: detail.into_bytes() },
             Err(_) => Exit { code: Some(124), stdout: Vec::new(), stderr: b"the systemd bus call outlasted its limit".to_vec() },
         })

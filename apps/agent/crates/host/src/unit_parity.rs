@@ -430,6 +430,9 @@ fn effective_snapshot(system: &impl System, at: Option<&At>, input: &ReadInput) 
             .map_err(|_| failed())?
     } else {
         let output = system.unit_bus().systemctl(&args, limit).map_err(|_| failed())?;
+        if crate::systemd_bus::unreachable(&output) {
+            return Err(Failure::new(code, crate::systemd_bus::UNREACHABLE));
+        }
         if output.stdout.len() > 8192 {
             return Err(failed());
         }
