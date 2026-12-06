@@ -170,9 +170,26 @@ These settings name the outside services the Gateway reads. Every Gateway runtim
 | `ORBIT_PACKAGIST_URL` | `https://packagist.org` | Composer package data (`/p2/…`) and security advisories (`/api/security-advisories/`). |
 | `ORBIT_NPM_REGISTRY_URL` | `https://registry.npmjs.org` | npm package data and the bulk security advisories. |
 
-- **Values:** each is an origin: `https://host[:port]` for any DNS host, or `http://` only on loopback (127.0.0.0/8 or `[::1]`), so a token never leaves the machine unencrypted. A path, query, fragment, credentials or a trailing slash is refused.
-- **Read at each use:** PHP and the Rust worker read these keys from the live env file, never from the configuration cache. A change takes effect on the next call, with no `gateway:release:configure` and no restart. The file must be owned by the Gateway account and not writable by group or others.
-- **Fails closed:** if the file names an invalid or repeated origin, every GitHub, Packagist and npm call fails, the Rust pull request steps with `tasks_pr.forge_unavailable`, and [`gateway:status`](/cli/gateway/status) shows `forge_overrides: null`.
+Each value is an origin:
+
+- **HTTPS origins:** a value is `https://host[:port]` for any DNS host.
+- **Loopback HTTP:** `http://` is allowed only on 127.0.0.0/8 or `[::1]`. A token never leaves the machine unencrypted.
+- **Refused:** a path, query, fragment, credentials or trailing slash.
+
+The Gateway reads the values like this:
+
+- **Read at each use:** PHP and the Rust worker read these keys from the live env file, not from the configuration cache.
+- **No restart:** a change takes effect on the next call. It needs no `gateway:release:configure`.
+- **File owner:** the Gateway account owns the file. Group and others may not write it.
+
+A bad value never redirects a call:
+
+- **Fails closed:** an invalid or repeated origin makes every GitHub, Packagist and npm call fail.
+- **Rust code:** the Rust pull request steps then fail with `tasks_pr.forge_unavailable`.
+- **Status:** [`gateway:status`](/cli/gateway/status) then shows `forge_overrides: null`.
+
+Convergence and status keep the values visible:
+
 - **Converge:** `gateway` role convergence adds a missing key with its public default. It never changes a key that is present.
 - **Visible:** `gateway:status` lists every non-default origin in `forge_overrides`.
 
