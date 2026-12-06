@@ -116,6 +116,7 @@ cases:
     summary: Withdraw a Node timer from its recorded app-prod host and an Instance cron trigger from Swamp. Neither fires after its next due time.
     setup:
       - unregister_checkout: {name: scheduled, save: checkout}
+      # Case input: Node timers lack the Gateway access edge; schedule create and converge don't grant it.
       - unregister_timer: {instance: "${checkout}", on: app-prod, save: timer}
       - api:
           method: POST
@@ -153,6 +154,7 @@ cases:
     summary: A foreign marker at the exact timer path refuses before admission and preserves the timer.
     setup:
       - unregister_checkout: {name: foreign, save: checkout}
+      # Case input: Node timers lack the Gateway access edge; schedule create and converge don't grant it.
       - unregister_timer: {instance: "${checkout}", on: app-prod, save: timer, foreign: true}
       - events_listen: {}
     act:
@@ -236,6 +238,7 @@ cases:
     summary: A missing host executor on the recorded timer Node refuses before touching the Schedule or recording a removal.
     setup:
       - unregister_checkout: {name: unavailable, save: checkout}
+      # Case input: Node timers lack the Gateway access edge; schedule create and converge don't grant it.
       - unregister_timer: {instance: "${checkout}", on: app-prod, save: timer}
       - executor_families: {on: app-prod, without: [host]}
     act:
