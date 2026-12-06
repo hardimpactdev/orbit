@@ -61,12 +61,13 @@
 - name: Install the executor on a Node whose roles need it
   when: intent.executor | default(None) != None
   ansible.builtin.include_tasks: node-executor.yml
-# The public half of the executor's database recipient key, for the Operation result's reader, which records it on the Node
-# (docs/reference/executor.md#the-database-recipient-key). Null when this converge installed no executor.
-- name: Record the executor's database recipient
+# The public halves of the executor's database and transient recipient keys, for the Operation result's reader, which records them on
+# the Node (docs/reference/executor.md#the-database-recipient-key). Null when this converge installed no executor.
+- name: Record the executor's recipients
   ansible.builtin.copy:
     dest: "{{ orbit_run }}/agent-result.json"
-    content: "{{ {'executor_database_recipient': executor_database_recipient | default(None)} | to_json }}"
+    content: "{{ {'executor_database_recipient': executor_database_recipient | default(None),
+      'executor_transient_recipient': executor_transient_recipient | default(None)} | to_json }}"
     mode: "0600"
   delegate_to: localhost
   become: false

@@ -44,7 +44,11 @@ return [
     'rust_task_publish_recipients' => json_decode((string) env('ORBIT_RUST_TASK_PUBLISH_RECIPIENTS', ''), true) ?? [],
     'rust_receipt_plans' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_RECEIPT_PLANS', '')))),
     'schedule_due_concurrency' => (int) env('ORBIT_SCHEDULE_DUE_CONCURRENCY', 1),
-    'schedule_material_key_file' => env('ORBIT_SCHEDULE_MATERIAL_KEY_FILE', ''),
+    // The Gateway's Schedule material key (docs/reference/gateway-recovery.md#preserve-a-complete-state-set). A set
+    // ORBIT_SCHEDULE_MATERIAL_KEY_FILE wins, so an existing key keeps opening the commands it sealed; otherwise the key lives
+    // with the rest of the Gateway's durable state, which release containers share.
+    'schedule_material_key_file' => is_string($materialKey = env('ORBIT_SCHEDULE_MATERIAL_KEY_FILE')) && $materialKey !== ''
+        ? $materialKey : rtrim($orbitHome, '/').'/gateway.schedule-material-key',
     'schedule_transient_recipients' => env('ORBIT_SCHEDULE_TRANSIENT_RECIPIENTS', '{}'),
     'rust_tool_key_hosts' => array_values(array_filter(explode(',', (string) env('ORBIT_RUST_TOOL_KEY_HOSTS', '')))),
     'rust_cluster_router_unset_socket' => env('ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET', ''),

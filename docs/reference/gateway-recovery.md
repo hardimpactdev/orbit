@@ -53,11 +53,22 @@ The SQLite database alone is not a recoverable Gateway backup. Store all five in
 | --- | --- |
 | Exact monorepo commit and lock files | Reinstalls matching CLI, Gateway, and SDK code |
 | Gateway `.env` | Stores configuration, custom database paths, and optional `APP_KEY` |
-| Complete `ORBIT_HOME` | Holds `gateway.sqlite` and WAL files, SSH keys and known hosts, WireGuard keys, root CA, generated state, and `gateway.app-key` |
+| Complete `ORBIT_HOME` | Holds `gateway.sqlite` and WAL files, SSH keys and known hosts, WireGuard keys, root CA, generated state, `gateway.app-key`, and `gateway.schedule-material-key` |
 | Machine configuration or VM snapshot | Preserves services, firewall, DNS, networking, ownership, and packages |
 | Application backups | Application databases, uploads, and source are separate from Gateway state |
 
 The database also stores agent-reported Node facts, including the latest [`node:metrics`](/cli/node/metrics) snapshots. A nonempty `APP_KEY` in `.env` takes precedence over `ORBIT_HOME/gateway.app-key`; keep the effective key with its encrypted data and never regenerate it during an update or restore.
+
+### The Schedule material key
+
+The Gateway seals each native Schedule's command with `ORBIT_HOME/gateway.schedule-material-key`, or with the file `ORBIT_SCHEDULE_MATERIAL_KEY_FILE` names when it is set. Back it up with the database: the stored commands open only with it.
+
+- **First start:** on a Gateway with no key and no sealed command, the engine consumer makes the key.
+- **One key per `ORBIT_HOME`:** the key is written beside the target and linked into place. Gateways that share `ORBIT_HOME` never make two.
+- **Fingerprint:** the Gateway records the key's fingerprint and refuses a key that does not match. Each sealed row records the fingerprint of the key that sealed it.
+- **A lost key:** sealed commands or a recorded fingerprint block a new key. Restore the key from the backup.
+- **Until it is back:** native Schedule runs fail as unavailable. The engine consumer logs that the key is missing.
+- **No rotation in phase 1:** the key stays the same for the life of the stored commands.
 
 ## Back up before an update
 
