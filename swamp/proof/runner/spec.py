@@ -39,6 +39,7 @@ STEPS = {
     'artisan': (('setup', 'act'), {'run'}, {'expect', 'save'}),
     'agent_key': (('setup', 'expect'), {'on'}, {'expect', 'save', 'seconds'}),
     'agent_plant': (('setup',), {'on', 'kind'}, set()),
+    'agent_verifier_plant': (('setup',), {'on'}, set()),
     'probe': (SECTIONS, {'from', 'to', 'port', 'expect'}, {'id', 'proto', 'family'}),
     'ufw': (('expect',), {'on', 'rows'}, {'family', 'absent'}),
     'record': (('expect',), {'list'}, {'node', 'where', 'count', 'min', 'order', 'args', 'section', 'via'}),
@@ -134,7 +135,7 @@ READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package', 'datab
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
 # Steps that name the Node they work on under `on` or `node`.
-NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant'}
+NODE_WORK = {'listener', 'ufw_rule', 'ufw_delete', 'ufw', 'record', 'doctor', 'fault', 'busy_node', 'service', 'package', 'executor_families', 'agent_key', 'agent_plant', 'agent_verifier_plant'}
 # Step keys whose list value means one step per item.
 EXPAND = {'probe': ('from', 'proto', 'port', 'family'), 'ufw_rule': ('proto', 'family')}
 

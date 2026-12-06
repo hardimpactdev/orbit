@@ -43,7 +43,7 @@ batches:
   base-inventory-refusal:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
-    summary: As base-inventory. A case stops the Gateway Node's agent from starting and leaves a rekey's key pending, so no other case may share it.
+    summary: As base-inventory. A case stops the Gateway Node's agent and plants a pending agent key on its record, so no other case may share it.
   agent-rekey:
     summary: >-
       As database: app-dev's executor is enrolled as the database recipient, the key a rekey seals the new agent key to. The cases of

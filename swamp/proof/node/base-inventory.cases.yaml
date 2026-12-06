@@ -5,8 +5,8 @@
 #
 # The nested Gateway Node holds the websocket role, so its profile is services, the profile that runs on the executor;
 # app-dev holds none of the inventory roles. Its executor reports the host and docker families its websocket role adds,
-# through the base converge. `agent_plant blocked_binary` is a case input: an outside change that leaves the agent binary
-# without execute bits, so a rekey cannot restart the agent and its new key stays pending.
+# through the base converge. `agent_verifier_plant` is a case input: a planted Gateway record that stands for a rekey
+# whose new key is on the Node but not yet promoted.
 command: node:base-inventory
 chart: node/base-inventory
 target: gateway
@@ -140,14 +140,14 @@ cases:
     batch: base-inventory-pending
     covers: [main, succeeded]
     summary: >-
-      While a rekey's new key is pending on the Node, the capture still reports a matching agent key: it accepts the current
-      or the pending verifier.
-    timeout: 600
+      While a rekey's new key is pending, the capture still reports a matching agent key: it accepts the current or the
+      pending verifier.
     setup:
-      - agent_plant: {on: gateway, kind: blocked_binary}
-      - artisan:
-          run: [orbit:node-agent-rekey, "${gateway.id}", --attempt=1]
-          expect: {exit: 0, operation: [{path: status, equals: failed}]}
+      # The agent stops first: its next login with the key on disk would promote the pending key.
+      - service: {on: gateway, name: orbit-agent.service, state: stop}
+      # Case input, a planted record: the Gateway's row as a rekey leaves it before its key settles. The key on the Node is
+      # the pending verifier and a planted random value the current one. The cleanup restores the row.
+      - agent_verifier_plant: {on: gateway}
       - agent_key: {on: gateway, expect: [{path: disk, equals: pending}, {path: pending, equals: true}]}
     act:
       - api:
@@ -158,7 +158,8 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
+              - {path: result.agent_secret_match.status, equals: ok}
               - {path: result.agent_secret_match.match, equals: true}
-              - {path: 'result.files."/etc/orbit/agent/secret".mode', equals: "0600"}
     expect:
-      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}]}
+      - database_facts: {operation: "${op}", expect: [{path: engine_owner, equals: rust}, {path: swamp_run, equals: false}]}
+      - agent_key: {on: gateway, expect: [{path: disk, equals: pending}, {path: pending, equals: true}, {path: leaked, equals: false}]}

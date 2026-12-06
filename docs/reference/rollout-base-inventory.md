@@ -55,7 +55,12 @@ The Gateway freezes the expected base file digests, the WebSocket port and the b
 
 The agent key matches when the file holds the recorded verifier or, while a rekey is unsettled, its [pending key](/reference/node-agent#the-pending-secret). The verifiers travel encrypted in the Operation's private input and leave it when the capture ends. A missing file, unit or container is reported as `missing`, and a failed read as `read_error`.
 
-The receipt keeps the stock shape with two differences. Units no longer report their monotonic start and trigger times. A package's `state` is `installed` for any installed package.
+The receipt keeps the stock shape, and these observations changed:
+
+- Units no longer report their monotonic start and trigger times.
+- A package's `state` is `installed` for any installed package.
+- A file digest needs a root-owned plain file; the read no longer checks the file's link count.
+- The agent key match also requires the file to be owned by root with mode `0600`, because `file.private.match` checks owner and mode with the digest.
 
 Take one capture before admission and one after settlement. Then compare public file digests, kernel policy, service starts, and network or publication digests.
 

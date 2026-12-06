@@ -1238,6 +1238,7 @@ def cleanup(run):
         role_firewall_fault(run, node, clear=True)
     restore_executor_families(run)
     restore_database_recipients(run)
+    restore_agent_verifiers(run)
     for node in sorted(run.shimmed):
         release_lock(run, node)
     for process in run.background:
@@ -1717,9 +1718,6 @@ AGENT_PLANTS = {
     # keeps running; a converge writes the unit again.
     'broken_unit': "sed -i '/^\\[Service\\]$/a ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service "
                    "&& grep -qx 'ExecStartPre=/bin/false' /etc/systemd/system/orbit-agent.service && systemctl daemon-reload",
-    # The agent binary loses its execute bits: no start of the unit can run it, whatever the unit says. A converge installs
-    # the binary again.
-    'blocked_binary': 'chmod 0644 /usr/local/bin/orbit-agent',
     # A key neither recorded verifier matches, root 0600, written through a rename. The running agent keeps its key in memory.
     'foreign_key': 'umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /etc/orbit/agent/.secret.proof '
                    '&& mv /etc/orbit/agent/.secret.proof /etc/orbit/agent/secret',
@@ -1727,9 +1725,8 @@ AGENT_PLANTS = {
 
 
 def agent_plant(run, args):
-    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start),
-    `blocked_binary` (the agent binary without execute bits, so no start can run it) or `foreign_key` (someone else's key
-    in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
+    """Setup only, a case input: `broken_unit` (an outside change that makes orbit-agent.service fail at its next start) or
+    `foreign_key` (someone else's key in /etc/orbit/agent/secret) on `on`. Batches restore `base` afterwards."""
     node = nodes_of(run, 'agent_plant', args['on'])[0]
     script = AGENT_PLANTS.get(args['kind'])
     if script is None:
@@ -1740,6 +1737,38 @@ def agent_plant(run, args):
     return []
 
 
+def agent_verifier_plant(run, args):
+    """Setup only, a case input: the Gateway's record as a rekey leaves it before its key settles. The digest of the key on
+    the Node becomes the pending verifier and a planted random verifier the current one (tools/swamp-proof-guest/
+    agent-key-facts.php). Stop the agent first, or its next login promotes the pending key. The case's cleanup puts the
+    record back. The digest passes on stdin only."""
+    node = nodes_of(run, 'agent_verifier_plant', args['on'])[0]
+    read = run.fleet.sh(node, 'sha256sum < /etc/orbit/agent/secret | cut -d" " -f1')
+    digest = read.stdout.strip()
+    if read.returncode or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise Infra(f'agent_verifier_plant {node}: cannot read the agent key digest')
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    node_id = run.fleet.nodes[node]['node_id']
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'plant_pending': digest}))
+    lines = done.stdout.strip().splitlines()
+    answer = json_line(lines[-1]) if lines else {}
+    if done.returncode or not answer.get('planted'):
+        raise Infra(f'agent_verifier_plant {node}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.setdefault(node_id, answer['held'])
+    return []
+
+
+def restore_agent_verifiers(run):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/tools/swamp-proof-guest/agent-key-facts.php']))
+    for node_id, held in sorted(run.agent_verifiers.items()):
+        done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps({'node': node_id, 'restore': held}))
+        if done.returncode:
+            raise Infra(f'agent_verifier_plant cleanup {node_id}: {(done.stderr or done.stdout).strip()[-200:]}')
+    run.agent_verifiers.clear()
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -1747,7 +1776,7 @@ def unbuilt(name):
 
 
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
-FUNCTIONS.update({'api': api, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+FUNCTIONS.update({'api': api, 'agent_verifier_plant': agent_verifier_plant, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

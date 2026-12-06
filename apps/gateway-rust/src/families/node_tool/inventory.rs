@@ -571,21 +571,34 @@ async fn secret_match(reader: &mut Reader, file: &Value, verifiers: &Verifiers) 
     if file["status"] != "ok" {
         return json!({"status": file["status"]});
     }
-    let mut matched = false;
+    let mut answers = Vec::new();
     for verifier in std::iter::once(&verifiers.current).chain(verifiers.pending.as_ref()) {
-        match reader
+        let answer = match reader
             .read("file.private.match", json!({"path": SECRET, "sha256": verifier}))
             .await
         {
-            Ok(answer) if answer["matches"] == true => {
-                matched = true;
-                break;
-            }
-            Ok(answer) if answer["matches"] == false => {}
-            _ => return read_error(),
+            Ok(answer) => answer["matches"].as_bool(),
+            Err(Unread) => None,
+        };
+        answers.push(answer);
+        if answer != Some(false) {
+            break;
         }
     }
-    ok(json!({"match": matched}))
+    key_match(&answers)
+}
+
+/// The receipt's `agent_secret_match` from the match answers, current verifier first: true on the first match, false when
+/// every verifier answered no, and `read_error` when a match could not be read before one matched.
+fn key_match(answers: &[Option<bool>]) -> Value {
+    for answer in answers {
+        match answer {
+            Some(true) => return ok(json!({"match": true})),
+            Some(false) => {}
+            None => return read_error(),
+        }
+    }
+    ok(json!({"match": false}))
 }
 
 fn account_user(names: &Names, name: &str) -> Value {
@@ -910,6 +923,18 @@ mod tests {
         assert_eq!(sysctl_values("# c\n net.ipv4.ip_nonlocal_bind = 1 \nnet.ipv4.ip_forward=1\n"), ["1"]);
         assert_eq!(sysctl_values("net.ipv4.ip_nonlocal_bind=2\n"), Vec::<&str>::new());
         assert!(rfc3339(1_765_000_000_123).ends_with(".123000Z"));
+    }
+
+    #[test]
+    fn matches_the_current_or_the_pending_verifier() {
+        let yes = json!({"status": "ok", "match": true});
+        let no = json!({"status": "ok", "match": false});
+        assert_eq!(key_match(&[Some(true)]), yes, "the current verifier");
+        assert_eq!(key_match(&[Some(false), Some(true)]), yes, "the pending verifier");
+        assert_eq!(key_match(&[Some(false), Some(false)]), no, "neither");
+        assert_eq!(key_match(&[Some(false)]), no, "no pending verifier");
+        assert_eq!(key_match(&[None]), json!({"status": "read_error"}));
+        assert_eq!(key_match(&[Some(false), None]), json!({"status": "read_error"}));
     }
 
     #[test]
