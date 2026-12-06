@@ -7,18 +7,22 @@ namespace App\Domain\Forges;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Infrastructure\GatewayReleases\GatewayReleaseLock;
 use App\Infrastructure\Tasks\SwampReaderEnvironment;
+use Closure;
 use InvalidArgumentException;
 
 /**
  * Sets the forge and registry origins in the Gateway env (docs/reference/gateway-environment.md#forge-and-registry-origins). It
- * writes only these settings, under the release lock and in one atomic rename with a private backup. PHP and the Rust worker read
+ * writes only these settings, under the release lock and in one atomic rename with a private backup (a bind-mounted `.env` is
+ * rewritten in place). PHP and the Rust worker read
  * the env file at each use, so the change needs no configuration cache rebuild and no restart.
  */
 final readonly class ForgeSettings
 {
+    /** @param  (Closure(string, string): ?string)|null  $rename  rename(2) for tests (SwampReaderEnvironment) */
     public function __construct(
         private GatewayReleaseLayout $layout,
         private GatewayReleaseLock $lock,
+        private ?Closure $rename = null,
     ) {}
 
     /** @return array<string, string> The origin of each setting in use now, by env setting. */
@@ -52,7 +56,8 @@ final readonly class ForgeSettings
             }
         }
         $plain = $this->layout->isPlainCheckout();
-        $environment = new SwampReaderEnvironment($this->layout, path: $plain ? ForgeUrls::environmentPath($this->layout) : null);
+        // A plain checkout's `.env` may be a bind mount; SwampReaderEnvironment then rewrites it in place.
+        $environment = new SwampReaderEnvironment($this->layout, path: $plain ? ForgeUrls::environmentPath($this->layout) : null, rename: $this->rename);
 
         return $this->lock->run(fn (): string => $environment->replace($environment->contents(), $origins));
     }

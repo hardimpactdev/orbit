@@ -39,7 +39,7 @@ final class ForgeUrls
 
     private const int MaxBytes = 1_048_576;
 
-    /** @var array{key: string, origins: array<string, string>}|null The last parse, by the file's identity. */
+    /** @var array{key: string, origins: array<string, string>}|null The last parse, by the file's path and a hash of its text. */
     private static ?array $read = null;
 
     public static function github(): string
@@ -77,13 +77,14 @@ final class ForgeUrls
         if (($stat['mode'] & 0170000) !== 0100000 || $stat['uid'] !== posix_geteuid() || ($stat['mode'] & 0022) !== 0 || $stat['size'] > self::MaxBytes) {
             throw self::unavailable();
         }
-        $key = $path."\0".$stat['ino']."\0".$stat['mtime']."\0".$stat['size'];
-        if (self::$read !== null && self::$read['key'] === $key) {
-            return self::$read['origins'];
-        }
+        // The text, not the inode or mtime, keys the cache: a bind-mounted `.env` is rewritten in place, maybe within one second.
         $contents = @file_get_contents($path);
         if ($contents === false) {
             throw self::unavailable();
+        }
+        $key = $path."\0".hash('xxh128', $contents);
+        if (self::$read !== null && self::$read['key'] === $key) {
+            return self::$read['origins'];
         }
         $origins = self::parse($contents);
         self::$read = ['key' => $key, 'origins' => $origins];

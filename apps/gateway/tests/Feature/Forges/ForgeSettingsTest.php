@@ -142,6 +142,34 @@ it('writes only the forge settings to a plain checkout env and resets them', fun
         ->and(ForgeUrls::overrides())->toBe([]);
 });
 
+it('rewrites a bind-mounted env in place when rename(2) answers EBUSY, and readers see each write', function (): void {
+    $path = forgeCheckout("APP_NAME=Orbit\nAPP_KEY=base64:keep\n");
+    $inode = fileinode($path);
+    $settings = new ForgeSettings(app(GatewayReleaseLayout::class), app(GatewayReleaseLock::class), static fn (): string => 'busy');
+
+    $backup = $settings->set(['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080']);
+    expect(ForgeUrls::github())->toBe('http://127.0.0.1:18080');
+    // The same size and inode within the same second: the reader still sees the new text.
+    $settings->set(['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18081']);
+
+    clearstatcache();
+    expect(fileinode($path))->toBe($inode)
+        ->and(fileperms($path) & 0777)->toBe(0600)
+        ->and(file_get_contents($path))->toBe("APP_NAME=Orbit\nAPP_KEY=base64:keep\nORBIT_GITHUB_API_URL=http://127.0.0.1:18081\n")
+        ->and(file_get_contents($backup))->toBe("APP_NAME=Orbit\nAPP_KEY=base64:keep\n")
+        ->and(glob(dirname($path).'/.gateway.env.swamp-*'))->toBe([])
+        ->and(ForgeUrls::github())->toBe('http://127.0.0.1:18081');
+});
+
+it('changes nothing when rename(2) fails for another reason', function (): void {
+    $path = forgeCheckout();
+    $settings = new ForgeSettings(app(GatewayReleaseLayout::class), app(GatewayReleaseLock::class), static fn (): string => 'failed');
+
+    expect(fn (): string => $settings->set(['ORBIT_GITHUB_API_URL' => 'http://127.0.0.1:18080']))->toThrow(RuntimeException::class, 'Cannot publish the host settings.')
+        ->and(file_get_contents($path))->toBe("APP_NAME=Orbit\nAPP_KEY=base64:keep\n")
+        ->and(glob(dirname($path).'/.gateway.env.swamp-*'))->toBe([]);
+});
+
 it('refuses an invalid origin or an unknown setting and leaves the env as it was', function (array $origins, string $message): void {
     $path = forgeCheckout();
 

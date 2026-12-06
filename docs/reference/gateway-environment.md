@@ -186,7 +186,7 @@ php /home/orbit/orbit/apps/gateway/artisan gateway:forges --github-api=https://g
 php /home/orbit/orbit/apps/gateway/artisan gateway:forges --reset               # back to the public services
 ```
 
-It validates each origin, holds the Gateway release lock, writes a mode-`0600` backup and changes only these keys, in one atomic rename. It writes `shared/gateway.env`, republishing the read-only container env mount, or a plain checkout's own `apps/gateway/.env`. Proof jobs use it to point a nested Gateway at a local stub forge.
+It validates each origin, holds the Gateway release lock, writes a mode-`0600` backup and changes only these keys, in one atomic rename. It writes `shared/gateway.env`, republishing the read-only container env mount, or a plain checkout's own `apps/gateway/.env`. A nested fleet's Gateway gets that `.env` as a bind mount, which `rename(2)` cannot replace (`EBUSY`): there it writes the backup, then rewrites the same file in place. Proof jobs use it to point a nested Gateway at a local stub forge.
 
 ## Services dependency detection
 

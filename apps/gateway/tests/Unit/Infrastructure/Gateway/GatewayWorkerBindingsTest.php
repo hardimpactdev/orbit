@@ -26,7 +26,7 @@ it('accounts for worker statics and scopes services that retain a Node', functio
         SourceDigest::class => ['cache'], // Hashes the same immutable release.
         RequestLogContext::class => ['depth', 'requestId'], // Cleared at request termination and on worker errors.
         SwampHandshakes::class => ['warned'], // Suppresses repeated reports for this process.
-        ForgeUrls::class => ['read'], // Keyed by the env file's path, inode, mtime and size; each write is a new inode.
+        ForgeUrls::class => ['read'], // Keyed by the env file's path and a hash of its text, read at each call.
     ];
     $scoped = new ReflectionProperty(Container::class, 'scopedInstances')->getValue(app());
     $classes = require base_path('vendor/composer/autoload_classmap.php');

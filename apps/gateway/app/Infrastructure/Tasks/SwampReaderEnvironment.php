@@ -6,6 +6,7 @@ namespace App\Infrastructure\Tasks;
 
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Tasks\SwampReaderCredential;
+use Closure;
 use Dotenv\Dotenv;
 use RuntimeException;
 use Throwable;
@@ -15,11 +16,17 @@ final readonly class SwampReaderEnvironment
 {
     private const array Keys = ['ORBIT_SWAMP_READ_TOKEN', 'ORBIT_SWAMP_READ_TOKEN_NAME', 'ORBIT_SWAMP_READ_TOKEN_EXPIRES_AT'];
 
-    /** `$path` names another env file than the layout's shared one: a plain checkout's own `.env` (ForgeSettings). */
+    /**
+     * `$path` names another env file than the layout's shared one: a plain checkout's own `.env` (ForgeSettings). `$rename` replaces
+     * rename(2) in tests; it returns null on success, 'busy' for EBUSY and 'failed' otherwise.
+     *
+     * @param  (Closure(string, string): ?string)|null  $rename
+     */
     public function __construct(
         private GatewayReleaseLayout $layout,
         private string $guestProjection = '/opt/orbit-gateway-environment',
         private ?string $path = null,
+        private ?Closure $rename = null,
     ) {}
 
     public function contents(): string
@@ -137,7 +144,17 @@ final readonly class SwampReaderEnvironment
         $directory = dirname($path).'/.gateway-release-environment';
         clearstatcache(true, $directory);
         if (! file_exists($directory) && ! is_link($directory) && ! $this->layout->usesContainers()) {
-            if (! @rename($temporary, $path)) {
+            $failure = $this->move($temporary, $path);
+            if ($failure === 'busy') {
+                // A nested fleet's Gateway gets its `.env` as a bind mount, which rename(2) cannot replace (EBUSY). Rewrite the same
+                // inode instead, as gateway-swamp-remint.yml does; the private backup is already written.
+                $contents = @file_get_contents($temporary);
+                if ($contents === false) {
+                    throw new RuntimeException('Cannot publish the host settings.');
+                }
+                $this->rewrite($path, $contents);
+                @unlink($temporary);
+            } elseif ($failure !== null) {
                 throw new RuntimeException('Cannot publish the host settings.');
             }
 
@@ -175,6 +192,38 @@ final readonly class SwampReaderEnvironment
                 @unlink($staged);
             }
             fclose($lock);
+        }
+    }
+
+    /** rename(2): null on success, 'busy' when the target is a mount point (EBUSY), 'failed' otherwise. */
+    private function move(string $from, string $to): ?string
+    {
+        if ($this->rename !== null) {
+            return ($this->rename)($from, $to);
+        }
+        error_clear_last();
+        if (@rename($from, $to)) {
+            return null;
+        }
+
+        return str_contains(error_get_last()['message'] ?? '', 'Device or resource busy') ? 'busy' : 'failed';
+    }
+
+    /** Replace the contents of the existing file, keeping its inode, owner and mode. */
+    private function rewrite(string $path, #[\SensitiveParameter] string $contents): void
+    {
+        $handle = @fopen($path, 'r+');
+        if ($handle === false) {
+            throw new RuntimeException('Cannot rewrite the host settings.');
+        }
+        try {
+            if (! flock($handle, LOCK_EX) || ! ftruncate($handle, 0) || ! rewind($handle)
+                || fwrite($handle, $contents) !== strlen($contents) || ! fflush($handle) || ! fsync($handle)) {
+                throw new RuntimeException('Cannot rewrite the host settings.');
+            }
+        } finally {
+            flock($handle, LOCK_UN);
+            fclose($handle);
         }
     }
 
