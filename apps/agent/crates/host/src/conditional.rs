@@ -367,25 +367,6 @@ impl Drop for Entry {
     }
 }
 
-/// An exclusive `flock` on one file that is released when dropped.
-///
-/// Dropping our descriptor alone does not release the lock if a concurrent fork inherited it,
-/// so the guard unlocks explicitly.
-pub(crate) struct FileLock(File);
-
-impl FileLock {
-    pub(crate) fn try_new(file: File) -> Result<Self, std::fs::TryLockError> {
-        file.try_lock()?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 impl Entry {
     pub(crate) fn lock_folder(&mut self) -> Result<(), std::fs::TryLockError> {
         self.folder.try_lock()?;

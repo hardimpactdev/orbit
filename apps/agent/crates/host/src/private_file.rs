@@ -11,7 +11,8 @@ use crypto_box::SecretKey;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::conditional::{cleanup, conflict, object, regular, same_revision, Entry, FileLock};
+use crate::conditional::{cleanup, conflict, object, regular, same_revision, Entry};
+use crate::lock::FileLock;
 use crate::{bounded, invalid, sha256, Failure, Ids, Owner, System, DIGEST};
 
 const MAX_KEYS: usize = 1024 * 1024;
