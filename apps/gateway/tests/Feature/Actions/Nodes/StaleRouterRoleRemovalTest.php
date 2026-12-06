@@ -6,6 +6,7 @@ use App\Actions\Nodes\AdmitNodeRoleOperationAction;
 use App\Actions\Routes\AdmitClusterRouterOperationAction;
 use App\Domain\Clusters\ClusterRouterOperationLock;
 use App\Domain\Clusters\ClusterState;
+use App\Domain\Nodes\NodeRoleRemovalPlanner;
 use App\Domain\Nodes\NodeRoleRemovalProjection;
 use App\Domain\Nodes\NodeRoleValidationException;
 use App\Domain\Nodes\RoleAssignmentException;
@@ -14,6 +15,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\ClusterRouterTransition;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Cluster;
 use App\Models\Node;
@@ -24,9 +26,14 @@ use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\FakeRoleRemovalPlanner;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
+
+beforeEach(function (): void {
+    app()->instance(NodeRoleRemovalPlanner::class, new FakeRoleRemovalPlanner);
+});
 
 /** @return object{started: list<int>} */
 function staleRouterDispatch(): object
@@ -89,7 +96,7 @@ it('admits the removal of a failed router row on a Node that is not the Cluster 
         ->and($operation->input['intent']['role'])->toBe('router')
         ->and($stale->refresh()->status)->toBe(LifecycleStatus::Removing)
         ->and($active->refresh()->status)->toBe(LifecycleStatus::Active)
-        ->and($dispatch->started)->toBe([$operation->id]);
+        ->and(RustReceiptPlan::owns($operation->refresh()))->toBeTrue();
 });
 
 it('withdraws the Router sites, certificates and LAN rules on that Node only', function (): void {
@@ -221,7 +228,7 @@ it('keeps database and app-dev removals as before', function (RoleName $role): v
 
     expect($operation->input['intent']['role'])->toBe($role->value)
         ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Removing)
-        ->and($dispatch->started)->toBe([$operation->id]);
+        ->and(RustReceiptPlan::owns($operation->refresh()))->toBeTrue();
 })->with([RoleName::Database, RoleName::AppDev]);
 
 it('refuses a Router set or unset of the Cluster while the stale removal runs', function (): void {

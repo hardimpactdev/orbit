@@ -119,6 +119,31 @@ Set `ORBIT_RUST_CLUSTER_ROUTER_UNSET_SOCKET` on the Gateway and the `orbit-node-
 
 PHP authenticates the request and hands a duplicate of the held Cluster lock to the writer. Rust reserves the SQLite writer before PHP captures and validates the input. Rust records the terminal Operation, assignment deletion and notice snapshots together. The Gateway's existing subscriber releases a committed notice pair to the durable notice relay on its idle tick, including after the writer stops or the setting is removed. The relay deletes each notice only after the serving Reverb took it.
 
+## Node role removal
+
+The worker advertises `node.role_remove.r1`, and `node:role:remove` always runs on it ([remove a role](/reference/node-provisioning#remove-a-role)). PHP admission reads the Nodes the removal names with signed executor reads. It then records the ordered steps, and the generic receipt plan sends them one at a time.
+
+The order is:
+
+1. Keep public SSH, when the last role leaves.
+2. Publish the Caddyfile, PHP pools and DNS records without the role on each publishing Node.
+3. Retire a CI runner's seed listener.
+4. Stop and remove the role's units, containers, files and folders.
+5. Reload systemd, then withdraw the role's firewall rules.
+6. Purge data with `--purge-data`, and revert a Gateway Node's DNS link.
+
+A publication step is planned unless the live file's SHA-256 already equals the bytes the step would write. Admission compares with the Node, not with the recorded prior publication. After a failed removal, the record already leaves the role out while the Node may still serve it, so a retry still withdraws the site. Each write carries the live digest as its `from_sha256` guard.
+
+A step whose target is already gone is left out. A presence read such as `docker.container.read` with `presence` answers JSON `null` for a missing target, and `RustReceiptPlan::read` counts that as absent only for the request keys named in `absent`. A failed step leaves the finished steps in place, with no rollback, and the role `failed`. The next run plans only what is left.
+
+Admission refuses before anything is recorded:
+
+| Code | When |
+|---|---|
+| `node.executor_unavailable` | A Node can't answer a read, or its executor lacks an action or feature of its steps. |
+| `route.publication_held` | A Route write holds a publishing Node. |
+| `node_role.ci_busy` | An instance still runs in the CI runner's `orbit-ci` project. |
+
 ## Receipt-bound Instance plans in the development spike
 
 Create and Migrate place the network wait mask through a guest link order while the guest is stopped. The start order follows that preparation. [Instance guest networking](/reference/development-containers#network)

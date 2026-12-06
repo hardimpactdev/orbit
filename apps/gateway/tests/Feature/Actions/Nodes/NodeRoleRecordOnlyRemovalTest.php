@@ -4,20 +4,27 @@ declare(strict_types=1);
 
 use App\Actions\Nodes\AdmitNodeRoleOperationAction;
 use App\Domain\Nodes\NodeRoleDirectProjection;
+use App\Domain\Nodes\NodeRoleRemovalPlanner;
 use App\Domain\Nodes\NodeRoleValidationException;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Node;
 use App\Models\NodeRole;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Tests\Support\FakeRoleRemovalPlanner;
 use Tests\Support\SwampNodeFixture;
 
 uses(LazilyRefreshDatabase::class);
+
+beforeEach(function (): void {
+    app()->instance(NodeRoleRemovalPlanner::class, new FakeRoleRemovalPlanner);
+});
 
 function recordOnlyNode(): Node
 {
@@ -79,7 +86,7 @@ it('keeps the native withdrawal for a role that may have changed the Node', func
     expect($operation->status)->toBe(OperationStatus::Queued)
         ->and($operation->input)->toHaveKey('_role_remove')
         ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Removing)
-        ->and($dispatch->started)->toBe([$operation->id]);
+        ->and(RustReceiptPlan::owns($operation->refresh()))->toBeTrue();
 })->with(['a failure after the first change' => [true], 'a row from before the migration' => [false]]);
 
 it('carries the fact through a convergence claim only from a role that never touched the Node', function (bool $untouched): void {
@@ -174,7 +181,7 @@ it('withdraws a role whose earlier run changed the Node although its last run fa
     expect($operation->status)->toBe(OperationStatus::Queued)
         ->and($operation->input)->toHaveKey('_role_remove')
         ->and($assignment->refresh()->status)->toBe(LifecycleStatus::Removing)
-        ->and($dispatch->started)->toContain($operation->id);
+        ->and(RustReceiptPlan::owns($operation->refresh()))->toBeTrue();
 });
 
 it('removes from the record alone after two runs that both failed at the OS check', function (): void {

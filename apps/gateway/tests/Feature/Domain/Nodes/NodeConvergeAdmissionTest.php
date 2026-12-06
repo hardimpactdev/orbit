@@ -169,7 +169,7 @@ it('carries the pinned proof executor through a base converge of an agent-only N
         'skip' => null,
         'sha256' => str_repeat('c', 64),
         'node' => $this->node->id."\n",
-        'enabled' => "firewall\nproof\n",
+        'enabled' => "firewall\nhost\nproof\n",
     ])->and($intent['roles'])->toBe([])->and($intent['network'])->toBeNull();
 });
 
