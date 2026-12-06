@@ -4,6 +4,7 @@ A step that cannot run raises `Infra`. A failure of a `setup` step makes the cas
 """
 import json
 import math
+import os
 import random
 import re
 import shlex
@@ -1275,6 +1276,8 @@ def cleanup(run):
     wait for the CLI of the held write to end, then put the real ufw back. A failed case also gets a restore of `base`."""
     for node in sorted(run.role_firewall_faults):
         role_firewall_fault(run, node, clear=True)
+    for node in sorted(getattr(run, 'caddy_faults', ())):
+        restore_caddy(run, node)
     restore_executor_families(run)
     restore_database_recipients(run)
     restore_agent_verifiers(run)
@@ -2325,6 +2328,81 @@ def agent_plant(run, args):
     return []
 
 
+ENV_GUEST = 'tools/swamp-proof-guest/env-import-facts.php'
+
+
+def env_guest(run, request, what):
+    command = (f'cd {fleet_module.NODE_CHECKOUT}/apps/gateway && exec runuser -u orbit -- env HOME={fleet_module.NODE_HOME} '
+               + shlex.join(['php', fleet_module.NODE_CHECKOUT + '/' + ENV_GUEST]))
+    done = run.fleet.sh('gateway', command, timeout=90, stdin_text=json.dumps(request))
+    lines = done.stdout.strip().splitlines()
+    if done.returncode or not lines:
+        raise Infra(f'{what}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}')
+    return json_line(lines[-1])
+
+
+def env_host_fixture(run, args):
+    """Setup only. Case input, historical: a host checkout not yet migrated by instance:migrate. Orbit makes no new host
+    (non-container) Instance, so the row stands for one an older Orbit made (tools/swamp-proof-guest/env-import-facts.php); its
+    Project comes from the public API and its folder is made on app-dev as the Node user. `env` is the `.env` it holds (none
+    without it), owned by `owner` (default the Node user; `root` for someone else's file). Saves the Instance ID as `save`."""
+    node = 'app-dev'
+    node_id = run.fleet.nodes[node]['node_id']
+    if getattr(run, 'env_project', None) is None:
+        # One Project for every case: a repository belongs to one Project, so a later case reuses the first case's.
+        listed = run.fleet.api({'method': 'GET', 'path': '/api/v1/projects', 'body': None, 'headers': {}, 'follow': None, 'seconds': 60})
+        rows = (listed.get('body') or {}).get('data') or []
+        run.env_project = next((int(row['id']) for row in rows if str(row.get('slug', '')).startswith('proof-env-')), None)
+    if run.env_project is None:
+        slug = 'proof-env-' + os.urandom(4).hex()
+        answer = run.fleet.api({'method': 'POST', 'path': '/api/v1/projects', 'headers': {}, 'follow': None, 'seconds': 60,
+                                'body': {'slug': slug, 'type': 'laravel-package', 'repository_url': 'https://github.com/laravel/prompts.git',
+                                         'default_branch': 'main', 'root': '.'}})
+        if answer.get('status') != 201:
+            raise Infra(f"env_host_fixture: project admission answered {answer.get('status')}")
+        run.env_project = int(answer['body']['data']['id'])
+    name = 'proof-env-' + os.urandom(4).hex() + '-' + str(args['name'])
+    path = '/home/orbit/' + name
+    owner = args.get('owner', 'orbit')
+    script = 'install -d -o orbit -g orbit -m 755 "$1"'
+    if 'env' in args:
+        # Not `install /dev/stdin`: under incus exec the stdin pipe cannot be reopened.
+        script += ' && (umask 077 && cat > "$1/.env") && chown "$2:$2" "$1/.env"'
+    done = run.fleet.sh(node, shlex.join(['sh', '-c', script, 'sh', path, owner]), stdin_text=str(args.get('env', '')))
+    if done.returncode:
+        raise Infra(f'env_host_fixture: {done.stderr.strip()[-200:]}')
+    planted = env_guest(run, {'plant': {'project': run.env_project, 'node': node_id, 'name': name, 'laravel': bool(args.get('laravel', False))}},
+                        'env_host_fixture')
+    run.names[args['save']] = int(planted['instance'])
+    run.evidence_text(f"env-fixture-{args['name']}.json", json.dumps({'instance': planted['instance'], 'checkout': path, 'owner': owner}))
+    return []
+
+
+def env_prod_fixture(run, args):
+    """Setup only, product path: the production clone of app-dev's default Instance onto app-prod (the public instance:clone),
+    with no deploy. The clone makes the production account, its home and that home's `.env` from the candidate's stored values;
+    no release serves it, so an import reads the production home on the Node. Saves the new Instance ID as `save`."""
+    rows = cli_document(run, ['instance:list'], 'instance:list').get('instances') or []
+    candidate = default_candidate(rows, run.fleet.nodes['app-dev']['node_id'])
+    name = 'proof-env-' + os.urandom(3).hex()
+    cloned = cli_document(run, ['instance:clone', candidate, run.fleet.nodes['app-prod']['node_id'], name, f'--preview-name={name}-preview'],
+                          'instance:clone', operation=True)
+    instance = (cloned.get('result') or {}).get('instance_id')
+    if not isinstance(instance, int):
+        raise Failed(f'instance:clone: the Operation names no Instance: {cloned.get("result")}')
+    run.evidence_text('env-prod-fixture.json', json.dumps({'candidate': candidate, 'instance': instance, 'operation': cloned.get('id')}))
+    run.names[args['save']] = instance
+    return []
+
+
+def env_values(run, args):
+    """What the Gateway stores for an Instance after an import: its keys, and each value's SHA-256 (never the value)."""
+    facts = env_guest(run, {'values': int(args['instance'])}, 'env_values')
+    run.calls += 1
+    run.evidence_text(f'env-values-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
 # What a Laravel candidate needs before its release serves: Orbit copies no dependencies into a clone, and its production deploy
 # runs only the steps the Instance records (docs/reference/instance-cloning#next-steps). Without them the release has no
 # vendor/, the candidate answers HTTP 500 on /up and the deploy fails at `Check the Instance candidate` with deployment.not_ready.
@@ -2472,6 +2550,55 @@ def restore_agent_verifiers(run):
     run.agent_verifiers.clear()
 
 
+CADDY_FAULT = """#!/bin/sh
+# proof: caddy_validate_fault. Validation fails; every other command runs the real Caddy.
+if [ "$1" = validate ]; then
+  echo 'proof: caddy validate refused by caddy_validate_fault' >&2
+  exit 1
+fi
+exec /usr/bin/caddy.proof-real "$@"
+"""
+
+
+def caddy_validate_fault(run, args):
+    """Make `caddy validate` fail on the Node `on`, so a `config.apply` of the Caddyfile fails at its validator, puts the old file
+    back and leaves the running Caddy as it was. Every other Caddy command runs the real binary. `clear: true` puts the real
+    binary back; the case's cleanup does too."""
+    node = nodes_of(run, 'caddy_validate_fault', args['on'])[0]
+    faulted = run.__dict__.setdefault('caddy_faults', set())
+    if args.get('clear'):
+        restore_caddy(run, node)
+        return []
+    done = run.fleet.sh(node, '[ -e /usr/bin/caddy.proof-real ] || mv /usr/bin/caddy /usr/bin/caddy.proof-real; '
+                              'cat > /usr/bin/caddy && chmod 755 /usr/bin/caddy', stdin_text=CADDY_FAULT)
+    if done.returncode:
+        raise Infra(f'caddy_validate_fault {node}: {done.stderr.strip()[-200:]}')
+    faulted.add(node)
+    return []
+
+
+def restore_caddy(run, node):
+    done = run.fleet.sh(node, '[ ! -e /usr/bin/caddy.proof-real ] || mv -f /usr/bin/caddy.proof-real /usr/bin/caddy')
+    if done.returncode:
+        raise Infra(f'caddy_validate_fault cleanup {node}: {done.stderr.strip()[-200:]}')
+    run.__dict__.setdefault('caddy_faults', set()).discard(node)
+
+
+def file_text(run, args):
+    """Text a file on the Node `on` holds (`has`) or does not hold (`lacks`), as plain substrings. A missing file fails `has`
+    and passes `lacks`."""
+    node = nodes_of(run, 'file_text', args['on'])[0]
+    path = str(args['path'])
+    if not path.startswith('/'):
+        raise Infra('file_text path is absolute')
+    done = run.fleet.sh(node, shlex.join(['cat', '--', path]))
+    run.evidence_text('file-' + path.strip('/').replace('/', '_') + '.txt', done.stdout)
+    text = done.stdout if done.returncode == 0 else ''
+    failures = [f'file_text {node} {path}: lacks {needle!r}' for needle in args.get('has') or [] if needle not in text]
+    failures += [f'file_text {node} {path}: holds {needle!r}' for needle in args.get('lacks') or [] if needle in text]
+    return failures
+
+
 def unbuilt(name):
     def step(run, args):
         raise NotBuilt(f'step {name} is not built')
@@ -2481,7 +2608,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

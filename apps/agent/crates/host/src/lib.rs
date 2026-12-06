@@ -132,6 +132,7 @@ mod sql_dump;
 mod sql_load;
 mod valkey;
 mod snapshot;
+mod systemd_bus;
 
 #[cfg(test)]
 mod machine_tests;
@@ -170,6 +171,10 @@ mod unit_ensure_at_tests;
 #[cfg(test)]
 mod row2_tests;
 #[cfg(test)]
+mod test_units;
+#[cfg(test)]
+mod systemd_bus_tests;
+#[cfg(test)]
 mod test_incus;
 #[cfg(test)]
 mod at_native_tests;
@@ -197,6 +202,7 @@ pub use bridge_endpoint::bridge_endpoint_ensure;
 pub use tcp_connect::{tcp_connect_read, TcpConnect};
 pub use bridge::{bridge_link_read, BridgeIdentity};
 pub use netns::{netns_ensure, Namespace};
+pub use systemd_bus::{SystemdBus, UnitBus};
 pub use veth::{veth_pair_ensure, PairIdentity, VethPair};
 pub use ipv4_address::{ipv4_address_ensure, Ipv4Address};
 pub use ipv4_route::{ipv4_route_ensure, Ipv4Route};
@@ -578,6 +584,11 @@ pub trait System {
     /// The Node's own Incus through its REST API over its default socket: reads and exec without the `incus` CLI.
     fn local_incus(&self) -> Box<dyn LocalIncus + '_> {
         Box::new(orbit_executor_incus::Local::default())
+    }
+
+    /// The host's systemd for the read primitives, through its D-Bus API on the system bus: no `systemctl` process.
+    fn unit_bus(&self) -> Box<dyn UnitBus + '_> {
+        Box::new(systemd_bus::SystemdBus::default())
     }
 
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
@@ -1109,5 +1120,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.manager.ensure` takes `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded.
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_files"]),
         (5, "systemd.manager.ensure", &["systemd.manager.ensure_force", "systemd.manager.ensure_force_at", "systemd.manager.ensure_environment_at"]),
+        // `resolved.link.ensure` takes `state: "reverted"`: `resolvectl revert` of one link behind its two guards.
+        (5, "resolved.link.ensure", &["resolved.link.ensure_revert"]),
     ]
 }

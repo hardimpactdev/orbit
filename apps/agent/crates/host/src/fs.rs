@@ -46,6 +46,16 @@ impl Alias {
 
 /// The plain file at `dest` with its owner and mode, `None` when nothing is there, and an error for anything that is not
 /// a plain file or cannot be read.
+/// The entry at `path` itself, a final link included, as an `O_PATH | O_NOFOLLOW` descriptor that opens nothing for reading.
+/// Rust's `OpenOptions::custom_flags` cannot ask for it: std masks the flags with `!O_ACCMODE`, and musl's `O_ACCMODE`
+/// holds `O_SEARCH`, which is `O_PATH`, so the static executor would open the file for reading instead (a link then fails
+/// with `ELOOP`, and a FIFO or device is opened). The open goes through rustix, which passes the flags as given.
+pub(crate) fn open_path(path: &Path) -> std::io::Result<File> {
+    rustix::fs::open(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())
+        .map(File::from)
+        .map_err(std::io::Error::from)
+}
+
 pub(crate) fn read(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids)>> {
     Ok(read_held(dest)?.map(|(content, ids, _)| (content, ids)))
 }
@@ -170,3 +180,23 @@ pub(crate) fn write_new(dest: &Path, content: &[u8], ids: Ids) -> std::io::Resul
     }
     result
 }
+
+#[cfg(test)]
+mod open_path_tests {
+    use std::os::fd::AsFd as _;
+
+    #[test]
+    fn open_path_holds_a_link_itself_as_an_o_path_descriptor() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let link = dir.path().join("live");
+        // A dangling relative link, as a release's `live` link names its container.
+        std::os::unix::fs::symlink("instance-4-0123456789ab", &link).expect("a link");
+        let held = super::open_path(&link).expect("the link opens");
+        let flags = rustix::fs::fcntl_getfl(held.as_fd()).expect("its flags");
+        assert!(flags.contains(rustix::fs::OFlags::PATH), "{flags:?}");
+        assert!(held.metadata().expect("its metadata").file_type().is_symlink());
+        let target = rustix::fs::readlinkat(&held, "", Vec::new()).expect("its target");
+        assert_eq!(target.as_bytes(), b"instance-4-0123456789ab");
+    }
+}
+

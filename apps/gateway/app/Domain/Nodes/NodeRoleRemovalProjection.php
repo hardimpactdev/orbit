@@ -8,14 +8,17 @@ use App\Data\Nodes\NodeData;
 use App\Domain\Analytics\PlausibleProcess;
 use App\Domain\Broadcasting\RecordEventBroadcaster;
 use App\Domain\Broadcasting\RecordEventType;
+use App\Domain\Engine\EngineRun;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationPublicView;
+use App\Domain\Operations\DirectOperationReceiptProjection;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofCopyHosts;
 use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\WebSocket\WebSocketRegistry;
+use App\Infrastructure\Engine\RustReceiptPlan;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -26,8 +29,32 @@ use App\Support\ValidatedData;
 use Illuminate\Support\Facades\DB;
 
 /** Record-only completion of the native role withdrawal; no PHP effect or child execution. */
-final readonly class NodeRoleRemovalProjection implements DirectOperationProjection, DirectOperationPublicView
+final readonly class NodeRoleRemovalProjection implements DirectOperationProjection, DirectOperationPublicView, DirectOperationReceiptProjection
 {
+    /** The Rust receipt plan's outcome, projected as the Swamp terminal result was: the same record cleanup and failure marks. */
+    public function applyReceipt(Operation $operation): void
+    {
+        DB::transaction(function () use ($operation): void {
+            $locked = Operation::query()->lockForUpdate()->findOrFail($operation->id);
+            if ($locked->status->terminal() || ! RustReceiptPlan::owns($locked)) {
+                return;
+            }
+            $engine = ValidatedData::object($locked->state['engine'] ?? null);
+            $outcome = ValidatedData::object($engine['receipt_outcome']);
+            $status = $locked->cancel_requested_at !== null && $outcome['status'] === 'succeeded' ? 'cancelled' : ValidatedData::string($outcome['status']);
+            $code = match (true) {
+                $outcome['timed_out'] === true => 'operation.timed_out',
+                $status === 'failed' => 'operation.native_failed',
+                $status === 'cancelled' => 'operation.cancelled',
+                default => null,
+            };
+            $run = new EngineRun($locked->id, [], ValidatedData::integer($engine['started_ms']), ValidatedData::integer($engine['finished_ms']));
+            $this->apply($locked, [...$run->times(), 'status' => $status, 'error_code' => $code,
+                'result' => $status === 'succeeded' ? ['receipt' => true]
+                    : ['error_code' => $code, 'failed_step' => is_string($outcome['failed_step'] ?? null) ? $outcome['failed_step'] : 'operation']]);
+        });
+    }
+
     public function input(Operation $operation): array
     {
         return ['intent' => $operation->input['intent'], 'execution_secrets' => [], 'offline' => false];
@@ -50,7 +77,9 @@ final readonly class NodeRoleRemovalProjection implements DirectOperationProject
             $terminal = $operation->status->terminal();
             $raw = ValidatedData::object($data['result'] ?? []);
             $snapshot = ValidatedData::object($operation->input['_role_remove']);
-            $result = ($data['status'] ?? null) === 'succeeded' && NativeRunResult::stepStatus($raw, 'Confirm role removal') === 'succeeded'
+            $confirmed = RustReceiptPlan::owns($operation) ? ($raw['receipt'] ?? null) === true
+                : NativeRunResult::stepStatus($raw, 'Confirm role removal') === 'succeeded';
+            $result = ($data['status'] ?? null) === 'succeeded' && $confirmed
                 ? ['node_id' => $snapshot['node_id'], 'assignment_id' => $snapshot['assignment_id'], 'role' => $snapshot['role'], 'role_removed' => true, 'offline' => false]
                 : array_intersect_key($raw, array_flip(['error_code', 'failed_step']));
             $projected = app(DirectOperation::class)->project($operation, $data, $result);
