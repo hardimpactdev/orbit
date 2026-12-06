@@ -2086,6 +2086,7 @@ def plausible_fault(run, args):
     done = run.fleet.sh(name, commands[args['do']], timeout=300)
     if done.returncode:
         raise Infra(f"plausible_fault {args['do']}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-300:]}")
+    return []
 
 
 ARTISAN_OPERATION = re.compile(r'Operation #([0-9]+)')
