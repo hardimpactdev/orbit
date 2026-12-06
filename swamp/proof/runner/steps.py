@@ -3,8 +3,8 @@
 A step that cannot run raises `Infra`. A failure of a `setup` step makes the case `unrun`; in `act` and `expect` it fails the case.
 """
 import json
-import os
 import math
+import os
 import random
 import re
 import shlex
