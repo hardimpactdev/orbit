@@ -21,7 +21,7 @@ sequenceDiagram
     %%> The executor journals the first answer, including the unit invocation ID or the container ID and start time.
     N-->>EN: Signed run evidence
     EN->>N: Restart the recorded run
-    %%> The order carries the recorded run identity. A resend keeps the same target and step. Node Service and custom proxy attachments keep their endpoints.
+    %%> Docker restarts by the recorded container ID. A resend keeps the same target and step. Node Service and custom proxy attachments keep their endpoints.
     N-->>EN: Signed terminal receipt
     EN-->>GW: Record the plan result
     %%> The Gateway projects the Process state and sends its events. A primitive failure records operation.native_failed with the Process failure detail.

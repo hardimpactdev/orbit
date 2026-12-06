@@ -18,7 +18,7 @@ On a container Instance, a Process whose definition the Project removed answers 
 
 ### Executor path
 
-A plain Node-owned systemd unit or Docker container uses the Rust executor to start. The signed order starts and enables a systemd unit or starts the Docker container using its recorded image.
+A plain Node-owned systemd unit or Docker container uses the Rust executor to start. The signed order starts and enables a systemd unit or starts the Docker container by the ID read from the Process’s own container.
 
 Orbit returns `409 process.executor_unavailable` before recording an Operation when the executor cannot run the plan. An open control holds the Process until its terminal receipt. A competing Operation returns `operation.target_busy`.
 

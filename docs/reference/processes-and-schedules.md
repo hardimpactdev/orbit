@@ -153,7 +153,7 @@ Creating or starting a Process requires an active Instance and Node (`process.ta
 
 `process.start`, `process.stop`, and `process.restart` verify the release directory (on production), prepare Vite Caddy routing when needed, apply systemd boot policy (skipping enablement on on-demand dev units), run the start/stop/restart action, and verify the resulting state. For `vp-dev`, if Vite has not yet bound its port during the immediate check, start fails with `vite.listener_unavailable` (or `vite.not_ready` on checkout readiness failure); stop the Process or retry `process:start` once Vite is ready.
 
-`process.start` and `process.stop` of a plain Node-owned systemd unit or Docker container use one signed Rust executor order. A unit changes its boot policy with its runtime state. A container uses its recorded image. A Node without the required executor reports `409 process.executor_unavailable` before admission.
+`process.start` and `process.stop` of a plain Node-owned systemd unit or Docker container use signed Rust executor orders. A unit changes its boot policy with its runtime state. The executor verifies a container’s ownership label and changes the recorded container ID. A Node without the required executor reports `409 process.executor_unavailable` before admission.
 
 Instance-owned Processes, dev servers, production placement and release targets, and a host Horizon unit keep their existing control paths. [Gateway engine](/reference/gateway-engine#processstart-and-processstop)
 

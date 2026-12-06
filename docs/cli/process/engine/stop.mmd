@@ -17,8 +17,12 @@ sequenceDiagram
     Note over GW: Bind plan and Process lock<br/>Commit the Operation
     GW-->>CLI: 202 Accepted<br/>Operation ID
     GW->>EN: Publish the start
+    opt Docker Process
+      EN->>N: Read the container ID
+      N-->>EN: Signed ID and owner label
+    end
     EN->>N: Apply stopped state<br/>Unit boot policy or container
-    %%> The order uses strict systemd ensure or parity Docker ensure. Docker checks the admitted image.
+    %%> The order uses strict systemd ensure or parity Docker ensure. Docker checks the recorded container ID.
     N-->>EN: Signed terminal receipt
     EN-->>GW: Record the plan result
     %%> The Gateway projects the Process state and sends its events. A primitive failure records operation.native_failed with the Process failure detail.
