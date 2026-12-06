@@ -21,6 +21,7 @@ sequenceDiagram
   Note over GW: New secret, revision 21<br/>R1: no run · task #5152
   %%> Requirements:
   %%> - the app exists and is not `gateway`
+  %%> - a Reverb process serves the registry: a required runtime reported in the last 15 s; otherwise 409 `websocket.runtime_unavailable` (`no_runtime`), the transaction rolls back and nothing is stored
   %%> What it does:
   %%> - keeps the app key, generates a new secret and advances the credential generation
   %%> - updates the stored environment of every Instance that uses the app
