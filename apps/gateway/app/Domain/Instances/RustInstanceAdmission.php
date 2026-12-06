@@ -133,7 +133,9 @@ final readonly class RustInstanceAdmission
     /** @param array<string, mixed> $input */
     public function unregister(Instance $instance, array $input, ?string $caller, ?string $requestId): ?Operation
     {
-        if (! self::selected('instance:unregister')) {
+        // The host plan removes a development checkout. An app-prod Node also reports `file.ensure` and `file.read` (the
+        // `host` family), so the placement is checked here too, not only by the caller.
+        if (! self::selected('instance:unregister') || ! $instance->placedOnAppDev()) {
             return null;
         }
         $members = $input['members'] ?? null;

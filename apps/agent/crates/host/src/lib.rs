@@ -619,15 +619,6 @@ pub trait System {
         self.run(60, argv)
     }
 
-    /// Reload or restart one config unit, then wait for the manager job.
-    ///
-    /// # Errors
-    ///
-    /// The manager refused the request or did not complete it.
-    fn load_config_unit(&self, verb: &str, unit: &str) -> Result<String, String> {
-        self.run(60, &strings(&["/usr/bin/systemctl", verb, unit]))
-    }
-
     /// The host's systemd for the read primitives, through its D-Bus API on the system bus: no `systemctl` process.
     fn unit_bus(&self) -> Box<dyn UnitBus + '_> {
         Box::new(systemd_bus::SystemdBus::default())
@@ -737,10 +728,6 @@ impl System for NodeSystem {
 
     fn run_config_validation(&self, argv: &[String]) -> Result<String, String> {
         config::run_validator(argv)
-    }
-
-    fn load_config_unit(&self, verb: &str, unit: &str) -> Result<String, String> {
-        SystemdBus::default().load_unit(verb, unit, Duration::from_secs(60))
     }
 
     fn http_get(&self, url: &str, limit: Duration) -> Option<Result<(u16, Vec<u8>), String>> {
@@ -1045,6 +1032,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "account.ensure", &["account.ensure_assigned"]),
         (5, "account.ensure", &["account.ensure_guest_member"]),
         (5, "account.read", &["account.read_group"]),
+        // `laravel.config.cache` without `at`: one host release's existing cache on the Node, as its non-root account.
+        (5, "laravel.config.cache", &["laravel.config.cache_node"]),
         (5, "archive.pack", &["archive.pack.checkout", "archive.pack.source_identity"]),
         (5, "archive.unpack.new", &["archive.unpack.new.at", "archive.unpack.new.replace_empty"]),
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).

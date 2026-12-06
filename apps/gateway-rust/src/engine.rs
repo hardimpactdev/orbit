@@ -32,8 +32,7 @@ use orbit_nats::subjects;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::families::core_ops::analytics_disable;
-use crate::families::core_ops::{host_control, process_control, schedule_enable};
+use crate::families::core_ops::{analytics_disable, host_control, schedule_enable};
 use crate::families::core_ops::{route_caddy, route_target_set};
 use crate::route_engine::{self, Outputs, Step, StepOutput};
 
@@ -886,7 +885,7 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
         let row = operation(&mut tx, id)
             .await?
             .ok_or_else(|| fail("engine.operation_missing"))?;
-        let outputs = if route_engine::for_kind(&row.kind) || row.kind == process_control::RESTART {
+        let outputs = if route_engine::for_kind(&row.kind) {
             completed_outputs(&steps(&mut tx, id).await?)
         } else {
             Default::default()
@@ -904,19 +903,14 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
         let step = &step;
         if host_control(&kind) {
             let order = match kind.as_str() {
-                process_control::RESTART => {
-                    let read = outputs
-                        .get(process_control::READ_STEP)
-                        .and_then(|step| step.output.as_deref());
-                    process_control::restart_input(&step.name, &input, read)
-                }
                 schedule_enable::KIND
                     if schedule_enable::future_at(&input, now_ms() + EXPIRES_AFTER_MS as i64) =>
                 {
                     schedule_enable::order_input(&step.spec()?, &input)
                 }
                 schedule_enable::KIND => Err(fail("schedule.calendar_elapsed")),
-                _ => process_control::order_input(&kind, &input),
+                // Process controls run as receipt plans (process_lifecycle); no other kind is a host control.
+                _ => Err(fail("engine.plan_step_invalid")),
             };
             invalid |= match order {
                 Ok(order) => {
@@ -1374,23 +1368,8 @@ pub(crate) async fn on_receipt_core(node: i64, line: Value) -> laravel::Result<(
             &line
         };
         if host_control(&row.kind) {
-            let read = all
-                .iter()
-                .find(|s| s.name == process_control::READ_STEP && s.status == "done")
-                .and_then(|s| s.output.as_deref());
-            let success =
-                if step.action == "systemd.unit.ensure" && process_control::for_kind(&row.kind) {
-                    "applied"
-                } else {
-                    "output"
-                };
-            let evidence = |output: &str| {
-                if row.kind == schedule_enable::KIND {
-                    schedule_enable::evidence(output)
-                } else {
-                    process_control::evidence(&step.action, output, read)
-                }
-            };
+            let success = "output";
+            let evidence = |output: &str| schedule_enable::evidence(output);
             let Some(receipt) =
                 receipt_bound::result(step, &line, &format!("{id}:{name}"), success, evidence)
             else {
@@ -1903,7 +1882,7 @@ async fn reconcile_graph_runs() -> laravel::Result<()> {
         "select id,status,updated_at,kind from operations where status in ('queued','running')
          and json_extract(state,'$.engine.owner')='rust' and json_extract(state,'$.swamp_run_id')='engine-'||id
          and (kind in ('route.create','route.update','route.destroy',?,?,?)
-              or json_extract(state,'$.engine.plan') in ('process.systemd-control','schedule.first-timer-enable')
+              or json_extract(state,'$.engine.plan') in ('schedule.first-timer-enable')
               or (kind = 'analytics.update' and json_extract(state,'$.engine.receipt_plan.kind') = kind)
               or (kind = 'metrics.credentials_reset' and json_extract(state,'$.engine.local_plan') = kind))
          and updated_at <= datetime('now','-5 seconds')",
