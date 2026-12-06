@@ -37,7 +37,7 @@ pub fn file_overwrite_in_place(system: &impl System, input: &Value) -> Result<u3
         return Err(invalid("path or from_sha256"));
     }
     let desired = input.content.bytes(system)?;
-    if desired.len() as u64 > MAX_BYTES {
+    if !u64::try_from(desired.len()).is_ok_and(|length| length <= MAX_BYTES) {
         return Err(invalid("content too large"));
     }
     let path = system.path(&input.path);

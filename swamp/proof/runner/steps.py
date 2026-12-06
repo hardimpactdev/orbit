@@ -1982,6 +1982,22 @@ PROMETHEUS_CONTAINER = 'orbit-metrics-prometheus'
 SCRAPE_SECONDS = 120
 
 
+# The facts metrics_scrape waits for, checked on the Metrics Node: argv[1] is {"started", "up", "absent", "others_up"}.
+SCRAPE_CHECK = r"""
+import json, subprocess, sys, urllib.request
+wanted = json.loads(sys.argv[1])
+started = subprocess.run(['docker', 'inspect', '--format', '{{.State.StartedAt}}', 'orbit-metrics-prometheus'], capture_output=True, text=True).stdout.strip()
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+targets = json.load(opener.open('http://127.0.0.1:9090/api/v1/targets?state=active', timeout=10))['data']['activeTargets']
+health = {(t.get('labels') or {}).get('instance'): t.get('health') for t in targets}
+ok = (wanted['started'] in (None, started) and all(health.get(t) == 'up' for t in wanted['up'])
+      and not any(t in health for t in wanted['absent'])
+      and (not wanted['others_up'] or all(h == 'up' for t, h in health.items() if t not in wanted['up'])))
+sys.exit(0 if ok else 1)
+"""
+SCRAPE_WAIT = 'until python3 -c "$2" "$1" 2>/dev/null; do sleep 5; done'
+
+
 def prometheus_down(run, args):
     """Case input, an outside fault: stop the Metrics Node's Prometheus container. The case's cleanup starts it again."""
     node = nodes_of(run, 'prometheus_down', args['on'])[0]
@@ -2081,14 +2097,14 @@ def metrics_scrape(run, args):
                       if target not in named.get('up', []) and health != 'up']
         return found
 
-    deadline = time.monotonic() + SCRAPE_SECONDS
-    while True:
-        facts = prometheus_facts(run, node)
-        found = failures(facts)
-        if not found or time.monotonic() >= deadline:
-            run.evidence_text(f'prometheus-{int(time.time())}.json', json.dumps(facts, indent=2, sort_keys=True))
-            return [f'metrics_scrape {node}: {line}' for line in found]
-        time.sleep(5)
+    # Wait on the Metrics Node, in one bounded shell loop, until the facts hold; then read them once more for the verdict.
+    wanted = {'started': saved['started'] if saved is not None else None, 'up': named.get('up', []), 'absent': named.get('absent', []),
+              'others_up': expect.get('others_up') is True}
+    run.fleet.sh(node, f'timeout {SCRAPE_SECONDS} sh -c {shlex.quote(SCRAPE_WAIT)} sh {shlex.quote(json.dumps(wanted))} {shlex.quote(SCRAPE_CHECK)}',
+                 timeout=SCRAPE_SECONDS + 15)
+    facts = prometheus_facts(run, node)
+    run.evidence_text(f'prometheus-{int(time.time())}.json', json.dumps(facts, indent=2, sort_keys=True))
+    return [f'metrics_scrape {node}: {line}' for line in failures(facts)]
 
 
 ANALYTICS_STORAGE_PASSWORD = 'proof-analytics-clickhouse'
