@@ -96,7 +96,7 @@ final readonly class RustTaskCheck
                     'argv' => ['/bin/bash', '-c', 'exec >"$0" 2>&1 </dev/null; exec /bin/bash -lc "$1"', $scratch.'/project.out', $command],
                     'seconds' => self::ProjectSeconds, 'environment' => self::environment($intent['ssr_port'] ?? null),
                 ]],
-                'observe-project' => [...$observe('systemd.guest_service.observe', ['service' => $service, 'wait_seconds' => 3]),
+                'observe-project' => [...$observe('systemd.guest_service.observe', ['service' => $service, 'wait_seconds' => 0]),
                     'input_from' => $invocation('launch-project'),
                     'poll_while' => ['expect' => (object) [], 'expect_one_of' => ['state' => ['running']]],
                     'budget_ms' => (self::ProjectSeconds + 120) * 1000],

@@ -24,6 +24,9 @@ struct Patterns {
     colon: Regex,
     begin: Regex,
     end: Regex,
+    github: Regex,
+    jwt: Regex,
+    word: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -54,6 +57,12 @@ fn patterns() -> &'static Patterns {
             )),
             begin: compile(r"(?-u)-----BEGIN [A-Z0-9 ]+-----"),
             end: compile(r"(?-u)-----END [A-Z0-9 ]+-----"),
+            // A bare GitHub token: `gh[pousr]_`, an installation token with dots and dashes, or a fine-grained `github_pat_`.
+            // The leading group stands in for the Gateway's `(?<![A-Za-z0-9])`.
+            github: compile(r"(?-u)(\A|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_.-]{16,}|github_pat_[A-Za-z0-9_]{20,})"),
+            // A JSON Web Token: two base64url segments that start `eyJ`, then the signature.
+            jwt: compile(r"(?-u)(\A|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"),
+            word: compile(r"(?-u)[A-Za-z0-9]+"),
         }
     })
 }
@@ -65,11 +74,31 @@ pub fn redact_text(text: &str) -> String {
     into_string(redact_after_pem(&pem))
 }
 
+/// [`redact_text`], and first every standalone run of exactly 64 hexadecimal digits, as the Gateway's `redactText` does with
+/// `credentialHex`: for command output, where such a run is more likely a credential than a digest worth keeping.
+pub fn redact_credentials(text: &str) -> String {
+    let p = patterns();
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    for word in p.word.find_iter(bytes) {
+        if word.len() == 64 && word.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            out.extend_from_slice(&bytes[copied..word.start()]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            copied = word.end();
+        }
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    redact_text(&into_string(out))
+}
+
 fn redact_after_pem(text: &[u8]) -> Vec<u8> {
     let p = patterns();
     let text = p.url.replace_all(text, b"${1}[REDACTED]@".as_slice());
     let text = replace_authorization(p, &text);
     let text = p.bearer.replace_all(&text, b"Bearer [REDACTED]".as_slice());
+    let text = p.github.replace_all(&text, b"${1}[REDACTED]".as_slice());
+    let text = p.jwt.replace_all(&text, b"${1}[REDACTED]".as_slice());
     let text = p.env.replace_all(&text, b"${1}=[REDACTED]".as_slice());
     let text = p.json.replace_all(&text, b"${1}\"[REDACTED]\"".as_slice());
     p.colon
@@ -163,6 +192,24 @@ impl Redactor {
             return Some(into_string(out));
         }
         render.then(|| into_string(redact_after_pem(&pem)))
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn command_output_drops_standalone_64_hex_runs_only() {
+        let digest = "a".repeat(64);
+        assert_eq!(redact_credentials(&format!("token {digest} end")), "token [REDACTED] end");
+        assert_eq!(redact_credentials(&format!("{digest} {digest}")), "[REDACTED] [REDACTED]");
+        let longer = "b".repeat(65);
+        assert_eq!(redact_credentials(&longer), longer);
+        let commit = "c".repeat(40);
+        assert_eq!(redact_credentials(&commit), commit);
+        // The default keeps digests: the executor's own lines name them.
+        assert_eq!(redact_text(&digest), digest);
     }
 }
 

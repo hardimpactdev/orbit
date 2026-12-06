@@ -1502,7 +1502,8 @@ async fn read(
         }
     };
     let poll = repeated && result.is_none();
-    let poll_at = engine::now_ms() + 1_000;
+    // A `poll_while` step waits on work that runs for minutes: one observation every 3 s, each one guest call.
+    let poll_at = engine::now_ms() + if polling { 3_000 } else { 1_000 };
     let result_recorded =
         record_read(id, step, result, poll.then_some(poll_at), project_script).await?;
     if poll {

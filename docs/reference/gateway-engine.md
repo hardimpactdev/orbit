@@ -203,7 +203,7 @@ The worker runs the steps in order:
 3. It reads the receipt and snapshots the tree twice.
 4. It reads the output tail and clears the scratch.
 
-The observe step carries `poll_while`. While its answer still matches, the worker reads it again about every second. The step's own budget is 3,720 s; past it the step fails with `engine.poll_timed_out`. A cancel or failure after the start runs the stop and recovery steps. PHP projects the outcome from the step answers.
+The observe step carries `poll_while`. While its answer still matches, the worker reads it again every 3 s, one guest call each time. The step's own budget is 3,720 s; past it the step fails with `engine.poll_timed_out`. A cancel or failure after the start runs the stop and recovery steps. PHP projects the outcome from the step answers.
 
 ## Task pull request plans
 

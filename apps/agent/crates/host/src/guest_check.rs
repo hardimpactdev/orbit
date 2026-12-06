@@ -5,7 +5,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 
-use orbit_agent_contract::redact::redact_text;
+use orbit_agent_contract::redact::redact_credentials;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use serde::Deserialize;
@@ -140,7 +140,7 @@ pub(crate) enum Head {
 /// redacted at once, a first line after discarded older bytes is dropped, and a line longer than the room left is named,
 /// not cut.
 pub(crate) fn public_tail(raw: &[u8], head: Head, limit: usize) -> (String, bool) {
-    let text = redact_text(&String::from_utf8_lossy(raw));
+    let text = redact_credentials(&String::from_utf8_lossy(raw));
     let mut lines: Vec<&str> = text.split('\n').collect();
     if head == Head::Discarded && !lines.is_empty() {
         lines.remove(0);
@@ -194,7 +194,7 @@ pub(crate) fn parts(bytes: &[u8]) -> Value {
     };
     let mut table = Vec::with_capacity(parts.len());
     for part in parts {
-        let name = part.get("name").and_then(Value::as_str).map(redact_text);
+        let name = part.get("name").and_then(Value::as_str).map(redact_credentials);
         let result = part.get("result").and_then(Value::as_str).filter(|result| RESULTS.contains(result));
         // A boolean is no number; a value too large for a float is no table.
         let seconds = part.get("seconds").filter(|seconds| seconds.is_number()).and_then(Value::as_f64);
@@ -280,6 +280,16 @@ mod tests {
         let (output, _) = public_tail(b"API_TOKEN=supersecretvalue123\nok", Head::Whole, 1024);
         assert!(!output.contains("supersecretvalue123"), "{output}");
         assert!(output.ends_with("ok"));
+    }
+
+    #[test]
+    fn drops_bare_tokens_jwts_and_hex_credentials_from_output() {
+        let raw = format!(
+            "Error: ghs_16C7e42F292c6912E7710c838347Ae178B4a rejected\nGot eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkw.sig\nkey {}\nok",
+            "f".repeat(64)
+        );
+        let (output, _) = public_tail(raw.as_bytes(), Head::Whole, 1024);
+        assert_eq!(output, "Error: [REDACTED] rejected\nGot [REDACTED]\nkey [REDACTED]\nok");
     }
 
     #[test]
