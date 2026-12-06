@@ -2347,6 +2347,46 @@ def env_file(run, args):
     return check_json(facts, args.get('expect') or [])
 
 
+def release_container(run, label):
+    """The Incus container that serves the production Instance `production_release` bound as `label`, and its `.env`."""
+    instance, commit = run.names.get(f'{label}.instance'), run.names.get(f'{label}.commit')
+    if not isinstance(instance, int) or not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise Infra(f'release_env: no production_release bound {label}')
+    return f'instance-{instance}-{commit[:12]}', '/srv/workspace/current/.env'
+
+
+def release_env_plant(run, args):
+    """Setup only. Case input: an operator's hand edit of the serving release's `.env`, one `line` appended inside the
+    container as its `orbit` account. No product path writes a key Orbit does not manage."""
+    name, path = release_container(run, args['release'])
+    line = str(args['line'])
+    if not re.fullmatch(r'[A-Z_][A-Z0-9_]*=[A-Za-z0-9_.-]*', line):
+        raise Infra('release_env_plant: one plain KEY=value line')
+    script = 'printf "%s\\n" "$1" >> "$2"'
+    done = run.fleet.sh('app-prod', shlex.join(['incus', 'exec', '--project', 'orbit-releases', name, '--', 'runuser', '-u', 'orbit', '--',
+                                                'sh', '-c', script, 'sh', line, path]))
+    if done.returncode:
+        raise Infra(f'release_env_plant: {done.stderr.strip()[-200:]}')
+    return []
+
+
+def release_env_facts(run, args):
+    """What the serving release's `.env` holds, never a value: its owner and mode, its SHA-256, and its key names, sorted
+    and as `has.<KEY>`."""
+    name, path = release_container(run, args['release'])
+    script = ('stat -c "%U %a" -- "$1"; sha256sum -- "$1" | cut -d" " -f1; '
+              'sed -n "s/^[[:space:]]*\\(export[[:space:]]\\+\\)\\?\\([A-Za-z_][A-Za-z0-9_]*\\)[[:space:]]*=.*/\\2/p" -- "$1" | sort -u')
+    done = run.fleet.sh('app-prod', shlex.join(['incus', 'exec', '--project', 'orbit-releases', name, '--', 'sh', '-c', script, 'sh', path]))
+    lines = done.stdout.splitlines()
+    if done.returncode or len(lines) < 2:
+        raise Infra(f'release_env_facts: {done.stderr.strip()[-200:]}')
+    owner, mode = lines[0].split(' ', 1)
+    facts = {'owner': owner, 'mode': mode.zfill(4), 'sha256': lines[1], 'keys': lines[2:], 'has': {key: True for key in lines[2:]}}
+    run.calls += 1
+    run.evidence_text(f'release-env-{run.calls}.json', json.dumps(facts, indent=2))
+    return check_json(facts, args.get('expect') or [])
+
+
 def env_values(run, args):
     """What the Gateway stores for an Instance after an import: its keys, and each value's SHA-256 (never the value)."""
     facts = env_guest(run, {'values': int(args['instance'])}, 'env_values')
@@ -2560,7 +2600,7 @@ def unbuilt(name):
 FUNCTIONS = {name: unbuilt(name) for name in spec.STEPS}
 FUNCTIONS.update({'vault_fixture': vault_fixture, 'vault_credentials': vault_credentials, 'vault_facts': vault_facts})
 FUNCTIONS.update({'metrics_fixture': metrics_fixture, 'grafana_credential': grafana_credential, 'grafana_login': grafana_login,
-                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_file': env_file, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
+                  'grafana_down': grafana_down, 'grafana_up': grafana_up, 'api': api, 'env_file': env_file, 'release_env_plant': release_env_plant, 'release_env_facts': release_env_facts, 'env_host_fixture': env_host_fixture, 'env_prod_fixture': env_prod_fixture, 'env_values': env_values, 'agent_verifier_plant': agent_verifier_plant, 'analytics_fixture': analytics_fixture, 'plausible_facts': plausible_facts, 'plausible_fault': plausible_fault, 'artisan': artisan, 'agent_key': agent_key, 'agent_plant': agent_plant, 'mcp': mcp, 'database_facts': database_facts, 'websocket_facts': websocket_facts, 'websocket_hold': websocket_hold, 'database_plant': database_plant, 'dump_file': dump_file, 'database_recipient_clear': database_recipient_clear, 'events_listen': events_listen, 'events': events, 'executor_families': executor_families, 'caddy_validate_fault': caddy_validate_fault, 'file_text': file_text,
                   'ufw_concurrency': ufw_concurrency, 'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6_addresses, 'listener': listener, 'ufw_rule': ufw_rule, 'probe': probe, 'cli': cli, 'ufw': ufw, 'record': record, 'doctor': doctor,
                   'service': service, 'package': package, 'ansible_changes': ansible_changes, 'unchanged': unchanged, 'ufw_delete': ufw_delete, 'agent_report': agent_report, 'node_down': node_down,
                   'node_access_remove': node_access_remove, 'node_fixture': node_fixture, 'recorded_request': recorded_request,

@@ -104,6 +104,12 @@ batches:
       instance:clone, so they run one after another.
     # The production clone took 71 s in a migration clone; x 1.5 plus the reset and setup bounds, rounded up.
     budget_seconds: 3000
+  env-sync-release:
+    summary: >-
+      As fresh-fleet, apart from env-sync: a production Instance on app-prod that serves a release (production_release). Each
+      case binds the same release; its cases run one after another.
+    # The production clone and deploy took about 2 minutes; x 1.5 plus the reset and setup bounds, rounded up.
+    budget_seconds: 2400
   env-import-release:
     summary: >-
       As fresh-fleet, apart from env-import: a production Instance on app-prod that serves a release (production_release), and an

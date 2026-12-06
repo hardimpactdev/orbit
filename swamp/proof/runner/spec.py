@@ -41,6 +41,8 @@ STEPS = {
     'env_prod_fixture': (('setup',), {'save'}, set()),
     'env_values': (('expect',), {'instance'}, {'expect'}),
     'env_file': (('expect',), {'path'}, {'on', 'expect'}),
+    'release_env_plant': (('setup',), {'release', 'line'}, set()),
+    'release_env_facts': (('expect',), {'release'}, {'expect'}),
     'metrics_fixture': (('setup',), {'on'}, {'enabled'}),
     'grafana_credential': (('setup',), {'save'}, set()),
     'grafana_login': (('setup', 'expect'), {'on', 'password', 'expect'}, set()),
@@ -156,8 +158,8 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'env_host_fixture', 'env_prod_fixture', 'executor_key', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
-READ_STEPS = {'agent_key', 'database_facts', 'doctor', 'env_file', 'env_values', 'file_text', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
+GLOBAL_STEPS = {'release_env_plant', 'access_fixture', 'agent_report', 'analytics_fixture', 'cancel_fixture', 'clone_fixture', 'database_plant', 'database_recipient_clear', 'env_host_fixture', 'env_prod_fixture', 'executor_key', 'grafana_down', 'ipv6_addresses', 'metrics_fixture', 'node_access_remove', 'node_down', 'node_fixture', 'plausible_fault', 'process_fixture', 'production_fixture', 'production_release', 'recorded_request', 'renew_fixture', 'restart_fixture', 'route_fixture', 'stale_fixture', 'sync_fixture', 'ufw_concurrency'}
+READ_STEPS = {'release_env_facts', 'agent_key', 'database_facts', 'doctor', 'env_file', 'env_values', 'file_text', 'package', 'plausible_facts', 'probe', 'production_route', 'record', 'ufw', 'unchanged', 'websocket_facts'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.
 CLI_OPERATIONS = {'firewall:allow': ('firewall.allow', 'node_firewall'), 'firewall:deny': ('firewall.deny', 'node_firewall')}
