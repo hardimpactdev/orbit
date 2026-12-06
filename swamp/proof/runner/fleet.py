@@ -773,6 +773,32 @@ cat "$env.next" > "$env"; rm -f "$env.next"
     return True
 
 
+def engine_kinds_environment(kinds):
+    """The nested Gateway's `.env` with `kinds` in ORBIT_ENGINE_KINDS, as database_environment selects families: the engine kinds a
+    proof's Rust plan needs. True when it changed."""
+    env = NODE_CHECKOUT + '/apps/gateway/.env'
+    script = r"""set -eu
+env=$1; shift
+current=$(sed -n 's/^ORBIT_ENGINE_KINDS=//p' "$env" | tail -1)
+kinds=$current
+for kind in "$@"; do
+  case ",$kinds," in *",$kind,"*) ;; *) kinds=${kinds:+$kinds,}$kind ;; esac
+done
+[ "$kinds" = "$current" ] && exit 3
+grep -v -e '^ORBIT_ENGINE_KINDS=' "$env" > "$env.next" || :
+printf 'ORBIT_ENGINE_KINDS=%s\n' "$kinds" >> "$env.next"
+chown --reference="$env" "$env.next"; chmod --reference="$env" "$env.next"
+cat "$env.next" > "$env"; rm -f "$env.next"
+"""
+    done = subprocess.run(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'sh', '-c', script, 'sh', env, *kinds],
+                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if done.returncode == 3:
+        return False
+    if done.returncode:
+        raise FleetError(f'cannot add the engine kinds {", ".join(kinds)} on the nested Gateway: {(done.stderr or done.stdout).strip()[-200:]}')
+    return True
+
+
 def restart_rust_gateway(why):
     """Restart the nested Gateway's Rust units and its web services after its `.env` changed, and confirm the Rust units run."""
     Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', *RUST_UNITS, *GATEWAY_SERVICES],

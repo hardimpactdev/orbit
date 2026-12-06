@@ -99,6 +99,22 @@ The `vault` batch's setup (`vault_fixture` in `fleet.py`) changes nothing that t
 
 The batch then stops the nested Gateway's scheduler (`orbit-gateway-schedule.service`). Its minute-scheduled `vault:sync` starts as soon as a setup is configured and would take the Vault lock between cases. `vault.sync` has its own proof.
 
+### The Project inspection fixture
+
+The `detect` batch of `project:maintenance:inspect` runs its setup in each case (`detect_fixture` in `steps.py`). Product paths:
+
+1. It adds `project` to the nested Gateway's `ORBIT_RUST_FAMILIES` and `project.detect` to its `ORBIT_ENGINE_KINDS`, and restarts the Rust Gateway when the `.env` changed.
+2. It points the forge and registry origins at the stub with [`php artisan gateway:forges`](/reference/gateway-environment#set-the-origins). The case's cleanup runs `gateway:forges --reset`.
+3. It turns maintenance on for the fixture Project through `POST /api/v1/projects/900001/maintenance/enable`.
+
+Case inputs, labelled in the cases file:
+
+- **The stub forge and registry** (`forge_stub.py`): GitHub, Packagist and npm on loopback ports 18080 to 18082 inside the nested Gateway. It serves the fixture repository of `swamp/proof/project/detect` at head `a` or `b`, and release set `p2` or `p2_v2`. It logs every request with the credential it carried.
+- **Orbit's GitHub App as the stub knows it:** App 4242, with a key pair made inside the nested Gateway (`tools/swamp-proof-guest/detect-facts.php`). The private key never leaves the guest. The case's cleanup puts the App settings held before back.
+- **The fixture Project:** a row with ID 900001, which the checked-in `projects.json` names with a repository no real Project can match.
+
+`detect_plant` adds the other case inputs: an older registry check, removed App credentials, or a Project the policy does not name. `detect_facts` reads the inspection row, the registry facts cache and the stub's request log.
+
 ## Outer machine and nested Nodes
 
 The runner runs on the outer machine hosting `nested-gateway`, `nested-app-dev`, and `nested-app-prod` and drives them via local `incus exec`. It resolves its runtime paths from the process rather than hardcoded constants:
@@ -263,6 +279,14 @@ Each step is declared in code with `@registry.step(name, phases, required, optio
 | `process_compare` | `expect` | Record the timings of the process lane's steps in the evidence. |
 | `unit_facts` | `setup`, `expect` | One systemd unit on the Node `on` as process:create leaves it: its load, active, sub and file state and `User=`, and its file under `/etc/systemd/system` (presence, mode, owner, and the `marker` line X-Orbit-Process-ID). `expect` checks paths of those facts. |
 | `unit_plant` | `setup`, `act` | Labelled case input. `strip_marker` removes the Process ownership marker. `remove` deletes the unit file and reloads systemd. |
+
+### Project
+
+| Step | Phase | Purpose |
+| --- | --- | --- |
+| `detect_fixture` | `setup` | The [Project inspection fixture](#the-project-inspection-fixture). `head` and `releases` set what the stub forge and registry serve. `reset_log: false` keeps the stub's request log. `credentials: false` plants no App key. Runs alone. |
+| `detect_plant` | `setup` | Labelled case input. `age` makes the registry check and some cached facts older. `app: clear` removes the App credentials. `project` plants a Project row that the checked-in policy does not name and turns its maintenance on through the API. Runs alone. |
+| `detect_facts` | `setup`, `expect` | Read what an inspection left: the Project's inspection row, the registry facts cache and the stub's requests since its log was reset. `save` binds paths; `expect` checks them. No key or token is read. |
 
 ### Vault
 

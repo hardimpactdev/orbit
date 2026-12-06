@@ -249,6 +249,10 @@ def bound_names(steps, extra):
             names.add(step.args['save'])
         if step.name == 'production_release':
             names.update(f"{step.args['as']}.{part}" for part in ('instance', 'domain', 'release', 'commit', 'home'))
+        if step.name == 'detect_fixture':
+            names.add('project')
+        if step.name == 'detect_facts':
+            names.update((step.args.get('save') or {}).values())
         if step.name == 'analytics_fixture':
             names.update(('plausible', 'analytics_node', 'analytics_health'))
         if step.name == 'vault_credentials':

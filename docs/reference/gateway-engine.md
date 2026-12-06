@@ -259,7 +259,31 @@ The private Rust worker can stage execution copies in Swamp over the authenticat
 
 Add `project` to `ORBIT_RUST_FAMILIES` to send Project maintenance inspect and routine through the Rust Gateway. HTTP and MCP use the same Project binding, Gateway access check, and idempotency key. A retry across either runtime returns the original Operation.
 
-Rust records the Operation and native workflow start together. The Gateway worker dispatches the start and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+For a routine, Rust records the Operation and native workflow start together, and the native workflow still owns execution. The responder records command Activity and publishes the committed Activity and Operation events.
+
+### project.detect
+
+An inspection runs in the Gateway's own Rust plan, with no Swamp run and no executor order. Rust admission records it on the Gateway Node with a 900-second budget and publishes its start. PHP admits the hourly Schedule's inspections the same way, never with `open`.
+
+- **`open` refused:** `open=true` answers `project.open_unavailable`. Nothing is recorded.
+- **No worker refused:** an engine worker that cannot run `project.detect` gives `project.executor_unavailable`. Invalid [forge origins](/reference/gateway-environment#forge-and-registry-origins) give the same code. Nothing is recorded.
+
+The run reads and settles like this:
+
+- **Reads:** the worker mints a repository-scoped `contents: read` token. It reads the commit, its tree, the changed blobs and the registry facts.
+- **No lock while reading:** it holds neither `engine::WRITER` nor a database transaction during those reads.
+- **Off the bus delivery:** the run goes on in the worker, once per Operation. The start event's delivery answers at once.
+- **Redelivery:** a redelivered start event finds the run going and changes nothing.
+- **One short transaction:** settlement checks that the Operation still runs and is not cancelled. It writes `project_inspections` and the facts it fetched, then settles.
+- **Kept parts:** a part whose step did not run keeps its stored value.
+- **Run failures:** `project.maintenance_not_configured`, `operation.github_token_unavailable` and `project.scan_failed`. A run past its budget fails with `operation.timed_out`.
+
+A run that a worker loses still ends:
+
+- **Worker restart:** the engine's recovery sweep publishes the start of an open inspection again every 5 seconds. A restarted worker then runs the inspection again.
+- **Run still going:** the worker ignores the repeated start.
+- **Deadline:** admission schedules a deadline event one second after the budget ends. That event, or any later start, settles the inspection as `operation.timed_out`.
+- **Panic:** a run that panics fails the inspection with `project.scan_failed`, and the worker can run it again.
 
 ## Task checks
 
