@@ -320,12 +320,13 @@ fn classify(status: u16, digest: Option<&str>) -> Registry {
     }
 }
 
-/// Resolves `v<version>` to the digest the registry serves for it: for a multi-platform image, its index digest.
+/// Resolves `v<version>` to the digest the registry serves for it: for a multi-platform image, its index digest. The
+/// request honours the Gateway's `HTTPS_PROXY` and `NO_PROXY`: a Gateway whose only way out is its egress proxy reaches the
+/// registry through it.
 async fn resolve(version: &str) -> Registry {
     let base = crate::var("ORBIT_ANALYTICS_REGISTRY_URL", "https://ghcr.io");
     let base = base.trim_end_matches('/');
     let mut builder = reqwest::Client::builder()
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(3))
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(2))
