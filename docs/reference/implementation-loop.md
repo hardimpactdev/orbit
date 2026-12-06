@@ -113,18 +113,21 @@ Merging the phase 1 branch into `main` retargets its open pull requests on its o
 
 [ADR 0277](/decisions/0277-run-proofs-as-standalone-jobs-and-retire-the-proof-operations) moves CI proof to the standalone [proof job](/reference/verification-cases#the-proof-job). Its jobs in `ci.yml` run in shadow: they report and never gate `Required checks`.
 
-- `standalone-proof-plan` turns the planner's `proof_cases` into a matrix with `tools/ci-proof/ci_proof.py matrix`. It has one entry per command with something to run. An entry runs the whole cases file, or only the selected cases (`runner.py job --case`). It runs for every pull request, including those into `feat/gateway-rust-migration`.
-- Until the repository variable `ORBIT_CI_PROOF_RUNNER` names a runner (a JSON list of labels), `standalone-proof-inert` prints what was selected and that no case ran. Nothing else starts.
-- With the variable set, `standalone-proof-binary` builds the head's Rust Gateway. Then `standalone-proof` runs `tools/ci-proof/ci_proof.py run` on that runner for each same-repository pull request, once per matrix entry. That script:
-  1. waits for a host slot and the memory floor;
-  2. copies the newest `base-*` snapshot of `ci-proof-base` and its inner volume in the Incus project `orbit-ci-proof`;
-  3. checks out the head, installs the prebuilt Rust Gateway into the nested Gateway, and retakes the nested `base`;
-  4. pushes the Swamp Club key from the host's tmpfs cache on standard input;
-  5. runs the proof job, keeps the verdict and the evidence as artifacts, and destroys the copy on every end.
+`standalone-proof-plan` turns the planner's `proof_cases` into a matrix with `tools/ci-proof/ci_proof.py matrix`. The matrix has one entry per command with something to run. An entry runs the whole cases file, or only the selected cases (`runner.py job --case`). The plan runs for every pull request, including those into `feat/gateway-rust-migration`.
 
-  `ci_proof.py janitor` removes copies that a killed job left behind.
-- A new push cancels the previous push's proof of the same command.
-- Exit codes: the job's own (0, 1 or 3), 10 infrastructure, 11 no capacity, 12 no Club key.
+The repository variable `ORBIT_CI_PROOF_RUNNER` names the runner as a JSON list of labels. While it is unset, `standalone-proof-inert` prints what was selected and that no case ran. Nothing else starts.
+
+With the variable set, `standalone-proof-binary` builds the head's Rust Gateway. Then `standalone-proof` runs `tools/ci-proof/ci_proof.py run` on that runner once per matrix entry, for same-repository pull requests. That script:
+
+1. waits for a host slot and the memory floor;
+2. copies the newest `base-*` snapshot of `ci-proof-base` and its inner volume in the Incus project `orbit-ci-proof`;
+3. checks out the head, installs the prebuilt Rust Gateway into the nested Gateway, and retakes the nested `base`;
+4. pushes the Swamp Club key from the host's tmpfs cache on standard input;
+5. runs the proof job, keeps the verdict and the evidence as artifacts, and destroys the copy on every end.
+
+`ci_proof.py janitor` removes copies that a killed job left behind.
+
+A new push cancels the previous push's proof of the same command. The script exits with the job's own code (0, 1 or 3), or 10 for infrastructure, 11 for no capacity and 12 for a missing Club key.
 
 ## Local checks and gates
 
