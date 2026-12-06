@@ -177,8 +177,13 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.configured.create` | Create and start one container at a vacant name using a digest, dedicated volume, private TCP publications, command and health probe | Built | |
 | `docker.container.configured.health` | Wait for health of the exact configured container run and verify its specification | Built | |
 | `docker.container.ensure` | One Docker container: running, stopped or absent; with `create` (feature `docker.container.create`) a missing container is created from a pinned image | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.oneshot` | One container from a pinned image, run to completion; answers only its exit code | Built; [its contract](#process-container-replacement) | `analytics.update`'s `createdb` and `migrate` |
+| `docker.container.owned.read` | The containers of one name prefix and owner label, with their state, read only | Built; [its contract](#process-container-replacement) | `analytics.update`'s check for a one-shot of another Operation |
+| `docker.container.process.create` | One Process container at a vacant name from a pinned image, its environment from a sealed box | Built; [its contract](#process-container-replacement) | `analytics.update`'s new `plausible` container |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
+| `docker.container.rename` | One container, matched by its full ID, moved to another name, stopped before or started after | Built; [its contract](#process-container-replacement) | `analytics.update`'s move aside and restore |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.sweep` | The stopped one-shot containers of other Operations, removed by ID | Built; [its contract](#process-container-replacement) | `analytics.update`'s leftovers |
 | `docker.image.ensure` | One Docker image at a named digest: present, or absent | Built; [its contract](#the-docker-family) | The pinned image of a container create |
 | `docker.promtool.validate` | One Prometheus configuration checked by a pinned local image | Built. [Its contract](#dockerpromtoolvalidate) | The staged configuration of `metrics.enable` |
 | `docker.volume.dedicated` | Create or attest one unused local volume with exact labels, default options and a mountpoint under Docker’s data root | Built | |
@@ -1377,19 +1382,25 @@ The entry is read in one call and changed in the next, so an entry swapped in be
 
 ##### file.read inside an instance
 
-`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read). The Node runs `incus file pull`, and nothing runs in the instance.
+`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read). The Node runs `incus file pull`, or for a FIFO, socket or device only `fstat`s the entry, and nothing runs in the instance.
 
 Its content stays as it was, but the Incus daemon opens a plain file in the instance plainly, so that entry's access time advances on the read. A final link's target is never opened, so its access time stays.
 
-It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
+It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`. A final link is never followed.
+
+A FIFO, socket or device in a verified local container (verified as [Row 2 options](#row-2-options) describes) is never opened for reading. Its entry opens `O_PATH | O_NOFOLLOW` from the container's root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` and is only `fstat`ed. It answers `uid`, `gid` and `mode`, the numeric owner and permission bits inside the instance, and no `sha256`. A host id that the instance does not map reads as `65534`, as `stat` inside the instance shows it. A nested Node's `/run/orbit-executor.sock` reads `socket` this way. Any other entry, and a container that cannot be verified, is read through `incus file` as follows.
+
+Real check, 2026-12-06, in a migration clone against its nested Node `nested-app-dev` with the production `NodeSystem`: `/run/orbit-executor.sock` read `socket` with `uid` 0 and `mode` `0660`, where `incus file pull` fails `no such device or address`; the bind-mounted `/dev/null` read `char_device` owned by 65534; `/etc/hostname` read as before.
+
+A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
 
 Every pull of the read, the probe of the entry's type included, runs as `prlimit --fsize=1048577:1048577 -- incus …`, so the kernel stops the client's write on the Node at 1 MiB and one byte.
 
 A copy that reaches that bound fails `file.read_failed` as larger than the read bound, with or without `content`, and its partial copy goes with the private folder. So a file read with `at` holds at most 1 MiB, and a device that keeps producing bytes, such as `/dev/zero`, never fills the Node's `/tmp`.
 
-`content` on a folder or a link fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. Only a path that is gone answers `absent`, also when it goes between the probe and the copy. A refused or broken transport at either call, a folder in the file's place at the copy, or a staged copy whose owner or bytes cannot be read fails `file.read_failed`. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
+`content` on anything but a plain file fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. Only a path that is gone answers `absent`, also when it goes between the probe and the copy. A refused or broken transport at either call, a folder in the file's place at the copy, or a staged copy whose owner or bytes cannot be read fails `file.read_failed`. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
 
-Named limits, beside those of `incus file` above: a device within the bound reads as a file, and a folder or a link has no owner or mode in the answer. A FIFO reads as a file at the probe, and its copy fails `file.read_failed`: Incus answers `illegal seek`, or, with no writer, the pull waits until its 300 s limit.
+Named limits, beside those of `incus file` above: a folder or a link has no owner or mode in the answer. Some limits apply only in an instance that cannot be verified as a local container. There, a device within the bound reads as a file, and a socket fails `file.read_failed`. A FIFO reads as a file at the probe, and its copy fails `file.read_failed`: Incus answers `illegal seek`, or, with no writer, the pull waits until its 300 s limit.
 
 A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
 
@@ -1423,7 +1434,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, its metadata read of a FIFO, socket or device with `at`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -1983,7 +1994,9 @@ An existing RSA key is kept, with its owner and mode put right: PKCS #8 or PKCS 
 
 An order in main's shape runs main's `curl` command line and wait, byte for byte, but for one exception the next paragraph describes: `-q`, `--proto` and `--proto-redir` on its command line, and a cleared environment. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
-Every `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
+On the Node itself (no `at`), a probe of main's shape on an `http://` URL reads natively, without `curl`. It sends one `GET` with no proxy and no redirect followed, retried every 250 ms within the same budget. A status below 400 is curl `--fail`'s success, and its body is read as the same lossy text.
+
+Every other `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
 
 An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body ends the probe with `http.probe_too_large` on that read, without another. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
@@ -2053,7 +2066,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.body` | `http.probe` | `answer: "body"` |
 | `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `http.probe.status_mode` | `http.probe` | Final HTTP status policy `"any"` or `"non5xx"` |
-| `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file`, or a FIFO, socket or device `fstat`ed through its `O_PATH` entry |
 | `file.read_guest_prefix` | `file.read` | `at` with `prefix` returns the prefix match and metadata of the exact entry, without file content |
 | `file.ensure.guest_path_guard` | `file.ensure` | `at` with `expect_absent` or `from_revision` guards plain-file mutations by the digest and numeric guest owner and mode |
 | `file.ensure.link_guard` | `file.ensure` | `guard: {link_sha256, lock}` replaces an owned host symlink under the named publication lock. The old target must match the digest. The desired target is a no-op. |
@@ -3283,6 +3296,41 @@ Only a missing note of a fresh order allows the restart. When the `done` record 
 Either way it reads the container every 250 ms until the same `Id` is `running` with a `StartedAt` later than the recorded one, within the budget. Without one it fails `docker.restart_unverified`, or `docker.restart_unresolved` after an earlier attempt. A crash between the note and the restart leaves the order spent too: its repeat fails `docker.restart_unresolved`, and the Gateway decides. A note that cannot be journaled fails `docker.record_failed` before any restart. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
+
+#### Process container replacement
+
+`analytics.update` replaces the `plausible` Process container with five more docker actions, four of them writes ([gateway-engine](/reference/gateway-engine#analyticsupdate)). Each talks to the Docker Engine API only and refuses an unknown field or an explicit `null` with `docker.input_invalid`. Each reads what is there before it acts, so a repeat of the same order finds its own earlier work and does not act twice. The writes are fenced; `docker.container.owned.read` only reads.
+
+| Action | Input | Answer |
+| --- | --- | --- |
+| `docker.container.process.create` | `name`, `image` (`repository@sha256:…`), `command`, `restart`, `labels`, `timeout_seconds`; optionally `working_directory`, `ports`, `mounts` and `sealed` | `{"id", "started_at"}` (`output`) |
+| `docker.container.oneshot` | `name`, `image`, `command`, `labels`, `timeout_seconds`; optionally `mounts` and `sealed` | `{"exit_code"}` (`output`) |
+| `docker.container.rename` | `from`, `to`, `expected_id` (a full ID), `timeout_seconds`; optionally `stop` or `start` | the changes (`applied`) |
+| `docker.container.sweep` | `prefix`, `label`, `keep`, `timeout_seconds` | how many it removed (`applied`) |
+| `docker.container.owned.read` | `prefix`, `label`, `timeout_seconds` | `{"containers": [{"name", "owner", "status"}]}` (`output`) |
+
+`docker.container.process.create` creates and starts one container at a vacant name.
+- `restart` is `no`, `on-failure`, `always` or `unless-stopped`.
+- `ports` take `[ip:]host:container[/tcp|udp]`.
+- `mounts` take `source`, `target` and `read_only`; an absolute `source` is a bind.
+- A container at that name with every ordered label and the ordered image is the order's own earlier work, and is answered again. Any other container there fails `docker.container_exists`.
+- A refused start removes the container it made.
+
+`docker.container.oneshot` runs one container to completion, removes it by its ID and answers its exit code, never its output.
+- A container at that name with every ordered label is the order's earlier run, and a repeat waits for it.
+- At the end of the budget, a run that still goes answers `docker.oneshot_running`.
+- That run is left running and is never stopped.
+
+`docker.container.rename` moves the container with `expected_id` from `from` to `to`, stopping it first or starting it after.
+- A container with that ID already at `to` is the move done before: only its state is converged (0 changes).
+- Another container at `from` fails `docker.container_id_mismatch`, and another at `to` fails `docker.container_exists`.
+- Neither name holding it fails `docker.container_missing`.
+
+`docker.container.sweep` removes by ID every stopped container whose name starts with `prefix` and that carries `label` with a value other than `keep`. A running one stays. Docker keeps a stopped container's environment, so `analytics.update` removes the one-shots of earlier Operations.
+
+`docker.container.owned.read` lists the containers whose name starts with `prefix` and that carry `label`; `owner` is the label's value. It reads only, outside the journal.
+
+`sealed` carries the container's environment as a box sealed to the Node's [database recipient key](#the-database-recipient-key), bound to the exact signed order as a database credential is: it opens to `{"binding", "secret": {"environment": {"KEY": "value"}}}`. The executor opens it before the primitive runs; the values reach Docker only as the create request's `Env`, and never a log, an error or the receipt. A box that does not open fails `database.credential_invalid`.
 
 #### docker.container.read
 

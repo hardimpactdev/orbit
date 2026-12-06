@@ -8,6 +8,7 @@ use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Processes\ProcessSpecification;
 use App\Domain\Processes\ProcessTargetResolver;
 use App\Domain\Shared\LifecycleStatus;
+use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Node;
 use App\Models\Process;
@@ -75,7 +76,18 @@ final readonly class ConvergeAiRouterAction
             if ($pending) {
                 $this->cutover->retire($node);
             }
-            $this->publication->converge($node, $takeover);
+            // A pending publication lands from the stored state, so the collector converges regardless. The rename cutover
+            // completes only once the publication is done: the next converge finishes it.
+            try {
+                $this->publication->converge($node, $takeover);
+            } catch (ResourceOperationException $exception) {
+                if ($exception->errorCode !== AiRouterPublicationManager::PendingCode) {
+                    throw $exception;
+                }
+                $this->runtime->converge($node, $environment);
+
+                throw $exception;
+            }
             $this->runtime->converge($node, $environment);
             if ($pending) {
                 $this->cutover->complete($node);

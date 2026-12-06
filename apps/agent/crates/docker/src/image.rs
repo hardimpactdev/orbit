@@ -231,7 +231,7 @@ fn budget(socket: Option<&str>, timeout: u64) -> Result<(), Failure> {
     Ok(())
 }
 
-fn repository_ok(name: &str) -> bool {
+pub(crate) fn repository_ok(name: &str) -> bool {
     if name.is_empty()
         || name.len() > 255
         || name.contains("..")

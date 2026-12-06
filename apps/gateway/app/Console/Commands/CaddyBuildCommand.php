@@ -5,14 +5,13 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Actions\Operations\StartOperationAction;
-use App\Domain\Operations\RustGatewayRouting;
 use App\Domain\Routes\NativeCaddyPublicationInput;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Caddy\Build\CaddyfileSiteDiff;
 use App\Infrastructure\Caddy\Build\NodeCaddyBuildException;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 use App\Infrastructure\Caddy\Build\NodeCaddyLiveReader;
-use App\Infrastructure\Routes\RustCaddyBuild;
+use App\Infrastructure\Caddy\Build\NodeCaddyPublicationAdmission;
 use App\Models\Node;
 use Illuminate\Console\Command;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -82,10 +81,7 @@ final class CaddyBuildCommand extends Command
     {
         try {
             app(NativeCaddyPublicationInput::class)->forNode($node);
-            $operationId = RustGatewayRouting::socket('route') !== ''
-                ? app(RustCaddyBuild::class)->admit($node)
-                : $operations->execute('route.caddy_converge', 'node_route_projection', $node->id, $node->id,
-                    ['reason' => 'Manual Caddy build'], 'console', null)->id;
+            $operationId = app(NodeCaddyPublicationAdmission::class)->admit($node, 'Manual Caddy build', 'console');
         } catch (ResourceOperationException $exception) {
             $this->error($exception->getMessage());
 
