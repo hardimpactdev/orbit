@@ -240,6 +240,10 @@ impl Units {
 }
 
 impl System for Units {
+    fn unit_bus(&self) -> std::boxed::Box<dyn crate::UnitBus + '_> {
+        crate::test_units::SystemctlAs::boxed(self, crate::test_units::Via::RunFor)
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }

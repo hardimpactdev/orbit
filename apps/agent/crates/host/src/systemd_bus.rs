@@ -1,0 +1,305 @@
+//! The host's systemd reads through its D-Bus API, in the executor's own process: no `systemctl` starts.
+//!
+//! [`UnitBus::systemctl`] answers the fixed read argv the host primitives name, `systemctl show` and `systemctl list-units`,
+//! with the bytes `systemctl` prints for them, so every parser and failure code downstream stays as it is. Each call opens one
+//! connection to the system bus (`/run/dbus/system_bus_socket`, as `systemd.unit.exec_start.read` already reads it), runs within
+//! its limit, and drops the connection. systemd's private socket is not used for replies: systemd sends them with a sender
+//! field zbus 5.19 refuses to parse, which would stall the call. An unreachable bus fails the call like a failed `systemctl`;
+//! there is no CLI fallback.
+//!
+//! The formatting layer ([`format_property`]) turns each D-Bus value into `systemctl`'s text: booleans `yes`/`no`, numbers in
+//! decimal, `InvocationID` (`ay`) as 32 lowercase hex digits or empty, `Job` (`uo`) as its id or empty, `DropInPaths` space
+//! joined, `Listen` (`a(ss)`) one `path (type)` line each, and realtime timestamps as `systemctl` prints them, empty when unset.
+//! A property outside that list is refused rather than guessed. `GetAll` reads every interface of the unit (empty interface
+//! name), as `systemctl show` does.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+use crate::Exit;
+
+/// The host's systemd, read as `systemctl` would print it ([`crate::System::unit_bus`]).
+pub trait UnitBus {
+    /// What `argv` (`/usr/bin/systemctl show …` or `… list-units …`, one of the read shapes this module knows) prints, as an
+    /// exit: 0 with its standard output, 124 when `limit` ended it, 1 with a detail when systemd refused it.
+    ///
+    /// # Errors
+    ///
+    /// An argv outside the known read shapes.
+    fn systemctl(&self, argv: &[String], limit: Duration) -> Result<Exit, String>;
+}
+
+/// The system bus, where systemd answers as `org.freedesktop.systemd1`.
+const SYSTEM_BUS: &str = "unix:path=/run/dbus/system_bus_socket";
+const DESTINATION: &str = "org.freedesktop.systemd1";
+const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
+const MANAGER: &str = "org.freedesktop.systemd1.Manager";
+
+/// The host's own systemd over the system bus.
+#[derive(Debug, Clone)]
+pub struct SystemdBus {
+    address: String,
+}
+
+impl Default for SystemdBus {
+    fn default() -> Self {
+        Self { address: SYSTEM_BUS.to_owned() }
+    }
+}
+
+impl SystemdBus {
+    /// The systemd behind `address` (a D-Bus address such as `unix:path=…`), for tests and the equivalence proof.
+    #[must_use]
+    pub fn at(address: &str) -> Self {
+        Self { address: address.to_owned() }
+    }
+}
+
+/// One read the host primitives name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// `systemctl show [--all] [--value] --property=… -- <unit>`.
+    Show { unit: String, properties: Vec<String>, value: bool },
+    /// `systemctl --system list-units --state=<state> --plain --full --no-legend --no-pager`.
+    ListUnits { state: String },
+}
+
+impl Request {
+    /// The read `argv` names, or why it is not one this module answers.
+    pub(crate) fn parse(argv: &[String]) -> Result<Self, String> {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let refused = || format!("not a known systemctl read: {words:?}");
+        match words.as_slice() {
+            ["/usr/bin/systemctl", "show", rest @ ..] => {
+                let (options, unit) = match rest {
+                    [options @ .., "--", unit] => (options, *unit),
+                    _ => return Err(refused()),
+                };
+                let mut properties = Vec::new();
+                let mut value = false;
+                for option in options {
+                    if let Some(list) = option.strip_prefix("--property=") {
+                        properties.extend(list.split(',').filter(|name| !name.is_empty()).map(str::to_owned));
+                    } else if *option == "--value" {
+                        value = true;
+                    } else if *option != "--all" {
+                        return Err(refused());
+                    }
+                }
+                if properties.is_empty() || unit.is_empty() {
+                    return Err(refused());
+                }
+                Ok(Self::Show { unit: unit.to_owned(), properties, value })
+            }
+            ["/usr/bin/systemctl", "--system", "list-units", state, "--plain", "--full", "--no-legend", "--no-pager"] => {
+                let state = state.strip_prefix("--state=").filter(|state| !state.is_empty()).ok_or_else(refused)?;
+                Ok(Self::ListUnits { state: state.to_owned() })
+            }
+            _ => Err(refused()),
+        }
+    }
+}
+
+impl UnitBus for SystemdBus {
+    fn systemctl(&self, argv: &[String], limit: Duration) -> Result<Exit, String> {
+        let request = Request::parse(argv)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("systemd bus runtime: {error}"))?;
+        let answered = runtime.block_on(async {
+            tokio::time::timeout(limit, async {
+                let connection = async { zbus::connection::Builder::address(self.address.as_str())?.build().await }
+                    .await
+                    .map_err(|_: zbus::Error| Read::Unreachable)?;
+                read(&connection, &request).await
+            })
+            .await
+        });
+        Ok(match answered {
+            Ok(Ok(stdout)) => Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() },
+            Ok(Err(Read::Bus(error))) => Exit { code: Some(1), stdout: Vec::new(), stderr: bus_detail(&error).into_bytes() },
+            Ok(Err(Read::Unreachable)) => Exit { code: Some(1), stdout: Vec::new(), stderr: b"systemd bus unreachable".to_vec() },
+            Ok(Err(Read::Format(detail))) => Exit { code: Some(1), stdout: Vec::new(), stderr: detail.into_bytes() },
+            Err(_) => Exit { code: Some(124), stdout: Vec::new(), stderr: b"the systemd bus call outlasted its limit".to_vec() },
+        })
+    }
+}
+
+/// Why a read failed: systemd or the bus, or a value this module cannot print.
+enum Read {
+    /// No connection to systemd's socket.
+    Unreachable,
+    Bus(zbus::Error),
+    Format(String),
+}
+
+impl From<zbus::Error> for Read {
+    fn from(error: zbus::Error) -> Self {
+        Self::Bus(error)
+    }
+}
+
+/// A bus failure as a detail: the D-Bus error name when systemd answered one, never a value.
+fn bus_detail(error: &zbus::Error) -> String {
+    match error {
+        zbus::Error::MethodError(name, _, _) => format!("systemd refused the read: {}", name.as_str()),
+        _ => "systemd bus call failed".to_owned(),
+    }
+}
+
+async fn read(connection: &zbus::Connection, request: &Request) -> Result<String, Read> {
+    match request {
+        Request::Show { unit, properties, value } => {
+            let path: OwnedObjectPath = connection
+                .call_method(Some(DESTINATION), MANAGER_PATH, Some(MANAGER), "LoadUnit", &(unit.as_str(),))
+                .await?
+                .body()
+                .deserialize()?;
+            let all: HashMap<String, OwnedValue> = connection
+                .call_method(Some(DESTINATION), path.as_str(), Some("org.freedesktop.DBus.Properties"), "GetAll", &("",))
+                .await?
+                .body()
+                .deserialize()?;
+            show(&all, properties, *value).map_err(Read::Format)
+        }
+        Request::ListUnits { state } => {
+            type Listed = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
+            let units: Vec<Listed> = connection
+                .call_method(Some(DESTINATION), MANAGER_PATH, Some(MANAGER), "ListUnitsFiltered", &(vec![state.as_str()],))
+                .await?
+                .body()
+                .deserialize()?;
+            Ok(list(units.iter().map(|unit| [unit.0.as_str(), unit.2.as_str(), unit.3.as_str(), unit.4.as_str(), unit.1.as_str()])))
+        }
+    }
+}
+
+/// `systemctl show` of `properties` from one unit's `GetAll`: `Name=value` lines, or the values alone with `--value`. A
+/// property the unit does not have is left out, as `systemctl` leaves it out.
+pub(crate) fn show(all: &HashMap<String, OwnedValue>, properties: &[String], value_only: bool) -> Result<String, String> {
+    let mut out = String::new();
+    for name in properties {
+        let Some(value) = all.get(name) else { continue };
+        for text in format_property(name, value)? {
+            if !value_only {
+                out.push_str(name);
+                out.push('=');
+            }
+            out.push_str(&text);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// `systemctl list-units --plain --full --no-legend` lines: unit, load, active, sub and description, one space apart.
+pub(crate) fn list<'a>(units: impl Iterator<Item = [&'a str; 5]>) -> String {
+    units.map(|fields| fields.join(" ") + "\n").collect()
+}
+
+/// One property as `systemctl show` prints it; `Listen` may give several lines, and every other property one.
+///
+/// # Errors
+///
+/// A property outside the printed list, or a value of a type its name does not have.
+pub(crate) fn format_property(name: &str, value: &Value<'_>) -> Result<Vec<String>, String> {
+    let wrong = || format!("{name}: an unexpected D-Bus type");
+    let one = |text: String| Ok(vec![text]);
+    match name {
+        "LoadState" | "ActiveState" | "SubState" | "UnitFileState" | "Result" | "FragmentPath" | "ControlGroup"
+        | "Description" | "Id" => match value {
+            Value::Str(text) => one(text.as_str().to_owned()),
+            _ => Err(wrong()),
+        },
+        "Transient" | "NeedDaemonReload" => match value {
+            Value::Bool(flag) => one(if *flag { "yes" } else { "no" }.to_owned()),
+            _ => Err(wrong()),
+        },
+        "NRestarts" | "MainPID" | "ControlPID" | "ExecMainCode" | "ExecMainStatus" | "ExecMainExitTimestampMonotonic" => {
+            number(value).map(|text| vec![text]).ok_or_else(wrong)
+        }
+        "InvocationID" => match value {
+            Value::Array(bytes) => {
+                let mut text = String::with_capacity(32);
+                for byte in bytes.iter() {
+                    let Value::U8(byte) = byte else { return Err(wrong()) };
+                    text.push_str(&format!("{byte:02x}"));
+                }
+                one(text)
+            }
+            _ => Err(wrong()),
+        },
+        "Job" => match value {
+            Value::Structure(job) => match job.fields() {
+                [Value::U32(0), _] => one(String::new()),
+                [Value::U32(id), _] => one(id.to_string()),
+                _ => Err(wrong()),
+            },
+            _ => Err(wrong()),
+        },
+        "DropInPaths" => match value {
+            Value::Array(paths) => {
+                let mut joined = Vec::new();
+                for path in paths.iter() {
+                    let Value::Str(path) = path else { return Err(wrong()) };
+                    joined.push(path.as_str().to_owned());
+                }
+                one(joined.join(" "))
+            }
+            _ => Err(wrong()),
+        },
+        "Listen" => match value {
+            Value::Array(listens) => {
+                let mut lines = Vec::new();
+                for listen in listens.iter() {
+                    let Value::Structure(listen) = listen else { return Err(wrong()) };
+                    let [Value::Str(kind), Value::Str(path)] = listen.fields() else { return Err(wrong()) };
+                    lines.push(format!("{} ({})", path.as_str(), kind.as_str()));
+                }
+                Ok(lines)
+            }
+            _ => Err(wrong()),
+        },
+        "NextElapseUSecRealtime" => match value {
+            Value::U64(usec) => one(timestamp(*usec)),
+            _ => Err(wrong()),
+        },
+        _ => Err(format!("{name}: not a property this read prints")),
+    }
+}
+
+fn number(value: &Value<'_>) -> Option<String> {
+    Some(match value {
+        Value::U8(n) => n.to_string(),
+        Value::U16(n) => n.to_string(),
+        Value::U32(n) => n.to_string(),
+        Value::U64(n) => n.to_string(),
+        Value::I16(n) => n.to_string(),
+        Value::I32(n) => n.to_string(),
+        Value::I64(n) => n.to_string(),
+        _ => return None,
+    })
+}
+
+/// A realtime timestamp as `systemctl` prints it (`format_timestamp`): `Sat 2026-12-06 05:00:00 UTC` in the host's time zone,
+/// and empty for 0 or infinity.
+pub(crate) fn timestamp(usec: u64) -> String {
+    if usec == 0 || usec == u64::MAX {
+        return String::new();
+    }
+    let Ok(seconds) = libc::time_t::try_from(usec / 1_000_000) else { return String::new() };
+    // SAFETY: `localtime_r` writes only the `tm` it is given, and `strftime` at most `buffer.len()` bytes into `buffer` from a
+    // NUL-terminated format; both outlive the calls.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut tm).is_null() {
+            return String::new();
+        }
+        let mut buffer = [0_u8; 64];
+        let written = libc::strftime(buffer.as_mut_ptr().cast(), buffer.len(), c"%a %Y-%m-%d %H:%M:%S %Z".as_ptr(), &tm);
+        String::from_utf8_lossy(&buffer[..written]).into_owned()
+    }
+}
