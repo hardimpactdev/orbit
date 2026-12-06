@@ -51,6 +51,12 @@ batches:
     summary: >-
       As fresh-fleet. The nested Gateway Node holds the websocket role, so its base inventory runs the services profile on its
       executor; the cases only read.
+  base-inventory-router:
+    summary: >-
+      As base-inventory. A case makes app-prod the Router of a new Cluster through cluster:router:set and converges its base,
+      so no other case may share it.
+    # The Router preparation and the base converge took about 12 minutes in the role proofs; x 1.5 plus the reset and setup bounds.
+    budget_seconds: 3000
   base-inventory-refusal:
     summary: As base-inventory. A case restarts the Gateway Node's executor without its host family, so no other case may share it.
   base-inventory-pending:
