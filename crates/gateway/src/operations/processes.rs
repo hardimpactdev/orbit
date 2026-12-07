@@ -154,8 +154,8 @@ async fn install(state: &AppState, p: &Process, start: bool) -> JobResult {
     res.map_err(|e| format!("process {}: {e}", p.name))
 }
 
-/// process.start, process.stop and process.restart: the agent changes the unit; the desired
-/// state follows on success.
+/// process.start, process.stop and process.restart: the agent changes the unit; the Process
+/// becomes `active` and its desired state follows on success.
 pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult {
     let p = load(id).await?;
     let at = placement(&p).await?;
@@ -170,7 +170,7 @@ pub async fn control(state: AppState, id: i64, kind: &'static str) -> JobResult 
     } else {
         RUNNING
     };
-    set_state(id, &p.status, Some(desired), out["state"].as_str()).await?;
+    set_state(id, "active", Some(desired), out["state"].as_str()).await?;
     Ok(out)
 }
 
@@ -205,13 +205,19 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         spec: spec.clone(),
         ..p.clone()
     };
-    require_online(&state, &p.node).await?;
     if p.runtime != "docker" {
+        let at = placement(&p).await?;
+        if at == Placement::Pending {
+            let out = pending();
+            apply_update(id, &spec, tool, out["state"].as_str()).await?;
+            return Ok(out);
+        }
+        require_online(&state, &p.node).await?;
         let res = send_action(
             &state,
             &p.node,
             action::PROCESS_CREATE,
-            create_params(&candidate, p.desired_state == RUNNING),
+            placed(create_params(&candidate, p.desired_state == RUNNING), at),
         )
         .await;
         match &res {
@@ -220,6 +226,7 @@ pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
         }
         return res.map_err(|e| format!("process {}: {e}", p.name));
     }
+    require_online(&state, &p.node).await?;
     let res = send_action(
         &state,
         &p.node,

@@ -299,6 +299,23 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
         pdb::get_process(pid).await.unwrap().unwrap().status,
         "active"
     );
+    // Before the first release, process:update only records the new spec without contacting the node.
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/processes/{pid}"),
+        Some(json!({"command": ["/usr/bin/php", "artisan", "queue:work", "--tries=3"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["release"], "pending");
+    assert!(agent.runs().is_empty(), "{:?}", agent.runs());
+    assert_eq!(
+        pdb::get_process(pid).await.unwrap().unwrap().spec["command"],
+        json!(["/usr/bin/php", "artisan", "queue:work", "--tries=3"])
+    );
     let (st, res) = call(
         &s,
         Method::GET,
@@ -345,6 +362,20 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
     )
     .await
     .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::PATCH,
+        &format!("/api/v1/processes/{pid}"),
+        Some(json!({"command": ["/usr/bin/php", "artisan", "queue:work", "--tries=5"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+    let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(
+        pdb::get_process(pid).await.unwrap().unwrap().spec["command"],
+        json!(["/usr/bin/php", "artisan", "queue:work", "--tries=5"])
+    );
     let (_, res) = call(
         &s,
         Method::POST,
@@ -371,6 +402,7 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
     assert_eq!(st, StatusCode::OK);
     let runs = agent.runs();
     for kind in [
+        action::PROCESS_CREATE,
         action::PROCESS_RESTART,
         action::SCHEDULE_ENABLE,
         action::PROCESS_LOGS,
@@ -379,6 +411,59 @@ async fn process_and_schedule_changes_reach_the_live_release(app: Application) {
         assert_eq!(sent.len(), 1, "{kind}");
         assert_eq!(sent[0]["flavor"], "production", "{kind}");
         assert_eq!(sent[0]["instance_id"], id, "{kind}");
+    }
+    let updated = &of(&runs, action::PROCESS_CREATE)[0];
+    assert_eq!(
+        updated["command"],
+        json!(["/usr/bin/php", "artisan", "queue:work", "--tries=5"])
+    );
+}
+
+/// A successful process:start, stop or restart on a failed Process restores status to `active`,
+/// matching Orbit's `ProcessOperationCompletion`.
+#[laravel::test(app = release_agent)]
+async fn successful_process_control_clears_failed_status(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    nodes(&agent).await;
+    let p = pdb::insert_process(
+        &pdb::NewProcess {
+            node: "prod".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: "worker".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["/bin/true"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for (verb, want_desired) in [
+        ("start", "running"),
+        ("stop", "stopped"),
+        ("restart", "running"),
+    ] {
+        pdb::set_state(p.id, "failed", None, None, Utc::now())
+            .await
+            .unwrap();
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/processes/{}/{verb}", p.id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{verb}: {res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{verb}: {done}");
+        let fresh = pdb::get_process(p.id).await.unwrap().unwrap();
+        assert_eq!(fresh.status, "active", "{verb} left failed status");
+        assert_eq!(fresh.desired_state, want_desired, "{verb}");
     }
 }
 
