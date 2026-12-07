@@ -130,14 +130,16 @@ async fn policy(
     let gate = match b.merge_check {
         None => {
             return Err(ApiError::validation(
-                "merge_check: required, a check run name or null",
+                "merge_check",
+                "required, a check run name or null",
             ));
         }
         Some(Value::Null) => None,
         Some(Value::String(c)) if valid_check(&c) => Some(c),
         Some(_) => {
             return Err(ApiError::validation(
-                "merge_check: must be a check run name of 1 to 255 characters, or null",
+                "merge_check",
+                "must be a check run name of 1 to 255 characters, or null",
             ));
         }
     };

@@ -353,7 +353,7 @@ async fn create(
     let c = validate_create(&body)?;
     let instance = crate::api::transaction(async || {
         let p = pdb::get_project(&c.project).await?.ok_or_else(|| {
-            ApiError::validation(format!("project: project {} not found", c.project))
+            ApiError::validation("project", format!("project {} not found", c.project))
         })?;
         let kind: ProjectType = p.kind.parse().expect("stored type is valid");
         if !kind.has_repository() {
@@ -372,7 +372,7 @@ async fn create(
         }
         let node = db::get_node(&c.node)
             .await?
-            .ok_or_else(|| ApiError::validation(format!("node: node {} not found", c.node)))?;
+            .ok_or_else(|| ApiError::validation("node", format!("node {} not found", c.node)))?;
         if !node
             .roles
             .iter()
@@ -386,7 +386,8 @@ async fn create(
         let name = resolve_name(&p, &c.name);
         if c.seed_archive.is_some() && name != DEFAULT {
             return Err(ApiError::validation(
-                "seed_archive: only a Project's default comes from a seed archive",
+                "seed_archive",
+                "only a Project's default comes from a seed archive",
             ));
         }
         if idb::by_name(p.id, &name).await?.is_some() {
@@ -495,10 +496,13 @@ async fn create(
                 upstream: None,
             };
             if !ops::serves_web(&p) {
-                return Err(ApiError::validation(format!(
-                    "domain: project {} serves no web pages, so its Instances have no Route",
-                    p.slug
-                )));
+                return Err(ApiError::validation(
+                    "domain",
+                    format!(
+                        "project {} serves no web pages, so its Instances have no Route",
+                        p.slug
+                    ),
+                ));
             }
             if rdb::insert(&route, Utc::now()).await?.is_none() {
                 return Err(crate::api::routes::domain_conflict(domain));
@@ -538,7 +542,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         .map(|c| {
             decode_cursor(c)?
                 .parse::<i64>()
-                .map_err(|_| ApiError::validation("invalid cursor"))
+                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))
         })
         .transpose()?;
     let project = match &q.project {
@@ -574,8 +578,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
     Ok(data(record(&id).await?))
 }
 
-/// The Instance as instance:show shows it, also for a record event.
-pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+async fn record(id: &str) -> ApiResult<Value> {
     let i = find(id).await?;
     let p = project_of(&i).await?;
     let conn = cdb::get(i.id).await?;
@@ -647,7 +650,8 @@ async fn deploy(
         Some(Value::String(c)) if valid_commit(c) => Some(c.clone()),
         Some(_) => {
             return Err(ApiError::validation(
-                "commit: must be a full lowercase hex commit id",
+                "commit",
+                "must be a full lowercase hex commit id",
             ));
         }
     };

@@ -217,7 +217,10 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
 
         if let Some(node) = &fields.node {
             if db::get_node(node).await?.is_none() {
-                return Err(ApiError::validation(format!("node: node {node} not found")));
+                return Err(ApiError::validation(
+                    "node",
+                    format!("node {node} not found"),
+                ));
             }
             if pdb::project_holding(ProjectUnique::Node, node, None)
                 .await?
@@ -288,10 +291,10 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
             let position = decode_cursor(c)?;
             let (id, name) = position
                 .split_once(':')
-                .ok_or_else(|| ApiError::validation("invalid cursor"))?;
+                .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))?;
             let id = id
                 .parse::<i64>()
-                .map_err(|_| ApiError::validation("invalid cursor"))?;
+                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))?;
             Ok::<_, ApiError>((name.to_owned(), id))
         })
         .transpose()?;

@@ -749,7 +749,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation_failed`, message `The force field must be true when purge data is requested.`).",
+            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation.failed`, with `details.force` containing `The force field must be true when purge data is requested.`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1270,7 +1270,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed`, `project.update_required`, or `project.code_update_separate`).",
+            "description": "Validation failed (`validation.failed`, `project.update_required`, or `project.code_update_separate`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2327,7 +2327,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed` or `setup_step.update_required`).",
+            "description": "Validation failed (`validation.failed`, including when no change is provided).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2474,7 +2474,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed`) or database server records no reachable address (`database.network_unavailable`).",
+            "description": "Validation failed (`validation.failed`) or database server records no reachable address (`database.network_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3011,7 +3011,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed`), including invalid fields, duplicate or unsupported keys, or `runtime: \"docker\"` on an Instance.",
+            "description": "Validation failed (`validation.failed`), including invalid fields, duplicate or unsupported keys, or `runtime: \"docker\"` on an Instance.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3484,7 +3484,7 @@
             }
           },
           "422": {
-            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation_failed`), or it changes the runtime (`process.target_unsupported`).",
+            "description": "The body is invalid or names the Process's identity (`target_type`, `target_id`, `name`) or `start` (`validation.failed`), or it changes the runtime (`process.target_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3652,7 +3652,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed` or `route.upstream_invalid`).",
+            "description": "Validation failed (`validation.failed` or `route.upstream_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4195,7 +4195,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "`database.require_password_required`, `validation_failed` or `database.driver_unsupported`.",
+            "description": "`validation.failed` (including `details.require_password`) or `database.driver_unsupported`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4403,7 +4403,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed`, `database.system_database`, or `database.user_reserved`).",
+            "description": "Validation failed (`validation.failed`, `database.system_database`, or `database.user_reserved`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4679,7 +4679,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation_failed` or `database.user_reserved`).",
+            "description": "Validation failed (`validation.failed` or `database.user_reserved`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5598,7 +5598,7 @@
             }
           },
           "422": {
-            "description": "Validation or configuration error (`validation_failed` or `env.configuration_invalid`).",
+            "description": "Validation or configuration error (`validation.failed` or `env.configuration_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6284,7 +6284,7 @@
             }
           },
           "422": {
-            "description": "`validation_failed`, or `tool.release_invalid` for an agent Tool without a pinned version.",
+            "description": "`validation.failed`, or `tool.release_invalid` for an agent Tool without a pinned version.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6443,7 +6443,7 @@
             }
           },
           "422": {
-            "description": "`validation_failed`, `tool.manager_unsupported`, `tool.package_invalid`, or `tool.repository_missing`.",
+            "description": "`validation.failed`, `tool.manager_unsupported`, `tool.package_invalid`, or `tool.repository_missing`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6733,7 +6733,7 @@
             }
           },
           "422": {
-            "description": "`validation_failed`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
+            "description": "`validation.failed`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6808,7 +6808,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, or there is no node to converge (`validation_failed`).",
+            "description": "Invalid body, or there is no node to converge (`validation.failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -6971,7 +6971,7 @@
             }
           },
           "422": {
-            "description": "`validation_failed`, `tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
+            "description": "`validation.failed`, `tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`, `tool.repository_invalid`, or `tool.repository_missing`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7238,7 +7238,7 @@
             }
           },
           "422": {
-            "description": "`validation_failed` or `tool.repository_invalid`.",
+            "description": "`validation.failed` or `tool.repository_invalid`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7725,7 +7725,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "422": {
-            "description": "Invalid query parameter (`validation_failed`) or unsupported `target_type` (`schedule.target_invalid`).",
+            "description": "Invalid query parameter (`validation.failed`) or unsupported `target_type` (`schedule.target_invalid`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7837,7 +7837,7 @@
             }
           },
           "422": {
-            "description": "Invalid field (`schedule.target_invalid`, `schedule.name_invalid`, `schedule.calendar_invalid`, `schedule.command_invalid`, `schedule.timeout_invalid`, or `validation_failed`).",
+            "description": "Invalid field (`schedule.target_invalid`, `schedule.name_invalid`, `schedule.calendar_invalid`, `schedule.command_invalid`, `schedule.timeout_invalid`, or `validation.failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9021,7 +9021,7 @@
             }
           },
           "422": {
-            "description": "No change provided (`teardown_step.update_required`) or validation failed (`validation_failed`).",
+            "description": "Validation failed (`validation.failed`, including when no change is provided).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9172,7 +9172,7 @@
             }
           },
           "422": {
-            "description": "A field is invalid (`validation_failed`), a deny would cover a port Orbit keeps open (`firewall_rule.protected_port`), or the node is not Linux (`firewall_rule.platform_unsupported`).",
+            "description": "A field is invalid (`validation.failed`), a deny would cover a port Orbit keeps open (`firewall_rule.protected_port`), or the node is not Linux (`firewall_rule.platform_unsupported`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -11941,7 +11941,7 @@
         }
       },
       "ValidationFailed": {
-        "description": "Invalid request body or query parameter (`validation_failed`).",
+        "description": "Invalid request body or query parameter (`validation.failed`, with per-field messages in `error.details`).",
         "content": {
           "application/json": {
             "schema": {
@@ -12251,7 +12251,7 @@
           "input": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Recorded input parameters for the Operation."
+            "description": "Public input parameters for the Operation with internal fields removed. `operation:show` returns a compact view keeping scalars and strings up to 512 bytes."
           },
           "status": {
             "$ref": "#/components/schemas/OperationStatus"
@@ -12293,7 +12293,7 @@
               "integer",
               "null"
             ],
-            "description": "Seconds to wait before polling again while running, or null once finished."
+            "description": "Seconds to wait before polling again while running (starts at 2 seconds and backs off up to 15 seconds), or null once finished."
           },
           "progress": {
             "type": "array",
@@ -12380,7 +12380,7 @@
               "integer",
               "null"
             ],
-            "description": "Seconds to wait before polling again while running, or null once finished."
+            "description": "Seconds to wait before polling again while running (starts at 2 seconds and backs off up to 15 seconds), or null once finished."
           }
         }
       },
@@ -12434,7 +12434,7 @@
               "details": {
                 "type": "object",
                 "additionalProperties": true,
-                "description": "Optional structured fields describing a refusal (for example `extension` and `dependency` or `required_by`)."
+                "description": "Optional structured fields describing a refusal: for `validation.failed`, maps each invalid field name to an array of error messages; for extension conflicts, names `extension` and `dependency` or `required_by`."
               }
             }
           }

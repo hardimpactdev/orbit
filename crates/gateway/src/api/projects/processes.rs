@@ -175,7 +175,8 @@ struct Body {
 fn parse_body(v: Value) -> ApiResult<Body> {
     let Value::Object(mut top) = v else {
         return Err(ApiError::validation(
-            "body: the request body must be a JSON object",
+            "body",
+            "the request body must be a JSON object",
         ));
     };
     if top
@@ -183,7 +184,8 @@ fn parse_body(v: Value) -> ApiResult<Body> {
         .any(|k| !["name", "environments", "spec"].contains(&k.as_str()))
     {
         return Err(ApiError::validation(
-            "body: the top-level object contains unsupported keys",
+            "body",
+            "the top-level object contains unsupported keys",
         ));
     }
     let spec = match top.remove("spec") {
@@ -191,33 +193,37 @@ fn parse_body(v: Value) -> ApiResult<Body> {
         Some(Value::Object(spec)) => {
             if spec.keys().any(|k| !SPEC_KEYS.contains(&k.as_str())) {
                 return Err(ApiError::validation(
-                    "spec: the process specification object contains unsupported keys",
+                    "spec",
+                    "the process specification object contains unsupported keys",
                 ));
             }
             if spec.get("environment").is_some_and(|e| !e.is_object()) {
                 return Err(ApiError::validation(
-                    "spec.environment: must be a JSON object",
+                    "spec.environment",
+                    "must be a JSON object",
                 ));
             }
             if let Some(Value::Array(volumes)) = spec.get("volumes") {
                 for v in volumes {
                     let Value::Object(v) = v else {
                         return Err(ApiError::validation(
-                            "spec.volumes: each process volume must be a JSON object",
+                            "spec.volumes",
+                            "each process volume must be a JSON object",
                         ));
                     };
                     if v.keys()
                         .any(|k| !["source", "target", "read_only"].contains(&k.as_str()))
                     {
                         return Err(ApiError::validation(
-                            "spec.volumes: the process volume object contains unsupported keys",
+                            "spec.volumes",
+                            "the process volume object contains unsupported keys",
                         ));
                     }
                 }
             }
             Some(spec)
         }
-        Some(_) => return Err(ApiError::validation("spec: must be a JSON object")),
+        Some(_) => return Err(ApiError::validation("spec", "must be a JSON object")),
     };
     Ok(Body {
         name: top.remove("name"),
@@ -246,9 +252,10 @@ pub fn merge_spec(stored: &Map<String, Value>, changes: &Map<String, Value>) -> 
 /// Refuses `[REDACTED]` anywhere in a sent spec except as a whole environment value.
 fn refuse_redacted(v: &Value, path: &str) -> ApiResult<()> {
     match v {
-        Value::String(s) if s.contains(REDACTED) => Err(ApiError::validation(format!(
-            "{path}: redacted values cannot be submitted; send only the fields you want to change"
-        ))),
+        Value::String(s) if s.contains(REDACTED) => Err(ApiError::validation(
+            path,
+            "redacted values cannot be submitted; send only the fields you want to change",
+        )),
         Value::Array(items) => items
             .iter()
             .enumerate()
@@ -816,7 +823,8 @@ async fn update(
                     Some(o) => *v = o.clone(),
                     None => {
                         return Err(ApiError::validation(
-                            "spec.environment: a redacted value must name an existing environment key",
+                            "spec.environment",
+                            "a redacted value must name an existing environment key",
                         ));
                     }
                 }

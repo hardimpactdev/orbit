@@ -233,7 +233,10 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 .node_states
                 .newest(&n.name)
                 .filter(|(_, at)| converge::is_fresh(*at, now));
-            let items = converge::items(&converge::desired(&db_node, &[]), fresh.map(|(s, _)| s));
+            let items = converge::items(
+                &converge::desired(&db_node, &[]),
+                fresh.as_ref().map(|(s, _)| s),
+            );
             let health = converge::health(liveness, &items);
             Some(json!({
                 "name": n.name,
@@ -728,8 +731,8 @@ mod tests {
         drain(&s, |_, _| std::future::ready(true)).await.unwrap();
 
         let _: Result<(), laravel::Error> = laravel::db::transaction(async |_| {
-            let op = crate::operations::record("dev", "node.action", json!({"kind": "ping"}))
-                .await?;
+            let op =
+                crate::operations::record("dev", "node.action", json!({"kind": "ping"})).await?;
             db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")?
                 .bind(op.id.to_string())
                 .update()

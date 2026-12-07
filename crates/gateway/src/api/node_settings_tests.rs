@@ -196,40 +196,40 @@ async fn relocate_follows_orbits_rules(app: Application) {
     node("b", &[]).await;
     node("c", &["websocket"]).await;
     for (node, role, body, code) in [
-        ("b", "websocket", json!({}), "validation_failed"),
+        ("b", "websocket", json!({}), "validation.failed"),
         (
             "b",
             "websocket",
             json!({"force": "yes"}),
-            "validation_failed",
+            "validation.failed",
         ),
         (
             "b",
             "websocket",
             json!({"force": true, "extra": 1}),
-            "validation_failed",
+            "validation.failed",
         ),
-        ("b", "database", json!({"force": true}), "validation_failed"),
-        ("b", "metrics", json!({"force": true}), "validation_failed"),
-        ("b", "gateway", json!({"force": true}), "validation_failed"),
+        ("b", "database", json!({"force": true}), "validation.failed"),
+        ("b", "metrics", json!({"force": true}), "validation.failed"),
+        ("b", "gateway", json!({"force": true}), "validation.failed"),
         // Two nodes hold websocket: name the source.
         (
             "b",
             "websocket",
             json!({"force": true}),
-            "validation_failed",
+            "validation.failed",
         ),
         (
             "b",
             "websocket",
             json!({"force": true, "from": "b"}),
-            "validation_failed",
+            "validation.failed",
         ),
         (
             "a",
             "websocket",
             json!({"force": true, "from": "a"}),
-            "validation_failed",
+            "validation.failed",
         ),
         (
             "c",

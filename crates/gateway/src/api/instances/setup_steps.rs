@@ -89,9 +89,10 @@ pub(crate) fn valid_name(n: &str) -> bool {
 
 fn check_command(c: &str) -> Result<(), ApiError> {
     if c.is_empty() || c.chars().count() > MAX_COMMAND || c.contains('\0') {
-        return Err(ApiError::validation(format!(
-            "command: must be 1 to {MAX_COMMAND} characters without NUL"
-        )));
+        return Err(ApiError::validation(
+            "command",
+            format!("must be 1 to {MAX_COMMAND} characters without NUL"),
+        ));
     }
     Ok(())
 }
@@ -112,18 +113,22 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
             .enumerate()
             .any(|(i, p)| inputs[..i].contains(p))
     {
-        return Err(ApiError::validation(format!(
-            "inputs: at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
-        )));
+        return Err(ApiError::validation(
+            "inputs",
+            format!(
+                "at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
+            ),
+        ));
     }
     Ok(())
 }
 
 pub(crate) fn check_timeout(t: i64) -> Result<(), ApiError> {
     if !(1..=MAX_TIMEOUT).contains(&t) {
-        return Err(ApiError::validation(format!(
-            "timeout_seconds: must be between 1 and {MAX_TIMEOUT}"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("must be between 1 and {MAX_TIMEOUT}"),
+        ));
     }
     Ok(())
 }
@@ -165,7 +170,7 @@ fn index_of<T: ListStep>(steps: &[T], name: &str, what: &str) -> Result<usize, A
     steps
         .iter()
         .position(|s| s.name() == name)
-        .ok_or_else(|| ApiError::validation(format!("{what}: the step {name} is unknown")))
+        .ok_or_else(|| ApiError::validation(what, format!("the step {name} is unknown")))
 }
 
 /// Puts `step` before or after the named step, or at the end. `label` names the list's steps, as `setup step`.
@@ -177,13 +182,17 @@ pub(crate) fn place<T: ListStep>(
     label: &str,
 ) -> Result<(), ApiError> {
     if steps.iter().any(|s| s.name() == step.name()) {
-        return Err(ApiError::validation(format!(
-            "name: the {label} names must be unique"
-        )));
+        return Err(ApiError::validation(
+            "name",
+            format!("the {label} names must be unique"),
+        ));
     }
     let at = match (before, after) {
         (Some(_), Some(_)) => {
-            return Err(ApiError::validation("provide only one of before or after"));
+            return Err(ApiError::validation(
+                "before",
+                "provide only one of before or after",
+            ));
         }
         (Some(b), None) => index_of(steps, b, "before")?,
         (None, Some(a)) => index_of(steps, a, "after")? + 1,
@@ -200,14 +209,16 @@ pub(crate) fn rebalance<T: ListStep>(
     changes: &[Rebalance],
 ) -> Result<(), ApiError> {
     if changes.len() > MAX_STEPS {
-        return Err(ApiError::validation(format!(
-            "rebalance: at most {MAX_STEPS} entries"
-        )));
+        return Err(ApiError::validation(
+            "rebalance",
+            format!("at most {MAX_STEPS} entries"),
+        ));
     }
     for (i, c) in changes.iter().enumerate() {
         if c.name == target || changes[..i].iter().any(|o| o.name == c.name) {
             return Err(ApiError::validation(
-                "rebalance: each rebalanced step must be another step in the list, named once",
+                "rebalance",
+                "each rebalanced step must be another step in the list, named once",
             ));
         }
         check_timeout(c.timeout_seconds)?;
@@ -228,15 +239,17 @@ pub(crate) fn check_list<T: ListStep>(
     label: &str,
 ) -> Result<(), ApiError> {
     if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(format!(
-            "the {label} list has too many steps"
-        )));
+        return Err(ApiError::validation(
+            "steps",
+            format!("the {label} list has too many steps"),
+        ));
     }
     let t = total(steps);
     if t > MAX_TIMEOUT && t > total(previous) {
-        return Err(ApiError::validation(format!(
-            "the {label} timeouts total {t}s, more than {MAX_TIMEOUT}s"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("the {label} timeouts total {t}s, more than {MAX_TIMEOUT}s"),
+        ));
     }
     Ok(())
 }
@@ -263,7 +276,8 @@ async fn create(
         let Json(b) = body?;
         if !valid_name(&b.name) {
             return Err(ApiError::validation(
-                "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+                "name",
+                "must be 1 to 63 lowercase letters, digits or inner hyphens",
             ));
         }
         check_command(&b.command)?;
@@ -307,11 +321,7 @@ async fn update(
             && b.after.is_none()
             && b.rebalance.is_empty()
         {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "setup_step.update_required",
-                "provide at least one change",
-            ));
+            return Err(ApiError::validation("body", "provide at least one change"));
         }
         if let Some(c) = &b.command {
             check_command(c)?;

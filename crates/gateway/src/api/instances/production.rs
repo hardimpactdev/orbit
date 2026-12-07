@@ -140,7 +140,8 @@ fn check_shared_paths(paths: &[String]) -> Result<(), ApiError> {
             .any(|(n, a)| paths[..n].iter().any(|b| overlaps(a, b)))
     {
         return Err(ApiError::validation(
-            "body: the deployment configuration is invalid",
+            "shared_paths",
+            "the deployment configuration is invalid",
         ));
     }
     Ok(())
@@ -153,14 +154,18 @@ async fn update(
 ) -> ApiResult {
     let Json(b) = body?;
     if b.branch.is_none() && b.shared_paths.is_none() {
-        return Err(ApiError::validation("body: provide branch or shared_paths"));
+        return Err(ApiError::validation(
+            "body",
+            "provide branch or shared_paths",
+        ));
     }
     let branch = match &b.branch {
         None => None,
         Some(Value::String(s)) if valid_branch(s) => Some(s.clone()),
         Some(_) => {
             return Err(ApiError::validation(
-                "body: the deployment configuration is invalid",
+                "branch",
+                "the deployment configuration is invalid",
             ));
         }
     };
@@ -169,7 +174,7 @@ async fn update(
         Some(Value::Null) => Some(None),
         Some(v) => {
             let list: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| {
-                ApiError::validation("body: the deployment configuration is invalid")
+                ApiError::validation("shared_paths", "the deployment configuration is invalid")
             })?;
             check_shared_paths(&list)?;
             Some(Some(list))
@@ -268,7 +273,7 @@ async fn clone(
         }
         let n = db::get_node(&node)
             .await?
-            .ok_or_else(|| ApiError::validation(format!("node: node {node} not found")))?;
+            .ok_or_else(|| ApiError::validation("node", format!("node {node} not found")))?;
         if !n
             .roles
             .iter()

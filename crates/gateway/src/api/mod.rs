@@ -171,10 +171,13 @@ pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {
         .ok()
         .filter(std::net::Ipv4Addr::is_private)
         .ok_or_else(|| {
-            ApiError::validation(format!(
-                "node {} must have a private IPv4 address as its host to serve Instances, not {}",
-                n.name, n.host
-            ))
+            ApiError::validation(
+                "node",
+                format!(
+                    "node {} must have a private IPv4 address as its host to serve Instances, not {}",
+                    n.name, n.host
+                ),
+            )
         })
 }
 
@@ -184,14 +187,15 @@ pub fn valid_domain_suffix(suffix: &str) -> bool {
 }
 
 /// An optional JSON body: empty (or only whitespace) means every default, whatever the `Content-Type`; anything
-/// else must parse into `T`, or the reply is the API's `422 validation_failed`.
+/// else must parse into `T`, or the reply is the API's `422 validation.failed`.
 pub(crate) fn optional_json<T: serde::de::DeserializeOwned + Default>(
     bytes: &[u8],
 ) -> ApiResult<T> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
-    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
+    serde_json::from_slice(bytes)
+        .map_err(|e| ApiError::validation("body", format!("invalid body: {e}")))
 }
 
 /// Runs `work` in one database transaction, so a check and the writes it allows cannot interleave
@@ -235,9 +239,10 @@ pub const PAGE_MAX: usize = 200;
 pub fn page_limit(limit: Option<usize>) -> ApiResult<usize> {
     match limit.unwrap_or(PAGE_DEFAULT) {
         n @ 1..=PAGE_MAX => Ok(n),
-        _ => Err(ApiError::validation(format!(
-            "limit must be between 1 and {PAGE_MAX}"
-        ))),
+        _ => Err(ApiError::validation(
+            "limit",
+            format!("limit must be between 1 and {PAGE_MAX}"),
+        )),
     }
 }
 
@@ -247,7 +252,7 @@ pub fn encode_cursor(position: &str) -> String {
 }
 
 pub fn decode_cursor(cursor: &str) -> ApiResult<String> {
-    let invalid = || ApiError::validation("invalid cursor");
+    let invalid = || ApiError::validation("cursor", "invalid cursor");
     if !cursor.len().is_multiple_of(2) {
         return Err(invalid());
     }
@@ -321,20 +326,43 @@ impl ApiError {
         format!("{}: {}", self.code, self.message)
     }
 
-    pub fn is_not_found(&self) -> bool {
-        self.status == StatusCode::NOT_FOUND
-    }
-
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
     }
 
-    pub fn validation(message: impl Into<String>) -> Self {
+    /// Orbit's validation refusal (`gw:public_http.rs::validation_error`): 422 `validation.failed`
+    /// with per-field `details`.
+    pub fn validation(field: &str, message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
-            message,
+            "validation.failed",
+            "The request data is invalid.",
         )
+        .with_details(json!({ field: [message.into()] }))
+    }
+
+    /// Multiple field validation errors grouped by field name into `details`.
+    pub fn validation_errors<I, F, M>(errors: I) -> Self
+    where
+        I: IntoIterator<Item = (F, M)>,
+        F: Into<String>,
+        M: Into<String>,
+    {
+        let mut details = serde_json::Map::new();
+        for (field, message) in errors {
+            let entry = details
+                .entry(field.into())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let serde_json::Value::Array(list) = entry {
+                list.push(serde_json::Value::String(message.into()));
+            }
+        }
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+            "The request data is invalid.",
+        )
+        .with_details(serde_json::Value::Object(details))
     }
 
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
@@ -344,13 +372,13 @@ impl ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(err: JsonRejection) -> Self {
-        Self::validation(err.body_text())
+        Self::validation("body", err.body_text())
     }
 }
 
 impl From<QueryRejection> for ApiError {
     fn from(err: QueryRejection) -> Self {
-        Self::validation(err.body_text())
+        Self::validation("query", err.body_text())
     }
 }
 

@@ -168,6 +168,7 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
     let p = p.unwrap_or(attach::DEFAULT_PREFIX);
     if !attach::valid_prefix(p) {
         return Err(ApiError::validation(
+            "prefix",
             "prefix must be an uppercase name of at most 32 characters that starts with a letter",
         ));
     }

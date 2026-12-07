@@ -147,7 +147,7 @@ async fn install_refuses_bad_input_with_orbits_codes(app: Application) {
         (
             json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": 1}),
             StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
+            "validation.failed",
         ),
     ];
     for (body, want, code) in cases {

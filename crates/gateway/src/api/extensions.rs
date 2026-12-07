@@ -88,10 +88,13 @@ fn refusal(error: SwitchError<laravel::Error>) -> ApiError {
     match error {
         SwitchError::Unknown { extension } => {
             let known: Vec<_> = registry().iter().map(Extension::slug).collect();
-            ApiError::validation(format!(
-                "unknown extension {extension}; the extensions are: {}",
-                known.join(", ")
-            ))
+            ApiError::validation(
+                "extension",
+                format!(
+                    "unknown extension {extension}; the extensions are: {}",
+                    known.join(", ")
+                ),
+            )
         }
         SwitchError::DependencyDisabled {
             extension,

@@ -69,7 +69,7 @@ async fn start(
     }
     let n = db::get_node(&node)
         .await?
-        .ok_or_else(|| ApiError::validation(format!("node: node {node} not found")))?;
+        .ok_or_else(|| ApiError::validation("node", format!("node {node} not found")))?;
     if !n
         .roles
         .iter()

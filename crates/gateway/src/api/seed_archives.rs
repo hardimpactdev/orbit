@@ -94,7 +94,7 @@ async fn upload(state: Inject<AppState>, body: Body) -> ApiResult<Response> {
         Some(Ok(c)) => Some(c),
     };
     let Some(first) = first else {
-        return Err(ApiError::validation("body: the seed archive is empty"));
+        return Err(ApiError::validation("body", "the seed archive is empty"));
     };
     let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(chunks);
     let mut reader = StreamReader::new(Box::pin(stream));
@@ -134,7 +134,7 @@ fn refused(e: &std::io::Error) -> ApiError {
     if e.to_string().contains("seed_archive.too_large") {
         too_large()
     } else {
-        ApiError::validation("body: the seed archive could not be read")
+        ApiError::validation("body", "the seed archive could not be read")
     }
 }
 

@@ -58,7 +58,12 @@ struct UpdateBody {
 
 /// The body without echoing what it held: serde's messages may quote the value.
 fn update_body(body: Result<Json<Value>, JsonRejection>) -> ApiResult<String> {
-    let refused = || ApiError::validation("the body must be a JSON object with one string `value`");
+    let refused = || {
+        ApiError::validation(
+            "value",
+            "the body must be a JSON object with one string `value`",
+        )
+    };
     let Json(body) = body.map_err(|_| refused())?;
     serde_json::from_value::<UpdateBody>(body)
         .map(|b| b.value)
@@ -420,12 +425,12 @@ mod tests {
                 json!({"value": format!("{SECRET}\nX=1")}),
                 "env.configuration_invalid",
             ),
-            (put("GOOD"), json!({"value": 7}), "validation_failed"),
-            (put("GOOD"), json!({}), "validation_failed"),
+            (put("GOOD"), json!({"value": 7}), "validation.failed"),
+            (put("GOOD"), json!({}), "validation.failed"),
             (
                 put("GOOD"),
                 json!({"value": SECRET, "x": SECRET}),
-                "validation_failed",
+                "validation.failed",
             ),
         ] {
             let (status, res) = call(&s, Method::PUT, &uri, Some(body)).await;

@@ -207,21 +207,27 @@ struct ServerBody {
 fn validate_server(b: &ServerBody) -> ApiResult<()> {
     if !valid_slug(&b.slug) {
         return Err(ApiError::validation(
+            "slug",
             "slug must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
     if b.driver.as_deref().is_some_and(|d| d != "pgsql") {
         return Err(ApiError::validation(
+            "driver",
             "driver must be pgsql: the database role runs PostgreSQL",
         ));
     }
     if b.tag.as_deref().is_some_and(|t| t != POSTGRES_TAG) {
-        return Err(ApiError::validation(format!(
-            "tag must be {POSTGRES_TAG}: the database role runs postgres:{POSTGRES_TAG}"
-        )));
+        return Err(ApiError::validation(
+            "tag",
+            format!("tag must be {POSTGRES_TAG}: the database role runs postgres:{POSTGRES_TAG}"),
+        ));
     }
     if b.port == Some(0) {
-        return Err(ApiError::validation("port must be between 1 and 65535"));
+        return Err(ApiError::validation(
+            "port",
+            "port must be between 1 and 65535",
+        ));
     }
     Ok(())
 }
@@ -383,14 +389,13 @@ async fn server_update(
     let Json(body) = body?;
     let fields = body
         .as_object()
-        .ok_or_else(|| ApiError::validation("the body must be a JSON object"))?;
+        .ok_or_else(|| ApiError::validation("body", "the body must be a JSON object"))?;
     if let Some(key) = fields.keys().find(|k| *k != "require_password") {
-        return Err(ApiError::validation(format!("unknown field {key}")));
+        return Err(ApiError::validation("body", format!("unknown field {key}")));
     }
     if fields.get("require_password") != Some(&Value::Bool(true)) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "database.require_password_required",
+        return Err(ApiError::validation(
+            "require_password",
             "The require_password field must be true.",
         ));
     }
@@ -500,6 +505,7 @@ async fn create(
     let Json(body) = body?;
     if !valid_slug(&body.slug) {
         return Err(ApiError::validation(
+            "slug",
             "slug must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
@@ -508,10 +514,16 @@ async fn create(
         .as_deref()
         .is_some_and(|l| !["C", "C.UTF-8"].contains(&l))
     {
-        return Err(ApiError::validation("locale must be C or C.UTF-8"));
+        return Err(ApiError::validation(
+            "locale",
+            "locale must be C or C.UTF-8",
+        ));
     }
     if body.test_processes.is_some() && body.instance_id.is_none() {
-        return Err(ApiError::validation("test_processes requires instance_id"));
+        return Err(ApiError::validation(
+            "test_processes",
+            "test_processes requires instance_id",
+        ));
     }
     if let Some(id) = body.instance_id {
         // An Instance's database and its test pool come with the instance family.
@@ -642,12 +654,13 @@ async fn update(
     let Json(body) = body?;
     let fields = body
         .as_object()
-        .ok_or_else(|| ApiError::validation("the body must be a JSON object"))?;
+        .ok_or_else(|| ApiError::validation("body", "the body must be a JSON object"))?;
     if let Some(key) = fields.keys().find(|k| !UPDATE_FIELDS.contains(&k.as_str())) {
-        return Err(ApiError::validation(format!("unknown field {key}")));
+        return Err(ApiError::validation("body", format!("unknown field {key}")));
     }
     if fields.is_empty() {
         return Err(ApiError::validation(
+            "body",
             "Provide at least one database connection field.",
         ));
     }
@@ -660,7 +673,7 @@ async fn update(
             _ => value.is_null() || value.is_string(),
         };
         if !valid {
-            return Err(ApiError::validation(format!("{key} is invalid")));
+            return Err(ApiError::validation(key, format!("{key} is invalid")));
         }
     }
     let d = find(&slug).await?;
@@ -808,11 +821,13 @@ impl UserBody {
 fn validate_user(b: &UserBody) -> ApiResult<()> {
     if !valid_username(&b.username) {
         return Err(ApiError::validation(
+            "username",
             "username must be 1 to 32 letters, digits or _, not starting with a digit",
         ));
     }
     if b.password.is_empty() || b.password.len() > 1024 || b.password.contains(['\0', '\r', '\n']) {
         return Err(ApiError::validation(
+            "password",
             "password must be 1 to 1024 characters without NUL or line breaks",
         ));
     }
@@ -833,6 +848,7 @@ async fn user_create(
     // Orbit's rule: PostgreSQL takes a user's password only as printable ASCII.
     if d.driver == "pgsql" && !body.password.bytes().all(|c| (b' '..=b'~').contains(&c)) {
         return Err(ApiError::validation(
+            "password",
             "A PostgreSQL password must contain printable ASCII characters.",
         ));
     }
@@ -1186,27 +1202,27 @@ mod tests {
         for (body, code) in [
             (
                 json!({"username": "1a", "password": "p"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "a", "password": "p\nq"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "a", "password": ""}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "a", "password": "p", "read_only": "yes"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "a", "password": "pässword"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "a", "password": "tab\there"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"username": "pg_read", "password": "p"}),
@@ -1254,20 +1270,15 @@ mod tests {
     async fn server_update_and_destroy_follow_orbit(app: Application) {
         let s = state(&app).await;
         let uri = "/api/v1/database-servers/pg";
-        for (body, code) in [
-            (json!({}), "database.require_password_required"),
-            (
-                json!({"require_password": false}),
-                "database.require_password_required",
-            ),
-            (
-                json!({"require_password": true, "port": 1}),
-                "validation_failed",
-            ),
+        for (body, field) in [
+            (json!({}), "require_password"),
+            (json!({"require_password": false}), "require_password"),
+            (json!({"require_password": true, "port": 1}), "body"),
         ] {
             let (status, res) = call(&s, Method::PATCH, uri, Some(body.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-            assert_eq!(res["error"]["code"], code, "{body}");
+            assert_eq!(res["error"]["code"], "validation.failed", "{body}");
+            assert!(res["error"]["details"][field].is_array(), "{body}: {res}");
         }
         let (status, _) = call(
             &s,

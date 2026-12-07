@@ -42,7 +42,7 @@ async fn logs(
     let Query(q) = query?;
     let lines = q.lines.unwrap_or(DEFAULT_LINES);
     if !(1..=MAX_LINES).contains(&lines) {
-        return Err(ApiError::validation("lines: must be between 1 and 1000"));
+        return Err(ApiError::validation("lines", "must be between 1 and 1000"));
     }
     let i = find(&id).await?;
     if i.container.is_none() {

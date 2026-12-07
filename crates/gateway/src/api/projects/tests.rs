@@ -101,7 +101,7 @@ async fn create_validates_fields(app: Application) {
     for body in cases {
         let (status, res) = create(&s, body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
-        assert_eq!(code(&res), "validation_failed");
+        assert_eq!(code(&res), "validation.failed");
     }
     // A package may use the repository root.
     let mut package = laravel("pkg");
@@ -322,12 +322,9 @@ async fn instructions_are_validated(app: Application) {
         body["instructions"] = bad.clone();
         let (status, refused) = create(&s, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {refused}");
-        assert_eq!(code(&refused), "validation_failed");
+        assert_eq!(code(&refused), "validation.failed");
         assert!(
-            refused["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("instructions"),
+            refused["error"]["details"]["instructions"].is_array(),
             "{refused}"
         );
     }

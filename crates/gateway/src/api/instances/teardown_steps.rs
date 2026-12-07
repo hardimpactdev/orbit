@@ -36,9 +36,10 @@ pub fn routes(route: &mut Router) {
 /// 1 to 16 KiB without NUL.
 pub(crate) fn check_command(c: &str) -> Result<(), ApiError> {
     if c.is_empty() || c.len() > MAX_COMMAND_BYTES || c.contains('\0') {
-        return Err(ApiError::validation(format!(
-            "command: must be 1 to {MAX_COMMAND_BYTES} bytes without NUL"
-        )));
+        return Err(ApiError::validation(
+            "command",
+            format!("must be 1 to {MAX_COMMAND_BYTES} bytes without NUL"),
+        ));
     }
     Ok(())
 }
@@ -88,7 +89,8 @@ async fn create(
         let Json(b) = body?;
         if !valid_name(&b.name) {
             return Err(ApiError::validation(
-                "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+                "name",
+                "must be 1 to 63 lowercase letters, digits or inner hyphens",
             ));
         }
         check_command(&b.command)?;
@@ -129,11 +131,7 @@ async fn update(
             && b.after.is_none()
             && b.rebalance.is_empty()
         {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "teardown_step.update_required",
-                "provide at least one change",
-            ));
+            return Err(ApiError::validation("body", "provide at least one change"));
         }
         if let Some(c) = &b.command {
             check_command(c)?;

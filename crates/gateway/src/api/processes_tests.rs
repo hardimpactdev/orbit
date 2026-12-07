@@ -114,8 +114,11 @@ async fn create_validates_the_body_and_target(app: Application) {
         }
         let (status, res) = call(&s, Method::POST, P, Some(b)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{field}: {res}");
         assert!(
-            res["error"]["message"].as_str().unwrap().contains(field),
+            res["error"]["details"].as_object().is_some_and(|d| d
+                .keys()
+                .any(|k| k == field || k.starts_with(&format!("{field}.")))),
             "{field}: {res}"
         );
     }
@@ -124,9 +127,10 @@ async fn create_validates_the_body_and_target(app: Application) {
     // A container runs its image's own command, and needs a pinned image.
     let (status, res) = call(&s, Method::POST, P, Some(docker)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let message = res["error"]["message"].as_str().unwrap();
+    assert_eq!(res["error"]["code"], "validation.failed");
     assert!(
-        message.contains("command") && message.contains("image"),
+        res["error"]["details"]["command"].is_array()
+            && res["error"]["details"]["image"].is_array(),
         "{res}"
     );
 
@@ -382,7 +386,8 @@ async fn an_instance_process_is_recorded_for_its_container(app: Application) {
     b["user"] = json!("deploy");
     let (status, res) = call(&s, Method::POST, P, Some(b)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert!(res["error"]["message"].as_str().unwrap().contains("user"));
+    assert_eq!(res["error"]["code"], "validation.failed", "{res}");
+    assert!(res["error"]["details"]["user"].is_array(), "{res}");
 }
 
 /// Records a Process of `runtime` with `spec` on node n1, as a finished create leaves it.
@@ -429,8 +434,11 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
     ] {
         let (status, res) = call(&s, Method::PATCH, &uri, Some(body.clone())).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{field}: {res}");
         assert!(
-            res["error"]["message"].as_str().unwrap().contains(field),
+            res["error"]["details"].as_object().is_some_and(|d| d
+                .keys()
+                .any(|k| k == field || k.starts_with(&format!("{field}.")))),
             "{field}: {res}"
         );
     }
@@ -619,8 +627,11 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
         }
         let (status, res) = call(&s, Method::POST, P, Some(b)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{field}: {res}");
         assert!(
-            res["error"]["message"].as_str().unwrap().contains(field),
+            res["error"]["details"].as_object().is_some_and(|d| d
+                .keys()
+                .any(|k| k == field || k.starts_with(&format!("{field}.")))),
             "{field}: {res}"
         );
     }
@@ -649,13 +660,8 @@ async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     let uri = format!("{P}/{id}");
     let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"tool": 99}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert!(
-        res["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("tool:"),
-        "{res}"
-    );
+    assert_eq!(res["error"]["code"], "validation.failed", "{res}");
+    assert!(res["error"]["details"]["tool"].is_array(), "{res}");
     // null clears it.
     let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"tool": null}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
@@ -675,8 +681,12 @@ async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed", "{res}");
     assert!(
-        res["error"]["message"].as_str().unwrap().contains("docker"),
+        res["error"]["details"]["tool"][0]
+            .as_str()
+            .unwrap()
+            .contains("docker"),
         "{res}"
     );
 }

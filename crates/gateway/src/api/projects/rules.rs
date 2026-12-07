@@ -2,7 +2,7 @@
 //! Orbit's GitRepositoryOrigin, GitRepositoryIdentity, GitBranchName, ProjectRoot,
 //! RelativeWebRoot, ProjectCode and GitHubRepository.
 
-use std::{fmt::Write, str::FromStr};
+use std::str::FromStr;
 
 use serde_json::Value;
 
@@ -11,7 +11,7 @@ use crate::api::ApiError;
 pub const GITHUB_APP: &str = "github_app";
 pub const GH_CLI: &str = "gh_cli";
 
-/// Collects field errors and answers them as one `validation_failed`.
+/// Collects field errors and answers them as one `validation.failed` with per-field `details`.
 #[derive(Default)]
 pub struct Errors(Vec<(String, String)>);
 
@@ -66,12 +66,7 @@ impl Errors {
         if self.0.is_empty() {
             return Ok(());
         }
-        let mut message = String::new();
-        for (i, (field, m)) in self.0.iter().enumerate() {
-            let sep = if i == 0 { "" } else { "; " };
-            let _ = write!(message, "{sep}{field}: {m}");
-        }
-        Err(ApiError::validation(message))
+        Err(ApiError::validation_errors(self.0))
     }
 }
 

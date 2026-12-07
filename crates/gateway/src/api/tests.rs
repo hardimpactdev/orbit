@@ -102,7 +102,7 @@ pub(crate) async fn call_raw(
 }
 
 /// Every handler with an optional JSON body reads an empty one as the defaults and refuses a bad one with the API's
-/// `422 validation_failed`, never with a plain-text `400`.
+/// `422 validation.failed`, never with a plain-text `400`.
 #[laravel::test(app = crate::app::testing)]
 async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
     let state = state(&app).await;
@@ -136,8 +136,12 @@ async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
                 "{method} {uri} {bad}: {body}"
             );
             assert_eq!(
-                body["error"]["code"], "validation_failed",
+                body["error"]["code"], "validation.failed",
                 "{method} {uri} {bad}"
+            );
+            assert!(
+                body["error"]["details"]["body"].is_array(),
+                "{method} {uri} {bad}: {body}"
             );
         }
     }
@@ -149,7 +153,8 @@ async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["error"]["code"], "validation_failed");
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert!(body["error"]["details"]["body"].is_array(), "{body}");
 }
 
 async fn heartbeat(node: &str) {
@@ -571,7 +576,7 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
     for body in bad {
         let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-        assert_eq!(res["error"]["code"], "validation_failed");
+        assert_eq!(res["error"]["code"], "validation.failed");
     }
     let body = json!({"name": "a", "host": "h", "ssh_host_fingerprint": FP, "roles": ["database", "app-dev", "database"]});
     let (status, _) = call(&state, Method::POST, "/api/v1/nodes", Some(body.clone())).await;
@@ -777,7 +782,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
-        assert_eq!(res["error"]["code"], "validation_failed");
+        assert_eq!(res["error"]["code"], "validation.failed");
     }
     let role = db::get_role("n", "database").await.unwrap().unwrap();
     assert_eq!(role.status, "active");
@@ -831,9 +836,11 @@ async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(res["error"]["message"], "The request data is invalid.");
     assert_eq!(
-        res["error"]["message"],
-        "The force field must be true when purge data is requested."
+        res["error"]["details"]["force"],
+        json!(["The force field must be true when purge data is requested."])
     );
     // force alone, without purge_data, is accepted and purges nothing.
     let (status, body) = call(
@@ -992,8 +999,21 @@ async fn operation_list_filters_and_pages(app: Application) {
     assert_eq!(p2["data"][0]["node"], "a");
     assert_eq!(p2["meta"]["next_cursor"], Value::Null);
 
-    let (status, _) = call(&state, Method::GET, "/api/v1/operations?status=done", None).await;
+    let (status, res) = call(&state, Method::GET, "/api/v1/operations?status=done", None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(res["error"]["message"], "The request data is invalid.");
+    assert!(res["error"]["details"]["status"].is_array(), "{res}");
+    let (status, res) = call(&state, Method::GET, "/api/v1/operations?limit=abc", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(res["error"]["message"], "The request data is invalid.");
+    assert!(res["error"]["details"]["query"].is_array(), "{res}");
+    let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(res["error"]["message"], "The request data is invalid.");
+    assert!(res["error"]["details"]["body"].is_array(), "{res}");
     let (status, _) = call(&state, Method::GET, "/api/v1/operations/not-a-uuid", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

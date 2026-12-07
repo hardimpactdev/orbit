@@ -118,7 +118,7 @@ async fn an_unknown_extension_is_a_validation_failure(app: Application) {
     let s = state(&app).await;
     let (status, body) = switch(&s, "nope", "enable").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(code(&body), "validation_failed");
+    assert_eq!(code(&body), "validation.failed");
     assert_eq!(
         switch(&s, "nope", "disable").await.0,
         StatusCode::UNPROCESSABLE_ENTITY
@@ -231,7 +231,7 @@ async fn the_extension_tools_return_the_apis_answers(app: Application) {
     assert_eq!(code(&body), "extension.dependency_disabled");
     let (body, is_error) = tool(&s, "extension-disable", json!({})).await;
     assert!(is_error);
-    assert_eq!(code(&body), "validation_failed");
+    assert_eq!(code(&body), "validation.failed");
 }
 
 #[laravel::test(app = crate::app::testing)]

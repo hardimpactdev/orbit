@@ -64,7 +64,7 @@ fn github_error(err: GitHubError) -> ApiError {
             "github.not_installed",
             "the GitHub App is not installed on the repository",
         ),
-        GitHubError::Invalid(what) => ApiError::validation(format!("invalid {what}")),
+        GitHubError::Invalid(what) => ApiError::validation(what, format!("invalid {what}")),
         GitHubError::Unavailable => ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "github.unavailable",
@@ -218,7 +218,7 @@ async fn install(headers: HeaderMap, body: Bytes) -> ApiResult {
     let body: InstallBody = if body.is_empty() {
         InstallBody::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| ApiError::validation(e.to_string()))?
+        serde_json::from_slice(&body).map_err(|e| ApiError::validation("body", e.to_string()))?
     };
     Ok(data(install_data(body, request_url(&headers)).await?))
 }
@@ -249,6 +249,7 @@ pub(crate) async fn install_data(
     let name = body.name.unwrap_or_else(|| "orbit".into());
     if !valid_name(&name) {
         return Err(ApiError::validation(
+            "name",
             "name must be 1-34 letters, digits, spaces, '.', '_' or '-', starting and ending with a letter or digit",
         ));
     }
@@ -256,22 +257,28 @@ pub(crate) async fn install_data(
         && !valid_owner(owner)
     {
         return Err(ApiError::validation(
+            "owner",
             "owner must be a GitHub organization login",
         ));
     }
     let gateway_url = match &body.gateway_url {
-        Some(url) => base_url(url, false)
-            .ok_or_else(|| ApiError::validation("gateway_url must be an http or https URL"))?,
+        Some(url) => base_url(url, false).ok_or_else(|| {
+            ApiError::validation("gateway_url", "gateway_url must be an http or https URL")
+        })?,
         None => reached_at.ok_or_else(|| {
-            ApiError::validation("the request has no usable Host; pass gateway_url")
+            ApiError::validation(
+                "gateway_url",
+                "the request has no usable Host; pass gateway_url",
+            )
         })?,
     };
     let webhook_url = body
         .webhook_url
         .as_deref()
         .map(|url| {
-            base_url(url, true)
-                .ok_or_else(|| ApiError::validation("webhook_url must be an https URL"))
+            base_url(url, true).ok_or_else(|| {
+                ApiError::validation("webhook_url", "webhook_url must be an https URL")
+            })
         })
         .transpose()?;
     let state = crate::secret::random(64).map_err(|err| {
@@ -471,12 +478,21 @@ fn valid_webhook_secret(s: &str) -> bool {
 async fn adopt(state: Inject<AppState>, body: Bytes) -> ApiResult {
     let body: AdoptBody = serde_json::from_slice(&body)
         // The body holds the key: name the problem without echoing the input.
-        .map_err(|_| ApiError::validation("body must be {app_id, private_key, webhook_secret?}"))?;
+        .map_err(|_| {
+            ApiError::validation(
+                "body",
+                "body must be {app_id, private_key, webhook_secret?}",
+            )
+        })?;
     if body.app_id <= 0 {
-        return Err(ApiError::validation("app_id must be a positive App ID"));
+        return Err(ApiError::validation(
+            "app_id",
+            "app_id must be a positive App ID",
+        ));
     }
     if github::rsa_key(&body.private_key).is_none() {
         return Err(ApiError::validation(
+            "private_key",
             "private_key must be the App's RSA private key in PEM",
         ));
     }
@@ -484,6 +500,7 @@ async fn adopt(state: Inject<AppState>, body: Bytes) -> ApiResult {
         && !valid_webhook_secret(secret)
     {
         return Err(ApiError::validation(
+            "webhook_secret",
             "webhook_secret must be 16-256 printable characters without spaces",
         ));
     }

@@ -32,7 +32,7 @@ struct Body {
 async fn app_dev(state: &AppState, name: &str, side: &str) -> ApiResult<()> {
     let node = db::get_node(name)
         .await?
-        .ok_or_else(|| ApiError::validation(format!("node: node {name} not found")))?;
+        .ok_or_else(|| ApiError::validation("node", format!("node {name} not found")))?;
     if !node
         .roles
         .iter()

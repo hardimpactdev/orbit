@@ -41,18 +41,20 @@ pub fn routes(route: &mut Router) {
 
 fn check_command(c: &str) -> Result<(), ApiError> {
     if c.is_empty() || c.len() > MAX_COMMAND_BYTES || c.contains('\0') {
-        return Err(ApiError::validation(format!(
-            "command: must be 1 to {MAX_COMMAND_BYTES} bytes without NUL"
-        )));
+        return Err(ApiError::validation(
+            "command",
+            format!("must be 1 to {MAX_COMMAND_BYTES} bytes without NUL"),
+        ));
     }
     Ok(())
 }
 
 fn check_timeout(t: i64) -> Result<(), ApiError> {
     if !(1..=MAX_TIMEOUT).contains(&t) {
-        return Err(ApiError::validation(format!(
-            "timeout_seconds: must be between 1 and {MAX_TIMEOUT}"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("must be between 1 and {MAX_TIMEOUT}"),
+        ));
     }
     Ok(())
 }
@@ -71,16 +73,19 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
             || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
     };
     if inputs.len() > MAX_INPUTS || inputs.iter().any(bad) {
-        return Err(ApiError::validation(format!(
-            "inputs: at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
-        )));
+        return Err(ApiError::validation(
+            "inputs",
+            format!(
+                "at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
+            ),
+        ));
     }
     if inputs
         .iter()
         .enumerate()
         .any(|(i, p)| inputs[..i].contains(p))
     {
-        return Err(ApiError::validation("inputs: the paths must be unique"));
+        return Err(ApiError::validation("inputs", "the paths must be unique"));
     }
     Ok(())
 }
@@ -88,15 +93,17 @@ fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
 /// At most 32 steps whose timeouts total at most 3,600 seconds.
 fn check_list(steps: &[DevDeployStep]) -> Result<(), ApiError> {
     if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(format!(
-            "the {LABEL} list has too many steps"
-        )));
+        return Err(ApiError::validation(
+            "steps",
+            format!("the {LABEL} list has too many steps"),
+        ));
     }
     let total: i64 = steps.iter().map(|s| s.timeout_seconds).sum();
     if total > MAX_TOTAL_TIMEOUT {
-        return Err(ApiError::validation(format!(
-            "the {LABEL} timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("the {LABEL} timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"),
+        ));
     }
     Ok(())
 }
@@ -156,7 +163,8 @@ async fn create(
         let Json(b) = body?;
         if !valid_name(&b.name) {
             return Err(ApiError::validation(
-                "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+                "name",
+                "must be 1 to 63 lowercase letters, digits or inner hyphens",
             ));
         }
         check_command(&b.command)?;
@@ -201,7 +209,8 @@ async fn update(
             && b.after.is_none()
         {
             return Err(ApiError::validation(
-                "body: provide at least one development deploy step update field",
+                "body",
+                "provide at least one development deploy step update field",
             ));
         }
         if let Some(c) = &b.command {

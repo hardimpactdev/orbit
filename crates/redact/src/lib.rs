@@ -146,9 +146,7 @@ pub fn is_valid_environment_name(name: &str) -> bool {
     name.bytes()
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Whether `name` contains no control, line/paragraph separator, or invisible format characters.
@@ -610,7 +608,10 @@ mod tests {
             "session_id",
             "bearer",
         ] {
-            assert!(is_sensitive_key(sensitive), "should be sensitive: {sensitive}");
+            assert!(
+                is_sensitive_key(sensitive),
+                "should be sensitive: {sensitive}"
+            );
         }
         for safe in [
             "public_key",

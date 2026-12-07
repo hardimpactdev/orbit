@@ -187,11 +187,12 @@ async fn create(
     let Json(body) = body?;
     if !valid_name(&body.name) {
         return Err(ApiError::validation(
+            "name",
             "name must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
     if body.name == GATEWAY_APP {
-        return Err(ApiError::validation("name gateway is reserved"));
+        return Err(ApiError::validation("name", "name gateway is reserved"));
     }
     let targets = targets(&state).await?;
     let app_id = secret::random(IDENTIFIER_LENGTH).map_err(internal)?;
@@ -201,7 +202,7 @@ async fn create(
         .await?
         .map_err(|refused| match refused {
             CreateRefused::NameTaken => {
-                ApiError::validation(format!("name {} is already taken", body.name))
+                ApiError::validation("name", format!("name {} is already taken", body.name))
             }
             CreateRefused::Limit => ApiError::conflict(
                 "websocket.app_limit",

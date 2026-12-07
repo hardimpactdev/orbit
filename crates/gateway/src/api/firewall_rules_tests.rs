@@ -91,7 +91,7 @@ async fn create_validates_every_field(app: Application) {
     ] {
         let (status, res) = create(&state, "n1", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
-        assert_eq!(res["error"]["code"], "validation_failed");
+        assert_eq!(res["error"]["code"], "validation.failed");
     }
     let (status, res) = create(&state, "nope", json!({"action": "allow", "port": "1"})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
@@ -352,10 +352,8 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
     for flag in ["managed", "live"] {
         let (status, res) = list(&state, &format!("?{flag}=true")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-        assert!(
-            res["error"]["message"].as_str().unwrap().starts_with(flag),
-            "{res}"
-        );
+        assert_eq!(res["error"]["code"], "validation.failed", "{res}");
+        assert!(res["error"]["details"][flag].is_array(), "{res}");
     }
     let (status, res) = list(&state, "?node=a&managed=true&live=true").await;
     assert_eq!(status, StatusCode::OK, "{res}");

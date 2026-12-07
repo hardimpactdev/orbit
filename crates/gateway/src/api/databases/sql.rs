@@ -68,7 +68,7 @@ pub(super) async fn tables(
     let mode = match q.include.as_deref() {
         None => "tables",
         Some("columns") => "schema",
-        Some(_) => return Err(ApiError::validation("include must be columns")),
+        Some(_) => return Err(ApiError::validation("include", "include must be columns")),
     };
     let (d, server) = ready(&state, &slug).await?;
     let mut params = login(&d, &server)?;
@@ -105,6 +105,7 @@ fn write_flag(value: Option<&Value>) -> ApiResult<bool> {
         Some(v) if v.as_i64() == Some(1) || v.as_str() == Some("1") => Ok(true),
         Some(v) if v.as_i64() == Some(0) || v.as_str() == Some("0") => Ok(false),
         Some(_) => Err(ApiError::validation(
+            "write",
             "The write field must be true or false.",
         )),
     }

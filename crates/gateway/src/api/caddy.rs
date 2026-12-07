@@ -96,7 +96,10 @@ async fn adopt(
     let body: AdoptBody = super::optional_json(&body)?;
     let unit = body.unit.unwrap_or_else(|| "caddy.service".into());
     if !unit_name(&unit) {
-        return Err(ApiError::validation("unit must be a systemd service name"));
+        return Err(ApiError::validation(
+            "unit",
+            "unit must be a systemd service name",
+        ));
     }
     admit(&state, &node).await?;
     if cdb::get(&node)

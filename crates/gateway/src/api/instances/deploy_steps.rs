@@ -55,18 +55,20 @@ pub(super) fn deployable(i: &Instance) -> Result<(), ApiError> {
 
 fn check_command(c: &str) -> Result<(), ApiError> {
     if c.trim().is_empty() || c.len() > MAX_COMMAND_BYTES || c.contains('\0') {
-        return Err(ApiError::validation(format!(
-            "command: must be 1 to {MAX_COMMAND_BYTES} bytes without NUL, and not blank"
-        )));
+        return Err(ApiError::validation(
+            "command",
+            format!("must be 1 to {MAX_COMMAND_BYTES} bytes without NUL, and not blank"),
+        ));
     }
     Ok(())
 }
 
 fn check_timeout(t: i64) -> Result<(), ApiError> {
     if !(1..=MAX_TIMEOUT).contains(&t) {
-        return Err(ApiError::validation(format!(
-            "timeout_seconds: must be between 1 and {MAX_TIMEOUT}"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("must be between 1 and {MAX_TIMEOUT}"),
+        ));
     }
     Ok(())
 }
@@ -74,7 +76,8 @@ fn check_timeout(t: i64) -> Result<(), ApiError> {
 fn check_phase(p: &str) -> Result<(), ApiError> {
     if p != phase::BEFORE && p != phase::AFTER {
         return Err(ApiError::validation(
-            "phase: must be before_activation or after_activation",
+            "phase",
+            "must be before_activation or after_activation",
         ));
     }
     Ok(())
@@ -83,15 +86,17 @@ fn check_phase(p: &str) -> Result<(), ApiError> {
 /// At most 32 steps whose timeouts total at most 3,600 seconds.
 fn check_list(steps: &[DeployStep]) -> Result<(), ApiError> {
     if steps.len() > MAX_STEPS {
-        return Err(ApiError::validation(format!(
-            "an Instance holds at most {MAX_STEPS} deploy steps"
-        )));
+        return Err(ApiError::validation(
+            "steps",
+            format!("an Instance holds at most {MAX_STEPS} deploy steps"),
+        ));
     }
     let total: i64 = steps.iter().map(|s| s.timeout_seconds).sum();
     if total > MAX_TOTAL_TIMEOUT {
-        return Err(ApiError::validation(format!(
-            "the deploy step timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"
-        )));
+        return Err(ApiError::validation(
+            "timeout_seconds",
+            format!("the deploy step timeouts total {total}s, more than {MAX_TOTAL_TIMEOUT}s"),
+        ));
     }
     Ok(())
 }
@@ -106,7 +111,8 @@ fn place(
 ) -> Result<(), ApiError> {
     if steps.iter().any(|s| s.name == step.name) {
         return Err(ApiError::validation(
-            "name: the deploy step names must be unique",
+            "name",
+            "the deploy step names must be unique",
         ));
     }
     let anchor = |name: &str, key: &str| {
@@ -114,15 +120,18 @@ fn place(
             .iter()
             .position(|s| s.name == name && s.phase == step.phase)
             .ok_or_else(|| {
-                ApiError::validation(format!(
-                    "{key}: {name} is no deploy step of phase {}",
-                    step.phase
-                ))
+                ApiError::validation(
+                    key,
+                    format!("{name} is no deploy step of phase {}", step.phase),
+                )
             })
     };
     let at = match (before, after) {
         (Some(_), Some(_)) => {
-            return Err(ApiError::validation("provide only one of before or after"));
+            return Err(ApiError::validation(
+                "before",
+                "provide only one of before or after",
+            ));
         }
         (Some(b), None) => anchor(b, "before")?,
         (None, Some(a)) => anchor(a, "after")? + 1,
@@ -191,7 +200,8 @@ async fn create(
         let Json(b) = body?;
         if !valid_name(&b.name) {
             return Err(ApiError::validation(
-                "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+                "name",
+                "must be 1 to 63 lowercase letters, digits or inner hyphens",
             ));
         }
         check_command(&b.command)?;
@@ -237,7 +247,8 @@ async fn update(
             && after.is_none()
         {
             return Err(ApiError::validation(
-                "body: provide at least one of command, phase, timeout_seconds, required, before or after",
+                "body",
+                "provide at least one of command, phase, timeout_seconds, required, before or after",
             ));
         }
         let mut steps = sdb::deploy_steps(i.id).await?;

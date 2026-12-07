@@ -105,10 +105,10 @@ pub(super) fn check_role(role: &str) -> ApiResult<()> {
     if is_role(role) {
         Ok(())
     } else {
-        Err(ApiError::validation(format!(
-            "unknown role {role}; roles are {}",
-            ROLES.join(", ")
-        )))
+        Err(ApiError::validation(
+            "role",
+            format!("unknown role {role}; roles are {}", ROLES.join(", ")),
+        ))
     }
 }
 
@@ -193,28 +193,34 @@ async fn add(
     let Json(mut body) = body?;
     if !valid_name(&body.name) {
         return Err(ApiError::validation(
+            "name",
             "name must be 1 to 63 letters, digits, - or _",
         ));
     }
     let host = body.host.trim();
-    Endpoint::new(host, body.ssh_port, &body.ssh_user).map_err(ApiError::validation)?;
+    Endpoint::new(host, body.ssh_port, &body.ssh_user)
+        .map_err(|m| ApiError::validation("host", m))?;
     if !bootstrap::valid_key_name(&body.ssh_key) {
         return Err(ApiError::validation(
+            "ssh_key",
             "ssh_key must name a key in the Gateway's key folder",
         ));
     }
     if !ssh::valid_fingerprint(&body.ssh_host_fingerprint) {
         return Err(ApiError::validation(
+            "ssh_host_fingerprint",
             "ssh_host_fingerprint must be SHA256:<base64>, as ssh-keygen -l prints it",
         ));
     }
     if !orbit_proto::is_login_user(&body.login_user) {
         return Err(ApiError::validation(
+            "login_user",
             "login_user must be a Linux user name other than root",
         ));
     }
     if body.http_port == 0 || body.https_port == 0 || body.http_port == body.https_port {
         return Err(ApiError::validation(
+            "http_port",
             "http_port and https_port must be two different ports",
         ));
     }
@@ -222,6 +228,7 @@ async fn add(
         && !valid_proxy(proxy)
     {
         return Err(ApiError::validation(
+            "instance_proxy",
             "instance_proxy must be http://<host>:<port>, with no user, path or query",
         ));
     }
@@ -306,13 +313,6 @@ async fn list(
         views.push(view(&state, n, &tools, false));
     }
     Ok(page(views, next))
-}
-
-/// The node as node:list shows it, for a record event.
-pub(crate) async fn record(state: &AppState, name: &str) -> ApiResult<Value> {
-    let n = find_node(name).await?;
-    let tools = db::tools::list(&n.name).await?;
-    Ok(view(state, n, &tools, false))
 }
 
 async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
@@ -411,25 +411,25 @@ fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
         return Ok(false);
     }
     let v: Value =
-        serde_json::from_slice(body).map_err(|e| ApiError::validation(format!("body: {e}")))?;
+        serde_json::from_slice(body).map_err(|e| ApiError::validation("body", e.to_string()))?;
     let Value::Object(v) = v else {
-        return Err(ApiError::validation("body: must be a JSON object"));
+        return Err(ApiError::validation("body", "must be a JSON object"));
     };
     if v.keys().any(|k| k != "force" && k != "purge_data") {
         return Err(ApiError::validation(
-            "body: only force and purge_data are supported",
+            "body",
+            "only force and purge_data are supported",
         ));
     }
     let flag = |key: &str| match v.get(key) {
         None => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(ApiError::validation(format!(
-            "{key}: must be true or false"
-        ))),
+        Some(_) => Err(ApiError::validation(key, "must be true or false")),
     };
     let (force, purge) = (flag("force")?, flag("purge_data")?);
     if purge && !force {
         return Err(ApiError::validation(
+            "force",
             "The force field must be true when purge data is requested.",
         ));
     }
@@ -512,17 +512,20 @@ async fn run_action(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     if !DEBUG_ACTIONS.contains(&body.kind.as_str()) {
-        return Err(ApiError::validation(format!(
-            "kind: {} is not a debug action; debug actions are {}",
-            body.kind,
-            DEBUG_ACTIONS.join(", ")
-        )));
+        return Err(ApiError::validation(
+            "kind",
+            format!(
+                "{} is not a debug action; debug actions are {}",
+                body.kind,
+                DEBUG_ACTIONS.join(", ")
+            ),
+        ));
     }
     let input = json!({"kind": body.kind, "params": body.params});
-    let text = input.to_string();
-    if orbit_redact::redact_text(&text) != text {
+    if crate::redact::sanitize(&body.params) != body.params {
         return Err(ApiError::validation(
-            "params: must not hold a secret, which the Operation would store",
+            "params",
+            "must not hold a secret, which the Operation would store",
         ));
     }
     find_node(&node).await?;

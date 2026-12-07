@@ -188,7 +188,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         Some(c) => Some(
             c.split_once('\n')
                 .map(|(n, i)| (n.to_owned(), i.to_owned()))
-                .ok_or_else(|| ApiError::validation("invalid cursor"))?,
+                .ok_or_else(|| ApiError::validation("cursor", "invalid cursor"))?,
         ),
     };
     let filter = sdb::Filter {
@@ -394,7 +394,7 @@ async fn logs(
     let Query(q) = query?;
     let lines = q.lines.unwrap_or(DEFAULT_LOG_LINES);
     if !(1..=MAX_LOG_LINES).contains(&lines) {
-        return Err(ApiError::validation("lines: must be between 1 and 1000"));
+        return Err(ApiError::validation("lines", "must be between 1 and 1000"));
     }
     let s = find(&id).await?;
     if s.status != status::ACTIVE {

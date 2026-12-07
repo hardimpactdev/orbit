@@ -235,21 +235,27 @@ struct CreateBody {
 /// its Instance, which the caller resolves.
 fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
     let domain = normalize_domain(&b.domain).ok_or_else(|| {
-        ApiError::validation("domain must be a hostname of letters, digits, - and ., at most 253")
+        ApiError::validation(
+            "domain",
+            "domain must be a hostname of letters, digits, - and ., at most 253",
+        )
     })?;
     let publication = b.publication.as_deref().unwrap_or("private");
     if !["private", "public"].contains(&publication) {
         return Err(ApiError::validation(
+            "publication",
             "publication must be private or public",
         ));
     }
     if publication == "private" && !domain.ends_with(&format!(".{suffix}")) {
-        return Err(ApiError::validation(format!(
-            "a private domain must end in .{suffix}"
-        )));
+        return Err(ApiError::validation(
+            "domain",
+            format!("a private domain must end in .{suffix}"),
+        ));
     }
     if b.process_id.is_some() || b.ingress_node_id.is_some() {
         return Err(ApiError::validation(
+            "body",
             "process_id and ingress_node_id are not supported: Routes to a Process come with the process family",
         ));
     }
@@ -265,6 +271,7 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
         (Some(id), None, None) => {
             if id < 1 {
                 return Err(ApiError::validation(
+                    "instance_id",
                     "instance_id must be a positive integer",
                 ));
             }
@@ -272,17 +279,22 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
             // another root would serve the wrong pages.
             if b.web_root.is_some() {
                 return Err(ApiError::validation(
+                    "web_root",
                     "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
                 ));
             }
             Ok(route(String::new(), Some(id), None, None))
         }
         (Some(_), _, _) => Err(ApiError::validation(
+            "instance_id",
             "instance_id cannot be combined with node or upstream",
         )),
         (None, Some(node), Some(upstream)) => {
             if b.web_root.is_some() {
-                return Err(ApiError::validation("web_root requires instance_id"));
+                return Err(ApiError::validation(
+                    "web_root",
+                    "web_root requires instance_id",
+                ));
             }
             let upstream = normalize_upstream(upstream).ok_or_else(|| {
                 ApiError::new(
@@ -294,9 +306,13 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
             })?;
             Ok(route(node.clone(), None, None, Some(upstream)))
         }
-        (None, Some(_), None) => Err(ApiError::validation("a custom proxy needs upstream")),
-        (None, None, Some(_)) => Err(ApiError::validation("upstream requires node")),
+        (None, Some(_), None) => Err(ApiError::validation(
+            "upstream",
+            "a custom proxy needs upstream",
+        )),
+        (None, None, Some(_)) => Err(ApiError::validation("node", "upstream requires node")),
         (None, None, None) => Err(ApiError::validation(
+            "instance_id",
             "name the target: instance_id, or node with upstream",
         )),
     }
@@ -410,7 +426,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         .map(|c| {
             decode_cursor(c)?
                 .parse::<i64>()
-                .map_err(|_| ApiError::validation("invalid cursor"))
+                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))
         })
         .transpose()?;
     let instance = q
@@ -418,7 +434,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         .as_deref()
         .map(|i| {
             i.parse::<i64>()
-                .map_err(|_| ApiError::validation("instance must be an Instance id"))
+                .map_err(|_| ApiError::validation("instance", "instance must be an Instance id"))
         })
         .transpose()?;
     let mut routes = rdb::list(q.node.as_deref(), instance, before, limit + 1).await?;
@@ -436,7 +452,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 }
 
 /// The Route as route:show shows it, also for a record event.
-pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+async fn record(id: &str) -> ApiResult<Value> {
     Ok(view(find(id).await?))
 }
 
@@ -540,21 +556,22 @@ async fn update(
     let Json(body) = body?;
     let Value::Object(body) = body else {
         return Err(ApiError::validation(
-            "body: the request body must be a JSON object",
+            "body",
+            "the request body must be a JSON object",
         ));
     };
     if let Some(k) = body.keys().find(|k| !UPDATE_KEYS.contains(&k.as_str())) {
-        return Err(ApiError::validation(format!(
-            "{k}: is not a supported member"
-        )));
+        return Err(ApiError::validation(k, "is not a supported member"));
     }
     if body.is_empty() {
         return Err(ApiError::validation(
-            "body: Provide at least one Route update.",
+            "body",
+            "Provide at least one Route update.",
         ));
     }
     if body.get("web_root").is_some_and(|v| !v.is_null()) {
         return Err(ApiError::validation(
+            "web_root",
             "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
         ));
     }
@@ -563,6 +580,7 @@ async fn update(
         None => route.domain.clone(),
         Some(d) => d.as_str().and_then(normalize_domain).ok_or_else(|| {
             ApiError::validation(
+                "domain",
                 "domain must be a hostname of letters, digits, - and ., at most 253",
             )
         })?,
@@ -572,7 +590,9 @@ async fn update(
         Some(p) => p
             .as_str()
             .filter(|p| ["private", "public"].contains(p))
-            .ok_or_else(|| ApiError::validation("publication must be private or public"))?
+            .ok_or_else(|| {
+                ApiError::validation("publication", "publication must be private or public")
+            })?
             .to_owned(),
     };
     let op = start_update(&state, route, domain, publication).await?;
@@ -587,10 +607,10 @@ pub(crate) async fn start_update(
     publication: String,
 ) -> ApiResult<db::Operation> {
     if publication == "private" && !domain.ends_with(&format!(".{}", state.domain_suffix)) {
-        return Err(ApiError::validation(format!(
-            "a private domain must end in .{}",
-            state.domain_suffix
-        )));
+        return Err(ApiError::validation(
+            "domain",
+            format!("a private domain must end in .{}", state.domain_suffix),
+        ));
     }
     if route.status == "removing" {
         return Err(ApiError::conflict(
@@ -1048,7 +1068,7 @@ mod tests {
         for (body, code) in [
             (
                 json!({"domain": "a.example.com", "node": "web", "upstream": x}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "node": "web", "upstream": "x"}),
@@ -1056,31 +1076,31 @@ mod tests {
             ),
             (
                 json!({"domain": "a.orbit", "node": "web"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "upstream": x}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "instance_id": 1, "node": "web"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "node": "web", "upstream": x, "web_root": "p"}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "process_id": 1}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "publication": "open", "node": "web", "upstream": x}),
-                "validation_failed",
+                "validation.failed",
             ),
             (
                 json!({"domain": "a.orbit", "extra": 1}),
-                "validation_failed",
+                "validation.failed",
             ),
         ] {
             let (status, res) = post_route(&s, body.clone()).await;

@@ -69,7 +69,7 @@ fn slug_argument(arguments: &Value) -> ApiResult<String> {
     arguments["extension"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| ApiError::validation("extension must be a string"))
+        .ok_or_else(|| ApiError::validation("extension", "extension must be a string"))
 }
 
 /// The core tools and every extension's tools, in registration order.
@@ -177,7 +177,7 @@ fn github_tools() -> Vec<Entry> {
             call: Call::Core(|arguments| {
                 Box::pin(async move {
                     let body = serde_json::from_value(arguments)
-                        .map_err(|e| ApiError::validation(e.to_string()))?;
+                        .map_err(|e| ApiError::validation("arguments", e.to_string()))?;
                     gh::install_data(body, None).await
                 })
             }),

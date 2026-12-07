@@ -136,7 +136,7 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
         (
             "ghost",
             StatusCode::UNPROCESSABLE_ENTITY,
-            "validation_failed",
+            "validation.failed",
         ),
     ] {
         let (got, res) = post(&s, &uri, Some(json!({"node": node}))).await;

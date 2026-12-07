@@ -64,8 +64,8 @@ async fn create_checks_orbits_schedule_rules(app: Application) {
             json!({"timeout_seconds": 86_401}),
             "schedule.timeout_invalid",
         ),
-        (json!({"surprise": 1}), "validation_failed"),
-        (json!({"start": "yes"}), "validation_failed"),
+        (json!({"surprise": 1}), "validation.failed"),
+        (json!({"start": "yes"}), "validation.failed"),
     ];
     for (change, want) in cases {
         let mut b = body(i);
@@ -226,10 +226,8 @@ async fn project_schedules_are_named_specs_with_hidden_commands_in_lists(app: Ap
         }
         let (status, res) = post(&s, url, Some(b)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}");
-        assert!(
-            res["error"]["message"].as_str().unwrap().starts_with(field),
-            "{res}"
-        );
+        assert_eq!(res["error"]["code"], "validation.failed", "{res}");
+        assert!(res["error"]["details"][field].is_array(), "{field}: {res}");
     }
     let (status, res) = post(&s, url, Some(json!({"name": "x"}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
@@ -390,7 +388,8 @@ async fn teardown_steps_follow_the_setup_step_rules(app: Application) {
     assert_eq!(listed["data"][1]["timeout_seconds"], 100);
     let (status, res) = call(&s, Method::PATCH, &format!("{url}/drop"), Some(json!({}))).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(code(&res), "teardown_step.update_required");
+    assert_eq!(code(&res), "validation.failed");
+    assert!(res["error"]["details"]["body"].is_array(), "{res}");
     let (status, res) = call(&s, Method::DELETE, &format!("{url}/nope"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(code(&res), "teardown_step.not_found");

@@ -102,7 +102,10 @@ pub(crate) fn list_schema() -> Value {
 /// activity-list over MCP: the same checks and answer as `GET /api/v1/activities`.
 pub(crate) async fn list_tool(arguments: Value) -> ApiResult<Value> {
     let Value::Object(map) = arguments else {
-        return Err(ApiError::validation("arguments must be an object"));
+        return Err(ApiError::validation(
+            "arguments",
+            "arguments must be an object",
+        ));
     };
     // The HTTP query is text; take numbers and booleans as their text.
     let text: serde_json::Map<String, Value> = map
@@ -114,7 +117,7 @@ pub(crate) async fn list_tool(arguments: Value) -> ApiResult<Value> {
         })
         .collect();
     let q: ListQuery = serde_json::from_value(Value::Object(text))
-        .map_err(|e| ApiError::validation(e.to_string()))?;
+        .map_err(|e| ApiError::validation("arguments", e.to_string()))?;
     let Json(body) = list_page(q).await?;
     Ok(body)
 }
@@ -124,7 +127,7 @@ pub(crate) async fn show_tool(arguments: Value) -> ApiResult<Value> {
     let id = arguments["activity"]
         .as_i64()
         .filter(|n| *n > 0)
-        .ok_or_else(|| ApiError::validation("activity must be a positive integer"))?;
+        .ok_or_else(|| ApiError::validation("activity", "activity must be a positive integer"))?;
     activities::get(id)
         .await?
         .map(|a| json!(a))
@@ -139,7 +142,7 @@ async fn list_page(q: ListQuery) -> ApiResult {
             .ok()
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .ok_or_else(|| {
-                ApiError::validation(format!("limit must be between 1 and {MAX_LIMIT}"))
+                ApiError::validation("limit", format!("limit must be between 1 and {MAX_LIMIT}"))
             })?,
     };
     let before = q
@@ -148,7 +151,7 @@ async fn list_page(q: ListQuery) -> ApiResult {
         .map(|c| {
             decode_cursor(c)?
                 .parse::<i64>()
-                .map_err(|_| ApiError::validation("invalid cursor"))
+                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))
         })
         .transpose()?;
     let since = q
@@ -160,6 +163,7 @@ async fn list_page(q: ListQuery) -> ApiResult {
                 .flatten()
                 .ok_or_else(|| {
                     ApiError::validation(
+                        "since",
                         "since must be a date or a time such as 2026-12-07T08:00:00Z",
                     )
                 })
@@ -168,38 +172,56 @@ async fn list_page(q: ListQuery) -> ApiResult {
     if let Some(kind) = q.target_type.as_deref()
         && !TARGET_KINDS.contains(&kind)
     {
-        return Err(ApiError::validation(format!(
-            "target_type must be one of {}",
-            TARGET_KINDS.join(", ")
-        )));
+        return Err(ApiError::validation(
+            "target_type",
+            format!("target_type must be one of {}", TARGET_KINDS.join(", ")),
+        ));
     }
     if q.target_id.is_some() && q.target_type.is_none() {
-        return Err(ApiError::validation("target_id needs target_type"));
+        return Err(ApiError::validation(
+            "target_id",
+            "target_id needs target_type",
+        ));
     }
     if q.target_id.as_deref().is_some_and(str::is_empty) {
-        return Err(ApiError::validation("target_id must not be empty"));
+        return Err(ApiError::validation(
+            "target_id",
+            "target_id must not be empty",
+        ));
     }
     if let Some(c) = q.command.as_deref()
         && !(1..=255).contains(&c.chars().count())
     {
-        return Err(ApiError::validation("command must be 1 to 255 characters"));
+        return Err(ApiError::validation(
+            "command",
+            "command must be 1 to 255 characters",
+        ));
     }
     if let Some(s) = q.status.as_deref()
         && !["running", "succeeded", "failed"].contains(&s)
     {
         return Err(ApiError::validation(
+            "status",
             "status must be running, succeeded or failed",
         ));
     }
     if let Some(r) = q.request_id.as_deref()
         && uuid::Uuid::parse_str(r).is_err()
     {
-        return Err(ApiError::validation("request_id must be a UUID"));
+        return Err(ApiError::validation(
+            "request_id",
+            "request_id must be a UUID",
+        ));
     }
     let include_reads = match q.include_reads.as_deref() {
         None | Some("false" | "0") => false,
         Some("true" | "1") => true,
-        Some(_) => return Err(ApiError::validation("include_reads must be true or false")),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "include_reads",
+                "include_reads must be true or false",
+            ));
+        }
     };
     let filter = Filter {
         since,
@@ -403,7 +425,7 @@ mod tests {
             let (status, body) =
                 call(&s, Method::GET, &format!("/api/v1/activities{bad}"), None).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
-            assert_eq!(body["error"]["code"], "validation_failed");
+            assert_eq!(body["error"]["code"], "validation.failed");
         }
         // A failed activity:list is recorded; a successful one is not.
         let failed = activities(&s, "?command=activity:list").await;
@@ -477,6 +499,6 @@ mod tests {
         assert_eq!(body["status"], 404);
         let (error, body) = mcp("activity-list", json!({"limit": 0})).await;
         assert!(error);
-        assert_eq!(body["error"]["code"], "validation_failed");
+        assert_eq!(body["error"]["code"], "validation.failed");
     }
 }

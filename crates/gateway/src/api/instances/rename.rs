@@ -29,16 +29,15 @@ struct Rename {
 fn validate(body: Value) -> ApiResult<Rename> {
     let Value::Object(body) = body else {
         return Err(ApiError::validation(
-            "body: the request body must be a JSON object",
+            "body",
+            "the request body must be a JSON object",
         ));
     };
     if let Some(k) = body.keys().find(|k| *k != "branch" && *k != "domain") {
-        return Err(ApiError::validation(format!(
-            "{k}: is not a supported member"
-        )));
+        return Err(ApiError::validation(k, "is not a supported member"));
     }
     if body.is_empty() {
-        return Err(ApiError::validation("body: Provide branch or domain."));
+        return Err(ApiError::validation("body", "Provide branch or domain."));
     }
     let mut e = Errors::default();
     let text = |e: &mut Errors, key: &str| match body.get(key) {

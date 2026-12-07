@@ -40,15 +40,15 @@ fn object(body: &[u8], allowed: &[&str]) -> ApiResult<Map<String, Value>> {
         return Ok(Map::new());
     }
     let Value::Object(map) =
-        serde_json::from_slice(body).map_err(|e| ApiError::validation(format!("body: {e}")))?
+        serde_json::from_slice(body).map_err(|e| ApiError::validation("body", e.to_string()))?
     else {
-        return Err(ApiError::validation("body: must be a JSON object"));
+        return Err(ApiError::validation("body", "must be a JSON object"));
     };
     if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(ApiError::validation(format!(
-            "body: unknown field {key}; fields are {}",
-            allowed.join(", ")
-        )));
+        return Err(ApiError::validation(
+            "body",
+            format!("unknown field {key}; fields are {}", allowed.join(", ")),
+        ));
     }
     Ok(map)
 }
@@ -57,9 +57,10 @@ fn string<'a>(map: &'a Map<String, Value>, key: &str) -> ApiResult<Option<&'a st
     match map.get(key) {
         None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
-        Some(_) => Err(ApiError::validation(format!(
-            "The {key} field must be a string."
-        ))),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be a string."),
+        )),
     }
 }
 
@@ -79,6 +80,7 @@ async fn update(
     let body = object(&body, &["name", "platform", "wireguard_public_key"])?;
     if body.is_empty() {
         return Err(ApiError::validation(
+            "body",
             "The request body must contain at least one of name, platform, or wireguard_public_key.",
         ));
     }
@@ -91,21 +93,26 @@ async fn update(
         && !valid_name(n)
     {
         return Err(ApiError::validation(
+            "name",
             "The name field must be 1 to 63 letters, digits, - or _.",
         ));
     }
     if let Some(p) = platform
         && !PLATFORMS.contains(&p)
     {
-        return Err(ApiError::validation(format!(
-            "The selected platform is invalid; platforms are {}.",
-            PLATFORMS.join(", ")
-        )));
+        return Err(ApiError::validation(
+            "platform",
+            format!(
+                "The selected platform is invalid; platforms are {}.",
+                PLATFORMS.join(", ")
+            ),
+        ));
     }
     if let Some(k) = key
         && !canonical_key(k)
     {
         return Err(ApiError::validation(
+            "wireguard_public_key",
             "The WireGuard public key must be canonical base64 for exactly 32 bytes.",
         ));
     }
@@ -162,9 +169,10 @@ async fn update(
                 ));
             }
             if db::get_node(new).await?.is_some() {
-                return Err(ApiError::validation(format!(
-                    "The name [{new}] is already registered."
-                )));
+                return Err(ApiError::validation(
+                    "name",
+                    format!("The name [{new}] is already registered."),
+                ));
             }
             let held = claim(&state, &node)?;
             if sdb::has_running_operation(&node).await? {
@@ -215,49 +223,58 @@ async fn relocate(
         Some(Value::Bool(b)) => *b,
         Some(_) => {
             return Err(ApiError::validation(
+                "force",
                 "The force field must be true or false.",
             ));
         }
     };
     let from = string(&body, "from")?;
     if !relocate::RELOCATABLE.contains(&role.as_str()) {
-        return Err(ApiError::validation(format!(
-            "Role [{role}] cannot be relocated; relocatable roles are {}.",
-            relocate::RELOCATABLE.join(", ")
-        )));
+        return Err(ApiError::validation(
+            "role",
+            format!(
+                "Role [{role}] cannot be relocated; relocatable roles are {}.",
+                relocate::RELOCATABLE.join(", ")
+            ),
+        ));
     }
     if !force {
         return Err(ApiError::validation(
+            "force",
             "Use force to relocate this node role.",
         ));
     }
     let holders = sdb::role_holders(&role).await?;
     if holders.is_empty() {
-        return Err(ApiError::validation(format!(
-            "Role [{role}] is not assigned."
-        )));
+        return Err(ApiError::validation(
+            "role",
+            format!("Role [{role}] is not assigned."),
+        ));
     }
     let source = match from {
         Some(f) => {
             find_node(f).await?;
             if !holders.iter().any(|(n, _)| n == f) {
-                return Err(ApiError::validation(format!(
-                    "The source does not own this transfer: node {f} has no role {role}."
-                )));
+                return Err(ApiError::validation(
+                    "from",
+                    format!("The source does not own this transfer: node {f} has no role {role}."),
+                ));
             }
             f.to_owned()
         }
         None => match holders.as_slice() {
             [(only, _)] => only.clone(),
             _ => {
-                return Err(ApiError::validation(format!(
-                    "Role [{role}] is on several nodes; name the one it leaves with from."
-                )));
+                return Err(ApiError::validation(
+                    "from",
+                    format!("Role [{role}] is on several nodes; name the one it leaves with from."),
+                ));
             }
         },
     };
     if source == target.name {
         return Err(ApiError::validation(
+            "from",
             "The source does not own this transfer: the role is already on this node.",
         ));
     }
@@ -293,6 +310,7 @@ async fn relocate(
     let source_node = find_node(&source).await?;
     if target.platform != "linux" || source_node.platform != "linux" {
         return Err(ApiError::validation(
+            "node",
             "Role relocation requires two Linux nodes.",
         ));
     }

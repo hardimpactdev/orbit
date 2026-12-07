@@ -56,10 +56,11 @@ async fn commits(
     Path(id): Path<String>,
     q: Result<Query<CommitsQuery>, QueryRejection>,
 ) -> ApiResult {
-    let Query(q) = q.map_err(|_| ApiError::validation("base: a full commit id is required"))?;
+    let Query(q) = q.map_err(|_| ApiError::validation("base", "a full commit id is required"))?;
     if !valid_commit(&q.base) {
         return Err(ApiError::validation(
-            "base: must be a full lowercase hex commit id",
+            "base",
+            "must be a full lowercase hex commit id",
         ));
     }
     let (i, branch) = production(&id).await?;
@@ -81,10 +82,11 @@ async fn checks(
     Path(id): Path<String>,
     q: Result<Query<ChecksQuery>, QueryRejection>,
 ) -> ApiResult {
-    let Query(q) = q.map_err(|_| ApiError::validation("commit: a full commit id is required"))?;
+    let Query(q) = q.map_err(|_| ApiError::validation("commit", "a full commit id is required"))?;
     if !valid_commit(&q.commit) {
         return Err(ApiError::validation(
-            "commit: must be a full lowercase hex commit id",
+            "commit",
+            "must be a full lowercase hex commit id",
         ));
     }
     let (i, _) = production(&id).await?;

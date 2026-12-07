@@ -109,7 +109,7 @@ fn process_id(raw: &str) -> ApiResult<i64> {
     raw.parse::<i64>()
         .ok()
         .filter(|id| *id > 0)
-        .ok_or_else(|| ApiError::validation("process: must be a positive integer"))
+        .ok_or_else(|| ApiError::validation("process", "must be a positive integer"))
 }
 
 async fn find(id: i64) -> ApiResult<Process> {
@@ -123,7 +123,7 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 }
 
 /// The Process as process:show shows it, also for a record event.
-pub(crate) async fn record(id: &str) -> ApiResult<Value> {
+async fn record(id: &str) -> ApiResult<Value> {
     let id = id
         .parse::<i64>()
         .map_err(|_| ApiError::not_found(format!("process {id} not found")))?;
@@ -198,7 +198,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
             .map(|c| {
                 decode_cursor(c)?
                     .parse::<i64>()
-                    .map_err(|_| ApiError::validation("invalid cursor"))
+                    .map_err(|_| ApiError::validation("cursor", "invalid cursor"))
             })
             .transpose()
     };
@@ -215,6 +215,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     }
     if q.node.is_some() {
         return Err(ApiError::validation(
+            "node",
             "node filters every Process; leave out target_type and target_id",
         ));
     }
@@ -235,7 +236,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         Some(c) => Some(
             decode_cursor(c)?
                 .parse::<i64>()
-                .map_err(|_| ApiError::validation("invalid cursor"))?,
+                .map_err(|_| ApiError::validation("cursor", "invalid cursor"))?,
         ),
     };
     owner_node(&owner).await?;
@@ -264,13 +265,12 @@ struct CreateBody {
 fn validate_create(body: Value) -> ApiResult<CreateBody> {
     let Value::Object(body) = body else {
         return Err(ApiError::validation(
-            "body: the request body must be a JSON object",
+            "body",
+            "the request body must be a JSON object",
         ));
     };
     if let Some(k) = body.keys().find(|k| !BODY_KEYS.contains(&k.as_str())) {
-        return Err(ApiError::validation(format!(
-            "{k}: is not a supported member"
-        )));
+        return Err(ApiError::validation(k, "is not a supported member"));
     }
     let mut e = Errors::default();
     let owner = parse_owner(&mut e, body.get("target_type"), body.get("target_id"));
@@ -636,7 +636,8 @@ async fn update(
     let Json(StrictValue(body)) = body?;
     let Value::Object(body) = body else {
         return Err(ApiError::validation(
-            "body: the request body must be a JSON object",
+            "body",
+            "the request body must be a JSON object",
         ));
     };
     let mut e = Errors::default();
@@ -774,29 +775,32 @@ async fn destroy(
     Path(raw): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let confirm =
-        if body.iter().all(u8::is_ascii_whitespace) {
-            None
-        } else {
-            let v: Value = serde_json::from_slice(&body)
-                .map_err(|e| ApiError::validation(format!("body: {e}")))?;
-            let Value::Object(mut v) = v else {
-                return Err(ApiError::validation("body: must be a JSON object"));
-            };
-            if v.keys().any(|k| k != "instance_id") {
-                return Err(ApiError::validation("body: only instance_id is supported"));
-            }
-            match v.remove("instance_id") {
-                None | Some(Value::Null) => None,
-                Some(i) => Some(i.as_i64().filter(|i| *i > 0).ok_or_else(|| {
-                    ApiError::validation("instance_id: must be a positive integer")
-                })?),
-            }
+    let confirm = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        let v: Value = serde_json::from_slice(&body)
+            .map_err(|e| ApiError::validation("body", e.to_string()))?;
+        let Value::Object(mut v) = v else {
+            return Err(ApiError::validation("body", "must be a JSON object"));
         };
+        if v.keys().any(|k| k != "instance_id") {
+            return Err(ApiError::validation(
+                "body",
+                "only instance_id is supported",
+            ));
+        }
+        match v.remove("instance_id") {
+            None | Some(Value::Null) => None,
+            Some(i) => Some(i.as_i64().filter(|i| *i > 0).ok_or_else(|| {
+                ApiError::validation("instance_id", "must be a positive integer")
+            })?),
+        }
+    };
     let (p, op) = begin(&raw, kind::PROCESS_DESTROY, |p| {
         match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
-                "instance_id: is required to destroy an Instance's Process",
+                "instance_id",
+                "is required to destroy an Instance's Process",
             )),
             (Some(owner), Some(given)) if owner != given => Err(ApiError::conflict(
                 "process.instance_mismatch",
@@ -833,7 +837,7 @@ async fn logs(
     let Query(q) = query?;
     let lines = q.lines.unwrap_or(DEFAULT_LOG_LINES);
     if !(1..=MAX_LOG_LINES).contains(&lines) {
-        return Err(ApiError::validation("lines: must be between 1 and 1000"));
+        return Err(ApiError::validation("lines", "must be between 1 and 1000"));
     }
     let id = process_id(&raw)?;
     let p = find(id).await?;

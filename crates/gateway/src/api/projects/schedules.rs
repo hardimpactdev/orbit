@@ -73,22 +73,26 @@ fn validate(b: Body) -> ApiResult<(String, Vec<String>, ProjectScheduleSpec)> {
     let envs = &b.environments;
     if envs.is_empty() || envs.len() > 2 {
         return Err(ApiError::validation(
-            "environments: must be a list of 1 or 2 environments",
+            "environments",
+            "must be a list of 1 or 2 environments",
         ));
     }
     if envs.iter().any(|e| !ENVIRONMENTS.contains(&e.as_str())) {
         return Err(ApiError::validation(
-            "environments: each must be production or development",
+            "environments",
+            "each must be production or development",
         ));
     }
     if envs.len() == 2 && envs[0] == envs[1] {
         return Err(ApiError::validation(
-            "environments: must not repeat an environment",
+            "environments",
+            "must not repeat an environment",
         ));
     }
     if !crate::api::schedules::valid_name(&b.name) {
         return Err(ApiError::validation(
-            "name: must be 1 to 63 lowercase letters or digits in hyphen-joined parts",
+            "name",
+            "must be 1 to 63 lowercase letters or digits in hyphen-joined parts",
         ));
     }
     check_spec(
@@ -97,7 +101,7 @@ fn validate(b: Body) -> ApiResult<(String, Vec<String>, ProjectScheduleSpec)> {
         &b.spec.command,
         b.spec.timeout_seconds,
     )
-    .map_err(|(_, m)| ApiError::validation(format!("spec: {m}")))?;
+    .map_err(|(_, m)| ApiError::validation("spec", m))?;
     Ok((
         b.name,
         b.environments,

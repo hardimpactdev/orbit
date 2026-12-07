@@ -59,10 +59,10 @@ fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
         for role in scope {
             check_role(role)?;
             if !node.roles.iter().any(|r| &r.role == role) {
-                return Err(ApiError::validation(format!(
-                    "node {} has no role {role}",
-                    node.name
-                )));
+                return Err(ApiError::validation(
+                    "roles",
+                    format!("node {} has no role {role}", node.name),
+                ));
             }
         }
     }
@@ -128,7 +128,10 @@ async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Respo
         }
     };
     if chosen.is_empty() {
-        return Err(ApiError::validation("there is no node to converge"));
+        return Err(ApiError::validation(
+            "nodes",
+            "there is no node to converge",
+        ));
     }
     let targets = chosen
         .into_iter()

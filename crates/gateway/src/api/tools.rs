@@ -330,7 +330,8 @@ async fn usable_repository(node: &str, manager: &str, name: &str) -> ApiResult<A
 
 /// A JSON object body with only known fields.
 fn body<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> ApiResult<T> {
-    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
+    serde_json::from_slice(bytes)
+        .map_err(|e| ApiError::validation("body", format!("invalid body: {e}")))
 }
 
 /// A field that may be absent (`None`), `null` (`Some(None)`) or set.
@@ -344,7 +345,7 @@ fn id(raw: &str, what: &str) -> ApiResult<i64> {
     raw.parse::<i64>()
         .ok()
         .filter(|id| *id > 0)
-        .ok_or_else(|| ApiError::validation(format!("{what}: must be a positive integer")))
+        .ok_or_else(|| ApiError::validation(what, "must be a positive integer"))
 }
 
 async fn find_tool(raw: &str) -> ApiResult<Tool> {
@@ -629,14 +630,15 @@ async fn converge(
     let chosen: Vec<&Tool> = match &b.tool_ids {
         Some(ids) if ids.is_empty() => {
             return Err(ApiError::validation(
-                "tool_ids: must name at least one Tool",
+                "tool_ids",
+                "must name at least one Tool",
             ));
         }
         Some(ids) => {
             let mut chosen = Vec::new();
             for id in ids {
                 let t = tools.iter().find(|t| t.id == *id).ok_or_else(|| {
-                    ApiError::validation(format!("tool_ids: tool {id} is not on node {node}"))
+                    ApiError::validation("tool_ids", format!("tool {id} is not on node {node}"))
                 })?;
                 if t.is_core() && t.release.is_none() {
                     return Err(invalid(
@@ -861,7 +863,7 @@ pub(crate) async fn process_tool(
     runtime: &str,
     raw: Option<&Value>,
 ) -> ApiResult<Option<i64>> {
-    let field = |m: String| ApiError::validation(format!("tool: {m}"));
+    let field = |m: String| ApiError::validation("tool", m);
     let tool = match raw {
         None | Some(Value::Null) => return Ok(None),
         Some(_) if runtime != "systemd" => {

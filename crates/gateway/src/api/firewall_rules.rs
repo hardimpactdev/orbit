@@ -58,21 +58,21 @@ const FIELDS: &[&str] = &["action", "port", "protocol", "source", "label"];
 fn input(body: &[u8]) -> ApiResult<Input> {
     let map: Map<String, Value> = match serde_json::from_slice(body) {
         Ok(Value::Object(map)) => map,
-        Ok(_) => return Err(ApiError::validation("body: must be a JSON object")),
-        Err(e) => return Err(ApiError::validation(format!("body: {e}"))),
+        Ok(_) => return Err(ApiError::validation("body", "must be a JSON object")),
+        Err(e) => return Err(ApiError::validation("body", e.to_string())),
     };
-    let mut errors = Vec::new();
+    let mut errors: Vec<(String, String)> = Vec::new();
     if let Some(key) = map.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-        errors.push(format!(
-            "{key}: unknown field; fields are {}",
-            FIELDS.join(", ")
+        errors.push((
+            key.clone(),
+            format!("unknown field; fields are {}", FIELDS.join(", ")),
         ));
     }
-    let text = |key: &str, errors: &mut Vec<String>| match map.get(key) {
+    let text = |key: &str, errors: &mut Vec<(String, String)>| match map.get(key) {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.trim().to_owned()),
         Some(_) => {
-            errors.push(format!("The {key} field must be a string."));
+            errors.push((key.to_owned(), format!("The {key} field must be a string.")));
             None
         }
     };
@@ -80,56 +80,75 @@ fn input(body: &[u8]) -> ApiResult<Input> {
         Some("allow") => Some("allow"),
         Some("deny") => Some("deny"),
         None if !map.contains_key("action") => {
-            errors.push("The action field is required.".into());
+            errors.push(("action".into(), "The action field is required.".into()));
             None
         }
         _ => {
-            errors.push("The selected action is invalid; it is allow or deny.".into());
+            errors.push((
+                "action".into(),
+                "The selected action is invalid; it is allow or deny.".into(),
+            ));
             None
         }
     };
     let port = match text("port", &mut errors) {
         None => {
             if !matches!(map.get("port"), Some(v) if !v.is_null() && !v.is_string()) {
-                errors.push("The port field is required.".into());
+                errors.push(("port".into(), "The port field is required.".into()));
             }
             None
         }
         Some(p) if p.chars().count() > 11 => {
-            errors.push("The port field must not be greater than 11 characters.".into());
+            errors.push((
+                "port".into(),
+                "The port field must not be greater than 11 characters.".into(),
+            ));
             None
         }
         Some(p) => firewall::normalize_port(&p).or_else(|| {
-            errors.push("The port must be from 1 to 65535 or an ordered bounded range.".into());
+            errors.push((
+                "port".into(),
+                "The port must be from 1 to 65535 or an ordered bounded range.".into(),
+            ));
             None
         }),
     };
     let protocol_text = text("protocol", &mut errors);
     let protocol = firewall::normalize_protocol(protocol_text.as_deref()).or_else(|| {
-        errors.push("The selected protocol is invalid; it is tcp, udp or any.".into());
+        errors.push((
+            "protocol".into(),
+            "The selected protocol is invalid; it is tcp, udp or any.".into(),
+        ));
         None
     });
     let source = match text("source", &mut errors) {
         Some(s) if s.chars().count() > 255 => {
-            errors.push("The source field must not be greater than 255 characters.".into());
+            errors.push((
+                "source".into(),
+                "The source field must not be greater than 255 characters.".into(),
+            ));
             None
         }
         s => firewall::normalize_source(s.as_deref().unwrap_or("any")).or_else(|| {
-            errors.push("The source must be any or a valid IPv4 or IPv6 CIDR.".into());
+            errors.push((
+                "source".into(),
+                "The source must be any or a valid IPv4 or IPv6 CIDR.".into(),
+            ));
             None
         }),
     };
     let label = match map.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if l.chars().count() > LABEL_MAX => {
-            errors.push(format!(
-                "The label field must not be greater than {LABEL_MAX} characters."
+            errors.push((
+                "label".into(),
+                format!("The label field must not be greater than {LABEL_MAX} characters."),
             ));
             None
         }
         Some(Value::String(l)) => Some(l.trim().to_owned()).filter(|l| !l.is_empty()),
         Some(_) => {
-            errors.push("The label field must be a string.".into());
+            errors.push(("label".into(), "The label field must be a string.".into()));
             None
         }
     };
@@ -143,7 +162,7 @@ fn input(body: &[u8]) -> ApiResult<Input> {
                 label,
             })
         }
-        _ => Err(ApiError::validation(errors.join(" "))),
+        _ => Err(ApiError::validation_errors(errors)),
     }
 }
 
@@ -318,9 +337,10 @@ fn flag(name: &str, value: Option<&str>) -> ApiResult<bool> {
     match value {
         None | Some("false" | "0") => Ok(false),
         Some("true" | "1") => Ok(true),
-        Some(_) => Err(ApiError::validation(format!(
-            "{name} must be true or false"
-        ))),
+        Some(_) => Err(ApiError::validation(
+            name,
+            format!("{name} must be true or false"),
+        )),
     }
 }
 
@@ -338,9 +358,10 @@ async fn list(
     let live = flag("live", q.live.as_deref())?;
     for (name, set) in [("managed", managed), ("live", live)] {
         if set && q.node.is_none() {
-            return Err(ApiError::validation(format!(
-                "{name} needs node: name one node to list with {name}"
-            )));
+            return Err(ApiError::validation(
+                name,
+                format!("{name} needs node: name one node to list with {name}"),
+            ));
         }
     }
     let nodes = match &q.node {
