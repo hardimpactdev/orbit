@@ -106,7 +106,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH, waits for its first heartbeat, runs `node.setup`, and applies each requested role. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`.",
+        "description": "Registers a node with its initial roles and starts a `node.add` Operation that bootstraps `orbit-agent` over pinned SSH (installing the node's NATS seed over SSH stdin), waits for its first heartbeat, runs `node.setup`, and applies each requested role. Returns only the Operation. On failure, any role not applied is marked `failed` so callers can retry with `node:role:add` or clear it with `node:role:remove`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -125,20 +125,20 @@
                     "minLength": 1,
                     "maxLength": 63,
                     "pattern": "^[A-Za-z0-9_-]+$",
-                    "description": "Unique node name (1 to 63 letters, digits, `-`, or `_`).",
+                    "description": "Unique node name: 1 to 63 ASCII letters, digits, `-`, or `_`.",
                     "example": "app-dev"
                   },
                   "host": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 255,
-                    "description": "Hostname or IP address for the node (valid SSH host, 1 to 255 characters, no whitespace).",
+                    "maxLength": 253,
+                    "description": "Trimmed DNS name (up to 253 characters; labels of 1 to 63 ASCII letters, digits, or `-`, not starting or ending with `-`) or IPv4/IPv6 address.",
                     "example": "10.0.0.2"
                   },
                   "ssh_host_fingerprint": {
                     "type": "string",
-                    "pattern": "^SHA256:[A-Za-z0-9+/=]+$",
-                    "description": "Pinned SSH host key fingerprint (`SHA256:<base64>`, as `ssh-keygen -l` prints it).",
+                    "pattern": "^SHA256:[A-Za-z0-9+/]{43}$",
+                    "description": "Required (no default). Pinned SSH host key fingerprint as `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).",
                     "example": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
                   },
                   "ssh_port": {
@@ -146,36 +146,45 @@
                     "minimum": 1,
                     "maximum": 65535,
                     "default": 22,
-                    "description": "SSH port for the bootstrap session."
+                    "description": "SSH port for the bootstrap session (`1` to `65535`)."
                   },
                   "ssh_user": {
                     "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
                     "default": "root",
-                    "description": "SSH user for the bootstrap session."
+                    "description": "SSH user for the bootstrap session: 1 to 64 ASCII letters, digits, `_`, or `-`, starting with a letter or `_`."
                   },
                   "ssh_key": {
                     "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$",
                     "default": "gateway",
-                    "description": "Name of an SSH key in the Gateway's key folder (never a raw private key)."
+                    "description": "Name of an SSH key file in the Gateway's key folder (never a raw private key): 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`."
                   },
                   "login_user": {
                     "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
                     "default": "orbit",
-                    "description": "Linux login user created or reused on the node (must not be `root`)."
+                    "description": "Linux login user created or reused on the node (must not be `root`): 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`."
                   },
                   "http_port": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
                     "default": 80,
-                    "description": "HTTP port served by the node's web proxy (must differ from `https_port`)."
+                    "description": "HTTP port served by the node's web proxy (`1` to `65535`; must differ from `https_port`)."
                   },
                   "https_port": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
                     "default": 443,
-                    "description": "HTTPS port served by the node's web proxy (must differ from `http_port`)."
+                    "description": "HTTPS port served by the node's web proxy (`1` to `65535`; must differ from `http_port`)."
                   },
                   "harden_ssh": {
                     "type": "boolean",
@@ -183,9 +192,13 @@
                     "description": "Whether `node.setup` closes root SSH login after verifying `login_user` key access."
                   },
                   "instance_proxy": {
-                    "type": "string",
-                    "pattern": "^http://[A-Za-z0-9.-]+:[0-9]+$",
-                    "description": "The HTTP egress proxy the node's Instance containers reach the internet through, as `http://<host>:<port>`. The agent gets it as `ORBIT_INSTANCE_PROXY`. Containers have no DNS of their own. Optional.",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^http://[A-Za-z0-9.-]{1,253}:[0-9]+$",
+                    "default": null,
+                    "description": "Optional HTTP egress proxy (`http://<host>:<port>`, no user, path, or query; port `1` to `65535`) for Instance containers and the Instance image build container. Written as `ORBIT_INSTANCE_PROXY`.",
                     "example": "http://10.253.0.1:3128"
                   },
                   "roles": {
@@ -194,23 +207,60 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply once the node agent connects. Sorted and deduplicated. Optional.",
+                    "description": "Optional initial roles to apply once the node agent connects. Sorted and deduplicated before saving.",
                     "example": [
                       "app-dev"
                     ]
                   }
                 }
+              },
+              "example": {
+                "name": "app-dev",
+                "host": "10.0.0.2",
+                "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+                "roles": [
+                  "app-dev"
+                ]
               }
             }
           }
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `node.add` Operation.",
+            "description": "Accepted. Returns only the running `node.add` Operation (the NATS nkey seed is delivered over SSH, never returned here).",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OperationEnvelope"
+                },
+                "example": {
+                  "data": {
+                    "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+                    "node": "app-dev",
+                    "kind": "node.add",
+                    "input": {
+                      "name": "app-dev",
+                      "host": "10.0.0.2",
+                      "ssh_port": 22,
+                      "ssh_user": "root",
+                      "ssh_key": "gateway",
+                      "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+                      "login_user": "orbit",
+                      "http_port": 80,
+                      "https_port": 443,
+                      "harden_ssh": true,
+                      "instance_proxy": null,
+                      "roles": [
+                        "app-dev"
+                      ]
+                    },
+                    "status": "running",
+                    "result": null,
+                    "error": null,
+                    "created_at": "2026-12-07T09:00:00Z",
+                    "finished_at": null,
+                    "poll_after_seconds": 2
+                  }
                 }
               }
             }

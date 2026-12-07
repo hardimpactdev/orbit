@@ -18,11 +18,11 @@ sequenceDiagram
   Note over GW: Validate, record the node<br/>SQLite · roles pending
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - `name`: 1 to 63 ASCII letters, digits, `-`, or `_`; `host`: valid SSH host; `ssh_host_fingerprint`: `SHA256:<base64>`; optional SSH, login user, port, and `roles` fields (`422 validation_failed`)
+  %%> - required: `name` (1–63 ASCII letters/digits/`-`/`_`), `host` (DNS name or IP), `ssh_host_fingerprint` (`SHA256:<base64>`); optional: `ssh_port` (22), `ssh_user` (`root`), `ssh_key` (`gateway`), `login_user` (`orbit`, not `root`), `http_port` (80), `https_port` (443), `harden_ssh` (`true`), `instance_proxy` (`http://<host>:<port>`), `roles`; unknown fields refused (`422 validation_failed`)
   %%> - `name` must not already exist (`409 node.exists`); database errors return `500` (`internal`)
   %%> Result:
   %%> - sorts and deduplicates `roles`, inserts the node in SQLite (`version` and `last_seen` start as `null`) with each role set to `pending`
-  %%> - records a `node.add` Operation (`status: running`) with its target parameters and a heartbeat deadline (default 600 seconds), and spawns the background job
+  %%> - records a `node.add` Operation (`status: running`) with its validated target parameters and a heartbeat deadline (default 600 seconds), spawns the background job, and returns only the Operation (no credentials in the HTTP reply)
   alt refused
     GW--xC: Error reply<br/>401 · 409 · 422
     %%> Errors:
