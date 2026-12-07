@@ -757,3 +757,66 @@ async fn setup_runs_the_admitted_list_on_an_active_development_instance(app: App
     let (st, _) = call(&s, Method::POST, &format!("{I}/999/setup"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+/// instance:setup keeps decrypted setup-step commands out of operations.params, 202 Accepted, and
+/// operation:show, storing the admitted snapshot encrypted in operation_secrets until the job ends.
+#[laravel::test(app = answering_agent)]
+async fn setup_keeps_step_commands_out_of_operation_params_and_show(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let p = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let secret = "super-secret-setup-token-98765";
+    let step = idb::SetupStep {
+        name: "auth".into(),
+        command: format!("export TOKEN={secret} && composer install"),
+        timeout_seconds: 240,
+        inputs: vec!["composer.lock".into()],
+    };
+    idb::save_setup_steps(p.id, std::slice::from_ref(&step))
+        .await
+        .unwrap();
+
+    let (st, accepted) = call(&s, Method::POST, &format!("{I}/{id}/setup"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{accepted}");
+    let op_id = accepted["data"]["id"].as_str().unwrap();
+    assert_eq!(accepted["data"]["input"], json!({"instance_id": id}));
+    assert!(!accepted.to_string().contains(secret), "{accepted}");
+    assert!(
+        !accepted.to_string().contains("composer install"),
+        "{accepted}"
+    );
+
+    let raw_params: String = crate::db::sql("SELECT params FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(op_id)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!raw_params.contains(secret), "{raw_params}");
+    assert!(!raw_params.contains("composer install"), "{raw_params}");
+
+    let op = crate::api::tests::finished(&s, op_id).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["input"], json!({"instance_id": id}));
+    assert!(!op.to_string().contains(secret), "{op}");
+    assert!(!op.to_string().contains("composer install"), "{op}");
+
+    // The secret row is forgotten once the Operation ends, and the agent received the command.
+    assert!(
+        crate::db::operation_secret(op_id.parse().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let runs = s.bus.agent().unwrap().runs();
+    let run = runs
+        .iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_SETUP)
+        .unwrap();
+    assert_eq!(run.params["steps"][0]["command"], step.command);
+}

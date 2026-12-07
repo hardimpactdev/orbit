@@ -1685,3 +1685,125 @@ fn resumed_node_add_and_node_remove_hold_per_node_lock() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn instance_setup_resumes_from_operation_secret_without_plaintext_commands_in_params() {
+    let secret = "setup-resume-secret-token-42";
+    restart_during(
+        async |agent| {
+            let id = fleet(agent).await;
+            let p = crate::db::projects::get_project("shop")
+                .await
+                .unwrap()
+                .unwrap();
+            idb::save_setup_steps(
+                p.id,
+                &[idb::SetupStep {
+                    name: "auth".into(),
+                    command: format!("export TOKEN={secret} && composer install"),
+                    timeout_seconds: 240,
+                    inputs: vec!["composer.lock".into()],
+                }],
+            )
+            .await
+            .unwrap();
+            (Method::POST, format!("/api/v1/instances/{id}/setup"), None)
+        },
+        async |done, runs| {
+            let sent = of(&runs, action::INSTANCE_SETUP);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0]["steps"][0]["command"],
+                format!("export TOKEN={secret} && composer install")
+            );
+            assert!(!done.to_string().contains(secret), "{done}");
+            assert!(!done.to_string().contains("composer install"), "{done}");
+            assert_operations_hold_none_of(&[secret, "composer install"]).await;
+        },
+    );
+}
+
+#[test]
+fn instance_setup_refuses_steps_changed_during_gateway_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-gateway-setup-changed-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let inst = fleet(&agent).await;
+        let p = crate::db::projects::get_project("shop")
+            .await
+            .unwrap()
+            .unwrap();
+        idb::save_setup_steps(
+            p.id,
+            &[idb::SetupStep {
+                name: "auth".into(),
+                command: "echo initial-secret-1".into(),
+                timeout_seconds: 240,
+                inputs: vec![],
+            }],
+        )
+        .await
+        .unwrap();
+        agent.hold(true);
+        let (st, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/instances/{inst}/setup"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..200 {
+            if agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::INSTANCE_SETUP)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Change the Project's setup steps before the second Gateway resumes.
+        idb::save_setup_steps(
+            p.id,
+            &[idb::SetupStep {
+                name: "auth".into(),
+                command: "echo changed-secret-2".into(),
+                timeout_seconds: 240,
+                inputs: vec![],
+            }],
+        )
+        .await
+        .unwrap();
+        id
+    }));
+
+    agent.hold(false);
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        operations::resume(&state).await.unwrap();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("instance.step_not_admitted:"),
+            "{done}"
+        );
+        assert_operations_hold_none_of(&["initial-secret-1", "changed-secret-2"]).await;
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
