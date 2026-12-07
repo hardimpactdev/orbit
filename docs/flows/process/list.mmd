@@ -1,35 +1,31 @@
 sequenceDiagram
+  %% command: process:list
   %% kind: process.list
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=state tone=purple
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: process:list<br/>GET /api/v1/processes
+  participant D as Database<br/>Gateway records
+  C->>G: List Processes<br/>GET /api/v1/processes
   %%> Request:
-  %%> - `GET /api/v1/processes` with required query parameters `target_type` (`instance` or `node`) and `target_id`
-  %%> - MCP: `tools/call` with `process-list`
-  Note over G: Authenticate and validate<br/>bearer token · target_type · target_id
+  %%> - `GET /api/v1/processes`, query parameters `target_type` (`instance` or `node`) and `target_id`
+  %%> - MCP: `tools/call process-list`
+  Note over G: Check bearer token and query<br/>token · target_type · target_id
   %%> Guards:
-  %%> - checks the bearer token (`401 unauthorized`)
+  %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
   %%> - validates `target_type` and `target_id` (`422 validation_failed`)
   alt allowed
-    G->>D: Read Process records<br/>processes for target owner
+    G->>D: Read the records<br/>processes
     %%> What it does:
-    %%> - checks that the owning Instance or node exists (`404 not_found`)
-    %%> - reads each Process with its `desired_state`, lifecycle `status`, observed `runtime_status`, `cpu`, `memory_bytes`, and `runtime_config`
+    %%> - checks the requested Instance or node exists (`404 not_found`)
+    %%> - reads each Process with `desired_state`, lifecycle `status`, observed `runtime_status`, `cpu`, `memory_bytes`, and `runtime_config` (including units installed by `process.install_instance_definitions`)
+    %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
-    D-->>G: Process rows
-    Note over G: Redact environment secrets<br/>[REDACTED]
-    %%> Security:
-    %%> - replaces every value inside `runtime_config.environment` with `[REDACTED]`
-    G-->>C: 200 OK<br/>data[]
-    %%> Returns:
-    %%> - HTTP `200 OK` with the owner's Processes, including any installed from Project processes on Instance creation
-  else refused or failed
+    G-->>C: 200 Processes<br/>data[]
+  else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`: missing or invalid bearer token

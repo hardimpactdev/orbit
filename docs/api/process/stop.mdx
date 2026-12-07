@@ -22,6 +22,12 @@ description: "Stop a Process and set its desired state to stopped."
 
 <div className="flow-at" data-chart="process/stop"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, Ansible, ssh, and `cfgmgmt` steps with a signed `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
+- Added the admission refusal branch (`401`, `404`, `409 operation.target_busy`, `409 process.node_service_endpoint_in_use`) to match `process:stop`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

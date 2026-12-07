@@ -1,71 +1,78 @@
 sequenceDiagram
+  %% command: process:stop
   %% kind: process.stop
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Target host<br/>Instance · node
-  C->>G: process:stop<br/>POST /api/v1/processes/{process}/stop
+  participant N as Target node<br/>Instance · node
+  C->>GW: process:stop<br/>POST /api/v1/processes/{process}/stop
   %%> Request:
-  %%> - `POST /api/v1/processes/{process}/stop` with the numeric Process ID
-  %%> - MCP: `tools/call` with `process-stop`
-  Note over G: Validate and check guards<br/>auth · exists · lock · node service
-  %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`)
-  %%> - confirms the Process exists (`404 not_found`), is not held by another Operation (`409 operation.target_busy`), and is not required by an attached Instance service (`409 process.node_service_endpoint_in_use`)
+  %%> - `POST /api/v1/processes/{process}/stop` with the numeric Process ID from `process:list`
+  %%> - MCP: `tools/call process-stop`
+  Note over GW: Validate, record the Operation<br/>Process: provisioning · process.stop
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - the Process exists (`404 not_found`), is not held by another Operation (`409 operation.target_busy`), and is not required by an attached Instance service (`409 process.node_service_endpoint_in_use`)
+  %%> Result:
+  %%> - starts a `process.stop` Operation as `running`; `desired_state` does not change yet
+  %%> - nothing has happened on the node yet
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    Note over G: Start Operation<br/>process.stop · status: running
+    GW->>A: Send stop action<br/>orbit.agent.{node}.action
     %%> What it does:
-    %%> - records a `process.stop` Operation as `running`; `desired_state` does not change until the agent confirms the Process is inactive
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
-    G->>B: Send stop action<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends a signed stop action over NATS to `orbit-agent` on the Process's node
-    B->>A: Deliver stop action
-    alt systemd unit
-      A->>H: Stop service unit<br/>verify inactive
-      %%> What it does:
-      %%> - stops the managed service unit (including any activating unit) and verifies it reports inactive
-    else docker container
-      A->>H: Stop pinned container<br/>verify exited
-      %%> What it does:
-      %%> - reads the pinned container ID, stops the container, and verifies it is stopped
+    %%> - sends a signed `process.stop` action over NATS to `orbit-agent` on the Process's node
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
+    %%> Next:
+    %%> - follow the Operation with `operation:show`
+    alt systemd
+      A->>N: Stop the Process<br/>apply stopped state
+      %%> Also cancels an activating unit.
+      A->>N: Check the unit<br/>verify inactive
+    else Docker
+      A->>N: Stop the container<br/>pinned container ID
+      A->>N: Check the container<br/>verify exited
     else Instance container
-      A->>H: Stop unit in Instance<br/>verify inactive
+      A->>N: Stop unit in container<br/>check state
       %%> What it does:
       %%> - stops the managed service unit inside the Instance container and checks its state
+      %%> - a stopped Instance container fails the stop
     end
+    A->>N: Verify the state<br/>confirm inactive
     alt Process inactive
-      H-->>A: inactive
-      A-->>B: ActionResult reply<br/>status: ok
-      B-->>G: Deliver ActionResult
-      Note over G: Save stopped state<br/>desired_state: stopped · succeeded
+      N-->>A: inactive
+      %%> Returns:
+      %%> - the Process is inactive
+      A-->>GW: ActionResult reply<br/>status: ok
+      Note over GW: Record result<br/>desired_state: stopped · succeeded
       %%> Result:
-      %%> - sets `desired_state` to `stopped` in the Gateway database and marks `process.stop` as `succeeded`
-    else stop fails or times out
-      H--xA: Stop or verify failed
-      A--xB: ActionResult error or timeout
-      B--xG: Deliver failure
-      Note over G: Record failure<br/>desired_state unchanged · failed
+      %%> - sets Process `desired_state` to `stopped` and status to `active`
+      %%> - marks `process.stop` as `succeeded` with the observed state
+    else stop or verify fails
+      N--xA: Step failed
+      %%> When:
+      %%> - the unit is missing, fails to stop, or the observed state does not match
+      A--xGW: ActionResult error or timeout
+      Note over GW: Mark Process failed<br/>status: failed · rerun after fix
       %%> Result:
-      %%> - leaves `desired_state` unchanged and marks `process.stop` as `failed` with the error message
+      %%> - marks the Process failed; `desired_state` does not change
+      %%> - marks `process.stop` as `failed`; there is no rollback
     end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+      GW-->>C: status + result
+      %%> Returns:
+      %%> - the current status, and the result once the Operation has ended
     end
   end

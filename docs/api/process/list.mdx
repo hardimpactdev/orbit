@@ -23,6 +23,12 @@ description: "List running Processes for an Instance or node."
 
 <div className="flow-at" data-chart="process/list"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and query validation (`404 not_found`, `422 validation_failed`, `500 internal`).
+- Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
+- Noted `[REDACTED]` environment secret redaction and inclusion of units installed by `process.install_instance_definitions`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -23,6 +23,12 @@ description: "Read recent redacted log lines from a Process."
 
 <div className="flow-at" data-chart="process/logs"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced direct SSH journal reads with a synchronous `orbit-agent` log-read action over NATS (`orbit.agent.{node}.action`) and omitted the `--follow` Reverb streaming branch, which is not part of `process:logs` here.
+- Added the refusal and error branches (`401`, `404`, `422`, `500`) and secret redaction step to match `process:logs`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -38,11 +38,23 @@ description: "Create an individual Process on an Instance or node."
 
 <div className="flow-at" data-chart="process/create"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp, ssh, and `cfgmgmt` steps with a signed `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
+- Added the admission refusal branch (`401`, `404`, `409`, `422`), split `systemd` and `docker` with `alt`, and removed Gateway scheduler/Horizon and CLI flag syntax.
+</Accordion>
+
 ### process.install_instance_definitions
 
 When Orbit creates an Instance, the Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`) to install every matching [Project process](/concepts/processes#project-processes) onto that Instance.
 
 <div className="flow-at" data-chart="process/install-instance-definitions"></div>
+
+<Accordion title="Changes from Orbit">
+- Adapted from Orbit's `schedule.install_instance_definitions` chart (no dedicated `process.install_instance_definitions` chart existed).
+- Replaced Swamp and `cfgmgmt` steps with an `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
+- Replaced Schedule copies and timers with installing an Instance's Project processes (`development` on `app-dev`, `production` on `app-prod`).
+</Accordion>
 
 ## Error codes
 

@@ -24,6 +24,12 @@ description: "Stop and remove a Process from its Instance or node."
 
 <div className="flow-at" data-chart="process/destroy"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
+- Collapsed the separate Rust-worker and Swamp/Ansible/ssh branches into one `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
+- Aligned the refusal branch and error codes (`401`, `404`, `409 operation.target_busy`, `409 process.instance_mismatch`, `409 process.required_by_database_server`, `422 validation_failed`) with `process:destroy`.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

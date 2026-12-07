@@ -1,71 +1,83 @@
 sequenceDiagram
+  %% command: process:start
   %% kind: process.start
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane B icon=workflow pill=bus tone=green
-  %% lane A icon=server pill=executes tone=amber
-  %% lane H icon=server pill=host tone=purple
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
-  participant G as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant H as Target host<br/>Instance · node
-  C->>G: process:start<br/>POST /api/v1/processes/{process}/start
+  participant N as Target node<br/>Instance · node
+  C->>GW: process:start<br/>POST /api/v1/processes/{process}/start
   %%> Request:
-  %%> - `POST /api/v1/processes/{process}/start` with the numeric Process ID
-  %%> - MCP: `tools/call` with `process-start`
-  Note over G: Validate and check guards<br/>auth · exists · lock
-  %%> Guards:
-  %%> - checks bearer authentication (`401 unauthorized`)
-  %%> - confirms the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  %%> - `POST /api/v1/processes/{process}/start` with the numeric Process ID from `process:list`
+  %%> - MCP: `tools/call process-start`
+  Note over GW: Validate, record the Operation<br/>Process: provisioning · process.start
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  %%> Result:
+  %%> - starts a `process.start` Operation as `running`; `desired_state` does not change yet
+  %%> - nothing has happened on the node yet
   alt refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    Note over G: Start Operation<br/>process.start · status: running
+    GW->>A: Send start action<br/>orbit.agent.{node}.action
     %%> What it does:
-    %%> - records a `process.start` Operation as `running`; `desired_state` does not change until the agent confirms the Process is active
-    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation ID and `poll_after_seconds`
-    G->>B: Send start action<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends a signed start action over NATS to `orbit-agent` on the Process's node
-    B->>A: Deliver start action
-    alt systemd unit
-      A->>H: Start service unit<br/>verify active
-      %%> What it does:
-      %%> - starts the managed service unit and verifies it reports active
-    else docker container
-      A->>H: Start container<br/>verify running
-      %%> What it does:
-      %%> - starts the pinned container and verifies it reports running
+    %%> - sends a signed `process.start` action over NATS to `orbit-agent` on the Process's node
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once
+    %%> Next:
+    %%> - follow the Operation with `operation:show`
+    opt dev preset Process
+      A->>N: Publish dev preset<br/>development route
+    end
+    alt systemd
+      A->>N: Start the Process<br/>apply running state
+      A->>N: Check the unit<br/>verify active
+    else Docker
+      A->>N: Start the container<br/>pinned container ID
+      A->>N: Check the container<br/>verify running
     else Instance container
-      A->>H: Start unit in Instance<br/>verify active
+      A->>N: Start unit in container<br/>check readiness
       %%> What it does:
-      %%> - starts the managed service unit inside the Instance container and checks readiness
+      %%> - starts the managed service unit inside the Instance container and verifies readiness
+      %%> - a stopped Instance container fails the start
     end
+    opt dev preset Process
+      A->>N: Check listener and mark awake
+    end
+    A->>N: Verify the state<br/>confirm active
     alt Process active
-      H-->>A: active
-      A-->>B: ActionResult reply<br/>status: ok
-      B-->>G: Deliver ActionResult
-      Note over G: Save running state<br/>desired_state: running · succeeded
+      N-->>A: active
+      %%> Returns:
+      %%> - the Process is active
+      A-->>GW: ActionResult reply<br/>status: ok
+      Note over GW: Record result<br/>desired_state: running · succeeded
       %%> Result:
-      %%> - sets `desired_state` to `running` in the Gateway database and marks `process.start` as `succeeded`
-    else start fails or times out
-      H--xA: Start or verify failed
-      A--xB: ActionResult error or timeout
-      B--xG: Deliver failure
-      Note over G: Record failure<br/>desired_state unchanged · failed
+      %%> - sets Process `desired_state` to `running` and status to `active`
+      %%> - marks `process.start` as `succeeded` with the observed state
+    else start or verify fails
+      N--xA: Step failed
+      %%> When:
+      %%> - the unit is missing, fails to start, or the observed state does not match
+      A--xGW: ActionResult error or timeout
+      Note over GW: Mark Process failed<br/>status: failed · rerun after fix
       %%> Result:
-      %%> - leaves `desired_state` unchanged and marks `process.start` as `failed` with the error message
+      %%> - marks the Process failed; `desired_state` does not change
+      %%> - marks `process.start` as `failed`; there is no rollback
     end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
+    loop every 2 s until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       %%> What it does:
       %%> - polls `operation:show` after `poll_after_seconds` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+      GW-->>C: status + result
+      %%> Returns:
+      %%> - the current status, and the result once the Operation has ended
     end
   end
