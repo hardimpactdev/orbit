@@ -984,3 +984,38 @@ async fn a_failed_deploy_leaves_the_process_records_unchanged(app: Application) 
         ]
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn create_refuses_reserved_platform_hostnames_and_invalid_domains(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "shop", "laravel-app").await;
+    for reserved in [
+        "gateway.orbit",
+        "Gateway.Orbit",
+        "metrics.orbit",
+        "reverb.orbit",
+        "analytics.orbit",
+    ] {
+        let (status, body) = create(
+            &s,
+            json!({"project": "shop", "node": "dev", "name": "default", "domain": reserved}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reserved}: {body}");
+        assert_eq!(code(&body), "route.domain_conflict", "{reserved}");
+    }
+    for invalid in ["*.orbit", "*.a.orbit", "localhost", "*.com"] {
+        let (status, body) = create(
+            &s,
+            json!({"project": "shop", "node": "dev", "name": "default", "domain": invalid}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{invalid}: {body}"
+        );
+        assert_eq!(code(&body), "validation.failed", "{invalid}");
+    }
+}

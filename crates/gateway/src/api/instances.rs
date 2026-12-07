@@ -214,19 +214,6 @@ fn valid_name(n: &str) -> bool {
         && b[b.len() - 1] != b'-'
 }
 
-/// A lowercase DNS name of at most 253 characters.
-fn valid_domain(d: &str) -> bool {
-    (1..=253).contains(&d.len())
-        && d.split('.').count() >= 2
-        && d.split('.').all(|l| {
-            (1..=63).contains(&l.len())
-                && l.bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-        })
-}
-
 fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
     let mut e = Errors::default();
     let project = e.required_str("project", &b.project);
@@ -245,15 +232,16 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         rules::check_branch(&mut e, br);
     }
     let root = e.optional_str("root", &b.root);
-    let domain = e.optional_str("domain", &b.domain);
-    if let Some(d) = domain
-        && !valid_domain(d)
-    {
-        e.add(
-            "domain",
-            "must be a lowercase domain name of at most 253 characters",
-        );
-    }
+    let domain = e.optional_str("domain", &b.domain).and_then(|d| {
+        let normalized = crate::api::routes::normalize_domain(d);
+        if normalized.is_none() {
+            e.add(
+                "domain",
+                "must be a hostname of at least two labels (letters, digits and -), with no wildcards, at most 253",
+            );
+        }
+        normalized
+    });
     let seed_archive = b.seed_archive.clone().filter(|v| !v.is_null());
     if let Some(a) = &seed_archive {
         check_seed_archive(&mut e, a);
@@ -265,7 +253,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         name: name.expect("validated").to_owned(),
         branch: branch.map(str::to_owned),
         root: root.map(str::to_owned),
-        domain: domain.map(str::to_owned),
+        domain,
         seed_archive,
     })
 }
@@ -351,6 +339,9 @@ async fn create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let c = validate_create(&body)?;
+    if let Some(domain) = &c.domain {
+        crate::api::routes::assert_domain_available(domain, &state.domain_suffix)?;
+    }
     let (instance, op, claim) = crate::api::transaction(async || {
         let p = pdb::get_project(&c.project).await?.ok_or_else(|| {
             ApiError::validation("project", format!("project {} not found", c.project))

@@ -71,22 +71,60 @@ async fn find(id: &str) -> ApiResult<Route> {
 
 // ---- validation ----
 
-/// A domain: lowercase labels of letters, digits and `-`, a leading `*.` allowed, at most 253.
+/// Platform hostnames reserved under the Gateway's private suffix (and `.orbit`), matching Orbit's
+/// `ReservedPrivateHostname`.
+const RESERVED_PLATFORM_LABELS: [&str; 4] = ["gateway", "metrics", "reverb", "analytics"];
+
+/// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
+pub(crate) fn valid_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// Normalizes a Route domain: trimmed, ASCII-lowercased, at most 253 bytes, at least two valid DNS
+/// labels, and no wildcards (matching Orbit's `RouteDomain`).
 pub fn normalize_domain(domain: &str) -> Option<String> {
     let d = domain.trim().to_ascii_lowercase();
     if d.is_empty() || d.len() > 253 {
         return None;
     }
-    let rest = d.strip_prefix("*.").unwrap_or(&d);
-    let ok = rest.split('.').all(|label| {
-        (1..=63).contains(&label.len())
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    });
-    ok.then_some(d)
+    let mut labels = 0usize;
+    for label in d.split('.') {
+        if !valid_dns_label(label) {
+            return None;
+        }
+        labels += 1;
+    }
+    (labels >= 2).then_some(d)
+}
+
+/// Whether a normalized domain is a reserved platform hostname (`gateway.`, `metrics.`, `reverb.`,
+/// or `analytics.` under `suffix` or `.orbit`), matching Orbit's `ReservedPrivateHostname`.
+pub fn is_reserved_domain(domain: &str, suffix: &str) -> bool {
+    RESERVED_PLATFORM_LABELS.iter().any(|label| {
+        let under = |s: &str| {
+            domain.len() == label.len() + 1 + s.len()
+                && domain.starts_with(label)
+                && domain.as_bytes()[label.len()] == b'.'
+                && domain.ends_with(s)
+        };
+        under(suffix) || (suffix != "orbit" && under("orbit"))
+    })
+}
+
+/// Refuses a reserved platform hostname with `409 route.domain_conflict`.
+pub(crate) fn assert_domain_available(domain: &str, suffix: &str) -> ApiResult<()> {
+    if is_reserved_domain(domain, suffix) {
+        return Err(ApiError::conflict(
+            "route.domain_conflict",
+            format!("Route domain {domain} is reserved"),
+        ));
+    }
+    Ok(())
 }
 
 /// An upstream in the one form Caddy's `reverse_proxy` takes: `http://` or `https://`, a lowercase host (name, IPv4 or
@@ -242,7 +280,7 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
     let domain = normalize_domain(&b.domain).ok_or_else(|| {
         ApiError::validation(
             "domain",
-            "domain must be a hostname of letters, digits, - and ., at most 253",
+            "domain must be a hostname of at least two labels (letters, digits and -), with no wildcards, at most 253",
         )
     })?;
     let publication = b.publication.as_deref().unwrap_or("private");
@@ -272,7 +310,7 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
         web_root,
         upstream,
     };
-    match (b.instance_id, &b.node, &b.upstream) {
+    let new = match (b.instance_id, &b.node, &b.upstream) {
         (Some(id), None, None) => {
             if id < 1 {
                 return Err(ApiError::validation(
@@ -288,12 +326,14 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
                     "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
                 ));
             }
-            Ok(route(String::new(), Some(id), None, None))
+            route(String::new(), Some(id), None, None)
         }
-        (Some(_), _, _) => Err(ApiError::validation(
-            "instance_id",
-            "instance_id cannot be combined with node or upstream",
-        )),
+        (Some(_), _, _) => {
+            return Err(ApiError::validation(
+                "instance_id",
+                "instance_id cannot be combined with node or upstream",
+            ));
+        }
         (None, Some(node), Some(upstream)) => {
             if b.web_root.is_some() {
                 return Err(ApiError::validation(
@@ -309,18 +349,26 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
                      not http:// on port 443 or https:// on port 80",
                 )
             })?;
-            Ok(route(node.clone(), None, None, Some(upstream)))
+            route(node.clone(), None, None, Some(upstream))
         }
-        (None, Some(_), None) => Err(ApiError::validation(
-            "upstream",
-            "a custom proxy needs upstream",
-        )),
-        (None, None, Some(_)) => Err(ApiError::validation("node", "upstream requires node")),
-        (None, None, None) => Err(ApiError::validation(
-            "instance_id",
-            "name the target: instance_id, or node with upstream",
-        )),
-    }
+        (None, Some(_), None) => {
+            return Err(ApiError::validation(
+                "upstream",
+                "a custom proxy needs upstream",
+            ));
+        }
+        (None, None, Some(_)) => {
+            return Err(ApiError::validation("node", "upstream requires node"));
+        }
+        (None, None, None) => {
+            return Err(ApiError::validation(
+                "instance_id",
+                "name the target: instance_id, or node with upstream",
+            ));
+        }
+    };
+    assert_domain_available(&new.domain, suffix)?;
+    Ok(new)
 }
 
 async fn create(
@@ -658,7 +706,7 @@ async fn update(
         Some(d) => d.as_str().and_then(normalize_domain).ok_or_else(|| {
             ApiError::validation(
                 "domain",
-                "domain must be a hostname of letters, digits, - and ., at most 253",
+                "domain must be a hostname of at least two labels (letters, digits and -), with no wildcards, at most 253",
             )
         })?,
     };
@@ -689,6 +737,7 @@ pub(crate) async fn start_update(
             format!("a private domain must end in .{}", state.domain_suffix),
         ));
     }
+    assert_domain_available(&domain, &state.domain_suffix)?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
             "route.publication_held",
@@ -1203,11 +1252,21 @@ mod tests {
             normalize_domain(" Docs.Check.Orbit ").as_deref(),
             Some("docs.check.orbit")
         );
-        assert_eq!(normalize_domain("*.a.orbit").as_deref(), Some("*.a.orbit"));
+        assert_eq!(normalize_domain("a.orbit").as_deref(), Some("a.orbit"));
+        assert_eq!(
+            normalize_domain("a.example.com").as_deref(),
+            Some("a.example.com")
+        );
         for bad in [
             "",
+            "localhost",
+            "orbit",
+            "*.orbit",
+            "*.a.orbit",
+            "*.com",
             "a..orbit",
             "-a.orbit",
+            "a-.orbit",
             "a b.orbit",
             "a.orbit{",
             "a/b.orbit",
@@ -1215,6 +1274,23 @@ mod tests {
         ] {
             assert!(normalize_domain(bad).is_none(), "{bad:?}");
         }
+        assert!(crate::api::valid_domain_suffix("orbit"));
+        assert!(crate::api::valid_domain_suffix("omega"));
+        assert!(crate::api::valid_domain_suffix("dev.orbit"));
+        for bad_suffix in ["", "*.orbit", "Orbit", "a..b", "-a", "a-"] {
+            assert!(
+                !crate::api::valid_domain_suffix(bad_suffix),
+                "{bad_suffix:?}"
+            );
+        }
+        for label in RESERVED_PLATFORM_LABELS {
+            assert!(is_reserved_domain(&format!("{label}.orbit"), "orbit"));
+            assert!(is_reserved_domain(&format!("{label}.omega"), "omega"));
+            assert!(is_reserved_domain(&format!("{label}.orbit"), "omega"));
+            assert!(!is_reserved_domain(&format!("sub.{label}.orbit"), "orbit"));
+        }
+        assert!(!is_reserved_domain("shop.orbit", "orbit"));
+        assert!(!is_reserved_domain("shop.omega", "omega"));
     }
 
     #[test]
@@ -1778,5 +1854,84 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         assert_eq!(res["data"]["node"], "web");
         assert_eq!(res["data"]["input"]["instance_id"], id);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_and_update_refuse_reserved_hostnames_wildcards_and_single_labels(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        for reserved in [
+            "gateway.orbit",
+            "Gateway.Orbit",
+            "metrics.orbit",
+            "reverb.orbit",
+            "analytics.orbit",
+        ] {
+            let (status, res) = post_route(&s, proxy(reserved)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{reserved}: {res}");
+            assert_eq!(res["error"]["code"], "route.domain_conflict", "{reserved}");
+            let (status, res) = post_route(
+                &s,
+                json!({"domain": reserved, "publication": "public", "node": "web", "upstream": "http://127.0.0.1:9000"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "public {reserved}: {res}");
+            assert_eq!(res["error"]["code"], "route.domain_conflict", "{reserved}");
+        }
+        for (body, label) in [
+            (proxy("*.orbit"), "bare-tld wildcard"),
+            (proxy("*.a.orbit"), "private wildcard"),
+            (
+                json!({"domain": "localhost", "publication": "public", "node": "web", "upstream": "http://127.0.0.1:9000"}),
+                "single-label public",
+            ),
+            (
+                json!({"domain": "*.com", "publication": "public", "node": "web", "upstream": "http://127.0.0.1:9000"}),
+                "public wildcard",
+            ),
+        ] {
+            let (status, res) = post_route(&s, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {res}");
+            assert_eq!(res["error"]["code"], "validation.failed", "{label}");
+        }
+        // route:update enforces the same reserved and syntax rules.
+        let id = rdb::insert(
+            &NewRoute {
+                domain: "a.orbit".into(),
+                publication: "private".into(),
+                node: "web".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://127.0.0.1:9000".into()),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let uri = format!("/api/v1/routes/{id}");
+        for reserved in [
+            "gateway.orbit",
+            "metrics.orbit",
+            "reverb.orbit",
+            "analytics.orbit",
+        ] {
+            let (status, res) =
+                call(&s, Method::PATCH, &uri, Some(json!({"domain": reserved}))).await;
+            assert_eq!(status, StatusCode::CONFLICT, "update {reserved}: {res}");
+            assert_eq!(res["error"]["code"], "route.domain_conflict", "{reserved}");
+        }
+        for body in [
+            json!({"domain": "*.orbit"}),
+            json!({"domain": "*.a.orbit"}),
+            json!({"domain": "localhost", "publication": "public"}),
+            json!({"domain": "*.com", "publication": "public"}),
+        ] {
+            let (status, res) = call(&s, Method::PATCH, &uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
+            assert_eq!(res["error"]["code"], "validation.failed", "{body}");
+        }
     }
 }

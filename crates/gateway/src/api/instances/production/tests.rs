@@ -1037,3 +1037,38 @@ async fn a_succeeded_release_whose_readback_fails_still_records_processes(app: A
         ("active", Some("active"))
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn clone_refuses_reserved_platform_hostnames_and_invalid_domains(app: Application) {
+    let s = state(&app).await;
+    prod_node().await;
+    let candidate = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    for reserved in [
+        "gateway.orbit",
+        "Gateway.Orbit",
+        "metrics.orbit",
+        "reverb.orbit",
+        "analytics.orbit",
+    ] {
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &clone_url(candidate),
+            Some(json!({"node": "prod", "name": "production", "domain": reserved})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{reserved}: {res}");
+        assert_eq!(res["error"]["code"], "route.domain_conflict", "{reserved}");
+    }
+    for invalid in ["*.orbit", "*.a.orbit", "localhost", "*.com"] {
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &clone_url(candidate),
+            Some(json!({"node": "prod", "name": "production", "domain": invalid})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed", "{invalid}");
+    }
+}

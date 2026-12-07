@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, ApiResult, NewInstance, ProjectType, accepted, find, idb, laravel_key, project_of,
-    rdb, status, valid_domain, valid_name,
+    rdb, status, valid_name,
 };
 use crate::{
     AppState,
@@ -230,7 +230,16 @@ async fn clone(
     let mut e = super::Errors::default();
     let node = text(&mut e, "node", &body.node).map(str::to_owned);
     let name = text(&mut e, "name", &body.name).map(str::to_owned);
-    let domain = text(&mut e, "domain", &body.domain).map(str::to_owned);
+    let domain = text(&mut e, "domain", &body.domain).and_then(|d| {
+        let normalized = crate::api::routes::normalize_domain(d);
+        if normalized.is_none() {
+            e.add(
+                "domain",
+                "must be a hostname of at least two labels (letters, digits and -), with no wildcards, at most 253",
+            );
+        }
+        normalized
+    });
     if let Some(n) = &name
         && (!valid_name(n) || n == DEFAULT)
     {
@@ -239,20 +248,13 @@ async fn clone(
             "must be 1 to 63 lowercase letters, digits or inner hyphens, and not default",
         );
     }
-    if let Some(d) = &domain
-        && !valid_domain(d)
-    {
-        e.add(
-            "domain",
-            "must be a lowercase domain name of at most 253 characters",
-        );
-    }
     e.finish()?;
     let (node, name, domain) = (
         node.expect("validated"),
         name.expect("validated"),
         domain.expect("validated"),
     );
+    crate::api::routes::assert_domain_available(&domain, &state.domain_suffix)?;
     let (instance, op, claim) = crate::api::transaction(async || {
         let c = find(&candidate).await?;
         if c.is_production() || c.status != status::ACTIVE || c.container.is_none() {

@@ -187,7 +187,7 @@ pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {
 
 /// Whether `suffix` (`ORBIT_DOMAIN_SUFFIX`) is a domain a private Route can end in.
 pub fn valid_domain_suffix(suffix: &str) -> bool {
-    !suffix.starts_with("*.") && routes::normalize_domain(suffix).as_deref() == Some(suffix)
+    (1..=253).contains(&suffix.len()) && suffix.split('.').all(routes::valid_dns_label)
 }
 
 /// An optional JSON body: empty (or only whitespace) means every default, whatever the `Content-Type`; anything
