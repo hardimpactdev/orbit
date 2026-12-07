@@ -13,7 +13,7 @@ pub mod firewall;
 mod instance;
 pub mod journal;
 pub mod logs;
-mod node_remove;
+pub mod node_remove;
 mod node_setup;
 mod ping;
 mod process;
@@ -50,6 +50,10 @@ pub struct Context {
     pub session_key: crate::observer::state::SessionKey,
     /// The systemd unit the agent runs as (`ORBIT_AGENT_UNIT`).
     pub agent_unit: String,
+    /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
+    pub nats_credentials: std::path::PathBuf,
+    /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
+    pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
     pub roles: roles::Settings,
     pub nats: Option<Nats>,
@@ -176,6 +180,8 @@ pub(crate) mod tests {
             node: "test".into(),
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
+            nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
+            journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 prefix: "orbit".into(),
                 http_port: 80,

@@ -181,12 +181,18 @@ async fn handle(
     if fresh {
         bus.changed.notify_one();
     }
-    // Work that must happen after the Gateway has the answer.
-    if fresh && order.kind == action::NODE_REMOVE && result.ok {
+    // Work that must happen after the Gateway has the answer. Trigger on a journaled redelivery
+    // too (`fresh == false`): if an earlier delivery journaled `node.remove` but failed to store
+    // its receipt, the agent stayed running and must stop once the receipt finally lands.
+    if should_stop_self(&order.kind, &result) {
         let _ = bus.client.flush().await;
         let ctx = Arc::clone(ctx);
         let _ = tokio::task::spawn_blocking(move || node_remove::stop_self(&ctx)).await;
     }
+}
+
+fn should_stop_self(kind: &str, result: &ActionResult) -> bool {
+    kind == action::NODE_REMOVE && result.ok
 }
 
 /// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
@@ -350,5 +356,15 @@ mod tests {
                 "order op.instance.destroy.0 already ran as instance.destroy; refused as route.caddy_converge"
             )
         );
+    }
+
+    #[test]
+    fn stop_self_runs_only_for_a_succeeded_node_remove() {
+        let ok = ActionResult::success(Uuid::nil(), serde_json::json!({"stopping": true}));
+        let failed = ActionResult::failure(Uuid::nil(), "node.busy");
+        assert!(should_stop_self(action::NODE_REMOVE, &ok));
+        assert!(!should_stop_self(action::NODE_REMOVE, &failed));
+        assert!(!should_stop_self(action::NODE_SETUP, &ok));
+        assert!(!should_stop_self(action::PING, &ok));
     }
 }

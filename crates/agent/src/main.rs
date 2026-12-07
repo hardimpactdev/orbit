@@ -80,8 +80,8 @@ impl Config {
             "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
         anyhow::ensure!(
-            !self.agent_unit.is_empty(),
-            "ORBIT_AGENT_UNIT must not be empty"
+            executor::node_remove::valid_unit_name(&self.agent_unit),
+            "ORBIT_AGENT_UNIT must be a systemd unit name"
         );
         Ok(())
     }
@@ -94,14 +94,19 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .init();
 
-    // The agent Tool's swap runs this binary in its own transient unit.
+    // The agent Tool's swap and node.remove finish run this binary in their own transient units.
     let args: Vec<_> = std::env::args_os().collect();
-    if let [_, mode, plan] = args.as_slice()
-        && mode == executor::agent_install::SWAP_ARG
-    {
-        return Ok(executor::agent_install::swap::main(std::path::Path::new(
-            plan,
-        )));
+    if let [_, mode, plan] = args.as_slice() {
+        if mode == executor::agent_install::SWAP_ARG {
+            return Ok(executor::agent_install::swap::main(std::path::Path::new(
+                plan,
+            )));
+        }
+        if mode == executor::node_remove::FINISH_ARG {
+            return Ok(executor::node_remove::finish_main(std::path::Path::new(
+                plan,
+            )));
+        }
     }
     tokio::runtime::Runtime::new()?.block_on(serve())?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -178,11 +183,18 @@ async fn serve() -> anyhow::Result<()> {
         session_key.clone(),
         changed.clone(),
     ));
+    // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
+    let journal_dir = std::path::PathBuf::from(
+        std::env::var("ORBIT_AGENT_JOURNAL")
+            .unwrap_or_else(|_| format!("{}/journal", config.roles.state)),
+    );
     let ctx = executor::Context {
         started_at,
         node: config.node.clone(),
         session_key,
         agent_unit: config.agent_unit,
+        nats_credentials: config.nats_credentials,
+        journal_dir: journal_dir.clone(),
         roles: config.roles,
         nats: Some(executor::Nats {
             client: client.clone(),
@@ -193,11 +205,8 @@ async fn serve() -> anyhow::Result<()> {
         dns,
     };
     executor::firewall::restore(&ctx);
-    // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
-    let journal_dir = std::env::var("ORBIT_AGENT_JOURNAL")
-        .unwrap_or_else(|_| format!("{}/journal", ctx.roles.state));
-    let journal = executor::journal::Journal::open(std::path::Path::new(&journal_dir))
-        .with_context(|| format!("open the results journal {journal_dir}"))?;
+    let journal = executor::journal::Journal::open(&journal_dir)
+        .with_context(|| format!("open the results journal {}", journal_dir.display()))?;
     match journal.prune() {
         Ok(0) => {}
         Ok(n) => tracing::info!(results = n, "pruned old journal results"),
