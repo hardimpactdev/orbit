@@ -504,7 +504,7 @@ fn renders_only_project_code_in_the_protected_file_and_quotes_systemd_values() {
     )));
     assert!(rendered.service.contains("User="));
     assert!(rendered.timer.contains(&format!(
-        "OnCalendar=daily\nPersistent=true\nUnit=orbit-schedule-{ID}.service\n"
+        "OnCalendar=daily\nPersistent=false\nDeferReactivation=true\nUnit=orbit-schedule-{ID}.service\n"
     )));
     let (context, command) = spec::execution(&rendered.script, ID).unwrap();
     assert_eq!(context.home, fixture.input.context.home);

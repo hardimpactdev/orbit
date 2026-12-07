@@ -908,15 +908,15 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
 }
 
 /// Orbit's Process admission lock from the Instance's side: a change of the Instance waits up to 30 s while a change of
-/// one of its Processes runs. Then the transaction that records the change checks [`ops::busy_kinds`] and answers its
-/// own busy code (`operation.target_busy`, or `instance.lifecycle_busy`) when the Process change still runs.
+/// one of its Processes or Schedules runs. Then the transaction that records the change checks [`ops::busy_kinds`] and
+/// answers its own busy code (`operation.target_busy`, or `instance.lifecycle_busy`) when the change still runs.
 pub(crate) async fn wait_for_processes(state: &AppState, instance_id: i64) -> ApiResult<()> {
-    ops::wait_until_free(
-        instance_id,
-        &operations::kind::PROCESS,
-        state.process_admission_wait,
-    )
-    .await?;
+    let mut kinds = Vec::with_capacity(
+        operations::kind::PROCESS.len() + operations::schedules::ALL.len(),
+    );
+    kinds.extend(operations::kind::PROCESS);
+    kinds.extend(operations::schedules::ALL);
+    ops::wait_until_free(instance_id, &kinds, state.process_admission_wait).await?;
     Ok(())
 }
 

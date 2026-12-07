@@ -248,7 +248,8 @@ async fn create(
     }
     let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
     check_spec(&b.name, &b.calendar, &b.command, timeout).map_err(|(c, m)| invalid(c, m))?;
-    let (s, node) = super::transaction(async || {
+    wait_for_instance(&state, b.target_id).await?;
+    let (s, op) = super::transaction(async || {
         let i = idb::get(b.target_id)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", b.target_id)))?;
@@ -308,35 +309,78 @@ async fn create(
             },
         };
         sdb::save(&s).await?;
-        Ok((s, i.node))
+        let op = record_op(&i.node, ops::CREATE, &s).await?;
+        Ok((s, op))
     })
     .await?;
-    start(&state, &node, ops::CREATE, &s).await
+    spawn_op(&state, ops::CREATE, &s, op)
 }
 
-/// Records and starts the Schedule Operation `kind`. Its input names the Schedule only, never the command.
-async fn start(state: &AppState, node: &str, kind: &str, s: &Schedule) -> ApiResult<Response> {
+/// Records the Schedule Operation `kind` inside the caller's admission transaction. Its input names
+/// the Schedule and Instance only, never the command.
+async fn record_op(node: &str, kind: &str, s: &Schedule) -> ApiResult<crate::db::Operation> {
     let input = json!({"schedule_id": s.id, "instance_id": s.instance_id});
-    let op = operations::record(node, kind, input).await?;
+    Ok(operations::record(node, kind, input).await?)
+}
+
+/// Spawns the job for a recorded Schedule Operation.
+fn spawn_op(
+    state: &AppState,
+    kind: &str,
+    s: &Schedule,
+    op: crate::db::Operation,
+) -> ApiResult<Response> {
     let job = ops::job(state.clone(), kind, s.id.clone()).expect("a Schedule Operation kind");
     operations::run(state, op.clone(), |_| job);
     Ok(accepted(op))
+}
+
+fn instance_busy(instance_id: i64) -> ApiError {
+    ApiError::conflict(
+        "operation.target_busy",
+        format!("another Operation holds instance {instance_id}"),
+    )
+}
+
+/// Waits up to `state.process_admission_wait` while an Instance lifecycle, Process, or Schedule
+/// Operation holds `instance_id`, matching Process admission (`api/processes.rs`). Inside the
+/// transaction that records the Operation, [`release_free`] checks again.
+async fn wait_for_instance(state: &AppState, instance_id: i64) -> ApiResult<()> {
+    let kinds = operations::instances::busy_kinds();
+    if operations::instances::wait_until_free(instance_id, &kinds, state.process_admission_wait)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(instance_busy(instance_id))
+    }
 }
 
 /// An Instance Operation (a release installs and hands over the Instance's Schedules) holds its Schedules: a change
 /// waits until it ended.
 async fn release_free(i: &crate::db::instances::Instance) -> ApiResult<()> {
     if crate::db::instances::busy(i.id, &operations::instances::busy_kinds()).await? {
-        return Err(ApiError::conflict(
-            "operation.target_busy",
-            format!("a release of instance {} is running", i.id),
-        ));
+        return Err(instance_busy(i.id));
     }
     Ok(())
 }
 
-/// Admits a change of an `active` Schedule that no other Operation holds; answers it and its Instance's node.
-async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> {
+/// Admits a change of an `active` Schedule that no other Operation holds, waiting for any running
+/// Operation on its Instance before recording the Operation in one transaction.
+async fn admit_active(
+    state: &AppState,
+    id: &str,
+    kind: &str,
+    refusal: &str,
+) -> ApiResult<(Schedule, crate::db::Operation)> {
+    let held = find(id).await?;
+    if held.status != status::ACTIVE {
+        return Err(state_invalid(refusal));
+    }
+    if sdb::busy(&held.id).await? {
+        return Err(busy(&held));
+    }
+    wait_for_instance(state, held.instance_id).await?;
     super::transaction(async || {
         let s = find(id).await?;
         if s.status != status::ACTIVE {
@@ -349,33 +393,53 @@ async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> 
             .await?
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
         release_free(&i).await?;
-        Ok((s, i.node))
+        let op = record_op(&i.node, kind, &s).await?;
+        Ok((s, op))
     })
     .await
 }
 
 async fn activate(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (s, node) = admit_active(
+    let (s, op) = admit_active(
+        &state,
         &id,
+        ops::ENABLE,
         "The Schedule cannot be activated in its current state.",
     )
     .await?;
-    start(&state, &node, ops::ENABLE, &s).await
+    spawn_op(&state, ops::ENABLE, &s, op)
 }
 
 async fn disable(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (s, node) = admit_active(&id, "Only an active Schedule can be disabled.").await?;
-    start(&state, &node, ops::DISABLE, &s).await
+    let (s, op) = admit_active(
+        &state,
+        &id,
+        ops::DISABLE,
+        "Only an active Schedule can be disabled.",
+    )
+    .await?;
+    spawn_op(&state, ops::DISABLE, &s, op)
 }
 
 async fn run(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (s, node) = admit_active(&id, "The Schedule cannot run in its current state.").await?;
-    start(&state, &node, ops::RUN, &s).await
+    let (s, op) = admit_active(
+        &state,
+        &id,
+        ops::RUN,
+        "The Schedule cannot run in its current state.",
+    )
+    .await?;
+    spawn_op(&state, ops::RUN, &s, op)
 }
 
 /// Starts schedule.destroy. The Schedule is `removing` until the node has removed its files.
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    let (s, node) = super::transaction(async || {
+    let held = find(&id).await?;
+    if held.status == status::REMOVING || sdb::busy(&held.id).await? {
+        return Err(busy(&held));
+    }
+    wait_for_instance(&state, held.instance_id).await?;
+    let (s, op) = super::transaction(async || {
         let s = find(&id).await?;
         if s.status == status::REMOVING || sdb::busy(&s.id).await? {
             return Err(busy(&s));
@@ -385,10 +449,11 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
             .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
         release_free(&i).await?;
         sdb::set_state(&s.id, status::REMOVING, None, Utc::now()).await?;
-        Ok((s, i.node))
+        let op = record_op(&i.node, ops::DESTROY, &s).await?;
+        Ok((s, op))
     })
     .await?;
-    start(&state, &node, ops::DESTROY, &s).await
+    spawn_op(&state, ops::DESTROY, &s, op)
 }
 
 // ---- logs ----

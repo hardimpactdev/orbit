@@ -175,7 +175,7 @@ pub fn render(input: &Intent, paths: &Paths) -> Result<Artifacts, ScheduleError>
         timeout = input.timeout_seconds,
     );
     let timer = format!(
-        "[Unit]\nDescription=Orbit Schedule timer {id}\n{marker}\n\n[Timer]\nOnCalendar={calendar}\nPersistent=true\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n",
+        "[Unit]\nDescription=Orbit Schedule timer {id}\n{marker}\n\n[Timer]\nOnCalendar={calendar}\nPersistent=false\nDeferReactivation=true\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n",
         marker = unit_marker(id),
         calendar = input.calendar.replace('%', "%%"),
         service = paths.service_unit,

@@ -36,6 +36,9 @@ pub const DISABLE: &str = "schedule.disable";
 pub const RUN: &str = "schedule.run";
 pub const DESTROY: &str = "schedule.destroy";
 
+/// Every kind that changes or runs a Schedule. Each records `instance_id` in its Operation input.
+pub const ALL: [&str; 5] = [CREATE, ENABLE, DISABLE, RUN, DESTROY];
+
 /// The environment of the Instances Omega creates: a Project schedule reaches an Instance when it names it.
 pub const DEVELOPMENT: &str = "development";
 

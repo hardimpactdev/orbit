@@ -770,12 +770,13 @@ pub fn holding_kinds() -> Vec<&'static str> {
         crate::api::instances::setup::SETUP,
     ];
     kinds.extend(attach::kind::ALL);
+    kinds.extend(super::schedules::ALL);
     kinds
 }
 
-/// Every Operation kind that holds an Instance at admission: its lifecycle changes ([`holding_kinds`]) and the changes
-/// of its Processes. A change of an Instance's Process waits for the same kinds (Orbit's Process admission lock is one
-/// per Instance).
+/// Every Operation kind that holds an Instance at admission: its lifecycle changes and Schedule
+/// Operations ([`holding_kinds`]) and the changes of its Processes. A change of an Instance's
+/// Process or Schedule waits for the same kinds (Orbit's Process admission lock is one per Instance).
 pub fn busy_kinds() -> Vec<&'static str> {
     let mut kinds = holding_kinds();
     kinds.extend(super::kind::PROCESS);
