@@ -2207,7 +2207,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Lists running Processes for an Instance or node, with desired state, live status, and redacted environment values.",
+        "description": "Lists the Processes of an Instance or node ordered by ID, with desired state, last observed status, and redacted environment values.",
         "parameters": [
           {
             "name": "target_type",
@@ -2221,18 +2221,38 @@
                 "node"
               ]
             },
-            "example": "instance"
+            "example": "node"
           },
           {
             "name": "target_id",
             "in": "query",
             "required": true,
-            "description": "Numeric ID of the owning Instance or node.",
+            "description": "The node name for `node`, or the numeric Instance ID for `instance`.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "node-1"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size (1 to 200, default 50).",
             "schema": {
               "type": "integer",
-              "minimum": 1
-            },
-            "example": 1
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "`meta.next_cursor` from the previous page.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2250,6 +2270,17 @@
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/Process"
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
                       }
                     }
                   }
@@ -2274,7 +2305,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Starts a `process.create` Operation that installs an individual service unit or container on an Instance or node.",
+        "description": "Starts a `process.create` Operation that installs a systemd service unit on a node.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2295,14 +2326,23 @@
                       "instance",
                       "node"
                     ],
-                    "description": "Owner kind where the Process runs.",
-                    "example": "instance"
+                    "description": "Owner kind. Only `node` is supported yet; `instance` answers `422 process.target_unsupported`.",
+                    "example": "node"
                   },
                   "target_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Numeric ID of the owning Instance or node.",
-                    "example": 1
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "description": "Node name"
+                      },
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Instance ID"
+                      }
+                    ],
+                    "description": "The node name for `node`, or the numeric Instance ID for `instance`.",
+                    "example": "node-1"
                   },
                   "name": {
                     "type": "string",
@@ -2318,7 +2358,7 @@
                       "systemd",
                       "docker"
                     ],
-                    "description": "Execution runtime."
+                    "description": "Execution runtime. Only `systemd` is supported; `docker` answers `422 process.target_unsupported`."
                   },
                   "command": {
                     "type": "array",
@@ -2328,7 +2368,7 @@
                       "type": "string",
                       "maxLength": 4096
                     },
-                    "description": "Command and arguments."
+                    "description": "Command and arguments, starting with an absolute path."
                   },
                   "image": {
                     "type": [
@@ -2336,7 +2376,7 @@
                       "null"
                     ],
                     "maxLength": 255,
-                    "description": "Container image reference. Required for `docker`, disallowed for `systemd`."
+                    "description": "Container image reference. Required for `docker`, disallowed for `systemd`. Docker Processes are not supported yet."
                   },
                   "working_directory": {
                     "type": [
@@ -2361,7 +2401,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`."
+                    "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`. Docker Processes are not supported yet."
                   },
                   "volumes": {
                     "type": "array",
@@ -2369,18 +2409,13 @@
                     "items": {
                       "$ref": "#/components/schemas/ProjectProcessVolume"
                     },
-                    "description": "Volume mounts for `docker`."
+                    "description": "Volume mounts for `docker`. Docker Processes are not supported yet."
                   },
                   "user": {
                     "type": "string",
                     "maxLength": 32,
                     "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
-                    "description": "Existing non-root Linux account for a node `systemd` Process."
-                  },
-                  "preset": {
-                    "type": "string",
-                    "maxLength": 64,
-                    "description": "Optional development preset name."
+                    "description": "Existing non-root account the unit runs as. Defaults to the agent's account."
                   },
                   "required_mount_paths": {
                     "type": "array",
@@ -2394,12 +2429,18 @@
                   "start": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Start the Process after creating it."
+                    "description": "Start and enable the unit after installing it; `false` installs it stopped and disabled."
                   },
-                  "keep_alive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Keep the Process running continuously."
+                  "restart_policy": {
+                    "type": "string",
+                    "enum": [
+                      "never",
+                      "on-failure",
+                      "always",
+                      "unless-stopped"
+                    ],
+                    "default": "always",
+                    "description": "systemd restart policy (`unless-stopped` behaves like `always`)."
                   }
                 }
               }
@@ -2424,7 +2465,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy` or `process.name_taken`).",
+            "description": "Conflict (`process.name_taken`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2485,6 +2526,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -2520,7 +2564,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy` or `process.node_service_endpoint_in_use`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2528,6 +2572,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
@@ -2535,11 +2582,11 @@
     "/api/v1/processes/{process}/restart": {
       "post": {
         "operationId": "process-restart",
-        "summary": "Run process:restart",
+        "summary": "Restart a Process",
         "tags": [
           "Processes"
         ],
-        "description": "Starts a `process.restart` Operation to cycle the Process and set its desired state to `running`.",
+        "description": "Starts a `process.restart` Operation to restart the Process and set its desired state to `running`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
@@ -2563,7 +2610,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`).",
+            "description": "Another Operation holds this Process (`operation.target_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2585,7 +2632,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Returns recent redacted log lines from the Process's service unit or container.",
+        "description": "Returns the newest journal entries of the Process's unit, newest first, with its stored environment values redacted.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
@@ -2630,6 +2677,26 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The agent could not read the logs (`process.logs_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Process's node is offline or not connected (`node.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2657,7 +2724,7 @@
                   "instance_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Owning Instance ID to confirm removal of a container Instance Process."
+                    "description": "Owning Instance ID. Required to remove an Instance's Process; refused for a node's Process."
                   }
                 }
               }
@@ -2682,7 +2749,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`operation.target_busy`, `process.instance_mismatch`, or `process.required_by_database_server`).",
+            "description": "Conflict (`operation.target_busy` or `process.instance_mismatch`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5657,68 +5724,51 @@
         "type": "object",
         "required": [
           "id",
-          "target_type",
-          "target_id",
+          "node",
+          "instance_id",
+          "project_process_id",
           "name",
           "runtime",
-          "working_directory",
-          "runtime_config",
-          "keep_alive",
           "desired_state",
           "status",
           "runtime_status",
-          "failed_step",
-          "error_code",
-          "cpu",
-          "memory_bytes",
-          "user",
-          "observed_at",
-          "runtime_error_code"
+          "runtime_config",
+          "created_at",
+          "updated_at"
         ],
         "properties": {
           "id": {
             "type": "integer",
             "description": "Numeric Process ID."
           },
-          "target_type": {
+          "node": {
             "type": "string",
-            "enum": [
-              "instance",
-              "node"
+            "description": "Node that runs the unit."
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
             ],
-            "description": "Owner kind (`instance` or `node`)."
+            "description": "Owning Instance ID, or null for a node's own Process."
           },
-          "target_id": {
-            "type": "integer",
-            "description": "Owning Instance or node ID."
-          },
-          "name": {
-            "type": "string",
-            "description": "Process name."
-          },
-          "runtime": {
-            "type": "string",
-            "enum": [
-              "systemd",
-              "docker"
-            ],
-            "description": "Execution runtime."
-          },
-          "working_directory": {
+          "project_process_id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Working directory, or null."
+            "description": "Project process the Process was installed from, or null."
           },
-          "runtime_config": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Runtime configuration (command, image, ports, volumes); environment values are redacted."
+          "name": {
+            "type": "string",
+            "description": "Process name, unique per owner."
           },
-          "keep_alive": {
-            "type": "boolean",
-            "description": "True when Orbit keeps the Process running continuously."
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "systemd"
+            ],
+            "description": "Execution runtime."
           },
           "desired_state": {
             "type": "string",
@@ -5726,65 +5776,36 @@
               "running",
               "stopped"
             ],
-            "description": "Gateway-recorded desired state."
+            "description": "What Orbit intends for the Process."
           },
           "status": {
             "type": "string",
-            "description": "Process lifecycle status."
+            "enum": [
+              "creating",
+              "active",
+              "failed"
+            ],
+            "description": "Record lifecycle: `creating` while `process.create` runs, `active` once installed, `failed` when the install failed."
           },
           "runtime_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Unit state the agent last reported (such as `active`, `inactive`, or `failed`), or null."
+          },
+          "runtime_config": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "`command`, `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, and `user` as stored; environment values are `[REDACTED]`."
+          },
+          "created_at": {
             "type": "string",
-            "description": "Live status reported by `orbit-agent`."
+            "format": "date-time"
           },
-          "failed_step": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Step where the last Operation failed, or null."
-          },
-          "error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Last Operation error code, or null."
-          },
-          "cpu": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "description": "Observed CPU percentage, or null."
-          },
-          "memory_bytes": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "description": "Observed memory usage in bytes, or null."
-          },
-          "user": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "System account running the Process, or null."
-          },
-          "observed_at": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "date-time",
-            "description": "UTC timestamp when the runtime was last observed, or null."
-          },
-          "runtime_error_code": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Last runtime error code, or null."
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

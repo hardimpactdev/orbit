@@ -265,14 +265,17 @@ struct ActionBody {
 }
 
 /// Debugging: sends the agent an action (such as `ping`) as Operation `node.action`.
-/// Kinds with their own endpoint are refused so the Gateway's records stay right.
+/// Kinds with their own endpoint are refused so the Gateway's records stay right; Process
+/// actions also carry environment secrets, which an Operation input would show.
 async fn run_action(
     State(state): State<AppState>,
     Path(node): Path<String>,
     body: Result<Json<ActionBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    if [action::NODE_REMOVE, action::ROLE_ADD, action::ROLE_REMOVE].contains(&body.kind.as_str()) {
+    if [action::NODE_REMOVE, action::ROLE_ADD, action::ROLE_REMOVE].contains(&body.kind.as_str())
+        || body.kind.starts_with("process.")
+    {
         return Err(ApiError::validation(format!(
             "{} has its own endpoint",
             body.kind

@@ -24,6 +24,9 @@ pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long the Gateway waits for an Instance phase: a container copy or image start, a checkout, or the setup steps
 /// (at most 540 s together, as Orbit bounds them).
 pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long the Gateway waits for a Process unit change: systemd may wait out a unit's stop
+/// timeout before it starts it again.
+pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
@@ -34,6 +37,11 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_START
         | action::INSTANCE_SEED
         | action::INSTANCE_DESTROY => INSTANCE_ACTION_TIMEOUT,
+        action::PROCESS_CREATE
+        | action::PROCESS_START
+        | action::PROCESS_STOP
+        | action::PROCESS_RESTART
+        | action::PROCESS_DESTROY => PROCESS_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -48,9 +56,17 @@ pub mod kind {
     pub const ROLE_ADD: &str = "node.role_add";
     pub const ROLE_REMOVE: &str = "node.role_remove";
     pub const ACTION: &str = "node.action";
+    pub const PROCESS_CREATE: &str = "process.create";
+    pub const PROCESS_START: &str = "process.start";
+    pub const PROCESS_STOP: &str = "process.stop";
+    pub const PROCESS_RESTART: &str = "process.restart";
+    pub const PROCESS_DESTROY: &str = "process.destroy";
+    pub const PROCESS_INSTALL_INSTANCE_DEFINITIONS: &str = "process.install_instance_definitions";
 }
 
 pub type JobResult = Result<Value, String>;
+
+pub mod processes;
 
 /// Records a running Operation and spawns `job` for it.
 pub fn start<Fut>(
@@ -63,6 +79,19 @@ pub fn start<Fut>(
 where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
+    let op = record(&state.db.lock().unwrap(), node, kind, input)?;
+    run(state, op.clone(), job);
+    Ok(op)
+}
+
+/// Records a running Operation on `conn`, so a caller can check and record under one lock.
+/// [`run`] then starts its job.
+pub fn record(
+    conn: &rusqlite::Connection,
+    node: &str,
+    kind: &str,
+    input: Value,
+) -> rusqlite::Result<Operation> {
     let op = Operation {
         id: Uuid::new_v4(),
         node: node.into(),
@@ -74,9 +103,16 @@ where
         created_at: Utc::now(),
         finished_at: None,
     };
-    db::insert_operation(&state.db.lock().unwrap(), &op)?;
-    spawn(state, op.clone(), job(state.clone()));
+    db::insert_operation(conn, &op)?;
     Ok(op)
+}
+
+/// Spawns the job of an Operation [`record`] stored.
+pub fn run<Fut>(state: &AppState, op: Operation, job: impl FnOnce(AppState) -> Fut)
+where
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    spawn(state, op, job(state.clone()));
 }
 
 fn spawn(
@@ -123,6 +159,7 @@ pub fn resume(state: &AppState) -> rusqlite::Result<()> {
             instances::interrupted(&conn, &op)?;
         }
     }
+    db::processes::fail_unfinished(&state.db.lock().unwrap(), Utc::now())?;
     Ok(())
 }
 
@@ -130,7 +167,7 @@ pub fn is_online(last_seen: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     last_seen.is_some_and(|seen| (now - seen).num_seconds() < ONLINE_WINDOW_SECS)
 }
 
-fn db_err(err: rusqlite::Error) -> String {
+pub(crate) fn db_err(err: rusqlite::Error) -> String {
     tracing::error!(%err, "database error in operation");
     "database error".into()
 }
@@ -218,7 +255,7 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
-fn require_online(state: &AppState, node: &str) -> Result<(), String> {
+pub(crate) fn require_online(state: &AppState, node: &str) -> Result<(), String> {
     match load_node(state, node)? {
         None => Err(format!("node {node} not found")),
         Some(n) if !is_online(n.last_seen, Utc::now()) => Err(format!("node {node} is offline")),
@@ -282,5 +319,10 @@ mod tests {
             action_timeout(action::INSTANCE_RUN_STEPS),
             INSTANCE_ACTION_TIMEOUT
         );
+        assert_eq!(
+            action_timeout(action::PROCESS_RESTART),
+            PROCESS_ACTION_TIMEOUT
+        );
+        assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
     }
 }

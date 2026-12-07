@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use super::router;
 use crate::{AppState, db};
 
-pub(super) async fn state() -> AppState {
+pub(crate) async fn state() -> AppState {
     // No server listens here; the client keeps retrying in the background.
     let nats = async_nats::ConnectOptions::new()
         .retry_on_initial_connect()
@@ -32,7 +32,7 @@ pub(super) async fn state() -> AppState {
     }
 }
 
-pub(super) async fn call(
+pub(crate) async fn call(
     state: &AppState,
     method: Method,
     uri: &str,
@@ -378,6 +378,16 @@ async fn debug_action_refuses_kinds_with_own_endpoint() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    for kind in ["process.create", "process.logs"] {
+        let (status, _) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/actions",
+            Some(json!({"kind": kind, "params": {"environment": {"A": "secret"}}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
+    }
 }
 
 #[tokio::test]

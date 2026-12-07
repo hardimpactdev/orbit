@@ -5,18 +5,14 @@ openapi: "/openapi.json POST /api/v1/processes/{process}/stop"
 description: "Stop a Process and set its desired state to stopped."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**:
-  1. Checks that the Process exists, is not busy with another Operation, and is not required by an attached Instance service.
-  2. Starts a `process.stop` Operation and returns HTTP `202 Accepted`.
-  3. Sends a signed stop action over NATS to `orbit-agent`, stops the unit or container on the target Instance or node, and records `desired_state` as `stopped`.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+1. The Gateway checks that the Process exists and that no other Operation holds it.
+2. It starts a `process.stop` Operation and answers `202 Accepted`.
+3. The node's `orbit-agent` stops and disables the unit (`systemctl disable --now`), so it stays stopped after a reboot. It acts only on the unit that carries the Process's marker; a Process without a unit fails with `process.not_found`.
+4. On success the Gateway records `desired_state` as `stopped` and stores the unit state the agent reports in `runtime_status`. On failure both stay as they were.
+
+Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -35,5 +31,5 @@ description: "Stop a Process and set its desired state to stopped."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
-| `409` | `process.node_service_endpoint_in_use` | An Instance uses this Process as a node service; detach it first. |
+| `422` | `validation_failed` | The `process` path parameter is not a positive integer. |
 | `500` | `internal` | Internal database error. |

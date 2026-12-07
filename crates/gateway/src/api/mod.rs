@@ -5,12 +5,13 @@ mod gateway;
 mod instances;
 mod nodes;
 mod operations;
+mod processes;
 mod projects;
 mod routes;
 mod websockets;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use axum::{
     Json, Router,
@@ -32,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .merge(gateway::routes())
         .merge(nodes::routes())
         .merge(operations::routes())
+        .merge(processes::routes())
         .merge(projects::routes())
         .merge(instances::routes())
         .merge(routes::routes())

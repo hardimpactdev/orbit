@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 pub mod databases;
 pub mod instances;
+pub mod processes;
 pub mod projects;
 pub mod routes;
 pub mod websockets;
@@ -176,6 +177,25 @@ const MIGRATIONS: &[&str] = &[
         credential_generation INTEGER NOT NULL,
         created_at            TEXT NOT NULL
     );",
+    // Processes: running units on a node, owned by an Instance or (instance_id null) by the
+    // node itself. A removed node or Instance takes its Process records with it.
+    "CREATE TABLE processes (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        node               TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+        instance_id        INTEGER REFERENCES instances (id) ON DELETE CASCADE,
+        project_process_id TEXT REFERENCES project_processes (id) ON DELETE SET NULL,
+        name               TEXT NOT NULL,
+        runtime            TEXT NOT NULL,
+        spec               TEXT NOT NULL,
+        desired_state      TEXT NOT NULL,
+        status             TEXT NOT NULL,
+        runtime_status     TEXT,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX processes_node_name ON processes (node, name) WHERE instance_id IS NULL;
+    CREATE UNIQUE INDEX processes_instance_name ON processes (instance_id, name)
+        WHERE instance_id IS NOT NULL;",
 ];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {

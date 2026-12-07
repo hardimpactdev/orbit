@@ -2,23 +2,18 @@
 title: "process:destroy"
 sidebarTitle: "process:destroy"
 openapi: "/openapi.json DELETE /api/v1/processes/{process}"
-description: "Stop and remove a Process from its Instance or node."
+description: "Stop and remove a Process and its unit."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body** (optional):
-  - `instance_id`: numeric ID of the owning Instance; required when destroying a container Instance Process to confirm the target.
+- **Request body** (optional): `{"instance_id": n}`. An Instance's Process requires it to confirm the owner; a node's Process refuses it.
 - **Execution**:
-  1. Checks that the Process exists, matches `instance_id` when required, is not owned by a managed database server, and is not busy with another Operation.
-  2. Starts a `process.destroy` Operation and returns HTTP `202 Accepted`.
-  3. Sends signed actions over NATS to `orbit-agent` to stop and remove the unit or container, then deletes the Process record.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. The Gateway checks the Process exists, `instance_id` matches its owner, and no other Operation holds it.
+  2. It starts a `process.destroy` Operation and answers `202 Accepted`.
+  3. The node's `orbit-agent` stops and disables the unit, deletes it and its environment file, and reloads systemd. A Process whose unit is already gone (such as one whose create failed) succeeds with `removed: false`.
+  4. On success the Gateway deletes the Process record. On failure the record stays.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -37,7 +32,6 @@ description: "Stop and remove a Process from its Instance or node."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `409` | `operation.target_busy` | Another Operation already holds this Process. |
-| `409` | `process.instance_mismatch` | `instance_id` does not match the Instance that owns this Process. |
-| `409` | `process.required_by_database_server` | A managed database server owns this Process; remove the database server instead. |
-| `422` | `validation_failed` | `instance_id` is missing when required or invalid. |
+| `409` | `process.instance_mismatch` | `instance_id` does not name the Process's owner. |
+| `422` | `validation_failed` | `instance_id` is missing for an Instance's Process, or the body or path is invalid. |
 | `500` | `internal` | Internal database error. |

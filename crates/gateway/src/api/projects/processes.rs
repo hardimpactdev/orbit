@@ -267,7 +267,7 @@ fn refuse_redacted(v: &Value, path: &str) -> ApiResult<()> {
 
 // ---- validation ----
 
-fn valid_name(n: &str) -> bool {
+pub(crate) fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
     (1..=63).contains(&b.len())
         && b.iter()
@@ -276,16 +276,16 @@ fn valid_name(n: &str) -> bool {
         && b[b.len() - 1] != b'-'
 }
 
-fn has_line_break_or_nul(s: &str) -> bool {
+pub(crate) fn has_line_break_or_nul(s: &str) -> bool {
     s.contains(['\0', '\r', '\n'])
 }
 
 /// An absolute path without `..` segments, NUL or line breaks.
-fn valid_absolute_path(s: &str) -> bool {
+pub(crate) fn valid_absolute_path(s: &str) -> bool {
     s.starts_with('/') && !has_line_break_or_nul(s) && !s.split('/').any(|seg| seg == "..")
 }
 
-fn valid_env_name(n: &str) -> bool {
+pub(crate) fn valid_env_name(n: &str) -> bool {
     let mut chars = n.chars();
     chars
         .next()
@@ -351,12 +351,9 @@ fn valid_volume_target(s: &str) -> bool {
 
 /// Canonical absolute paths: unique, no `.`/`..`/empty segments, no trailing `/`, no
 /// control characters, at most 4096 bytes each and 64 in all.
-fn check_mount_paths(e: &mut Errors, v: &Value) {
+pub(crate) fn check_mount_paths(e: &mut Errors, field: &str, v: &Value) {
     let Some(paths) = v.as_array().filter(|p| p.len() <= 64) else {
-        e.add(
-            "spec.required_mount_paths",
-            "must be a list of at most 64 unique absolute paths",
-        );
+        e.add(field, "must be a list of at most 64 unique absolute paths");
         return;
     };
     let mut seen = Vec::new();
@@ -371,13 +368,13 @@ fn check_mount_paths(e: &mut Errors, v: &Value) {
         });
         if !ok {
             e.add(
-                "spec.required_mount_paths",
+                field,
                 "must be canonical absolute paths of at most 4096 bytes without control characters",
             );
             return;
         }
         if seen.contains(&p) {
-            e.add("spec.required_mount_paths", "must be unique");
+            e.add(field, "must be unique");
             return;
         }
         seen.push(p);
@@ -604,7 +601,7 @@ fn validate_spec(
         }
     }
     if let Some(v) = spec.get("required_mount_paths") {
-        check_mount_paths(e, v);
+        check_mount_paths(e, "spec.required_mount_paths", v);
     }
     if spec.contains_key("preset_version") && !spec.contains_key("preset") {
         e.add("spec.preset", "is required with preset_version");

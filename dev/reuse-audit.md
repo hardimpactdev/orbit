@@ -110,7 +110,7 @@ Verdicts: **port as is** (copy the code with at most a shim), **adapt** (take th
 
 1. `crates:incus` → `crates/incus`. Replace the `incus` command calls in `executor/instance/{mod,incus}.rs` and `roles/instances.rs`.
 2. `crates:host` (`dotenv`, `file`, `fs`, `unit`, `unit_once`, `package`, `probe`, `postgres`, `lock`) → `crates/host`, with a small `relay`/`seal` shim. Make `roles/runner.rs` steps call it.
-3. `agent:commands/processes.rs`, `crates:host/src/unit_once.rs` and `agent:logs/journalctl.rs` → `executor/process/`. This covers the unbuilt slice 2 `process:*` family.
+3. Done: `agent:commands/processes.rs` (systemd part), `agent:logs/journalctl.rs` (one-shot read) and `gw:process_admission/node.rs` (`render`) → `agent/src/executor/process/`. `crates:host/src/unit_once.rs` was left out: its at-most-once order journal, Incus `at` and parity reads belong to the signed-order executor that Omega does not have.
 4. `crates:git` (`fetch`, `checkout`) → `crates/git`, used by `executor/instance/mod.rs` and `instance:deploy`.
 5. `crates:docker` → `crates/docker`, used by `roles/database.rs` and `executor/database.rs`.
 6. `crates:host/src/dotenv.rs` → the Instance `.env` writes for `instance:database:add`, `instance:websocket:add` and `env:update`.

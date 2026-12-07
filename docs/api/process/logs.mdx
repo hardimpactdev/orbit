@@ -2,22 +2,18 @@
 title: "process:logs"
 sidebarTitle: "process:logs"
 openapi: "/openapi.json GET /api/v1/processes/{process}/logs"
-description: "Read recent redacted log lines from a Process."
+description: "Read a Process's newest journal entries, with its secrets redacted."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
+Use `process:logs` to read what a Process wrote recently without SSH access to its node. It starts no Operation.
 
 ## Behavior
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Query parameters**:
-  - `lines`: optional integer from `1` to `1000` (default `100`) specifying how many trailing log lines to read.
+- **Query parameters**: `lines`, 1 to 1000 (default 100): how many journal entries to read.
 - **Execution**:
-  1. Looks up the Process by numeric ID.
-  2. Sends a signed log-read request over NATS to `orbit-agent` on the Process's node to fetch the trailing lines from the service unit or container.
-  3. Redacts stored environment secret values before returning HTTP `200 OK` with `id`, `name`, `lines`, and `logs`. Starts no Operation.
+  1. The Gateway looks up the Process and asks the `orbit-agent` on its node for the unit's newest entries.
+  2. The agent reads them from the journal, newest first. It cuts any entry at 256 KiB, marked `[orbit] message cut at 256 KiB`, and stops after 1 MiB in all.
+  3. The Gateway replaces each stored environment value of 8 or more bytes with `[REDACTED]`, except values of common Laravel setting keys such as `APP_ENV`, then answers `200 OK` with `id`, `name`, `lines`, and `logs`.
 
 ## Flow
 
@@ -35,5 +31,7 @@ description: "Read recent redacted log lines from a Process."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
-| `422` | `validation_failed` | `lines` is outside 1 to 1000. |
-| `500` | `internal` | Internal Gateway or agent error. |
+| `422` | `validation_failed` | `lines` is outside 1 to 1000, or the path is invalid. |
+| `502` | `process.logs_failed` | The agent could not read the logs, such as when the Process has no unit. |
+| `503` | `node.unavailable` | The Process's node is offline or not connected. |
+| `500` | `internal` | Internal database error. |

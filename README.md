@@ -61,6 +61,16 @@ curl -H "$A" -H "$J" -d '{"kind":"ping"}' $B/nodes/local/actions   # debugging
 curl -X DELETE -H "$A" $B/nodes/local
 ```
 
+Processes are systemd units on a node, created and controlled through Operations:
+
+```sh
+curl -H "$A" -H "$J" -d '{"target_type":"node","target_id":"local","name":"ticker","runtime":"systemd","command":["/bin/sh","-c","while :; do date; sleep 1; done"]}' $B/processes
+curl -H "$A" "$B/processes?target_type=node&target_id=local"
+curl -X POST -H "$A" $B/processes/1/restart   # also start, stop
+curl -H "$A" "$B/processes/1/logs?lines=20"
+curl -X DELETE -H "$A" $B/processes/1
+```
+
 Roles are gateway, app-dev, app-prod, database and websocket. In slice 1, the agent only acknowledges `role.add` and `role.remove`. `node.remove` sends the agent `node.remove`; under systemd the agent then stops and disables its unit (`ORBIT_AGENT_UNIT`), and outside systemd it keeps running.
 
 To add an agent action, write one function in `crates/agent/src/executor/` and add one arm to `executor::dispatch`. Role installs go in `crates/agent/src/executor/role.rs`.

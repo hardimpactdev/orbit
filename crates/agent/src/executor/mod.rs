@@ -8,6 +8,7 @@ mod instance;
 mod node_remove;
 mod ping;
 mod process;
+pub mod processes;
 mod role;
 pub mod roles;
 mod route;
@@ -45,6 +46,12 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_START => instance::start(ctx, &req.params),
         action::INSTANCE_SEED => instance::seed(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
+        action::PROCESS_CREATE => processes::create_action(ctx, &req.params),
+        action::PROCESS_START => processes::start_action(ctx, &req.params),
+        action::PROCESS_STOP => processes::stop_action(ctx, &req.params),
+        action::PROCESS_RESTART => processes::restart_action(ctx, &req.params),
+        action::PROCESS_DESTROY => processes::destroy_action(ctx, &req.params),
+        action::PROCESS_LOGS => processes::logs_action(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {

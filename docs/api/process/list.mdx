@@ -2,22 +2,33 @@
 title: "process:list"
 sidebarTitle: "process:list"
 openapi: "/openapi.json GET /api/v1/processes"
-description: "List running Processes for an Instance or node."
+description: "List the Processes of a node or Instance."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
+Use `process:list` to see an owner's Processes with what Orbit intends for each and what the agent last reported. It reads only the Gateway's records: it contacts no node and starts no Operation.
 
-## Behavior
+## Query parameters
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads Process records from SQLite for the requested owner (`target_type` and `target_id`). Makes no node contact and starts no Operation.
-- **Query parameters**:
-  - `target_type`: required owner kind (`instance` or `node`).
-  - `target_id`: required numeric ID of the owning Instance or node.
-- **Response**: Returns each Process with its `desired_state` (`running` or `stopped`), lifecycle `status`, observed `runtime_status`, resource usage (`cpu`, `memory_bytes`), and `runtime_config`. Values inside `runtime_config.environment` are always redacted as `[REDACTED]`.
-- **Instance templates**: When an Instance is created, Orbit installs matching [Project processes](/concepts/processes#project-processes) onto the Instance (`process.install_instance_definitions`, installing an Instance's Project processes), which then appear here as individual Processes.
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `target_type` | yes | `node` or `instance`. |
+| `target_id` | yes | The node name, or the numeric Instance ID. |
+| `limit` | no | Page size, 1 to 200 (default 50). |
+| `cursor` | no | `meta.next_cursor` from the previous page. |
+
+## Response
+
+Processes come ordered by ID. Each has:
+
+| Field | Description |
+| --- | --- |
+| `id`, `name`, `node`, `runtime` | The Process, its node, and `systemd`. |
+| `instance_id` | The owning Instance, or `null` for a node's own Process. |
+| `project_process_id` | The [Project process](/concepts/processes#project-processes) it was installed from, or `null`. |
+| `desired_state` | `running` or `stopped`. |
+| `status` | `creating`, `active`, or `failed`. |
+| `runtime_status` | The unit state from the last action, such as `active` or `inactive`, or `null`. |
+| `runtime_config` | The stored command, working directory, environment, restart policy, mount paths, and user. Environment values are always `[REDACTED]`. |
 
 ## Flow
 
@@ -34,6 +45,6 @@ description: "List running Processes for an Instance or node."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | The requested Instance or node does not exist. |
-| `422` | `validation_failed` | `target_type` or `target_id` is missing or invalid. |
+| `404` | `not_found` | The node or Instance does not exist. |
+| `422` | `validation_failed` | `target_type`, `target_id`, `limit`, or `cursor` is missing or invalid. |
 | `500` | `internal` | Internal database error. |

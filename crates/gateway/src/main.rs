@@ -4,6 +4,7 @@ mod api;
 mod db;
 mod heartbeats;
 mod operations;
+mod redact;
 mod secret;
 
 use std::sync::{Arc, Mutex};

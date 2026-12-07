@@ -2,37 +2,47 @@
 title: "process:create"
 sidebarTitle: "process:create"
 openapi: "/openapi.json POST /api/v1/processes"
-description: "Create an individual Process on an Instance or node."
+description: "Install a systemd service unit as a Process on a node."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
+Use `process:create` to run one long-lived command as a systemd service on a node. Orbit renders the unit, checks it with `systemd-analyze verify`, installs it, and starts it unless you send `start: false`.
 
-## Behavior
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"target_type":"node","target_id":"node-1","name":"queue","runtime":"systemd",
+       "command":["/usr/bin/php","/srv/app/artisan","queue:work"],
+       "environment":{"QUEUE_TOKEN":"..."}}' \
+  https://gateway.example/api/v1/processes
+```
 
-- **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body**:
-  - `target_type`: required, `instance` or `node`.
-  - `target_id`: required numeric ID of the owning Instance or node.
-  - `name`: required, 1 to 63 lowercase letters, digits, or inner hyphens.
-  - `runtime`: required, `systemd` or `docker`.
-  - `command`: required list of 1 to 64 argument strings.
-  - `image`: container image reference; required for `docker`, disallowed for `systemd`.
-  - `working_directory`: optional absolute path without `..` segments.
-  - `environment`: optional map of up to 100 environment variables. Values are stored as secrets and redacted in read responses.
-  - `ports`: optional list of up to 100 `[ip:]host:container[/tcp|udp]` port mappings (`docker` only).
-  - `volumes`: optional list of up to 100 `{source, target, read_only}` mount objects (`docker` only).
-  - `user`: optional non-root system user for a node `systemd` Process.
-  - `preset`: optional development preset name.
-  - `required_mount_paths`: optional list of up to 64 required mount paths.
-  - `start`: optional boolean; when `true`, starts the Process after creating it.
-  - `keep_alive`: optional boolean; keeps the Process running during idle periods.
-- **Execution**:
-  1. Validates the request and checks that the target supports the requested runtime and is not busy.
-  2. Starts a `process.create` Operation and returns HTTP `202 Accepted`.
-  3. Sends signed actions over NATS to `orbit-agent` to install the service unit or container on the target and start it when requested. For Project-wide templates copied onto every new Instance, define [Project processes](/api/project-process/create) instead; Orbit runs installing an Instance's Project processes (`process.install_instance_definitions`) automatically on Instance creation.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+## Request body
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `target_type` | yes | `node`. A single Process inside an Instance container is not supported yet: `instance` answers `422 process.target_unsupported`. |
+| `target_id` | yes | The node name. |
+| `name` | yes | 1 to 63 lowercase letters, digits, or inner hyphens. Unique per owner. |
+| `runtime` | yes | `systemd`. Docker Processes are not supported yet and answer `422 process.target_unsupported`. |
+| `command` | yes | 1 to 64 argument strings without line breaks, starting with an absolute path. |
+| `working_directory` | no | Absolute path without `..` segments. Defaults to the home folder of the unit's account. |
+| `environment` | no | Up to 100 variables. Orbit writes them to a root-only file on the node, never into the unit, and redacts them in every answer. |
+| `restart_policy` | no | `never`, `on-failure`, `always` (default), or `unless-stopped` (same as `always`). |
+| `required_mount_paths` | no | Up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
+| `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account. |
+| `start` | no | `true` (default) starts and enables the unit. `false` installs it stopped and disabled. |
+
+`image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`.
+
+## What happens
+
+1. The Gateway validates the body, checks that the owner exists and has no Process with this name, and records the Process as `creating`.
+2. It starts a `process.create` Operation and answers `202 Accepted`. The Operation input holds the Process ID (`input.process`) but no environment values.
+3. The node's `orbit-agent` renders the unit, writes a candidate, and verifies it with `systemd-analyze verify`. It then publishes the unit, reloads systemd, and sets the desired state. If the unit does not start, the agent removes it again.
+4. On success the Process becomes `active` and its `runtime_status` shows the unit state. On failure it becomes `failed`; [`process:destroy`](/api/process/destroy) removes it.
+
+The agent never touches a unit that lacks the Process's `X-Orbit-Process-ID` marker. If the account in `user` does not exist on the node, the Operation fails with `process.invalid`.
+
+Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -46,7 +56,7 @@ description: "Create an individual Process on an Instance or node."
 
 ### process.install_instance_definitions
 
-When Orbit creates an Instance, the Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`) to install every matching [Project process](/concepts/processes#project-processes) onto that Instance.
+`process.install_instance_definitions` creates one Process per [Project process](/concepts/processes#project-processes) whose environments include the Instance's environment, in name order, and installs and starts each. A rerun installs the same Processes again without changing them, and a matching Docker Project process refuses the whole install before anything changes. Instance creation does not run it yet: today [`instance:create`](/api/instance/create) installs the development Project processes inside the container itself, without Process records.
 
 <div className="flow-at" data-chart="process/install-instance-definitions"></div>
 
@@ -61,9 +71,8 @@ When Orbit creates an Instance, the Gateway runs installing an Instance's Projec
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | The target Instance or node does not exist. |
-| `409` | `operation.target_busy` | Another Operation already holds this target. |
-| `409` | `process.name_taken` | Another Process on this target already uses this name. |
+| `404` | `not_found` | The target node does not exist. |
+| `409` | `process.name_taken` | Another Process of this owner already uses this name. |
 | `422` | `validation_failed` | One or more body fields are invalid. |
-| `422` | `process.target_unsupported` | The target cannot run a Process with this runtime. |
+| `422` | `process.target_unsupported` | The runtime is `docker`, or the target is an Instance. |
 | `500` | `internal` | Internal database error. |

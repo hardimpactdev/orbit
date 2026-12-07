@@ -63,6 +63,19 @@ pub mod action {
     pub const INSTANCE_SEED: &str = "instance.seed";
     /// Params `{"instance_id"}`. Deletes the Instance's container and the node's mirror of its repository.
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
+    /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
+    /// a Process's systemd unit, then starts it or leaves it stopped.
+    pub const PROCESS_CREATE: &str = "process.create";
+    /// Params `{"process_id", "name"}`. Starts and enables the Process's unit.
+    pub const PROCESS_START: &str = "process.start";
+    /// Params `{"process_id", "name"}`. Stops and disables the Process's unit.
+    pub const PROCESS_STOP: &str = "process.stop";
+    /// Params `{"process_id", "name"}`. Restarts the Process's unit.
+    pub const PROCESS_RESTART: &str = "process.restart";
+    /// Params `{"process_id", "name"}`. Stops and deletes the Process's unit.
+    pub const PROCESS_DESTROY: &str = "process.destroy";
+    /// Params `{"process_id", "name", "lines"}`. The unit's newest journal entries.
+    pub const PROCESS_LOGS: &str = "process.logs";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.

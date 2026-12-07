@@ -5,8 +5,8 @@
 //! minus task, maintenance, review-and-merge, container and engine settings. Projects are
 //! Gateway records only: no Node contact and no Operation.
 
-mod processes;
-pub(super) mod rules;
+pub(crate) mod processes;
+pub(crate) mod rules;
 
 #[cfg(test)]
 mod tests;

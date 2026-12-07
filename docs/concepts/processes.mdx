@@ -45,13 +45,13 @@ Editing or deleting a Project process updates the template for future Instances 
 ## How Project processes are installed on Instances
 
 <Note>
-  **Being built:** Installing Project processes onto Instances and controlling individual Processes (`process:*`) are under active development.
+  **Being built:** `process:*` runs `systemd` Processes on nodes (`target_type: node`). Instance creation installs the development Project processes inside the container without Process records; joining it to `process.install_instance_definitions` and Docker Processes come later.
 </Note>
 
 When Orbit creates an Instance on an `app-dev` or `app-prod` node, it reads the Project's process templates and filters them to match the Instance's environment:
 
 1. **Match environment.** Development Instances on `app-dev` receive templates that include `development`; production Instances on `app-prod` receive templates that include `production`.
-2. **Install units.** The Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`), sending `orbit-agent` the matching templates so it renders and installs one managed service unit per template inside the Instance container.
+2. **Install units.** The Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`), which records one Process per matching template and has `orbit-agent` render, verify, install, and start its systemd unit. A matching Docker template refuses the install before anything changes.
 3. **Wire environment.** Each unit runs inside the Instance with access to the Instance's `.env` configuration (including attached database and websocket keys).
 4. **Track independently.** Every installed unit becomes a Process record owned by that Instance. You can inspect its logs, stop it, or start it individually, and [`instance:destroy`](/api/instance/destroy) removes it when the Instance is deleted.
 
@@ -61,12 +61,12 @@ Each running Process on an Instance is managed through the `process:*` endpoints
 
 | Endpoint | Operation kind | Purpose |
 | --- | --- | --- |
-| [`process:list`](/api/process/list) | — | List Processes (filterable by Instance) with desired state and live status. |
-| [`process:create`](/api/process/create) | `process.create` | Create an individual Process directly on an Instance. |
+| [`process:list`](/api/process/list) | — | List a node's or Instance's Processes with desired state and last observed status. |
+| [`process:create`](/api/process/create) | `process.create` | Install a systemd unit as a Process on a node or Instance. |
 | [`process:start`](/api/process/start) | `process.start` | Start a stopped Process and set its desired state to `running`. |
 | [`process:stop`](/api/process/stop) | `process.stop` | Stop a running Process and set its desired state to `stopped`. |
 | [`process:restart`](/api/process/restart) | `process.restart` | Run `process:restart` to cycle a Process and set its desired state to `running`. |
-| [`process:logs`](/api/process/logs) | — | Read recent log lines from a Process without needing SSH access. |
+| [`process:logs`](/api/process/logs) | — | Read a Process's newest journal entries, with its secrets redacted, without SSH access. |
 | [`process:destroy`](/api/process/destroy) | `process.destroy` | Stop the unit, remove it from the Instance, and delete the Process record. |
 
 To pick up new configuration or code changes in a running worker, call [`process:restart`](/api/process/restart) or reload it during [`instance:deploy`](/api/instance/deploy).
@@ -76,7 +76,7 @@ To pick up new configuration or code changes in a running worker, call [`process
 Orbit tracks two separate facts for every Process:
 
 - **Desired state** (`running` or `stopped`): What Orbit intends for the Process, stored in the Gateway.
-- **Live status**: What `orbit-agent` currently observes inside the Instance (for example active, inactive, or failed).
+- **Runtime status**: The unit state `orbit-agent` reported after the last action (for example `active`, `inactive`, or `failed`).
 
 Keeping intent separate from observation makes it clear to both humans and coding agents when a Process crashed versus when it was intentionally stopped.
 

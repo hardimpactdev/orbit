@@ -1,0 +1,550 @@
+//! Process routes: running units on a node, owned by an Instance or by the node itself.
+//!
+//! State changes answer 202 with an Operation; process:list reads only the Gateway's records
+//! and process:logs asks the agent directly. Environment values are secrets: answers show them
+//! as `[REDACTED]`, Operation inputs leave them out, and logs have them replaced.
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    http::StatusCode,
+    response::Response,
+    routing::{get, post},
+};
+use chrono::Utc;
+use orbit_proto::action;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit,
+    projects::{
+        processes::{
+            StrictValue, check_mount_paths, has_line_break_or_nul, valid_absolute_path,
+            valid_env_name, valid_name,
+        },
+        rules::Errors,
+    },
+};
+use crate::{
+    AppState,
+    db::{
+        self,
+        processes::{self as pdb, NewProcess, Owner, Process},
+    },
+    operations::{self, kind, processes as jobs},
+    redact,
+};
+
+const BODY_KEYS: &[&str] = &[
+    "target_type",
+    "target_id",
+    "name",
+    "runtime",
+    "command",
+    "image",
+    "working_directory",
+    "environment",
+    "ports",
+    "volumes",
+    "restart_policy",
+    "required_mount_paths",
+    "user",
+    "start",
+];
+
+const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
+
+/// The most lines one process:logs read returns, and the default.
+const MAX_LOG_LINES: u32 = 1000;
+const DEFAULT_LOG_LINES: u32 = 100;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/processes", get(list).post(create))
+        .route("/processes/{process}", axum::routing::delete(destroy))
+        .route("/processes/{process}/start", post(start))
+        .route("/processes/{process}/stop", post(stop))
+        .route("/processes/{process}/restart", post(restart))
+        .route("/processes/{process}/logs", get(logs))
+}
+
+/// The Process as the API shows it, with environment values redacted.
+fn view(p: Process) -> Value {
+    let mut config = p.spec;
+    if let Some(Value::Object(env)) = config.get_mut("environment") {
+        for v in env.values_mut() {
+            *v = json!(redact::REDACTED);
+        }
+    }
+    json!({
+        "id": p.id,
+        "node": p.node,
+        "instance_id": p.instance_id,
+        "project_process_id": p.project_process_id,
+        "name": p.name,
+        "runtime": p.runtime,
+        "desired_state": p.desired_state,
+        "status": p.status,
+        "runtime_status": p.runtime_status,
+        "runtime_config": config,
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+    })
+}
+
+fn process_id(raw: &str) -> ApiResult<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::validation("process: must be a positive integer"))
+}
+
+fn find(conn: &rusqlite::Connection, id: i64) -> ApiResult<Process> {
+    pdb::get_process(conn, id)?
+        .ok_or_else(|| ApiError::not_found(format!("process {id} not found")))
+}
+
+fn busy() -> ApiError {
+    ApiError::conflict(
+        "operation.target_busy",
+        "another Operation already holds this Process",
+    )
+}
+
+/// Resolves an owner to its node; an unknown owner is 404.
+fn owner_node(conn: &rusqlite::Connection, owner: &Owner) -> ApiResult<String> {
+    match owner {
+        Owner::Node(n) => db::get_node(conn, n)?
+            .map(|n| n.name)
+            .ok_or_else(|| ApiError::not_found(format!("node {n} not found"))),
+        Owner::Instance(i) => pdb::instance_node(conn, *i)?
+            .ok_or_else(|| ApiError::not_found(format!("instance {i} not found"))),
+    }
+}
+
+/// `target_type` and `target_id`: a node by name, or an Instance by numeric id.
+fn parse_owner(
+    e: &mut Errors,
+    target_type: Option<&Value>,
+    target_id: Option<&Value>,
+) -> Option<Owner> {
+    match target_type.and_then(Value::as_str) {
+        Some("node") => match target_id {
+            Some(Value::String(n)) if !n.is_empty() => Some(Owner::Node(n.clone())),
+            _ => {
+                e.add("target_id", "is required: the node name");
+                None
+            }
+        },
+        Some("instance") => match target_id.and_then(Value::as_i64).filter(|i| *i > 0) {
+            Some(i) => Some(Owner::Instance(i)),
+            None => {
+                e.add("target_id", "is required: the numeric Instance id");
+                None
+            }
+        },
+        _ => {
+            e.add("target_type", "is required and must be instance or node");
+            None
+        }
+    }
+}
+
+// ---- list ----
+
+#[derive(Deserialize)]
+struct ListQuery {
+    target_type: Option<String>,
+    target_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let limit = page_limit(q.limit)?;
+    let mut e = Errors::default();
+    let target_id = q.target_id.map(|t| match t.parse::<i64>() {
+        Ok(n) if q.target_type.as_deref() == Some("instance") => json!(n),
+        _ => json!(t),
+    });
+    let owner = parse_owner(
+        &mut e,
+        q.target_type.map(Value::String).as_ref(),
+        target_id.as_ref(),
+    );
+    e.finish()?;
+    let owner = owner.expect("validated");
+    let after = match q.cursor.as_deref() {
+        None => None,
+        Some(c) => Some(
+            decode_cursor(c)?
+                .parse::<i64>()
+                .map_err(|_| ApiError::validation("invalid cursor"))?,
+        ),
+    };
+    let conn = state.db.lock().unwrap();
+    owner_node(&conn, &owner)?;
+    let mut rows = pdb::list_processes(&conn, &owner, after, limit + 1)?;
+    let next = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last().map(|p| encode_cursor(&p.id.to_string()))
+    } else {
+        None
+    };
+    Ok(page(rows.into_iter().map(view).collect::<Vec<_>>(), next))
+}
+
+// ---- create ----
+
+/// A checked process:create body.
+struct CreateBody {
+    owner: Owner,
+    name: String,
+    spec: Map<String, Value>,
+    start: bool,
+}
+
+fn validate_create(body: Value) -> ApiResult<CreateBody> {
+    let Value::Object(body) = body else {
+        return Err(ApiError::validation(
+            "body: the request body must be a JSON object",
+        ));
+    };
+    if let Some(k) = body.keys().find(|k| !BODY_KEYS.contains(&k.as_str())) {
+        return Err(ApiError::validation(format!(
+            "{k}: is not a supported member"
+        )));
+    }
+    let mut e = Errors::default();
+    let owner = parse_owner(&mut e, body.get("target_type"), body.get("target_id"));
+    let name = body.get("name").and_then(Value::as_str);
+    if !name.is_some_and(valid_name) {
+        e.add(
+            "name",
+            "is required: 1 to 63 lowercase letters, digits or inner hyphens",
+        );
+    }
+    match body.get("runtime").and_then(Value::as_str) {
+        Some("systemd") => {}
+        Some("docker") => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "process.target_unsupported",
+                "docker Processes are not built yet; use runtime systemd",
+            ));
+        }
+        _ => e.add("runtime", "is required and must be systemd or docker"),
+    }
+    for key in DOCKER_ONLY {
+        if body.contains_key(*key) {
+            e.add(*key, "is allowed only for docker");
+        }
+    }
+    // instance.start installs an Instance's units inside its container from the Project
+    // processes; a single Process inside a container is not built yet.
+    if matches!(owner, Some(Owner::Instance(_))) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "process.target_unsupported",
+            "a Process inside an Instance container is not built yet; use target_type node",
+        ));
+    }
+    match body.get("command").and_then(Value::as_array) {
+        Some(c) if (1..=64).contains(&c.len()) => {
+            if !c.iter().all(|a| {
+                a.as_str()
+                    .is_some_and(|a| a.len() <= 4096 && !has_line_break_or_nul(a))
+            }) {
+                e.add(
+                    "command",
+                    "each argument must be a string of at most 4096 characters without line breaks",
+                );
+            }
+            if !c[0].as_str().is_some_and(|first| first.starts_with('/')) {
+                e.add("command.0", "the executable must be an absolute path");
+            }
+        }
+        _ => e.add("command", "is required: a list of 1 to 64 arguments"),
+    }
+    if let Some(v) = body.get("working_directory").filter(|v| !v.is_null())
+        && !v
+            .as_str()
+            .is_some_and(|s| s.len() <= 4096 && valid_absolute_path(s))
+    {
+        e.add(
+            "working_directory",
+            "must be an absolute path without .. segments, at most 4096 characters",
+        );
+    }
+    if let Some(env) = body.get("environment") {
+        match env.as_object() {
+            Some(env) if env.len() <= 100 => {
+                if !env.keys().all(|k| valid_env_name(k)) {
+                    e.add("environment", "contains an invalid variable name");
+                }
+                if !env.values().all(|v| {
+                    v.as_str()
+                        .is_some_and(|v| v.len() <= 4096 && !has_line_break_or_nul(v))
+                }) {
+                    e.add(
+                        "environment",
+                        "each value must be a string of at most 4096 characters without line breaks",
+                    );
+                }
+            }
+            Some(_) => e.add("environment", "must have at most 100 variables"),
+            None => e.add("environment", "must be an object"),
+        }
+    }
+    if let Some(p) = body.get("restart_policy").filter(|v| !v.is_null())
+        && !p
+            .as_str()
+            .is_some_and(|p| ["never", "on-failure", "always", "unless-stopped"].contains(&p))
+    {
+        e.add(
+            "restart_policy",
+            "must be never, on-failure, always or unless-stopped",
+        );
+    }
+    if let Some(v) = body.get("required_mount_paths") {
+        check_mount_paths(&mut e, "required_mount_paths", v);
+    }
+    if let Some(u) = body.get("user").filter(|v| !v.is_null())
+        && !u.as_str().is_some_and(valid_user)
+    {
+        e.add(
+            "user",
+            "must be an existing non-root account: a lowercase letter or _, then up to 31 lowercase letters, digits, _ or -",
+        );
+    }
+    let start = match body.get("start") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            e.add("start", "must be true or false");
+            false
+        }
+    };
+    e.finish()?;
+    let spec = jobs::SPEC_KEYS
+        .iter()
+        .filter_map(|k| {
+            body.get(*k)
+                .filter(|v| !v.is_null())
+                .map(|v| ((*k).to_owned(), v.clone()))
+        })
+        .collect();
+    Ok(CreateBody {
+        owner: owner.expect("validated"),
+        name: name.expect("validated").to_owned(),
+        spec,
+        start,
+    })
+}
+
+/// A system account name, never root. Same rule as the agent's renderer.
+fn valid_user(name: &str) -> bool {
+    name != "root"
+        && name.len() <= 32
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+async fn create(
+    State(state): State<AppState>,
+    body: Result<Json<StrictValue>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(StrictValue(body)) = body?;
+    let body = validate_create(body)?;
+    let (p, op) = {
+        let conn = state.db.lock().unwrap();
+        let node = owner_node(&conn, &body.owner)?;
+        if pdb::find_by_name(&conn, &body.owner, &body.name)?.is_some() {
+            return Err(ApiError::conflict(
+                "process.name_taken",
+                "another Process of this owner already uses this name",
+            ));
+        }
+        let (target_type, target_id, instance_id) = match &body.owner {
+            Owner::Node(n) => ("node", json!(n), None),
+            Owner::Instance(i) => ("instance", json!(i), Some(*i)),
+        };
+        let tx = conn.unchecked_transaction()?;
+        let p = pdb::insert_process(
+            &tx,
+            &NewProcess {
+                node: node.clone(),
+                instance_id,
+                project_process_id: None,
+                name: body.name,
+                runtime: "systemd".into(),
+                spec: body.spec,
+                desired_state: if body.start {
+                    jobs::RUNNING
+                } else {
+                    jobs::STOPPED
+                }
+                .into(),
+            },
+            Utc::now(),
+        )?;
+        let input = json!({
+            "process": p.id, "name": p.name, "target_type": target_type,
+            "target_id": target_id, "start": body.start,
+        });
+        let op = operations::record(&tx, &node, kind::PROCESS_CREATE, input)?;
+        tx.commit()?;
+        (p, op)
+    };
+    let start = body.start;
+    operations::run(&state, op.clone(), move |s| jobs::create(s, p.id, start));
+    Ok(accepted(op))
+}
+
+// ---- start, stop, restart, destroy ----
+
+/// Checks the Process is free and records its Operation under one lock.
+fn begin(
+    state: &AppState,
+    raw: &str,
+    kind: &str,
+    check: impl FnOnce(&Process) -> ApiResult<()>,
+) -> ApiResult<(Process, db::Operation)> {
+    let id = process_id(raw)?;
+    let conn = state.db.lock().unwrap();
+    let p = find(&conn, id)?;
+    check(&p)?;
+    if pdb::process_busy(&conn, id)? {
+        return Err(busy());
+    }
+    let op = operations::record(
+        &conn,
+        &p.node,
+        kind,
+        json!({"process": p.id, "name": p.name}),
+    )?;
+    Ok((p, op))
+}
+
+async fn control(
+    state: AppState,
+    raw: String,
+    kind: &'static str,
+    agent: &'static str,
+) -> ApiResult<Response> {
+    let (p, op) = begin(&state, &raw, kind, |_| Ok(()))?;
+    operations::run(&state, op.clone(), move |s| jobs::control(s, p.id, agent));
+    Ok(accepted(op))
+}
+
+async fn start(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+    control(state, raw, kind::PROCESS_START, action::PROCESS_START).await
+}
+
+async fn stop(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+    control(state, raw, kind::PROCESS_STOP, action::PROCESS_STOP).await
+}
+
+async fn restart(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+    control(state, raw, kind::PROCESS_RESTART, action::PROCESS_RESTART).await
+}
+
+/// The optional body `{"instance_id": n}`, which an Instance's Process must send to confirm
+/// its owner.
+async fn destroy(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let confirm =
+        if body.iter().all(u8::is_ascii_whitespace) {
+            None
+        } else {
+            let v: Value = serde_json::from_slice(&body)
+                .map_err(|e| ApiError::validation(format!("body: {e}")))?;
+            let Value::Object(mut v) = v else {
+                return Err(ApiError::validation("body: must be a JSON object"));
+            };
+            if v.keys().any(|k| k != "instance_id") {
+                return Err(ApiError::validation("body: only instance_id is supported"));
+            }
+            match v.remove("instance_id") {
+                None | Some(Value::Null) => None,
+                Some(i) => Some(i.as_i64().filter(|i| *i > 0).ok_or_else(|| {
+                    ApiError::validation("instance_id: must be a positive integer")
+                })?),
+            }
+        };
+    let (p, op) = begin(&state, &raw, kind::PROCESS_DESTROY, |p| {
+        match (p.instance_id, confirm) {
+            (Some(_), None) => Err(ApiError::validation(
+                "instance_id: is required to destroy an Instance's Process",
+            )),
+            (Some(owner), Some(given)) if owner != given => Err(ApiError::conflict(
+                "process.instance_mismatch",
+                format!("process {} belongs to instance {owner}", p.id),
+            )),
+            (None, Some(_)) => Err(ApiError::conflict(
+                "process.instance_mismatch",
+                format!("process {} belongs to node {}", p.id, p.node),
+            )),
+            _ => Ok(()),
+        }
+    })?;
+    operations::run(&state, op.clone(), move |s| jobs::destroy(s, p.id));
+    Ok(accepted(op))
+}
+
+// ---- logs ----
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    lines: Option<u32>,
+}
+
+/// The unit's newest journal entries, newest first, with the Process's environment values
+/// redacted. Starts no Operation.
+async fn logs(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    query: Result<Query<LogsQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let lines = q.lines.unwrap_or(DEFAULT_LOG_LINES);
+    if !(1..=MAX_LOG_LINES).contains(&lines) {
+        return Err(ApiError::validation("lines: must be between 1 and 1000"));
+    }
+    let id = process_id(&raw)?;
+    let p = find(&state.db.lock().unwrap(), id)?;
+    let unavailable =
+        |m: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m);
+    operations::require_online(&state, &p.node).map_err(unavailable)?;
+    let out = operations::send_action(
+        &state,
+        &p.node,
+        action::PROCESS_LOGS,
+        json!({"process_id": p.id, "name": p.name, "lines": lines}),
+    )
+    .await
+    .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m))?;
+    let values = redact::values(p.spec.get("environment").and_then(Value::as_object));
+    let text = redact::redact(out["output"].as_str().unwrap_or_default(), &values);
+    Ok(data(
+        json!({"id": p.id, "name": p.name, "lines": lines, "logs": text}),
+    ))
+}
+
+#[cfg(test)]
+#[path = "processes_tests.rs"]
+mod tests;
