@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/extension/list.mmd
   %% command: extension:list
   %% kind: extension.list
   autonumber
@@ -6,12 +7,14 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: extension:list<br/>GET /api/v1/extensions
   %%> Request:
   %%> - `GET /api/v1/extensions` with a bearer token in `Authorization`
   %%> - MCP: `tools/call` `extension-list`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Authenticate request<br/>bearer token
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -24,6 +27,7 @@ sequenceDiagram
     %%> Not included:
     %%> - no node contact, no Operation, no NATS order
     D-->>G: Enabled slugs
+    %% deviation: returns data[] in registration order without meta wrapper or CLI UNKNOWN state entries — standard API envelope
     G-->>C: 200 OK<br/>data[]
     %%> Returns:
     %%> - array of `{ name, description, dependencies, enabled }` in registration order

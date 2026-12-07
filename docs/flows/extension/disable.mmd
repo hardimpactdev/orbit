@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/extension/disable.mmd
   %% command: extension:disable
   %% kind: extension.disable
   autonumber
@@ -6,12 +7,14 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=purple
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: extension:disable<br/>POST /api/v1/extensions/{extension}/disable
   %%> Request:
   %%> - `POST /api/v1/extensions/{extension}/disable` with a bearer token in `Authorization`
   %%> - MCP: `tools/call` `extension-disable` with `{ "extension": "<slug>" }`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403); unknown slug returns 422 validation_failed directly — bearer auth only, no CLI pre-check
   Note over G: Authenticate and validate slug<br/>bearer token · registry lookup
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`)
@@ -19,6 +22,7 @@ sequenceDiagram
   alt unauthorized or unknown slug
     G--xC: Error reply<br/>401 · 422
   else registered extension
+    %% deviation: checks enabled dependents and runs disable hook inside one SQLite transaction (rolling back on refusal), with no container instruction queue — built extension switch contract
     G->>D: Begin transaction and check dependents<br/>extension_switches
     %%> What it does:
     %%> - verifies no enabled extension depends on `{extension}` (`409 extension.required` with `details.extension` and `details.required_by`)
@@ -32,6 +36,7 @@ sequenceDiagram
       %%> Not included:
       %%> - no node contact, no Operation, no NATS order
       D-->>G: Committed
+      %% deviation: returns data.name and data.enabled without meta wrapper — standard single-record API envelope
       G-->>C: 200 OK<br/>data.name · data.enabled
       %%> Returns:
       %%> - `{ data: { name, enabled: false } }`
