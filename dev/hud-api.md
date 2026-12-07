@@ -2,7 +2,7 @@
 
 The contract Orbit HUD builds on. Every call takes `Authorization: Bearer <ORBIT_TOKEN>`. Answers are
 `{"data": ...}`; lists add `"meta": {"next_cursor": ...}` (pass it back as `cursor`; `null` on the last page).
-Errors are `{"error": {"code", "message"}}`. The full schemas are in `docs/openapi.json`.
+Errors are `{"error": {"code", "message", "details?"}}` (`validation.failed` includes per-field `details`). The full schemas are in `docs/openapi.json`.
 
 ## Load: list and show
 
@@ -48,24 +48,25 @@ Each message is on `<prefix>.events.<type>`:
 
 | Type | `id` | `data` |
 | --- | --- | --- |
-| `node.created`, `node.updated` | node name | the node as `node:list` shows it |
+| `node.created`, `node.updated` | node name | fixed snapshot: `{name, host, roles[] {role, status, created_at}, online, health, agent, last_seen, version, created_at, platform}` |
 | `node.deleted` | node name | `{name}` |
-| `instance.created`, `instance.updated` | Instance id | `instance:show` |
+| `instance.created`, `instance.updated` | Instance id | fixed snapshot: `{id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at}` |
 | `instance.deleted` | Instance id | `{id, name, project_id, node}` |
-| `route.created`, `route.updated` | Route id | `route:show` |
+| `route.created`, `route.updated` | Route id | fixed snapshot: `{id, domain, publication, node, instance_id, upstream, web_root, status, targets, updated_at}` |
 | `route.deleted` | Route id | `{id, domain, node}` |
-| `process.created`, `process.updated` | Process id | `process:show` |
+| `process.created`, `process.updated` | Process id | fixed snapshot: `{id, node, instance_id, name, runtime, desired_state, status, runtime_status, updated_at}` (no `runtime_config` or secrets) |
 | `process.deleted` | Process id | `{id, name, node, instance_id}` |
-| `operation.created`, `operation.updated` | Operation UUID | `operation:show`, with `progress` |
-| `activity.created` | Activity id | the lean `activity:list` row (changes and failures only) |
+| `operation.created`, `operation.updated` | Operation UUID | fixed snapshot: `{id, node, kind, status, error, created_at, finished_at, progress[] {phase, state, seconds}}` (no `input` or `result`) |
+| `activity.created` | Activity id | fixed snapshot: `{id, request_id, command, status, error_code, message, caller_node, target_node, target_type, target_id, operation_id, duration_ms, created_at}` (changes and failures only, no `properties`) |
 
-- `data` is the record as the API shows it when the event is sent, so apply it by replacing the record with that id.
-  Several writes close together may arrive as one event.
+- `data` is the fixed snapshot captured in the same transaction as the write, delivered in commit order, so apply it by
+  replacing the record with that id. Rolled-back writes emit nothing.
 - `node.updated` also fires when a node goes online or offline; a heartbeat alone sends nothing, so compute "seen
   N seconds ago" from `last_seen` in the client.
 - A role change is `node.updated`; an Operation phase report is `operation.updated`.
 - Events are live notices with no replay. After a reconnect, load the lists again, then apply events.
-- No payload holds a secret: `data` is what the API answers, and every string is run through the secret redaction.
+- No payload holds a secret: snapshots never include Process specs, Instance `.env` values, Operation inputs/results, or
+  Activity properties, and every string is run through the secret redaction.
 
 ## Gateway setup for the subscription
 

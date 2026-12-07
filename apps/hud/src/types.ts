@@ -111,6 +111,7 @@ export interface OrbitOperation {
 
 export interface OrbitActivity {
   id: number;
+  request_id?: string;
   command: string;
   status: "running" | "succeeded" | "failed" | string;
   error_code: string | null;

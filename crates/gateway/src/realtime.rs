@@ -1,24 +1,28 @@
-//! Record events for open clients, Orbit's realtime model on NATS. Triggers write one `record_events` row in the same
-//! transaction as each change to a node, Instance, Route, Process, Operation or Activity (see the migration
-//! `activities_and_record_events`); this loop sends the committed rows in order on `<prefix>.events.<type>` and
-//! deletes them. A client subscribes once to `<prefix>.events.>`, authenticated by the API's bearer token through the
-//! NATS auth callout ([`crate::nats_auth`]).
+//! Record events for open clients, Orbit's realtime model on NATS. Triggers capture a fixed
+//! snapshot JSON in `record_events` in the same transaction as each change to a node, Instance,
+//! Route, Process, Operation or Activity (see the migration `record_event_snapshots`); this loop
+//! decodes each committed snapshot in commit order, normalizes timestamps, redacts strings, sends
+//! it on `<prefix>.events.<type>` and deletes the outbox row. A client subscribes once to
+//! `<prefix>.events.>`, authenticated by the API's bearer token through the NATS auth callout
+//! ([`crate::nats_auth`]).
 //!
-//! Each event is Orbit's envelope `{type, id, at, data}`. `data` is the record as the API's show (or list) answers
-//! it, read when the event is sent, so it never holds more than the API shows: no secret, no `.env` value. A
-//! `*.deleted` event carries a short identifying snapshot.
+//! Each event is Orbit's envelope `{type, id, at, data}`. `data` is the fixed snapshot captured at
+//! commit time: no Operation `input` or `result`, no Process `spec`/`runtime_config`, no Instance
+//! `.env`, and no Activity `properties`. A `*.deleted` event carries a short identifying snapshot.
 //!
-//! Ported from the old Rust Gateway's `broadcast_stage.rs` (the outbox triggers) and `record_broadcast.rs` (the
-//! drain and its `orbit.events.<type>` NATS publish). Left out: the Reverb publisher and its destinations, and the
-//! EVENTS JetStream replay; a client reads the lists again after it reconnects.
+//! Ported from the old Rust Gateway's `broadcast_stage.rs` (commit-time outbox triggers with
+//! fixed snapshots) and `record_broadcast.rs` (typed snapshot decoding and `orbit.events.<type>`
+//! NATS publish). Left out: the Reverb publisher and its destinations, and the EVENTS JetStream
+//! replay; a client reads the lists again after it reconnects.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{AppState, api, db, heartbeats::Liveness};
+use crate::{AppState, converge, db, heartbeats::Liveness};
 
 /// Every event type a client can receive.
 pub const EVENT_TYPES: &[&str] = &[
@@ -57,6 +61,124 @@ struct Row {
     at: String,
 }
 
+#[derive(Deserialize)]
+struct StoredRole {
+    role: String,
+    status: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct RolePayload {
+    role: String,
+    status: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct StoredNode {
+    name: String,
+    host: String,
+    version: Option<String>,
+    last_seen: Option<String>,
+    created_at: String,
+    platform: String,
+    #[serde(default)]
+    roles: Vec<StoredRole>,
+}
+
+#[derive(Deserialize)]
+struct StoredInstance {
+    id: i64,
+    project_id: i64,
+    project: String,
+    node: String,
+    name: String,
+    status: String,
+    branch: Option<String>,
+    domain: Option<String>,
+    url: Option<String>,
+    container: Option<String>,
+    kind: String,
+    power: String,
+    starting_commit: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct StoredRoute {
+    id: i64,
+    domain: String,
+    publication: String,
+    node: String,
+    instance_id: Option<i64>,
+    upstream: Option<String>,
+    web_root: Option<String>,
+    status: String,
+    #[serde(default)]
+    targets: Vec<i64>,
+    updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct StoredProcess {
+    id: i64,
+    node: String,
+    instance_id: Option<i64>,
+    name: String,
+    runtime: String,
+    desired_state: String,
+    status: String,
+    runtime_status: Option<String>,
+    updated_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredPhase {
+    phase: String,
+    state: String,
+    seconds: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct StoredOperation {
+    id: String,
+    node: String,
+    kind: String,
+    status: String,
+    error: Option<String>,
+    created_at: String,
+    finished_at: Option<String>,
+    #[serde(default)]
+    progress: Vec<StoredPhase>,
+}
+
+#[derive(Deserialize)]
+struct StoredActivity {
+    id: i64,
+    request_id: String,
+    command: String,
+    status: String,
+    error_code: Option<String>,
+    message: Option<String>,
+    caller_node: Option<String>,
+    target_node: Option<String>,
+    target_type: Option<String>,
+    target_id: Option<String>,
+    operation_id: Option<String>,
+    duration_ms: Option<i64>,
+    created_at: String,
+}
+
+fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+    db::parse_time(s).ok()
+}
+
+fn parse_opt_ts(s: Option<&str>) -> Option<DateTime<Utc>> {
+    s.and_then(parse_ts)
+}
+
 /// The envelope's `id`: a number for numbered records, else the text (a node name, an Operation UUID).
 fn envelope_id(record_id: &str) -> Value {
     record_id
@@ -64,27 +186,149 @@ fn envelope_id(record_id: &str) -> Value {
         .map_or_else(|_| json!(record_id), |n| json!(n))
 }
 
-/// The record as the API shows it now, or None when it is gone (a later `*.deleted` event follows).
-async fn record(state: &AppState, kind: &str, id: &str) -> db::Result<Option<Value>> {
-    let family = kind.split('.').next().unwrap_or_default();
-    let found = match family {
-        "node" => api::nodes::record(state, id).await,
-        "instance" => api::instances::record(id).await,
-        "route" => api::routes::record(id).await,
-        "process" => api::processes::record(id).await,
-        "operation" => api::operations::record(id).await,
-        "activity" => {
-            let Ok(n) = id.parse::<i64>() else {
-                return Ok(None);
+/// Decodes a trigger-captured snapshot into Orbit's fixed outbound `data` payload, with RFC 3339
+/// timestamps and computed node liveness/health. Returns `None` if the snapshot is absent or invalid.
+fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value> {
+    if kind.ends_with(".deleted") {
+        return serde_json::from_str::<Value>(snapshot).ok();
+    }
+    match kind {
+        "node.created" | "node.updated" => {
+            let n: StoredNode = serde_json::from_str(snapshot).ok()?;
+            let now = Utc::now();
+            let last_seen = parse_opt_ts(n.last_seen.as_deref());
+            let created_at = parse_ts(&n.created_at)?;
+            let liveness = state.agents.liveness(last_seen, now);
+            let roles: Vec<RolePayload> = n
+                .roles
+                .into_iter()
+                .filter_map(|r| {
+                    Some(RolePayload {
+                        role: r.role,
+                        status: r.status,
+                        created_at: parse_ts(&r.created_at)?,
+                    })
+                })
+                .collect();
+            let db_node = db::Node {
+                name: n.name.clone(),
+                host: n.host.clone(),
+                version: n.version.clone(),
+                last_seen,
+                created_at,
+                roles: roles
+                    .iter()
+                    .map(|r| db::Role {
+                        role: r.role.clone(),
+                        status: r.status.clone(),
+                        created_at: r.created_at,
+                    })
+                    .collect(),
+                nats_key: None,
+                seal_key: None,
+                platform: n.platform.clone(),
+                wireguard_public_key: None,
             };
-            return Ok(db::activities::get(n).await?.map(|a| a.row()));
+            let fresh = state
+                .node_states
+                .newest(&n.name)
+                .filter(|(_, at)| converge::is_fresh(*at, now));
+            let items = converge::items(&converge::desired(&db_node, &[]), fresh.map(|(s, _)| s));
+            let health = converge::health(liveness, &items);
+            Some(json!({
+                "name": n.name,
+                "host": n.host,
+                "roles": roles,
+                "online": liveness.is_online(),
+                "health": health,
+                "agent": liveness.agent_json(),
+                "last_seen": last_seen,
+                "version": n.version,
+                "created_at": created_at,
+                "platform": n.platform,
+            }))
         }
-        _ => return Ok(None),
-    };
-    match found {
-        Ok(v) => Ok(Some(v)),
-        Err(err) if err.is_not_found() => Ok(None),
-        Err(_) => Err(laravel::Error::msg(format!("read {family} {id}"))),
+        "instance.created" | "instance.updated" => {
+            let i: StoredInstance = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": i.id,
+                "project": i.project,
+                "project_id": i.project_id,
+                "node": i.node,
+                "name": i.name,
+                "status": i.status,
+                "branch": i.branch,
+                "domain": i.domain,
+                "url": i.url,
+                "container": i.container,
+                "kind": i.kind,
+                "power": i.power,
+                "starting_commit": i.starting_commit,
+                "created_at": parse_ts(&i.created_at)?,
+                "updated_at": parse_ts(&i.updated_at)?,
+            }))
+        }
+        "route.created" | "route.updated" => {
+            let r: StoredRoute = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": r.id,
+                "domain": r.domain,
+                "publication": r.publication,
+                "node": r.node,
+                "instance_id": r.instance_id,
+                "upstream": r.upstream,
+                "web_root": r.web_root,
+                "status": r.status,
+                "targets": r.targets,
+                "updated_at": parse_ts(&r.updated_at)?,
+            }))
+        }
+        "process.created" | "process.updated" => {
+            let p: StoredProcess = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": p.id,
+                "node": p.node,
+                "instance_id": p.instance_id,
+                "name": p.name,
+                "runtime": p.runtime,
+                "desired_state": p.desired_state,
+                "status": p.status,
+                "runtime_status": p.runtime_status,
+                "updated_at": parse_ts(&p.updated_at)?,
+            }))
+        }
+        "operation.created" | "operation.updated" => {
+            let o: StoredOperation = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": o.id,
+                "node": o.node,
+                "kind": o.kind,
+                "status": o.status,
+                "error": o.error,
+                "created_at": parse_ts(&o.created_at)?,
+                "finished_at": parse_opt_ts(o.finished_at.as_deref()),
+                "progress": o.progress,
+            }))
+        }
+        "activity.created" => {
+            let a: StoredActivity = serde_json::from_str(snapshot).ok()?;
+            Some(json!({
+                "id": a.id,
+                "request_id": a.request_id,
+                "command": a.command,
+                "status": a.status,
+                "error_code": a.error_code,
+                "message": a.message,
+                "caller_node": a.caller_node,
+                "target_node": a.target_node,
+                "target_type": a.target_type,
+                "target_id": a.target_id,
+                "operation_id": a.operation_id,
+                "duration_ms": a.duration_ms,
+                "created_at": parse_ts(&a.created_at)?,
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -118,23 +362,20 @@ async fn claim() -> db::Result<Vec<Row>> {
         .collect()
 }
 
-/// One envelope, or None when there is nothing to send for the row.
-async fn envelope(state: &AppState, row: &Row) -> db::Result<Option<Value>> {
-    let data = if row.kind.ends_with(".deleted") {
-        row.snapshot
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-    } else {
-        record(state, &row.kind, &row.record_id).await?
-    };
-    Ok(data.map(|mut data| {
-        redact_strings(&mut data);
-        json!({"type": row.kind, "id": envelope_id(&row.record_id), "at": row.at, "data": data})
+/// One envelope, or None when the row carries no valid snapshot.
+fn envelope(state: &AppState, row: &Row) -> Option<Value> {
+    let mut data = decode_snapshot(state, &row.kind, row.snapshot.as_deref()?)?;
+    redact_strings(&mut data);
+    Some(json!({
+        "type": row.kind,
+        "id": envelope_id(&row.record_id),
+        "at": row.at,
+        "data": data,
     }))
 }
 
-/// Runs every string through the shared secret redaction, so an Operation's error or result never reaches a client
-/// with a secret in it, whatever wrote it.
+/// Runs every string through the shared secret redaction, so an Operation's error or Activity
+/// message never reaches a client with a secret in it, whatever wrote it.
 fn redact_strings(value: &mut Value) {
     match value {
         Value::String(s) => *s = orbit_redact::redact_text(s),
@@ -144,9 +385,8 @@ fn redact_strings(value: &mut Value) {
     }
 }
 
-/// Sends the committed rows in order through `publish` (subject, payload; false when it failed) and deletes what it
-/// sent. A change written several times since the last pass goes out once, with the record as it is now. Returns how
-/// many events went out.
+/// Sends the committed snapshot rows in commit order through `publish` (subject, payload; false
+/// when it failed) and deletes what it sent. Returns how many events went out.
 pub async fn drain<F, Fut>(state: &AppState, mut publish: F) -> db::Result<usize>
 where
     F: FnMut(String, Vec<u8>) -> Fut,
@@ -156,15 +396,9 @@ where
     let Some(last) = rows.last().map(|r| r.id) else {
         return Ok(0);
     };
-    let mut seen = HashSet::new();
     let mut sent = 0;
     for row in &rows {
-        if !row.kind.ends_with(".deleted")
-            && !seen.insert((row.kind.clone(), row.record_id.clone()))
-        {
-            continue;
-        }
-        let Some(event) = envelope(state, row).await? else {
+        let Some(event) = envelope(state, row) else {
             continue;
         };
         let subject = orbit_proto::subject::events(&state.subject_prefix, &row.kind);
@@ -185,8 +419,9 @@ where
     Ok(sent)
 }
 
-/// Queues `node.updated` for each node that went online or offline since the last check. A heartbeat alone sends
-/// nothing, so this is how a client learns a node's liveness changed.
+/// Queues `node.updated` with the node's fixed snapshot for each node that went online or offline
+/// since the last check. A heartbeat alone sends nothing, so this is how a client learns a node's
+/// liveness changed.
 ///
 /// While a node's liveness is [`Liveness::Unknown`] (the heartbeat subscriber is stalled, disconnected, or still
 /// settling), it is left at its previous known state so a stalled subscriber never flaps every node offline.
@@ -217,10 +452,26 @@ pub async fn check_liveness(
     }
     for (name, is) in &current {
         if online.get(name).is_some_and(|was| was != is) {
-            db::sql("INSERT INTO record_events (type, record_id) VALUES ('node.updated', ?1)")?
-                .bind(name)
-                .insert()
-                .await?;
+            db::sql(
+                "INSERT INTO record_events (type, record_id, snapshot)
+                 SELECT 'node.updated', n.name, json_object(
+                     'name', n.name,
+                     'host', n.host,
+                     'version', n.version,
+                     'last_seen', n.last_seen,
+                     'created_at', n.created_at,
+                     'platform', n.platform,
+                     'roles', json(COALESCE(
+                         (SELECT json_group_array(json_object('role', role, 'status', status, 'created_at', created_at))
+                          FROM (SELECT role, status, created_at FROM node_roles WHERE node = n.name ORDER BY role)),
+                         '[]'
+                     ))
+                 )
+                 FROM nodes n WHERE n.name = ?1",
+            )?
+            .bind(name)
+            .insert()
+            .await?;
         }
     }
     *online = current;
@@ -262,6 +513,7 @@ pub async fn run(state: AppState) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     use axum::http::{Method, StatusCode};
@@ -381,7 +633,8 @@ mod tests {
                 "a secret was pushed: {event}"
             );
         }
-        // The data is the record as the API shows it.
+        // The data is the fixed commit-time snapshot: no Process spec/runtime_config, no Operation
+        // input/result, and Activity carries request_id without properties.
         let process = client
             .all()
             .into_iter()
@@ -390,10 +643,30 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(process["data"]["status"], "failed");
-        assert_eq!(
-            process["data"]["runtime_config"]["environment"]["API_KEY"],
-            "[REDACTED]"
+        assert!(
+            process["data"].get("runtime_config").is_none(),
+            "process snapshot must omit runtime_config: {process}"
         );
+        let operation = client
+            .all()
+            .into_iter()
+            .find(|(_, e)| e["type"] == "operation.created")
+            .unwrap()
+            .1;
+        assert!(
+            operation["data"].get("input").is_none() && operation["data"].get("result").is_none(),
+            "operation snapshot must omit input and result: {operation}"
+        );
+        assert_eq!(operation["data"]["status"], "running");
+        assert!(operation["data"]["progress"].is_array());
+        let activity = client
+            .all()
+            .into_iter()
+            .find(|(_, e)| e["type"] == "activity.created")
+            .unwrap()
+            .1;
+        assert!(activity["data"]["request_id"].is_string(), "{activity}");
+        assert!(activity["data"].get("properties").is_none(), "{activity}");
         let node = client
             .all()
             .into_iter()
@@ -402,6 +675,7 @@ mod tests {
             .1;
         assert_eq!(node["id"], "dev");
         assert_eq!(node["data"]["name"], "dev");
+        assert!(node["data"]["roles"].is_array(), "{node}");
 
         // Every row went out once: a second pass sends nothing.
         let again = Client::default();
@@ -409,7 +683,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn a_failed_publish_keeps_the_rest_in_order_and_deletes_send_a_snapshot(
+    async fn a_failed_publish_keeps_the_rest_in_order_and_snapshots_survive_later_deletes(
         app: Application,
     ) {
         let s = state(&app).await;
@@ -435,13 +709,38 @@ mod tests {
         let client = Client::default();
         drain(&s, client.publish()).await.unwrap();
         let events = client.all();
-        // The update's node is gone by now, so only the deletion (and the Activity) go out.
-        let deleted = events
+        // Both the commit-time update snapshot and the deletion go out in commit order.
+        let node_events: Vec<_> = events
             .iter()
-            .find(|(_, e)| e["type"] == "node.deleted")
-            .unwrap();
-        assert_eq!(deleted.1["data"], json!({"name": "dev"}));
-        assert!(events.iter().all(|(_, e)| e["type"] != "node.updated"));
+            .filter(|(_, e)| e["type"].as_str().unwrap().starts_with("node."))
+            .collect();
+        assert_eq!(node_events.len(), 2, "{node_events:?}");
+        assert_eq!(node_events[0].1["type"], "node.updated");
+        assert_eq!(node_events[0].1["data"]["host"], "10.0.0.6");
+        assert_eq!(node_events[1].1["type"], "node.deleted");
+        assert_eq!(node_events[1].1["data"], json!({"name": "dev"}));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rolled_back_writes_emit_no_record_events(app: Application) {
+        let s = state(&app).await;
+        fleet(&s).await;
+        drain(&s, |_, _| std::future::ready(true)).await.unwrap();
+
+        let _: Result<(), laravel::Error> = laravel::db::transaction(async |_| {
+            let op = crate::operations::record("dev", "node.action", json!({"kind": "ping"}))
+                .await?;
+            db::sql("UPDATE operations SET status = 'succeeded' WHERE id = ?1")?
+                .bind(op.id.to_string())
+                .update()
+                .await?;
+            Err(laravel::Error::msg("rollback"))
+        })
+        .await;
+
+        let client = Client::default();
+        assert_eq!(drain(&s, client.publish()).await.unwrap(), 0);
+        assert!(client.all().is_empty(), "{:?}", client.all());
     }
 
     #[laravel::test(app = crate::app::testing)]
