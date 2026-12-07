@@ -711,7 +711,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Assigns a role to a node or retries a `failed` role, starting a `node.role_add` Operation.",
+        "description": "Assigns a role to a node or retries a `failed` role, optionally patching per-node role `settings`, and starts a `node.role_add` Operation. Every host-mutating role verifies `/etc/os-release` first (`role.os_unsupported`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -732,8 +732,13 @@
                 "properties": {
                   "role": {
                     "$ref": "#/components/schemas/RoleName"
+                  },
+                  "settings": {
+                    "$ref": "#/components/schemas/NodeRoleSettings",
+                    "description": "Optional patch of per-node role settings persisted before the role runs; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -756,7 +761,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node already has this role (`role.exists`), the role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds this node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
+            "description": "The node already has this role (`role.exists`), `settings` changed `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` (`node.role_active`), the role is `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds this node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -766,7 +771,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -785,7 +790,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes role-owned `app-dev` resources (Mailpit, Squid egress proxy and nftables table, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"

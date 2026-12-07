@@ -18,12 +18,13 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`)
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`) and optional per-node `settings` patch
   %% deviation: bearer token check (401 unauthorized) and per-node claim shared by node lifecycle, role and converge Operations (409 operation.target_busy) replace WireGuard authority checks (node_access.required) — bearer auth only
-  Note over GW: Check recorded state<br/>token · role · node · lock
+  Note over GW: Check recorded state<br/>token · role · settings · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
-  %%> - validates `role` and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
+  %%> - validates `role`, optional `settings`, and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
+  %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
   %%> - refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`); `vpn` can still be given at `node:add`
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
   %%> - checks singleton ownership (`gateway`, `vpn`, `websocket` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
@@ -47,16 +48,16 @@ sequenceDiagram
     GW--xC: 409 role.exists
     %%> On failure:
     %%> - the node already holds this role in `active` status
-  else role changing, node busy, or key conflict
+  else role active, changing, node busy, or key conflict
     %% path: target-busy
-    GW--xC: 409 claim_busy · target_busy · idempotency
+    GW--xC: 409 role_active · claim_busy · target_busy · idempotency
     %%> On failure:
-    %%> - the role is currently `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), or the `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`); no Operation or assignment change is committed
+    %%> - `settings` changed `app-dev` project/pool/dataset while `app-dev` is `active`, `pending`, or `removing` (`node.role_active`), the role is currently `pending` or `removing` (`node_role.claim_busy`), another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), or the `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`); no Operation or assignment change is committed
   else addition admitted
     %% path: add
     Note over GW: Claim the role<br/>role: pending · node.role_add
     %%> What it does:
-    %%> - holds the node lock, sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
+    %%> - holds the node lock, persists any `settings` patch (and forgets cached node state), sets the role to `pending` in SQLite, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and spawns the background job
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
@@ -71,12 +72,13 @@ sequenceDiagram
     else node is online
       GW->>B: Publish role.add order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout) with step-keyed order ID `<operation>.role.add.<role>`
+      %%> - publishes a sealed JetStream `Order` (`role.add`, 30-minute timeout, carrying non-empty node `settings`) with step-keyed order ID `<operation>.role.add.<role>`
       B->>N: Pull role.add order
-      Note over N: Install the role<br/>idempotent steps · record digest
+      Note over N: Install the role<br/>OS check · idempotent steps · digest
       %%> What it does:
-      %%> - runs idempotent steps under the node's role lock to install what the role needs (`app-dev`: Incus container host, Caddy, shared runtime, Mailpit; `app-prod`: Incus container host, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `ingress`: Caddy; `gateway`: no extra node software)
-      %%> - for `app-dev` on a nested node (container host inside a container): creates `/var/lib/orbit/instance-pool` (mode `0711`) and a btrfs Incus pool (`orbit-instances`) tagged as the role's own (`user.orbit.instance-host=true`), and runs Incus without AppArmor; fails with `instance.host_unavailable` if the pool cannot be made or is off btrfs/ZFS
+      %%> - checks `/etc/os-release` first on every host-mutating role (`role.os_unsupported` if not Ubuntu 26.04 `resolute`) before touching the host
+      %%> - persists Gateway `settings` at `/var/lib/orbit/agent/role-settings.json` and runs idempotent steps under the node's role lock (`app-dev`: Incus container host, Squid egress proxy, Caddy, shared runtime, Mailpit; `app-prod`: Incus container host, Squid egress proxy, Caddy, shared runtime; `database`: Docker; `websocket`: Caddy, shared runtime, Reverb; `ingress`: Caddy; `gateway`: no extra node software)
+      %%> - for `app-dev`: uses a ZFS child-dataset pool `<zfs_parent_dataset>/<pool>` (refusing a bare zpool; fails `instance.host_unavailable` on a real node with no pool and no `zfs_parent_dataset`; on a nested node creates a tagged btrfs pool in `/var/lib/orbit/instance-pool` and runs Incus without AppArmor), sets the ZFS ARC cap (`/etc/modprobe.d/orbit-instances-zfs.conf`), creates the per-node Incus project and `orbitinst0` bridge, applies IPv4/MAC NIC filtering behind the default-reject guard ACL (`3128` + Mailpit SMTP), runs Squid as `orbit-egress` behind `inet orbit_instance_egress` (forwarding to `instance_proxy` when set), and configures Caddy loopback HTTP forwarding when `caddy_http_port != 80`
       %%> - routes every role download (packages, release Tools, APT signing keys, role scripts) through the node's egress proxy when configured
       %%> - sends JetStream progress acks while running and stops at the first failing step, leaving completed changes in place
       %%> - writes the step plan digest to the role mark after success and journals the result
