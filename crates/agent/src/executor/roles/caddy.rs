@@ -156,10 +156,11 @@ pub fn install(s: &Settings) -> Vec<Step> {
             content: render(UNIT, &[("prefix", &s.prefix), ("caddy", &bin)]),
             check: None,
         },
+        // A new pin or unit runs a new binary, which only a restart starts; a new Caddyfile reloads.
         Step::Service {
             unit: unit(s),
-            restart_when: vec![caddyfile_path],
-            reload: true,
+            restart_when: vec![bin],
+            reload_when: vec![caddyfile_path],
         },
     ]
 }
@@ -246,10 +247,11 @@ mod tests {
             .expect("unit file");
         assert!(unit.contains("User=orbit-caddy"));
         assert!(unit.contains("ExecStart=/opt/orbit/caddy/2.11.7/caddy run"));
+        // The binary (and the unit file, always) restarts Caddy; the Caddyfile only reloads it.
         assert!(steps.contains(&Step::Service {
             unit: "orbit-caddy.service".into(),
-            restart_when: vec!["/etc/orbit/caddy/Caddyfile".into()],
-            reload: true,
+            restart_when: vec!["/opt/orbit/caddy/2.11.7/caddy".into()],
+            reload_when: vec!["/etc/orbit/caddy/Caddyfile".into()],
         }));
         // Caddy writes the Instances' access logs beside the asleep markers.
         assert!(steps.contains(&Step::Dir(Owned::new(

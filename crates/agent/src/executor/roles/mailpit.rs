@@ -130,7 +130,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
         Step::Service {
             unit: unit(s),
             restart_when: vec![file, binary],
-            reload: false,
+            reload_when: vec![],
         },
     ]
 }
@@ -200,7 +200,7 @@ mod tests {
                 "/etc/orbit-omega/mailpit.env".into(),
                 "/opt/orbit-omega/tools/bin/mailpit".into()
             ],
-            reload: false,
+            reload_when: vec![],
         }));
     }
 

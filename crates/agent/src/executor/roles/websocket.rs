@@ -169,8 +169,8 @@ pub fn install(s: &Settings) -> Vec<Step> {
         },
         Step::Service {
             unit: caddy::unit(s),
-            restart_when: vec![registry_site(s), registry_env(s)],
-            reload: true,
+            restart_when: vec![],
+            reload_when: vec![registry_site(s), registry_env(s)],
         },
         Step::File {
             owned: Owned::root(unit_path.clone(), 0o644),
@@ -202,7 +202,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
                 notification_env(s),
                 format!("{}/current", runtime::root(s, flavor)),
             ],
-            reload: false,
+            reload_when: vec![],
         },
         Step::WaitHttp {
             url: health_url(s),
@@ -305,8 +305,9 @@ mod tests {
         // Caddy serves the registry before Reverb starts and pulls it.
         let service = |name: &str, watched: &str| {
             steps.iter().position(|st| {
-                matches!(st, Step::Service { unit, restart_when, .. }
-                    if unit == name && restart_when.iter().any(|p| p.ends_with(watched)))
+                matches!(st, Step::Service { unit, restart_when, reload_when }
+                    if unit == name
+                        && restart_when.iter().chain(reload_when).any(|p| p.ends_with(watched)))
             })
         };
         let site_at = service("orbit-omega-caddy.service", "websocket-registry.caddy").unwrap();

@@ -162,10 +162,10 @@ Guard rules keep role state consistent:
 
 Converge is fast because it skips everything that already matches:
 
-- **State digests and drift record.** `orbit-agent` reports a keyed state digest for each installed role and lists drifted steps (a changed file, a stopped service, a missing package) plus installed packages. The Gateway records drift continuously and exposes it in [`node:show`](/api/node/show) and as a single `health` word in [`node:list`](/api/node/list).
+- **State digests and drift record.** `orbit-agent` reports a keyed state digest for each installed role and lists drifted steps (a changed file, a stopped service, a service still running an old unit file or binary, a missing package) plus installed packages. The Gateway records drift continuously and exposes it in [`node:show`](/api/node/show) and as a single `health` word in [`node:list`](/api/node/list).
 - **Skips matching work.** A node whose roles and Tools match receives no order at all. A node that differs receives one `node.converge` order naming only the roles that differ, and one `tool.converge` order naming only the Tools that differ.
 - **Parallel fan-out.** A converge of several nodes dispatches to every target node at once and waits for all of them. A change of the agent Tool goes to one node first, and the others follow only when it succeeds.
-- **Idempotent steps.** Each role checks before acting and changes only what is out of place.
+- **Idempotent steps.** Each role checks before acting and changes only what is out of place. A service restarts when its unit file or binary changed and reloads when only its configuration did; all roles of one converge share what changed, so a new PHP runtime from one role restarts Reverb in another.
 
 Pass `{"roles": ["app-dev"]}` to converge specific assigned roles, or `{"full": true}` to run every role and Tool even when the node reports a match.
 

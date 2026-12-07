@@ -18,17 +18,9 @@ use super::{Owned, Step};
 
 pub const FETCH: &str = include_str!("../../../../../node/scripts/fetch.sh");
 
-/// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
+/// Runs `steps` in order in a run of their own. Returns one `{"step", "changed"}` entry per step.
 pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
-    let mut run = Run::default();
-    let mut report = Vec::with_capacity(steps.len());
-    for step in steps {
-        let what = describe(step);
-        let changed = run.step(step).map_err(|err| format!("{what}: {err}"))?;
-        tracing::info!(step = %what, changed, "role step");
-        report.push(json!({"step": what, "changed": changed}));
-    }
-    Ok(report)
+    Run::default().steps(steps)
 }
 
 /// A short, secret-free description of a step.
@@ -57,9 +49,12 @@ pub(super) fn describe(step: &Step) -> String {
     }
 }
 
+/// One run of steps, which can span several roles: `node.converge` runs all its roles in one
+/// run, so a path one role changes (a runtime's `current` link) restarts the services of a later
+/// role that depend on it.
 #[derive(Default)]
-struct Run {
-    /// Paths that changed in this run; services restart on them.
+pub struct Run {
+    /// Paths that changed in this run; services restart or reload on them.
     changed: HashSet<String>,
     /// A unit file changed and systemd has not reloaded since.
     units_dirty: bool,
@@ -90,6 +85,18 @@ fn owner(o: &Owned) -> Value {
 }
 
 impl Run {
+    /// Runs `steps` in order. Returns one `{"step", "changed"}` entry per step.
+    pub fn steps(&mut self, steps: &[Step]) -> Result<Vec<Value>, String> {
+        let mut report = Vec::with_capacity(steps.len());
+        for step in steps {
+            let what = describe(step);
+            let changed = self.step(step).map_err(|err| format!("{what}: {err}"))?;
+            tracing::info!(step = %what, changed, "role step");
+            report.push(json!({"step": what, "changed": changed}));
+        }
+        Ok(report)
+    }
+
     fn step(&mut self, step: &Step) -> Result<bool, String> {
         match step {
             Step::Packages(names) => self.packages(names),
@@ -125,12 +132,19 @@ impl Run {
             }
             Step::Script {
                 body, args, user, ..
-            } => script(body, args, user.as_deref()),
+            } => {
+                let changed = script(body, args, user.as_deref())?;
+                // A script that changed something wrote the paths it names, such as Caddy's binary.
+                for path in args.iter().filter(|a| a.starts_with('/')) {
+                    self.mark(path, changed);
+                }
+                Ok(changed)
+            }
             Step::Service {
                 unit,
                 restart_when,
-                reload,
-            } => self.service(unit, restart_when, *reload),
+                reload_when,
+            } => self.service(unit, restart_when, reload_when),
             Step::InstanceHost(host) => super::instances::converge(host),
             Step::PostgresRemove { server, purge } => super::database::remove(server, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
@@ -225,25 +239,56 @@ impl Run {
         &mut self,
         unit: &str,
         restart_when: &[String],
-        reload: bool,
+        reload_when: &[String],
     ) -> Result<bool, String> {
-        if self.units_dirty {
+        // Read before the reload below: a reload clears `NeedDaemonReload`, and a unit whose
+        // file changed outside this run must still restart.
+        let before = super::check::read_unit(unit);
+        if self.units_dirty || before.as_ref().is_some_and(|u| u.need_reload) {
             manager()?;
             self.units_dirty = false;
         }
-        let changed = orbit_host::unit_ensure(
+        let started = orbit_host::unit_ensure(
             &orbit_host::NodeSystem::new(),
             &json!({"unit": unit, "enabled": true, "state": "running", "budget_ms": 60_000}),
         )
         .map_err(host_error)?
             > 0;
-        // A unit that was already running reads the changed files only after a restart (or a reload).
-        if !changed && restart_when.iter().any(|p| self.changed.contains(p)) {
-            let verb = if reload { "reload" } else { "restart" };
-            command(&["systemctl", verb, unit])?;
+        if started {
+            // A unit that just started runs the files on disk now.
             return Ok(true);
         }
-        Ok(changed)
+        let paths = super::check::restart_paths(unit, restart_when);
+        let action = self.action(&paths, reload_when, || {
+            before
+                .as_ref()
+                .is_some_and(|u| super::check::stale(u, &paths, &super::check::Clock::now()))
+        });
+        match action {
+            Some(verb) => {
+                command(&["systemctl", verb, unit])?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// What a running unit needs: `restart` when its unit file, binary or another path in
+    /// `restart` changed in this run, or `stale` says it started before the node changed;
+    /// `reload` when only configuration it reloads changed in this run.
+    fn action(
+        &self,
+        restart: &[String],
+        reload: &[String],
+        stale: impl FnOnce() -> bool,
+    ) -> Option<&'static str> {
+        if restart.iter().any(|p| self.changed.contains(p)) || stale() {
+            Some("restart")
+        } else if reload.iter().any(|p| self.changed.contains(p)) {
+            Some("reload")
+        } else {
+            None
+        }
     }
 
     fn remove_unit(&mut self, unit: &str) -> Result<bool, String> {
@@ -573,6 +618,71 @@ exit 1
         let remove = Step::Remove { path: dir.clone() };
         assert_eq!(run.step(&remove), Ok(true));
         assert_eq!(run.step(&remove), Ok(false));
+    }
+
+    #[test]
+    fn a_running_service_restarts_on_its_unit_or_binary_and_reloads_on_config_only() {
+        let unit = "orbit-caddy.service";
+        let restart =
+            super::super::check::restart_paths(unit, &["/opt/orbit/caddy/2/caddy".into()]);
+        let reload = ["/etc/orbit/caddy/Caddyfile".to_string()];
+        let after = |paths: &[&str]| {
+            let mut run = Run::default();
+            for p in paths {
+                run.mark(p, true);
+            }
+            run
+        };
+        let fresh = || false;
+        assert_eq!(after(&[]).action(&restart, &reload, fresh), None);
+        assert_eq!(
+            after(&["/etc/orbit/caddy/Caddyfile"]).action(&restart, &reload, fresh),
+            Some("reload")
+        );
+        // A new unit file or binary needs a restart, also when the Caddyfile changed with it.
+        assert_eq!(
+            after(&["/etc/systemd/system/orbit-caddy.service"]).action(&restart, &reload, fresh),
+            Some("restart")
+        );
+        assert_eq!(
+            after(&["/opt/orbit/caddy/2/caddy", "/etc/orbit/caddy/Caddyfile"])
+                .action(&restart, &reload, fresh),
+            Some("restart")
+        );
+        // A unit that started before the node changed restarts with nothing changed in this run.
+        assert_eq!(
+            after(&[]).action(&restart, &reload, || true),
+            Some("restart")
+        );
+    }
+
+    #[test]
+    fn a_path_one_role_changes_restarts_a_later_role_in_the_same_run() {
+        let current = "/opt/orbit-runtime/current";
+        let reverb = [
+            "/etc/systemd/system/orbit-websocket.service".to_string(),
+            current.to_string(),
+        ];
+        // One role's step changed `current` (a script that names it, standing in for app-dev's link flip).
+        let flip = |out: &str| Step::Script {
+            name: "flip",
+            body: if out == "changed" {
+                "echo changed"
+            } else {
+                "echo unchanged"
+            },
+            args: vec![current.into()],
+            user: None,
+        };
+        let mut run = Run::default();
+        run.steps(&[flip("changed")]).unwrap();
+        // The later role's own step finds it in place, yet its service still restarts in the same run.
+        run.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(run.action(&reverb, &[], || false), Some("restart"));
+        // A run of its own (a separate role action) would not know.
+        let mut alone = Run::default();
+        alone.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(alone.action(&reverb, &[], || false), None);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use runtime::Flavor;
 const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
 const IMAGE: &str = include_str!("../../../../../node/scripts/instance-image.sh");
 const REMOVE: &str = include_str!("../../../../../node/scripts/instance-host-remove.sh");
+const CHECK: &str = include_str!("../../../../../node/scripts/instance-host-check.sh");
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
@@ -164,18 +165,32 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
 
 /// Removes the flavor's project once it holds no container, the bridge once no project uses it, and the pool and its
 /// folder when the role made them ([`pool_owner`]) and nothing uses the pool. An operator's pool and Incus stay.
+/// The step that refuses the container host's removal (`instance.host_busy`) while an Instance container or anything
+/// outside the project still uses it. It changes nothing; [`super::uninstall`] runs it before any part of a role goes.
+pub fn removal_check(s: &Settings, flavor: Flavor) -> Step {
+    script(
+        "instance-host-check",
+        CHECK,
+        vec![project(s, flavor), pool(s, flavor), pool_owner(s)],
+    )
+}
+
+/// Removes the container host. The check runs again right before it, so the host is still free when it goes.
 pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
-    vec![script(
-        "instance-host-remove",
-        REMOVE,
-        vec![
-            project(s, flavor),
-            bridge(s),
-            pool(s, flavor),
-            pool_owner(s),
-            nested_pool_source(s, flavor),
-        ],
-    )]
+    vec![
+        removal_check(s, flavor),
+        script(
+            "instance-host-remove",
+            REMOVE,
+            vec![
+                project(s, flavor),
+                bridge(s),
+                pool(s, flavor),
+                pool_owner(s),
+                nested_pool_source(s, flavor),
+            ],
+        ),
+    ]
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml` and `task-container-host-prepare.yml` prepare it.
@@ -781,6 +796,104 @@ exit 0
         assert!(!folder.join("pool").exists());
         assert!(folder.exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Runs the removal check against a stub `incus`: `containers` is what `incus list` prints for the project, `used_by`
+    /// the pool's users (`None`: no pool), `owned` whether the pool carries the owner key. Answers success and stderr.
+    fn removal_check_with(
+        containers: &str,
+        used_by: Option<&[&str]>,
+        owned: bool,
+    ) -> (bool, String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("orbit-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("containers"), containers).unwrap();
+        if let Some(used_by) = used_by {
+            let list: String = used_by.iter().map(|u| format!("- {u}\n")).collect();
+            std::fs::write(
+                dir.join("pool"),
+                format!(
+                    "config:\n  source: x\nname: omega-instances\nused_by:\n{list}status: Created\n"
+                ),
+            )
+            .unwrap();
+        }
+        if owned {
+            std::fs::write(dir.join("pool-owned"), "").unwrap();
+        }
+        let path = dir.join("incus");
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+d={}
+echo "incus $*" >> "$d/log"
+case "$1 $2" in
+"project show") ;;
+"list --project") cat "$d/containers" ;;
+"storage show") [ -e "$d/pool" ] || exit 1; cat "$d/pool" ;;
+"storage get") [ -e "$d/pool-owned" ] && echo true ;;
+*) echo "unexpected: $*" >&2; exit 9 ;;
+esac
+"#,
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = settings("omega");
+        let Step::Script { body, args, .. } = removal_check(&s, Flavor::Development) else {
+            panic!("a script step")
+        };
+        let out = std::process::Command::new("sh")
+            .args(["-c", body, "sh"])
+            .args(&args)
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!log.contains("delete"), "the check changes nothing: {log}");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn the_removal_check_refuses_a_busy_host_and_changes_nothing() {
+        let own = [
+            "/1.0/images/f00d?project=omega-instances",
+            "/1.0/profiles/default?project=omega-instances",
+        ];
+        // No container, and only the project's own images and profile on the role's pool.
+        assert_eq!(
+            removal_check_with("", Some(&own), true),
+            (true, "unchanged\n".into(), String::new())
+        );
+        // An Instance container refuses.
+        let (ok, _, err) = removal_check_with("dev-1\n", Some(&own), true);
+        assert!(!ok);
+        assert!(
+            err.starts_with("instance.host_busy: Incus project omega-instances"),
+            "{err}"
+        );
+        // Anything outside the project on the role's own pool refuses.
+        let other = [own[0], "/1.0/instances/web?project=default"];
+        let (ok, _, err) = removal_check_with("", Some(&other), true);
+        assert!(!ok);
+        assert!(
+            err.starts_with("instance.host_busy: Incus pool omega-instances"),
+            "{err}"
+        );
+        // An operator's pool is never removed, so its users do not matter.
+        assert!(removal_check_with("", Some(&other), false).0);
+        assert!(removal_check_with("", None, false).0);
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //! The Gateway sends only roles whose reported state is not in sync. The agent reads the node
 //! once more and skips a role that is in sync by now, unless `full`. A role that runs repeats its
-//! install steps, and each step does its own work only when its result is not in place. The first
+//! install steps, and each step does its own work only when its result is not in place. All roles
+//! run in one [`roles::Run`], so a path one role changes, such as a new runtime's `current` link,
+//! restarts the services of a later role that run from it. The first
 //! failing role stops the run; later roles do not run. The answer carries each role's outcome
 //! and the node's fresh state, so the Gateway records it without waiting for the observer.
 
@@ -33,13 +35,15 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let _lock = role::lock(s)?;
     let before = observe(s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
+    // One run for every role: a path one role changes restarts the services of the roles after it.
+    let mut run = roles::Run::default();
     for name in &p.roles {
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             outcomes.insert(name.clone(), json!({"status": "unchanged"}));
             continue;
         }
         let started = Instant::now();
-        let outcome = match role::apply(s, name, &roles::install(name, s)) {
+        let outcome = match role::apply(s, name, &roles::install(name, s), &mut run) {
             Ok(steps) => {
                 let changed: Vec<&Value> = steps
                     .iter()

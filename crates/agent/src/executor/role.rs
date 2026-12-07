@@ -26,20 +26,31 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
     let s = &ctx.roles;
     let _lock = lock(s)?;
-    let steps = apply(s, role, &roles::install(role, s))?;
+    let steps = apply(
+        s,
+        role,
+        &roles::install(role, s),
+        &mut roles::Run::default(),
+    )?;
     Ok(report(role, "installed", steps))
 }
 
-/// Runs a role's install `steps` and records their digest in the role mark. An existing mark is
-/// emptied first, so a failed or interrupted run leaves the role installed but with no record,
-/// and the next converge runs it again. The caller holds the role lock.
-pub fn apply(s: &Settings, role: &str, steps: &[Step]) -> Result<Vec<Value>, String> {
+/// Runs a role's install `steps` within `run` and records their digest in the role mark. An
+/// existing mark is emptied first, so a failed or interrupted run leaves the role installed but
+/// with no record, and the next converge runs it again. Paths changed earlier in `run` (by another
+/// role of the same converge) restart this role's services too. The caller holds the role lock.
+pub fn apply(
+    s: &Settings,
+    role: &str,
+    steps: &[Step],
+    run: &mut roles::Run,
+) -> Result<Vec<Value>, String> {
     let marks = s.role_marks();
     let mark = format!("{marks}/{role}");
     if Path::new(&mark).exists() {
         write_mark(&mark, "")?;
     }
-    let report = roles::run(steps)?;
+    let report = run.steps(steps)?;
     fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
     write_mark(&mark, &check::plan_digest(steps))?;
     Ok(report)
@@ -189,7 +200,7 @@ mod tests {
             args: vec![],
             user: None,
         }];
-        apply(&s, "websocket", &ok).unwrap();
+        apply(&s, "websocket", &ok, &mut roles::Run::default()).unwrap();
         assert_eq!(applied(&s, "websocket"), Some(check::plan_digest(&ok)));
 
         let failing = [Step::Script {
@@ -198,7 +209,7 @@ mod tests {
             args: vec![],
             user: None,
         }];
-        assert!(apply(&s, "websocket", &failing).is_err());
+        assert!(apply(&s, "websocket", &failing, &mut roles::Run::default()).is_err());
         assert_eq!(applied(&s, "websocket"), None);
         assert_eq!(installed_roles(&s.role_marks()), ["websocket"]);
         fs::remove_dir_all(&s.state).unwrap();

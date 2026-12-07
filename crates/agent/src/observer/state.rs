@@ -227,7 +227,13 @@ mod tests {
         let s = settings("sync");
         let key = SessionKey::new().unwrap();
         // gateway installs nothing, so applying it touches nothing on the host.
-        role::apply(&s, "gateway", &roles::install("gateway", &s)).unwrap();
+        role::apply(
+            &s,
+            "gateway",
+            &roles::install("gateway", &s),
+            &mut roles::Run::default(),
+        )
+        .unwrap();
         // A mark without a digest: installed before digests were recorded, or its apply failed.
         fs::write(format!("{}/websocket", s.role_marks()), b"").unwrap();
 
@@ -251,7 +257,7 @@ mod tests {
     fn reported_digests_are_keyed_and_leak_no_setting() {
         let mut s = settings("keyed");
         s.instance_proxy = Some("http://user:sekret-proxy-login@proxy:3128".into());
-        role::apply(&s, "gateway", &[]).unwrap();
+        role::apply(&s, "gateway", &[], &mut roles::Run::default()).unwrap();
         let (a, b) = (SessionKey::new().unwrap(), SessionKey::new().unwrap());
         let (sa, sb) = (observe(&s, "n1", &a), observe(&s, "n1", &b));
         let body = serde_json::to_string(&sa).unwrap();
@@ -266,7 +272,7 @@ mod tests {
     #[test]
     fn the_stamp_changes_when_a_role_file_changes() {
         let s = settings("stamp");
-        role::apply(&s, "gateway", &[]).unwrap();
+        role::apply(&s, "gateway", &[], &mut roles::Run::default()).unwrap();
         let before = stamp(&s);
         assert_eq!(before, stamp(&s));
         // The stamp covers the role marks (and through them, each role's files).

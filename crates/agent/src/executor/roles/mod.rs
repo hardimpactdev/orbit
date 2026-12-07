@@ -18,7 +18,7 @@ pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;
 
-pub use runner::run;
+pub use runner::{Run, run};
 
 /// Node settings the role steps need (from the agent's environment).
 #[derive(Debug, Clone)]
@@ -132,12 +132,15 @@ pub enum Step {
         user: Option<String>,
     },
     /// Enables and starts a unit. When a unit file changed earlier in the run, systemd
-    /// reloads first. When a path in `restart_when` changed, a running unit restarts (or
-    /// reloads, with `reload`).
+    /// reloads first. A running unit restarts when its unit file (`/etc/systemd/system/<unit>`)
+    /// or a path in `restart_when` (its binary, runtime, settings it reads only at start)
+    /// changed earlier in the run, or changed after its main process started
+    /// ([`check::stale`]). It reloads, without a restart, when only a path in `reload_when`
+    /// changed in the run: configuration the service takes on a reload.
     Service {
         unit: String,
         restart_when: Vec<String>,
-        reload: bool,
+        reload_when: Vec<String>,
     },
     /// The Incus side of a container host: pool, bridge, project and default profile ([`instances::converge`]).
     InstanceHost(instances::Host),
@@ -223,7 +226,8 @@ pub enum Part {
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
         // The container host goes first on removal: its containers mount the runtime folder.
-        // Mailpit listens on the container bridge, so it goes before the container host.
+        // Mailpit listens on the container bridge, so it goes before the container host; the
+        // host's busy check runs before both ([`uninstall`]).
         "app-dev" => &[
             Part::Mailpit,
             Part::InstanceHost,
@@ -286,16 +290,22 @@ pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> 
 
 /// The steps that remove `role`. `remaining` are the other roles still on the node: a
 /// shared part stays while one of them uses it. `purge` also deletes kept data.
+///
+/// Every check that can refuse the removal comes first, before any part goes: a refused
+/// removal leaves the role whole, so the role that stays active still has all its parts.
 pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) -> Vec<Step> {
-    let mut steps = match role {
+    let going: Vec<Part> = parts(role)
+        .iter()
+        .copied()
+        .filter(|part| !remaining.iter().any(|r| parts(r).contains(part)))
+        .collect();
+    let mut steps: Vec<Step> = going.iter().filter_map(|p| refusal(*p, s)).collect();
+    steps.extend(match role {
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         _ => Vec::new(),
-    };
-    for part in parts(role) {
-        if remaining.iter().any(|r| parts(r).contains(part)) {
-            continue;
-        }
+    });
+    for part in going {
         steps.extend(match part {
             Part::Caddy => caddy::uninstall(s),
             Part::Runtime => runtime::uninstall(s, runtime::Flavor::Development),
@@ -307,6 +317,19 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         });
     }
     steps
+}
+
+/// The step that refuses a part's removal while something still uses it, if the part has one.
+fn refusal(part: Part, s: &Settings) -> Option<Step> {
+    match part {
+        Part::InstanceHost => Some(instances::removal_check(s, runtime::Flavor::Development)),
+        Part::ReleaseHost => Some(instances::removal_check(s, runtime::Flavor::Production)),
+        Part::Caddy
+        | Part::Runtime
+        | Part::ProductionRuntime
+        | Part::RuntimeCache
+        | Part::Mailpit => None,
+    }
 }
 
 /// Fills `{{name}}` placeholders in an embedded template. Panics on a placeholder left
@@ -468,9 +491,46 @@ pub(crate) mod tests {
 
         // websocket shares Caddy and the runtime folder, not Mailpit or the container host; Mailpit goes first.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
-        let mut expected = mailpit::uninstall(&s);
+        let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
+        expected.extend(mailpit::uninstall(&s));
         expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
         assert_eq!(with_ws, expected);
+    }
+
+    #[test]
+    fn a_removal_checks_every_refusal_before_any_part_goes() {
+        let s = settings("orbit");
+        let is_check = |st: &Step| {
+            matches!(
+                st,
+                Step::Script {
+                    name: "instance-host-check",
+                    ..
+                }
+            )
+        };
+        for (role, remaining) in [
+            ("app-dev", vec![]),
+            ("app-dev", vec!["websocket".to_string()]),
+            ("app-prod", vec![]),
+        ] {
+            let steps = uninstall(role, &remaining, false, &s);
+            assert!(is_check(&steps[0]), "{role}: {steps:?}");
+            // Nothing is removed before the first check: Mailpit's unit and mail stay on a refusal.
+            let first_removal = steps
+                .iter()
+                .position(|st| {
+                    matches!(
+                        st,
+                        Step::RemoveUnit { .. } | Step::Remove { .. } | Step::RemoveUser { .. }
+                    )
+                })
+                .expect("a removal");
+            assert!(first_removal > 0, "{role}: {steps:?}");
+        }
+        // A role without a container host checks nothing.
+        let ws = uninstall("websocket", &[], false, &s);
+        assert!(!ws.iter().any(is_check), "{ws:?}");
     }
 
     #[test]

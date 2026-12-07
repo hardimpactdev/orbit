@@ -34,7 +34,7 @@ pub fn install(_s: &Settings) -> Vec<Step> {
         Step::Service {
             unit: "docker.service".into(),
             restart_when: vec![],
-            reload: false,
+            reload_when: vec![],
         },
     ]
 }

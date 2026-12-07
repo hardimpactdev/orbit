@@ -17,6 +17,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/caddy-reload.sh` | websocket removal | reloads a running Caddy after the registry and listener sites went |
 | `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
 | `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY` |
+| `scripts/instance-host-check.sh` | app-dev, app-prod removal | refuses (`instance.host_busy`) before any part goes: a container in the project, or a user outside it of the role's pool |
 | `scripts/instance-host-remove.sh` | app-dev, app-prod | removes the project, then the bridge once unused |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 
@@ -44,7 +45,7 @@ As Orbit's app-dev convergence prepares a Node:
 
 Each Instance is the container `instance-<id>`. When it attaches a server, it gets its own ACL `<prefix>-instance-<id>` with one `allow` rule per attached server, on its `eth0` beside the guard; it goes with its last attachment and with the container. A Project's default comes from the image and its `seed-<commit>` snapshot is the seed. Every other Instance copies the seed. The node keeps a bare mirror of each Instance's repository in `/var/lib/<prefix>/instance-repositories/<id>.git` and brings the branch into the container as a bundle.
 
-`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them. The agent runs from its own folder, `/opt/<prefix>-agent` (README.md, "The agent folder"), which no role writes or removes; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. A pool that carries the role's `user.<prefix>.instance-host` key goes with the role's project, and so does its folder (a folder the node mounts stays, emptied); removal refuses with `instance.host_busy` while something still uses that pool. A pool without the key stays. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
+`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them. The agent runs from its own folder, `/opt/<prefix>-agent` (README.md, "The agent folder"), which no role writes or removes; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. A pool that carries the role's `user.<prefix>.instance-host` key goes with the role's project, and so does its folder (a folder the node mounts stays, emptied); removal refuses with `instance.host_busy` while the project holds a container or something outside the project uses that pool. That check (`instance-host-check.sh`) runs before any part of the role goes, so a refused removal leaves Mailpit and its mail in place. A pool without the key stays. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
 
 ## Libraries the agent calls
 
