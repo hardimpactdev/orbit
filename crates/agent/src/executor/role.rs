@@ -102,8 +102,8 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-/// Takes the node's role lock; it holds until the returned file drops.
-pub fn lock(s: &roles::Settings) -> Result<fs::File, String> {
+/// Takes the node's role lock; it holds until the returned guard drops.
+pub fn lock(s: &roles::Settings) -> Result<orbit_host::FileLock, String> {
     fs::create_dir_all(&s.state).map_err(|e| format!("create {}: {e}", s.state))?;
     let path = format!("{}/roles.lock", s.state);
     orbit_host::lock_exclusive(&orbit_host::NodeSystem::new(), &path, orbit_host::LOCK_WAIT)

@@ -70,7 +70,7 @@ pub use dotenv::{
     Written as DotenvWritten,
 };
 pub use file::file_ensure;
-pub use lock::{lock_exclusive, LOCK_WAIT};
+pub use lock::{lock_exclusive, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
