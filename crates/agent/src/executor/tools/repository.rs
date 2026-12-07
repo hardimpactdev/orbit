@@ -6,8 +6,9 @@
 //! writes anything, so a key that fails to fetch or verify leaves the preference, keyring and source as they were. It
 //! then holds the repository's preference to the packages Orbit owns, writes the keyring and the `.sources` file, and
 //! reads the repository's package index. Changes from the Ansible task: the key URL and any repository login reach
-//! `curl` and apt only through standard input and a root-only `auth.conf.d` file, never an argument; a binary keyring is
-//! copied as it is instead of passing through `gpg --dearmor`; and `Architectures` is written only when the Gateway names
+//! `curl` and apt only through standard input and a root-only `auth.conf.d` file, never an argument; a downloaded keyring
+//! may hold more primary keys than the recorded one (a vendor publishes the next key next to the current one), and only
+//! the recorded key is exported into the keyring apt trusts; and `Architectures` is written only when the Gateway names
 //! them, so apt uses the node's own architecture otherwise.
 
 use std::fs;
@@ -242,6 +243,59 @@ impl<S: System> Apt<'_, S> {
         Ok(exit.success().then(|| primary_fingerprints(&exit.stdout())))
     }
 
+    /// Exports the key with primary fingerprint `fingerprint` from `candidate` as a binary keyring that holds that key
+    /// alone, so a key Orbit did not verify never signs packages. An armored candidate comes out binary too.
+    fn export_only(
+        &self,
+        scratch: &Scratch,
+        candidate: &Path,
+        fingerprint: &str,
+    ) -> Result<PathBuf, ToolError> {
+        let home = scratch.0.join("gnupg").display().to_string();
+        let out = scratch.0.join("verified.gpg");
+        for argv in [
+            vec![
+                "/usr/bin/gpg".into(),
+                "--batch".into(),
+                "--homedir".into(),
+                home.clone(),
+                "--import".into(),
+                candidate.display().to_string(),
+            ],
+            vec![
+                "/usr/bin/gpg".into(),
+                "--batch".into(),
+                "--homedir".into(),
+                home.clone(),
+                "--yes".into(),
+                "--output".into(),
+                out.display().to_string(),
+                "--export".into(),
+                // A full fingerprint, without `!`, which would drop the subkeys that may sign the repository.
+                fingerprint.to_owned(),
+            ],
+        ] {
+            let exit = self
+                .system
+                .exec(30, &argv, None)
+                .map_err(|e| ToolError::new("tool.repository_failed", format!("gpg: {e}")))?;
+            if !exit.success() {
+                return Err(ToolError::new(
+                    "tool.repository_failed",
+                    first_line(&exit.stderr()),
+                ));
+            }
+        }
+        let exported = self.primaries(scratch, &out)?.unwrap_or_default();
+        if exported != [fingerprint] {
+            return Err(ToolError::new(
+                "tool.repository_key_mismatch",
+                format!("the exported keyring holds {exported:?}, not only the recorded key"),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Downloads the signing key into the scratch folder. The URL goes to `curl` on standard input.
     fn fetch_key(&self, scratch: &Scratch, url: &str) -> Result<PathBuf, ToolError> {
         let candidate = scratch.0.join("candidate");
@@ -298,13 +352,17 @@ impl<S: System> Apt<'_, S> {
                     "gpg cannot read the downloaded key",
                 )
             })?;
-            if found != wanted {
+            if !found.contains(&repository.signing_key.fingerprint) {
                 return Err(ToolError::new(
                     "tool.repository_key_mismatch",
-                    format!("the key's primary fingerprints are {found:?}, not the recorded one"),
+                    format!(
+                        "the key's primary fingerprints are {found:?}, without the recorded one"
+                    ),
                 ));
             }
-            Some(candidate)
+            let only =
+                self.export_only(&scratch, &candidate, &repository.signing_key.fingerprint)?;
+            Some(only)
         };
 
         // Hold the repository to the packages Orbit owns before its key and source are published.
@@ -319,33 +377,7 @@ impl<S: System> Apt<'_, S> {
                 .mode(0o755)
                 .create(folder)
                 .map_err(|e| failed("keyrings folder", e))?;
-            let bytes = fs::read(candidate).map_err(|e| failed("key candidate", e))?;
-            let binary = if bytes.starts_with(b"-----BEGIN PGP") {
-                let out = scratch.0.join("dearmored.gpg");
-                let argv = vec![
-                    "/usr/bin/gpg".into(),
-                    "--batch".into(),
-                    "--homedir".into(),
-                    scratch.0.join("gnupg").display().to_string(),
-                    "--yes".into(),
-                    "--dearmor".into(),
-                    "--output".into(),
-                    out.display().to_string(),
-                    candidate.display().to_string(),
-                ];
-                let exit = self.system.exec(30, &argv, None).map_err(|e| {
-                    ToolError::new("tool.repository_failed", format!("gpg --dearmor: {e}"))
-                })?;
-                if !exit.success() {
-                    return Err(ToolError::new(
-                        "tool.repository_failed",
-                        first_line(&exit.stderr()),
-                    ));
-                }
-                fs::read(&out).map_err(|e| failed("dearmored key", e))?
-            } else {
-                bytes
-            };
+            let binary = fs::read(candidate).map_err(|e| failed("verified key", e))?;
             write_file(&keyring, &binary, 0o644).map_err(|e| failed("keyring", e))?;
         }
         fs::set_permissions(&keyring, fs::Permissions::from_mode(0o644))

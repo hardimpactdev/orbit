@@ -17,8 +17,8 @@ struct Fake {
     offered: RefCell<BTreeMap<String, Vec<String>>>,
     /// Extra packages a simulated removal would also remove.
     removes_too: RefCell<Vec<String>>,
-    /// The bytes the key URL serves, and the primary fingerprint gpg reads from them.
-    key: RefCell<Option<(Vec<u8>, String)>>,
+    /// The bytes the key URL serves.
+    key: RefCell<Option<Vec<u8>>>,
     update_fails: RefCell<bool>,
     gpg_missing: RefCell<bool>,
     /// The bytes a release URL serves.
@@ -199,7 +199,7 @@ impl System for Fake {
                 std::fs::write(output, bytes).unwrap();
                 return ok(String::new());
             }
-            let Some((bytes, _)) = self.key.borrow().clone() else {
+            let Some(bytes) = self.key.borrow().clone() else {
                 return Ok(Exit {
                     code: Some(22),
                     stdout: Vec::new(),
@@ -224,22 +224,16 @@ impl System for Fake {
                 stderr: b"timeout: failed to run command".to_vec(),
             });
         }
-        if argv[0] == "/usr/bin/gpg" && argv.iter().any(|a| a == "--show-keys") {
-            let bytes = std::fs::read(last(argv)).map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&bytes);
-            let fp = text
-                .trim()
-                .trim_start_matches("-----BEGIN PGP ")
-                .trim_start_matches("KEY:");
-            return ok(format!(
-                "pub:-:255:22:X:1:::-:::scESC:::\nfpr:::::::::{fp}:\n"
-            ));
-        }
-        if argv[0] == "/usr/bin/gpg" && argv.iter().any(|a| a == "--dearmor") {
-            let at = argv.iter().position(|a| a == "--output").unwrap();
-            let armored = std::fs::read_to_string(last(argv)).unwrap();
-            std::fs::write(&argv[at + 1], armored.replace("-----BEGIN PGP ", "KEY:")).unwrap();
-            return ok(String::new());
+        if argv[0] == "/usr/bin/gpg" {
+            let out = std::process::Command::new("/usr/bin/gpg")
+                .args(&argv[1..])
+                .output()
+                .map_err(|e| e.to_string())?;
+            return Ok(Exit {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            });
         }
         Err(format!("unexpected exec {argv:?}"))
     }
@@ -274,7 +268,37 @@ fn tool(params: Value) -> ToolInput {
     serde_json::from_value(base).unwrap()
 }
 
-const FP: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+/// GitHub CLI's keyring as `cli.github.com` serves it: two primary keys, the expired `2C61…6059` and the current
+/// `7F38…3325`, each with an encryption subkey.
+const TWO_KEYS: &[u8] = include_bytes!("fixtures/githubcli-archive-keyring.gpg");
+/// The current GitHub CLI key alone, armored.
+const ARMORED: &[u8] = include_bytes!("fixtures/githubcli-current-key.asc");
+const FP: &str = "7F38BBB59D064DBCB3D84D725612B36462313325";
+const SUBKEY: &str = "B84252FAAA164D9EBEA2E2C1F4CAB2C46C97E579";
+const OLD_FP: &str = "2C6106201985B60E6C7AC87323F3D4EA75716059";
+const OLD_SUBKEY: &str = "5700BAB26C8DE75F3EE323FEE5FAF19590714157";
+
+/// The primary and subkey fingerprints real gpg reads from `path`.
+fn keys_in(path: &Path) -> Vec<String> {
+    let home = root();
+    let out = std::process::Command::new("/usr/bin/gpg")
+        .args(["--batch", "--homedir"])
+        .arg(&home.0)
+        .args(["--show-keys", "--with-colons"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix("fpr:"))
+        .map(|l| l.trim_matches(':').to_owned())
+        .collect()
+}
 
 fn repository_value() -> Value {
     json!({
@@ -488,15 +512,16 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
     let (fake, root) = (Fake::default(), root());
     let apt = apt(&fake, &root);
     let repo: Repository = serde_json::from_value(repository_value()).unwrap();
-    *fake.key.borrow_mut() = Some((format!("-----BEGIN PGP {FP}").into_bytes(), FP.into()));
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
     let out = apt.publish(&repo, &["rex".into()]).unwrap();
     assert_eq!(out["status"], "ready");
     assert_eq!(out["key_changed"], true);
-    assert_eq!(
-        read(apt.keyring("rex")),
-        format!("KEY:{FP}"),
-        "an armored key is dearmored"
+    let keyring = fs::read(apt.keyring("rex")).unwrap();
+    assert!(
+        !keyring.starts_with(b"-----BEGIN"),
+        "an armored key is written binary"
     );
+    assert_eq!(keys_in(&apt.keyring("rex")), [FP, SUBKEY]);
     assert_eq!(
         read(apt.sources("rex")),
         "Types: deb\nURIs: https://apt.example.com/rex\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/orbit-rex.gpg\n"
@@ -539,14 +564,37 @@ fn a_repository_publishes_only_a_verified_key_and_the_url_stays_out_of_argv() {
 }
 
 #[test]
+fn a_keyring_with_two_primary_keys_publishes_only_the_recorded_one() {
+    for (recorded, subkey) in [(FP, SUBKEY), (OLD_FP, OLD_SUBKEY)] {
+        let (fake, root) = (Fake::default(), root());
+        let apt = apt(&fake, &root);
+        let mut value = repository_value();
+        value["signing_key"]["fingerprint"] = json!(recorded);
+        let repo: Repository = serde_json::from_value(value).unwrap();
+        *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
+        let out = apt.publish(&repo, &[]).unwrap();
+        assert_eq!(out["key_changed"], true);
+        assert_eq!(
+            keys_in(&apt.keyring("rex")),
+            [recorded, subkey],
+            "the other primary key never reaches apt"
+        );
+
+        // A repeat reads the one-key keyring as the recorded key and fetches nothing.
+        fake.calls.borrow_mut().clear();
+        assert_eq!(apt.publish(&repo, &[]).unwrap()["key_changed"], false);
+        assert_eq!(fake.ran("/usr/bin/curl"), 0);
+    }
+}
+
+#[test]
 fn a_key_with_another_fingerprint_writes_nothing() {
     let (fake, root) = (Fake::default(), root());
     let apt = apt(&fake, &root);
-    let repo: Repository = serde_json::from_value(repository_value()).unwrap();
-    *fake.key.borrow_mut() = Some((
-        format!("KEY:{}", "F".repeat(40)).into_bytes(),
-        String::new(),
-    ));
+    let mut value = repository_value();
+    value["signing_key"]["fingerprint"] = json!("AB".repeat(20));
+    let repo: Repository = serde_json::from_value(value).unwrap();
+    *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
     let error = apt.publish(&repo, &[]).unwrap_err();
     assert_eq!(error.code, "tool.repository_key_mismatch");
     for path in [
@@ -570,7 +618,7 @@ fn a_private_repository_login_goes_to_a_root_only_file() {
     let mut value = repository_value();
     value["auth"] = json!({"login": "robot", "password": "pa55word"});
     let repo: Repository = serde_json::from_value(value).unwrap();
-    *fake.key.borrow_mut() = Some((format!("KEY:{FP}").into_bytes(), FP.into()));
+    *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
     apt.publish(&repo, &[]).unwrap();
     let auth = apt.auth("rex");
     assert_eq!(
@@ -680,7 +728,7 @@ fn a_node_without_gpg_is_told_so_and_nothing_is_written() {
     let (fake, root) = (Fake::default(), root());
     let apt = apt(&fake, &root);
     let repo: Repository = serde_json::from_value(repository_value()).unwrap();
-    *fake.key.borrow_mut() = Some((format!("KEY:{FP}").into_bytes(), FP.into()));
+    *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
     *fake.gpg_missing.borrow_mut() = true;
     let error = apt.publish(&repo, &[]).unwrap_err();
     assert_eq!(error.code, "tool.repository_failed");
