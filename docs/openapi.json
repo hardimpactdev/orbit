@@ -4829,7 +4829,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`, `database.system_database`, or `database.user_reserved`).",
+            "description": "Validation failed (`validation.failed`, `database.driver_unsupported`, `database.system_database`, or `database.user_reserved`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5372,7 +5372,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.connection_attached`, `operation.target_busy`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.connection_attached`, `database.test_pool_leased`, `operation.target_busy`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
