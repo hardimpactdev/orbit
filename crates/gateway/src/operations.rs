@@ -30,6 +30,9 @@ pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long the Gateway waits for an Instance phase: a container copy or image start, a checkout, or the setup steps
 /// (at most 540 s together, as Orbit bounds them).
 pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
+/// export or import and the object store copy up to an hour each.
+pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long the Gateway waits for a Process unit change: systemd may wait out a unit's stop
 /// timeout before it starts it again.
 pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -46,7 +49,11 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_START
         | action::INSTANCE_SEED
         | action::INSTANCE_DESTROY
-        | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS => INSTANCE_ACTION_TIMEOUT,
+        | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
+        | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
+        action::INSTANCE_TRANSFER_EXPORT | action::INSTANCE_TRANSFER_IMPORT => {
+            TRANSFER_ACTION_TIMEOUT
+        }
         action::PROCESS_CREATE
         | action::PROCESS_START
         | action::PROCESS_STOP
@@ -397,6 +404,16 @@ mod tests {
             PROCESS_ACTION_TIMEOUT
         );
         assert_eq!(action_timeout(action::PROCESS_LOGS), ACTION_TIMEOUT);
+        for kind in [
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::INSTANCE_TRANSFER_IMPORT,
+        ] {
+            assert_eq!(action_timeout(kind), TRANSFER_ACTION_TIMEOUT, "{kind}");
+        }
+        assert_eq!(
+            action_timeout(action::INSTANCE_TRANSFER_RESTORE),
+            INSTANCE_ACTION_TIMEOUT
+        );
     }
 }
 

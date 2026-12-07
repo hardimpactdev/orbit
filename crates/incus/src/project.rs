@@ -120,6 +120,7 @@ fn admitted(key: &str, value: &str) -> bool {
         "restricted.containers.interception" => matches!(value, "allow" | "block" | "full"),
         "restricted.devices.proxy"
         | "restricted.snapshots"
+        | "restricted.backups"
         | "restricted.containers.nesting"
         | "restricted.containers.lowlevel" => matches!(value, "allow" | "block"),
         "restricted.networks.access" => value.split(',').all(|name| NAME.is_match(name)),
@@ -312,6 +313,7 @@ mod tests {
             "restricted.devices.disk": "allow",
             "restricted.devices.proxy": "allow",
             "restricted.snapshots": "allow",
+            "restricted.backups": "allow",
             "limits.virtual-machines": "0"
         })
     }
@@ -571,6 +573,7 @@ mod tests {
         for (key, value) in [
             ("restricted.snapshots", "deny"),
             ("restricted.snapshots", "managed"),
+            ("restricted.backups", "managed"),
             ("restricted.devices.disk", "deny"),
             ("restricted.devices.proxy", "managed"),
             ("restricted.containers.nesting", "deny"),
@@ -593,6 +596,7 @@ mod tests {
             &json!({
                 "restricted.devices.disk": "managed",
                 "restricted.snapshots": "block",
+                "restricted.backups": "block",
                 "restricted.containers.interception": "full"
             }),
             &json!([]),
@@ -601,6 +605,7 @@ mod tests {
         let stored = fake.doc("/1.0/projects/inst").expect("created");
         assert_eq!(stored["config"]["restricted.devices.disk"], "managed");
         assert_eq!(stored["config"]["restricted.snapshots"], "block");
+        assert_eq!(stored["config"]["restricted.backups"], "block");
         assert_eq!(
             stored["config"]["restricted.containers.interception"],
             "full"

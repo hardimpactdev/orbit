@@ -32,10 +32,10 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 As Orbit's app-dev convergence prepares a Node:
 
 - **Incus** from Orbit's pinned 7.0.2 packages. A node that already runs Incus keeps it.
-- **Git** from the distribution: the node keeps each Instance's mirror.
-- **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs the pool its operator made. A node inside a container makes a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`), which must be a btrfs mount.
+- **Git** from the distribution: the node keeps each Instance's mirror. **zstd** too: Incus packs and unpacks an Instance transfer's export with it.
+- **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs the pool its operator made. A node inside a container makes a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`). The operator makes that folder on a btrfs filesystem first: a btrfs mount, or a folder on a btrfs root.
 - **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`. When ufw is active on the node, the containers get DHCP and DNS from the bridge and their traffic is forwarded, through ufw rules commented `<bridge>-dhcp`, `-dns-udp`, `-dns-tcp` and `-forward`, as Orbit does for its container bridges. Removing the bridge removes these rules.
-- **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers, no VMs.
+- **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers, no VMs. Backups are allowed, because an Instance transfer moves the container as its `incus export`.
 - **Default profile**: the root disk on the pool, `eth0` on the bridge, and the runtime folder mounted read-only at its own path (idmapped, or unshifted on a nested node). Every session gets the runtime folder's `PATH` and, with `ORBIT_INSTANCE_PROXY`, the HTTP proxy.
 - **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo).
 

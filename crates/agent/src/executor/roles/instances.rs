@@ -117,7 +117,8 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
         script("incus-install", INSTALL, vec![base, client]),
         // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
-        Step::Packages(vec!["btrfs-progs".into(), "git".into()]),
+        // Incus runs `zstd` to pack and unpack an Instance transfer's export.
+        Step::Packages(vec!["btrfs-progs".into(), "git".into(), "zstd".into()]),
         Step::InstanceHost(Host {
             project: project(s, flavor),
             bridge: bridge(s),
@@ -165,7 +166,9 @@ pub struct Host {
     pub proxy: Option<String>,
 }
 
-/// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs.
+/// Orbit's Instance restrictions on the project: only this bridge, only isolated unprivileged containers, no VMs. Backups
+/// are allowed: an Instance transfer moves the container as its `incus export`, which a restricted project refuses
+/// otherwise.
 pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     [
         ("features.images", "true"),
@@ -177,6 +180,7 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
         ("restricted.devices.disk", "allow"),
         ("restricted.devices.proxy", "allow"),
         ("restricted.snapshots", "allow"),
+        ("restricted.backups", "allow"),
         ("limits.virtual-machines", "0"),
     ]
     .into_iter()
@@ -542,7 +546,11 @@ esac
             })
             .collect();
         assert_eq!(names, ["fetch", "fetch", "incus-install", "instance-image"]);
-        assert!(steps.contains(&Step::Packages(vec!["btrfs-progs".into(), "git".into()])));
+        assert!(steps.contains(&Step::Packages(vec![
+            "btrfs-progs".into(),
+            "git".into(),
+            "zstd".into()
+        ])));
         let Some(Step::Script { args, .. }) = steps.last() else {
             panic!("{steps:?}")
         };
@@ -568,6 +576,7 @@ esac
         assert_eq!(config["restricted.containers.privilege"], "isolated");
         assert_eq!(config["limits.virtual-machines"], "0");
         assert_eq!(config["features.networks"], "false");
+        assert_eq!(config["restricted.backups"], "allow");
     }
 
     #[test]

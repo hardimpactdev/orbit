@@ -29,7 +29,7 @@ Files on the node: markers and access logs in `/var/lib/<prefix>/caddy/hibernati
 
 ## Transfer
 
-The archive is the container's `incus export --instance-only --compression zstd`. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB).
+The archive is the container's `incus export --instance-only --compression zstd`. It travels through the JetStream object store bucket `<prefix>-transfers` (`orbit_proto::subject::transfer_bucket`, max age 1 day), so the NATS server needs JetStream and room for one export (at most 16 GiB). The node needs `zstd` and a project that allows backups; the app-dev role sets up both. The Gateway waits up to 2 hours for an export or an import (`TRANSFER_ACTION_TIMEOUT`), since the agent gives each move up to an hour.
 
 | Kind | Node | Params | Output |
 | --- | --- | --- | --- |
