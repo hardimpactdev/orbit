@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/gateway/status.mmd
   %% command: gateway:status
   %% kind: gateway.status
   autonumber
@@ -6,16 +7,20 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Show Gateway status<br/>GET /api/v1/gateway/status
   %%> Request:
   %%> - `GET /api/v1/gateway/status`
   %%> - MCP: `tools/call gateway-status`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
   Note over G: Check bearer token
   %%> Authentication:
   %%> - requires a valid bearer token in `Authorization`
   alt allowed
+    %% deviation: returns version, started_at, uptime_secs, nats_connected, database_ok and node counts instead of health, release and fleet targets — matches built Gateway status handler
+    %% not built yet: release and fleet targets in gateway:status
     G->>D: Read the records<br/>ping · node counts
     %%> What it does:
     %%> - pings SQLite and counts total and online nodes (`last_seen` within 15 seconds)
@@ -23,6 +28,7 @@ sequenceDiagram
     %%> - if SQLite fails, returns `200` with `database_ok: false` and `nodes: null`
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
+    %% deviation: returns data without meta wrapper — standard single-record API envelope
     G-->>C: 200 Status<br/>data
     %%> Returns:
     %%> - `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes`
