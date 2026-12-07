@@ -9,7 +9,7 @@ Orbit manages the Linux machines you own as one **fleet** through a single contr
 
 Your **fleet** is the set of machines enrolled in Orbit. A machine joins only when you register it explicitly, and the Gateway tracks every machine's identity, roles, live liveness, drift, and work history.
 
-The **Gateway** (`orbit-gateway`) is the control plane and single source of truth for the fleet. It exposes `/api/v1` and an MCP server (being built) backed by the same handlers, enforces bearer authentication, records every fleet change as an [Operation](/concepts/operations), and dispatches work to node agents.
+The **Gateway** (`orbit-gateway`) is the control plane and single source of truth for the fleet. It exposes `/api/v1` and an MCP server (`POST /mcp`) backed by the same handlers, enforces bearer authentication, records every fleet change as an [Operation](/concepts/operations), and dispatches work to node agents.
 
 ## Nodes
 
@@ -20,8 +20,9 @@ A **node** is a Linux machine enrolled in your fleet. Each node record reports:
 | `name` | Unique identifier across the fleet: 1 to 63 ASCII letters, digits, `-`, or `_`. |
 | `host` | Hostname or IP address of the machine (up to 255 characters, no whitespace). |
 | `roles` | Assigned roles on this node, each with its own status and timestamp. |
-| `online` | Whether the node's last heartbeat arrived within the 15-second liveness window. |
-| `health` | One-word summary of the node: `healthy`, `drifted`, `unverified`, or `offline`. |
+| `online` | Whether the Gateway's heartbeat subscriber is current (updated within 30 seconds) and the node's last heartbeat arrived within the 15-second liveness window. |
+| `agent` | Agent liveness object `{"state", "since"}`: `online`, `offline` (with `since` set to `last_seen`), `not_seen`, or `unknown` (when the heartbeat subscriber is unavailable, stale, or settling). |
+| `health` | One-word summary of the node: `healthy`, `drifted`, `unverified`, `offline`, or `unknown`. |
 | `last_seen` | Timestamp of the last heartbeat recorded using the Gateway's clock, or `null` before first check-in. |
 | `version` | Version reported by `orbit-agent`, or `null` before first check-in. |
 | `created_at` | When the node was registered. |
@@ -41,7 +42,7 @@ Enrolling a new machine registers it, runs one pinned SSH bootstrap session from
 
 If `node.add` fails at any step—SSH bootstrap error, no heartbeat within the enrollment timeout (600 seconds by default), `node.setup` error, or a role that fails to apply—roles already installed stay `active` and **every role it did not apply becomes `failed`**, never left stuck in `pending`. Retry any failed role with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). A machine without issued credentials cannot connect to NATS at all, and heartbeats from unregistered node names are ignored, so unknown machines cannot enroll themselves.
 
-A node counts as `online` while its last heartbeat is less than 15 seconds old. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online. In the first 15 seconds after the Gateway starts, an Operation does not judge a node offline from an older `last_seen`: it waits for the node's next heartbeat, at most until the Gateway has taken heartbeats for 15 seconds. A new request still checks the node's plain `online` status, so a request in those first 15 seconds can be refused for an offline node. Calls that read from a node, such as Tool questions and Process or Schedule logs, may wait up to 15 seconds right after the Gateway starts.
+A node counts as `online` when the Gateway's heartbeat subscriber is connected and current (confirmed within 30 seconds) and the node's last heartbeat is within the 15-second window. The Gateway stamps `last_seen` with its own clock so clock skew on a node cannot make an offline machine appear online. If the heartbeat subscriber is disconnected, stale, or still within its 15-second startup or recovery settling window, a node without a recent heartbeat reports `agent.state: "unknown"` and `health: "unknown"` rather than `offline`. In those first 15 seconds after the Gateway starts or recovers, Operations and node-read calls (such as Tool questions and Process or Schedule logs) wait for the node's next heartbeat instead of judging it offline from an older `last_seen`.
 
 ### Inspecting and removing nodes
 

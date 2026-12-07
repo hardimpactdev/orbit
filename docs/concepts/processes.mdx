@@ -126,7 +126,7 @@ A Process is upgraded where its version lives:
 
 Both Tool upgrades and Docker image updates end with the same verification step. `orbit-agent` cycles each affected Process and checks it: the Process must come up within 30 seconds, stay up 5 seconds later with the same start (no crash loop), and then pass its own health check when it has one. A `docker` Process whose image defines a Docker `HEALTHCHECK` must also report `healthy` within the health check's timeout (30 seconds when unset). When any check fails, `orbit-agent` switches back to the previous version and verifies every affected Process again.
 
-A `health_check` is a command without a shell that exits `0` when the Process serves, with an optional `timeout_seconds` (1 to 120, default 30). It runs in the container for a `docker` Process and must not contain a secret:
+A `health_check` is a command without a shell that exits `0` when the Process serves, with an optional `timeout_seconds` (1 to 300, default 30). It runs in the container for a `docker` Process and must not contain a secret:
 
 ```json
 {"command": ["redis-cli", "ping"], "timeout_seconds": 15}

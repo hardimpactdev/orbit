@@ -54,7 +54,7 @@ A Project can carry optional Markdown guidance in its `instructions` field for e
 An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
 
 <Note>
-  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, dev deploy steps, teardown steps, Routes, development container Processes, and database/websocket attachments are built. Production Instances ([`instance:clone`](/api/instance/clone), release [`instance:deploy`](/api/instance/deploy), [`instance:rollback`](/api/instance/rollback), and [`instance:destroy`](/api/instance/destroy)) are built. Standalone Processes on production Instances, `after_activation` steps, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, automatic per-minute deploys, production sleep and wake, and Gateway HTTP endpoints for development sleep, wake, power on/off, transfer, and application logs are being built.
+  **What is built vs. being built:** Development Instance creation (including `seed_archive` imports and Conn Server setup), listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, dev deploy steps, teardown steps, sleep/wake/transfer/rename/logs, Routes, development container Processes, and database/websocket attachments are built. Production Instances ([`instance:clone`](/api/instance/clone), release [`instance:deploy`](/api/instance/deploy) including `after_activation` steps, [`instance:rollback`](/api/instance/rollback), [`instance:auto-deploy:enable`](/api/instance/auto-deploy-enable), and [`instance:destroy`](/api/instance/destroy)) are built. Standalone Processes on production Instances, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, automatic per-minute deploys for development defaults, and production sleep and wake are being built.
 </Note>
 
 ### Runtime inside each container
@@ -62,6 +62,7 @@ An **Instance** is one running copy of a repository Project in an isolated conta
 - **Web traffic** for web-serving Projects is served by **FrankenPHP** listening on port `8080` inside the container. The node's web proxy forwards the Instance's [Route](/concepts/routes) directly to it.
 - **CLI commands** use **static PHP** (and Composer on `app-dev` nodes) mounted read-only from the node's shared runtime folder.
 - **Background and dev services** run inside the container through the [Process family](/concepts/processes): during `instance:create`, the Gateway records one Process per matching development Project process, and `orbit-agent` installs and starts them alongside FrankenPHP inside the single whole `instance.create` action.
+- **Conn Server** runs in every development Instance container on loopback, published on the node's private address through an Incus proxy device at a Gateway-reserved port; [`instance:list`](/api/instance/list) and [`instance:show`](/api/instance/show) return its `conn` (`environment_id` and `url`).
 
 ### Development vs. production Instances
 
@@ -147,12 +148,12 @@ Development Instances support lifecycle controls beyond create and destroy:
 - **Transfer.** A development Instance can be transferred to another `app-dev` node with its container and workspace intact, updating its Route after verification.
 - **Logs.** Application logs and per-Process journal logs can be read or streamed with automatic secret redaction.
 
-See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these work on the node (the node agent capabilities are built; Gateway HTTP endpoints for them are being built).
+See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how [`instance:sleep`](/api/instance/sleep), [`instance:wake`](/api/instance/wake), [`instance:transfer`](/api/instance/transfer), [`instance:rename`](/api/instance/rename), and [`instance:logs`](/api/instance/logs) work.
 
 ## Deploys
 
-- **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs the [dev deploy steps](#dev-deploy-steps) whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
-- **Production deploys (built):** On `app-prod` nodes, [`instance:deploy`](/api/instance/deploy) checks capacity, builds each release in the preparation container (honoring best-effort build steps), clones a candidate and checks it privately (three exact `200`s), switches traffic through the Instance's `upstream.caddy` file under the routing lock, hands over production Project processes, checks the public site, and only then drains and stops the previous live, which stays for [`instance:rollback`](/api/instance/rollback). A failure before the public check passed leaves the previous live serving. Standalone Processes on production Instances, `after_activation` steps, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, and production sleep and wake are being built. See [Production instances](/concepts/production-instances).
+- **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs the [dev deploy steps](#dev-deploy-steps) whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys for development defaults are being built.
+- **Production deploys (built):** On `app-prod` nodes, [`instance:deploy`](/api/instance/deploy) checks capacity, builds each release in the preparation container (honoring best-effort build steps), clones a candidate and checks it privately (three exact `200`s), switches traffic through the Instance's `upstream.caddy` file under the routing lock, hands over production Project processes, checks the public site, runs `after_activation` deploy steps, and only then drains and stops the previous live, which stays for [`instance:rollback`](/api/instance/rollback). A failure before the public check passed leaves the previous live serving. Standalone Processes on production Instances, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, and production sleep and wake are being built. See [Production instances](/concepts/production-instances).
 
 ## Routes and service attachments
 
@@ -169,3 +170,7 @@ Because the Gateway owns these attachments, Orbit refuses to destroy a database 
 - Learn how `.orbit` domains reach your Instances in [Routes](/concepts/routes).
 - Read [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for Instance lifecycle and log streaming.
 - Explore [Databases](/concepts/databases) and [Websockets](/concepts/websockets) for managed service attachments.
+
+---
+
+*Based on Orbit's reference pages: Projects, Development containers, Instance setup, Instance cloning, and Instance removal.*

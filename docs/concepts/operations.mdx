@@ -145,20 +145,22 @@ Operation kinds use a `<family>.<verb>` naming pattern. The tables below list ev
 
 ### Kinds that resume after Gateway downtime
 
-All 53 built Operation kinds below resume automatically when the Gateway starts again:
+Built Operation kinds below resume automatically when the Gateway starts again:
 
 | Family | Resumable Operation kinds |
 | --- | --- |
 | Nodes and roles | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.action`, `node.converge` |
-| Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer`, `instance.sync_environment`, `env.sync` |
+| Projects | `project.detect` |
+| Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`, `instance.setup`, `instance.sleep`, `instance.wake`, `instance.transfer`, `instance.sync_environment`, `env.sync` |
 | Instance attachments | `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
 | Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
 | Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
 | Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
 | Databases | `database_server.create`, `database_server.destroy`, `database.create`, `database.destroy`, `database_user.create` |
-| Websockets | `websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate` |
+| Websockets | `websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`, `websocket.sync` |
 | Routes | `route.create`, `route.update`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
 | Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |
+| Conn | `conn.session_hold`, `conn.pairing_revoke` |
 
 ### Kinds that fail as interrupted
 
