@@ -627,3 +627,31 @@ async fn scan_and_manager_list_need_an_online_node(app: Application) {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_agent_change_goes_to_one_node_first_and_stops_there_when_it_fails(app: Application) {
+    let state = state(&app).await;
+    let pin: tdb::Release = serde_json::from_value(release()).unwrap();
+    for n in ["n1", "n2"] {
+        node(n).await;
+        let agent = agent_tool(n).await;
+        tdb::set_intent(
+            agent.id,
+            Some("v2"),
+            None,
+            Some(&pin),
+            "installed",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        report(&state, n, &[("agent", "orbit-agent", "v1")]);
+    }
+    // Both nodes are offline, so the first one fails; the second is never sent the change.
+    let (_, body) = post(&state, "/api/v1/nodes/converge", json!({})).await;
+    let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(
+        done["error"],
+        "n1: node is offline; n2: not converged: the agent change failed on node n1 first"
+    );
+}
