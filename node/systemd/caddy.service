@@ -11,6 +11,8 @@ Type=notify
 User={{prefix}}-caddy
 Group={{prefix}}-caddy
 Environment=XDG_CONFIG_HOME=/var/lib/{{prefix}}/caddy XDG_DATA_HOME=/var/lib/{{prefix}}/caddy
+# The websocket role's registry token, which its registry site checks; absent without that role.
+EnvironmentFile=-/etc/{{prefix}}/websocket/registry.env
 RuntimeDirectory={{prefix}}-caddy
 ExecStart={{caddy}} run --environ --config /etc/{{prefix}}/caddy/Caddyfile --adapter caddyfile
 ExecReload={{caddy}} reload --config /etc/{{prefix}}/caddy/Caddyfile --adapter caddyfile --force

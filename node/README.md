@@ -5,6 +5,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | File | Used by | Becomes |
 | --- | --- | --- |
 | `caddy/Caddyfile` | app-dev, app-prod, websocket | `/etc/<prefix>/caddy/Caddyfile`; sites go in `/etc/<prefix>/caddy/sites/*.caddy` |
+| `caddy/websocket-registry.caddy` | websocket | `sites/websocket-registry.caddy`: Reverb's registry endpoint on `127.0.0.1:<ORBIT_WEBSOCKET_PORT + 1>` |
 | `systemd/caddy.service` | app-dev, app-prod, websocket | `<prefix>-caddy.service` |
 | `systemd/websocket.service` | websocket | `<prefix>-websocket.service` |
 | `scripts/fetch.sh` | all downloads | a pinned file in `/var/cache/<prefix>/`, checked by SHA-256 |
@@ -12,6 +13,8 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/reverb-release.sh` | websocket | `/opt/<prefix>/websocket` and its release folder |
 | `scripts/postgres-up.sh`, `scripts/postgres-down.sh` | database | Docker container `<prefix>-postgres`, volume `<prefix>-postgres-data` |
+| `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/` |
+| `scripts/caddy-reload.sh` | websocket removal | reloads a running Caddy after the registry site went |
 | `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
 | `scripts/instance-host.sh` | app-dev, app-prod | the Incus pool, bridge `<prefix without hyphens>inst0`, project and default profile |
 | `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project |
@@ -23,7 +26,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 - **app-dev:** Caddy, the development runtime folder `/opt/<prefix>-runtime/current/` with `php/8.5/bin/{php,frankenphp}` (static PHP 8.5.13, FrankenPHP 1.13.5) and Composer 2.9.5, and the Instance container host (below) with the Incus project `<prefix>-instances`.
 - **app-prod:** Caddy, the production runtime folder `/opt/<prefix>-production-runtime/`, and the container host with the Incus project `<prefix>-releases`.
 - **database:** `docker.io` and PostgreSQL 18 in Docker, published on `127.0.0.1:<ORBIT_POSTGRES_PORT>`. The root password is generated on the node into `/etc/<prefix>/postgres/root.env` (0600) and passed to the first start only.
-- **websocket:** Caddy, the development runtime folder, and Reverb (`hardimpactdev/orbit-reverb` at Orbit's pinned ref) on `127.0.0.1:<ORBIT_WEBSOCKET_PORT>`, run as the agent user `<prefix>`.
+- **websocket:** Caddy, the development runtime folder, and Reverb (`hardimpactdev/orbit-reverb` at Orbit's pinned ref) on `127.0.0.1:<ORBIT_WEBSOCKET_PORT>`, run as the agent user `<prefix>` with `orbit:reverb:start`. Reverb loads its apps from a registry endpoint over HTTPS and applies changes without a restart, as in Orbit. Orbit's Reverb pulls the Gateway; here the node's Caddy serves the snapshot the agent writes to `/var/lib/<prefix>/websocket-registry/snapshot.json` (`websocket.registry_apply`). The registry token (`/etc/<prefix>/websocket/registry.env`) and the revision-hint token (`notification.env`) are 0600 files systemd passes to Caddy and Reverb. The first snapshot is empty; the first one from the Gateway carries its epoch, so Reverb restarts once.
 - **gateway:** nothing; the Gateway node's bootstrap installs the Gateway.
 
 ### The Instance container host
@@ -50,3 +53,9 @@ Each Instance is the container `instance-<id>`. A Project's default comes from t
 | `ORBIT_WEBSOCKET_PORT` | `8790` |
 | `ORBIT_POSTGRES_PORT` | `5432` |
 | `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers reach the internet through, such as `http://10.253.0.1:3128` |
+
+## Actions on the role's services
+
+- **`route.caddy_converge`** (app-dev, app-prod, websocket): the Gateway sends every Route the node serves. The agent writes one `sites/route-<domain>.caddy` per Route, stages the candidate configuration beside the live one, runs `caddy validate` as `<prefix>-caddy`, then swaps the files in, drops Routes that went and reloads `<prefix>-caddy`. A failed validation changes nothing. Other site files stay.
+- **`database_server.create`, `database.create`, `database.destroy`, `database_user.create`** (database): SQL runs as `postgres` on the socket of `<prefix>-postgres` (`docker exec`), on stdin. Passwords reach the server only as SCRAM verifiers; each new login is checked by logging in over TCP with its password on stdin.
+- **`websocket.registry_apply`** (websocket): writes the snapshot, sends Reverb a revision hint on `/internal/orbit/registry-changed`, and checks the app over Pusher's HTTP API until Reverb serves or dropped it.

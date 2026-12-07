@@ -3,11 +3,15 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+mod database;
 mod instance;
 mod node_remove;
 mod ping;
+mod process;
 mod role;
 pub mod roles;
+mod route;
+mod websocket;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -30,6 +34,12 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
+        action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
+        action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
+        action::DATABASE_CREATE => database::create(ctx, &req.params),
+        action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
+        action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
+        action::WEBSOCKET_REGISTRY_APPLY => websocket::registry_apply(ctx, &req.params),
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_RUN_STEPS => instance::run_steps(ctx, &req.params),
         action::INSTANCE_START => instance::start(ctx, &req.params),

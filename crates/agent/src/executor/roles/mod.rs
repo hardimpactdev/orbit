@@ -7,13 +7,13 @@
 
 mod app_dev;
 mod app_prod;
-mod caddy;
-mod database;
+pub mod caddy;
+pub mod database;
 pub mod instances;
 pub mod pins;
 mod runner;
 pub mod runtime;
-mod websocket;
+pub mod websocket;
 
 pub use runner::run;
 

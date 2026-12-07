@@ -5,8 +5,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod databases;
 pub mod instances;
 pub mod projects;
+pub mod routes;
+pub mod websockets;
 
 /// Migrations run in order; `PRAGMA user_version` records how many have run. Only append.
 const MIGRATIONS: &[&str] = &[
@@ -105,6 +108,73 @@ const MIGRATIONS: &[&str] = &[
         command         TEXT NOT NULL,
         timeout_seconds INTEGER NOT NULL,
         PRIMARY KEY (project_id, name)
+    );",
+    // Routes: a domain one node's Caddy serves. An app Route names its Instance (the instance
+    // family keeps Instances); a custom proxy names an upstream URL.
+    "CREATE TABLE routes (
+        id          INTEGER PRIMARY KEY,
+        domain      TEXT NOT NULL UNIQUE,
+        publication TEXT NOT NULL,
+        node        TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+        instance_id INTEGER,
+        web_root    TEXT,
+        upstream    TEXT,
+        status      TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL
+    );
+    CREATE INDEX routes_node ON routes (node, domain);",
+    // Database servers (one per database node), their databases and users.
+    "CREATE TABLE database_servers (
+        id         INTEGER PRIMARY KEY,
+        slug       TEXT NOT NULL UNIQUE,
+        driver     TEXT NOT NULL,
+        node       TEXT NOT NULL UNIQUE REFERENCES nodes (name) ON DELETE CASCADE,
+        tag        TEXT NOT NULL,
+        port       INTEGER NOT NULL,
+        status     TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE database_connections (
+        id                INTEGER PRIMARY KEY,
+        slug              TEXT NOT NULL UNIQUE,
+        driver            TEXT NOT NULL,
+        server_id         INTEGER NOT NULL REFERENCES database_servers (id) ON DELETE CASCADE,
+        owner_instance_id INTEGER,
+        database          TEXT NOT NULL,
+        locale            TEXT,
+        username          TEXT NOT NULL,
+        password          TEXT NOT NULL,
+        status            TEXT NOT NULL,
+        created_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        UNIQUE (server_id, database)
+    );
+    CREATE TABLE database_users (
+        connection_id INTEGER NOT NULL REFERENCES database_connections (id) ON DELETE CASCADE,
+        username      TEXT NOT NULL,
+        password      TEXT NOT NULL,
+        read_only     INTEGER NOT NULL,
+        replication   INTEGER NOT NULL,
+        created_at    TEXT NOT NULL,
+        PRIMARY KEY (connection_id, username)
+    );",
+    // WebSocket apps and the registry revision Reverb follows.
+    "CREATE TABLE websocket_registry (
+        id       INTEGER PRIMARY KEY CHECK (id = 1),
+        epoch    TEXT NOT NULL,
+        revision INTEGER NOT NULL
+    );
+    INSERT INTO websocket_registry VALUES (1, lower(hex(randomblob(16))), 1);
+    CREATE TABLE websocket_apps (
+        id                    INTEGER PRIMARY KEY,
+        name                  TEXT NOT NULL UNIQUE,
+        app_id                TEXT NOT NULL UNIQUE,
+        key                   TEXT NOT NULL UNIQUE,
+        secret                TEXT NOT NULL,
+        credential_generation INTEGER NOT NULL,
+        created_at            TEXT NOT NULL
     );",
 ];
 

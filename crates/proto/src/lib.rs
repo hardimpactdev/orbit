@@ -37,6 +37,20 @@ pub mod action {
     pub const ROLE_REMOVE: &str = "role.remove";
     /// The node leaves the fleet: the agent answers, then stops and disables its own systemd unit.
     pub const NODE_REMOVE: &str = "node.remove";
+    /// Params `{"sites": [{"id", "domain", "publication", "upstream"}]}`: every Route the node's
+    /// Caddy serves. The agent writes one site file per Route, validates, swaps and reloads.
+    pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
+    /// Params `{"driver", "tag", "port"}`. Checks the database role's PostgreSQL server.
+    pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
+    /// Params `{"database", "username", "password", "locale"}`. Creates a database and its owner.
+    pub const DATABASE_CREATE: &str = "database.create";
+    /// Params `{"database", "users"}`. Drops a database and its logins.
+    pub const DATABASE_DESTROY: &str = "database.destroy";
+    /// Params `{"database", "owner", "username", "password", "read_only", "replication"}`.
+    pub const DATABASE_USER_CREATE: &str = "database_user.create";
+    /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"}}`. Publishes the
+    /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app.
+    pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
     /// Params `{"instance_id", "repository_url", "branch", "source", "application", "environment"}`. Makes the
     /// Instance's container (from the Instance image, or a copy of its default's seed `source`), checks out its branch
     /// and writes its `.env`.

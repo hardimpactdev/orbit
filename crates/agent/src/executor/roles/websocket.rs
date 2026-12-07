@@ -2,14 +2,24 @@
 //! ref), checked out into a release folder, linked to `/opt/<prefix>/websocket` and kept up by
 //! `<prefix>-websocket.service` as the agent user, with Caddy in front.
 //!
-//! Orbit starts `orbit:reverb:start`, which loads its apps from the Gateway's websocket
-//! registry. This Gateway has no registry yet, so the unit runs Reverb's own `reverb:start`
-//! on the same checkout; it serves and answers health checks with no apps.
+//! As in Orbit, the unit runs `orbit:reverb:start`, which loads its apps from a registry
+//! endpoint over HTTPS and applies changes without a restart. Orbit's Reverb pulls the
+//! Gateway's endpoint; here the node's Caddy serves it on `127.0.0.1:<websocket port + 1>`
+//! from the snapshot the agent writes (`websocket.registry_apply`), with a self-signed
+//! certificate Reverb trusts alone. The first snapshot is empty, so Reverb serves before the
+//! Gateway sends its registry.
 
-use super::{Owned, Settings, Step, caddy, pins, render, runtime};
+use super::{Owned, Settings, Step, caddy, pins, render, runtime, script};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/websocket.service");
 const RELEASE: &str = include_str!("../../../../../node/scripts/reverb-release.sh");
+const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
+const REGISTRY_CERT: &str = include_str!("../../../../../node/scripts/registry-cert.sh");
+const CADDY_RELOAD: &str = include_str!("../../../../../node/scripts/caddy-reload.sh");
+
+/// The snapshot Reverb starts from before the Gateway sends its registry.
+const EMPTY_SNAPSHOT: &str =
+    r#"{"schema_version":1,"epoch":"unregistered","revision":1,"apps":[]}"#;
 
 pub fn unit(s: &Settings) -> String {
     format!("{}-websocket.service", s.prefix)
@@ -36,6 +46,48 @@ fn env_file(s: &Settings) -> String {
     format!("{}/env", conf(s))
 }
 
+/// The registry endpoint's port: the port after Reverb's.
+pub fn registry_port(s: &Settings) -> u16 {
+    s.websocket_port + 1
+}
+
+/// `/var/lib/<prefix>/websocket-registry`, where the snapshot lives.
+pub fn registry_dir(s: &Settings) -> String {
+    format!("{}/websocket-registry", s.lib())
+}
+
+pub fn snapshot_path(s: &Settings) -> String {
+    format!("{}/snapshot.json", registry_dir(s))
+}
+
+/// `REVERB_REGISTRY_TOKEN`, which Reverb sends and Caddy's registry site checks.
+pub fn registry_env(s: &Settings) -> String {
+    format!("{}/registry.env", conf(s))
+}
+
+/// `REVERB_NOTIFICATION_TOKEN`, with which the agent sends Reverb revision hints.
+pub fn notification_env(s: &Settings) -> String {
+    format!("{}/notification.env", conf(s))
+}
+
+/// `/etc/<prefix>/websocket-registry`: the endpoint's certificate, which Reverb reads, and its
+/// key, which only Caddy reads.
+fn tls_dir(s: &Settings) -> String {
+    format!("{}/websocket-registry", s.etc())
+}
+
+fn registry_cert(s: &Settings) -> String {
+    format!("{}/registry.crt", tls_dir(s))
+}
+
+fn registry_key(s: &Settings) -> String {
+    format!("{}/registry.key", tls_dir(s))
+}
+
+fn registry_site(s: &Settings) -> String {
+    format!("{}/caddy/sites/websocket-registry.caddy", s.etc())
+}
+
 pub fn health_url(s: &Settings) -> String {
     format!("http://127.0.0.1:{}/", s.websocket_port)
 }
@@ -45,6 +97,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
     let user = s.user().to_string();
     let php = runtime::php(s, flavor);
     let unit_path = format!("/etc/systemd/system/{}", unit(s));
+    let caddy_user = caddy::user(s);
     let mut steps = caddy::install(s);
     steps.extend(runtime::install(s, flavor));
     steps.extend([
@@ -76,6 +129,45 @@ pub fn install(s: &Settings) -> Vec<Step> {
             owned: Owned::new(env_file(s), "root", &user, 0o640),
             template: "APP_KEY={{secret}}\n".into(),
         },
+        // The registry endpoint: tokens, certificate, the first snapshot and Caddy's site.
+        Step::SecretFile {
+            owned: Owned::root(registry_env(s), 0o600),
+            template: "REVERB_REGISTRY_TOKEN={{secret}}\n".into(),
+        },
+        Step::SecretFile {
+            owned: Owned::root(notification_env(s), 0o600),
+            template: "REVERB_NOTIFICATION_TOKEN={{secret}}\n".into(),
+        },
+        Step::Packages(vec!["openssl".into()]),
+        Step::Dir(Owned::root(tls_dir(s), 0o755)),
+        script(
+            "registry-cert",
+            REGISTRY_CERT,
+            vec![registry_cert(s), registry_key(s), caddy_user.clone()],
+        ),
+        Step::Dir(Owned::new(registry_dir(s), "root", &caddy_user, 0o750)),
+        Step::SecretFile {
+            owned: Owned::new(snapshot_path(s), "root", &caddy_user, 0o640),
+            template: EMPTY_SNAPSHOT.into(),
+        },
+        Step::File {
+            owned: Owned::new(registry_site(s), "root", &caddy_user, 0o640),
+            content: render(
+                REGISTRY_SITE,
+                &[
+                    ("registry_port", &registry_port(s).to_string()),
+                    ("cert", &registry_cert(s)),
+                    ("key", &registry_key(s)),
+                    ("registry_dir", &registry_dir(s)),
+                ],
+            ),
+            check: None,
+        },
+        Step::Service {
+            unit: caddy::unit(s),
+            restart_when: vec![registry_site(s), registry_env(s)],
+            reload: true,
+        },
         Step::File {
             owned: Owned::root(unit_path.clone(), 0o644),
             content: render(
@@ -87,6 +179,11 @@ pub fn install(s: &Settings) -> Vec<Step> {
                     ("php", &php),
                     ("port", &s.websocket_port.to_string()),
                     ("env_file", &env_file(s)),
+                    ("registry_env", &registry_env(s)),
+                    ("notification_env", &notification_env(s)),
+                    ("registry_url", &registry_url(s)),
+                    ("process_id", unit(s).trim_end_matches(".service")),
+                    ("registry_cert", &registry_cert(s)),
                 ],
             ),
             check: None,
@@ -97,6 +194,8 @@ pub fn install(s: &Settings) -> Vec<Step> {
                 unit_path,
                 path(s),
                 env_file(s),
+                registry_env(s),
+                notification_env(s),
                 format!("{}/current", runtime::root(s, flavor)),
             ],
             reload: false,
@@ -109,12 +208,27 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps
 }
 
+/// The URL Reverb pulls its registry from.
+pub fn registry_url(s: &Settings) -> String {
+    format!("https://127.0.0.1:{}/websocket-registry", registry_port(s))
+}
+
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
+        // The registry site goes first, so a Caddy that stays for another role never loads it
+        // without its certificate.
+        Step::Remove {
+            path: registry_site(s),
+        },
+        script("caddy-reload", CADDY_RELOAD, vec![caddy::unit(s)]),
+        Step::Remove {
+            path: registry_dir(s),
+        },
         Step::Remove { path: path(s) },
         Step::Remove { path: releases(s) },
         Step::Remove { path: conf(s) },
+        Step::Remove { path: tls_dir(s) },
     ]
 }
 
@@ -142,9 +256,51 @@ mod tests {
         assert!(unit.contains("User=orbit-omega\n"));
         assert!(unit.contains(
             "ExecStart=/opt/orbit-omega-runtime/current/php/8.5/bin/php \
-             /opt/orbit-omega/websocket/artisan reverb:start --host=127.0.0.1 --port=8791"
+             /opt/orbit-omega/websocket/artisan orbit:reverb:start --host=127.0.0.1 --port=8791"
         ));
         assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/websocket/env"));
+        assert!(unit.contains(
+            "REVERB_REGISTRY_URL=https://127.0.0.1:8792/websocket-registry \
+             REVERB_PROCESS_ID=orbit-omega-websocket \
+             SSL_CERT_FILE=/etc/orbit-omega/websocket-registry/registry.crt"
+        ));
+        assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/websocket/registry.env\n"));
+        assert!(unit.contains("EnvironmentFile=/etc/orbit-omega/websocket/notification.env\n"));
+        let site = steps
+            .iter()
+            .find_map(|st| match st {
+                Step::File { owned, content, .. }
+                    if owned.path == "/etc/orbit-omega/caddy/sites/websocket-registry.caddy" =>
+                {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .expect("registry site");
+        assert!(site.contains("https://127.0.0.1:8792 {"));
+        assert!(site.contains(
+            "tls /etc/orbit-omega/websocket-registry/registry.crt /etc/orbit-omega/websocket-registry/registry.key"
+        ));
+        assert!(site.contains("root * /var/lib/orbit-omega/websocket-registry"));
+        // Caddy serves the registry before Reverb starts and pulls it.
+        let service = |name: &str, watched: &str| {
+            steps.iter().position(|st| {
+                matches!(st, Step::Service { unit, restart_when, .. }
+                    if unit == name && restart_when.iter().any(|p| p.ends_with(watched)))
+            })
+        };
+        let site_at = service("orbit-omega-caddy.service", "websocket-registry.caddy").unwrap();
+        let reverb_at = service("orbit-omega-websocket.service", "registry.env").unwrap();
+        assert!(site_at < reverb_at);
+        assert!(steps.contains(&Step::SecretFile {
+            owned: Owned::new(
+                "/var/lib/orbit-omega/websocket-registry/snapshot.json",
+                "root",
+                "orbit-omega-caddy",
+                0o640
+            ),
+            template: EMPTY_SNAPSHOT.into(),
+        }));
         // orbit-reverb runs without a database: file cache and sessions, sync queue.
         assert!(unit.contains("CACHE_STORE=file SESSION_DRIVER=file QUEUE_CONNECTION=sync"));
         assert!(steps.iter().any(|st| matches!(st,
@@ -170,5 +326,11 @@ mod tests {
             }
         );
         assert!(!steps.iter().any(|st| matches!(st, Step::RemoveUser { .. })));
+        assert_eq!(
+            steps[1],
+            Step::Remove {
+                path: "/etc/orbit/caddy/sites/websocket-registry.caddy".into()
+            }
+        );
     }
 }

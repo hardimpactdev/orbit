@@ -1,10 +1,13 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `router`.
 
+mod databases;
 mod gateway;
 mod instances;
 mod nodes;
 mod operations;
 mod projects;
+mod routes;
+mod websockets;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +34,9 @@ pub fn router(state: AppState) -> Router {
         .merge(operations::routes())
         .merge(projects::routes())
         .merge(instances::routes())
+        .merge(routes::routes())
+        .merge(databases::routes())
+        .merge(websockets::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()
@@ -60,6 +66,11 @@ async fn require_token(State(state): State<AppState>, req: Request, next: Next) 
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Whether `suffix` (`ORBIT_DOMAIN_SUFFIX`) is a domain a private Route can end in.
+pub fn valid_domain_suffix(suffix: &str) -> bool {
+    !suffix.starts_with("*.") && routes::normalize_domain(suffix).as_deref() == Some(suffix)
 }
 
 /// Wraps a response body as `{"data": ...}`.

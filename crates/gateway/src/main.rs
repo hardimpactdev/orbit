@@ -4,6 +4,7 @@ mod api;
 mod db;
 mod heartbeats;
 mod operations;
+mod secret;
 
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,7 @@ pub struct Config {
     pub listen: String,
     pub token: String,
     pub node_add_timeout_secs: i64,
+    pub domain_suffix: String,
 }
 
 impl Config {
@@ -33,6 +35,7 @@ impl Config {
             node_add_timeout_secs: var("ORBIT_NODE_ADD_TIMEOUT_SECS", "600")
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
+            domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
         })
     }
 
@@ -40,6 +43,10 @@ impl Config {
         anyhow::ensure!(
             orbit_proto::is_subject_token(&self.subject_prefix),
             "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+        );
+        anyhow::ensure!(
+            api::valid_domain_suffix(&self.domain_suffix),
+            "ORBIT_DOMAIN_SUFFIX must be a domain such as orbit or omega"
         );
         Ok(())
     }
@@ -56,6 +63,8 @@ pub struct AppState {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// How long node.add waits for the node's first heartbeat.
     pub node_add_timeout: chrono::TimeDelta,
+    /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
+    pub domain_suffix: Arc<str>,
 }
 
 #[tokio::main]
@@ -80,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         token: config.token.into(),
         started_at: chrono::Utc::now(),
         node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
+        domain_suffix: config.domain_suffix.as_str().into(),
     };
     operations::resume(&state).context("resume operations")?;
 

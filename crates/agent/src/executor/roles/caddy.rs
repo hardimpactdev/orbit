@@ -18,7 +18,7 @@ pub fn unit(s: &Settings) -> String {
     format!("{}-caddy.service", s.prefix)
 }
 
-fn binary(s: &Settings) -> String {
+pub fn binary(s: &Settings) -> String {
     format!("{}/caddy/{}/caddy", s.opt(), pins::CADDY_VERSION)
 }
 

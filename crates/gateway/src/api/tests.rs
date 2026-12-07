@@ -28,6 +28,7 @@ pub(super) async fn state() -> AppState {
         token: "t".into(),
         started_at: Utc::now(),
         node_add_timeout: TimeDelta::seconds(600),
+        domain_suffix: "orbit".into(),
     }
 }
 
