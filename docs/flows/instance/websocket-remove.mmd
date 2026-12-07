@@ -41,13 +41,13 @@ sequenceDiagram
     alt development Instance
       Note over A: Remove Reverb access and edit .env<br/>ACL · /etc/hosts · CA · remove matched lines · reload units
       %%> What it does:
-      %%> - targets `instance-{id}`: removes the Reverb `allow` rule (and deletes the container's own ACL if no attachments remain), drops the `reverb.{suffix}` hosts line, and removes the listener CA from the container's trust store
+      %%> - targets `instance-{id}`: removes the Reverb `allow` rule (with no attachments left the Instance's own ACL stays and allows nothing; the NIC keeps its address), drops the `reverb.{suffix}` hosts line, and removes the listener CA from the container's trust store
       %%> - removes each Reverb line matching its fingerprint; keeps hand-edited or `${...}` lines under `kept`
       %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
     else production Instance with live release
       Note over A: Lock release, remove access, and edit .env<br/>release lock · live container · reload units
       %%> What it does:
-      %%> - holds the release lock and updates the live release container (`instance-{id}-{sha12}`) in place: removes Reverb ACL, hosts line, CA trust, and matched Reverb `.env` lines, clears `bootstrap/cache/config.php`, and reloads active units
+      %%> - holds the release lock and updates the live release container (`instance-{id}-{sha12}`) in place: removes the Reverb rule from the Instance's ACL (shared by preparation and every release; the NIC keeps its pinned address), hosts line, CA trust, and matched Reverb `.env` lines, clears `bootstrap/cache/config.php`, and reloads active units
     else production Instance with no release yet
       Note over A: Defer container update<br/>status: deferred
       %%> What it does:

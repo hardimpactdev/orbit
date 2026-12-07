@@ -1227,6 +1227,40 @@ fn request(line: &str, body: Value) -> (String, Value) {
 }
 
 #[test]
+fn a_copy_takes_its_own_devices_in_its_create() {
+    let fake = Fake::new();
+    let nic = json!({"type": "nic", "network": "br0", "security.acls": "guard,own"});
+    let mut order = copy_order(&fake, "stopped");
+    order["devices"] = json!({"eth0": nic});
+    assert_eq!(instance_ensure(&order), Ok(1));
+    let post = bodies(&requests(&fake))
+        .into_iter()
+        .find(|r| r.0.starts_with("POST /1.0/instances?"))
+        .expect("the copy's create")
+        .1;
+    assert_eq!(post["devices"], json!({"eth0": nic}));
+
+    for devices in [
+        json!({"eth0": {"network": "br0"}}),
+        json!({"eth0": {"type": "nic", "network": " br0"}}),
+        json!({"../x": {"type": "nic"}}),
+    ] {
+        let mut bad = copy_order(&fake, "stopped");
+        bad["devices"] = devices;
+        assert_eq!(
+            instance_ensure(&bad).map_err(|f| f.code),
+            Err("incus.input_invalid")
+        );
+    }
+    let mut sourceless = fake.order(&json!({"state": "stopped", "devices": {"eth0": nic}}));
+    sourceless["profiles"] = json!(["default"]);
+    assert_eq!(
+        instance_ensure(&sourceless).map_err(|f| f.code),
+        Err("incus.input_invalid")
+    );
+}
+
+#[test]
 fn without_config_a_copy_sends_the_same_requests_as_before() {
     let fake = Fake::new();
     assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));

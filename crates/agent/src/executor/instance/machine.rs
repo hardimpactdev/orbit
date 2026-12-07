@@ -379,7 +379,8 @@ impl Machine for Container<'_> {
             }
             (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, &json!({}))?,
             (Some(src), _) => copy_seed(
-                &self.project,
+                &self.ctx.roles,
+                self.id,
                 &self.name,
                 &container_name(src.instance_id),
                 &src.snapshot,
@@ -416,6 +417,17 @@ impl Machine for Container<'_> {
             .ok_or("the create names no Conn Server")?;
         let source = self.source.as_ref().map(|s| s.instance_id);
         super::conn::start(self.ctx, &self.project, &self.name, self.id, source, conn)
+    }
+
+    fn own_access(&mut self) -> Result<Value, String> {
+        let reached = super::attach::converge(
+            &self.ctx.roles,
+            self.id,
+            &self.project,
+            &self.name,
+            &super::attach::Access::default(),
+        )?;
+        Ok(json!({"acl": reached.acl, "hosts": reached.hosts, "trust": reached.trust}))
     }
 
     fn checkout_mark(&mut self) -> Result<Option<String>, String> {

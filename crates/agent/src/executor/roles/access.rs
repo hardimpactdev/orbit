@@ -6,8 +6,9 @@
 //!
 //! - the guard ACL [`guard_acl`], in the default profile: egress to everything except those ports on the node's own
 //!   addresses, and ingress from the node over the bridge (Caddy and the agent).
-//! - the Instance's own ACL [`instance_acl`], on its NIC once it attaches a server: egress to each attached server's
-//!   address and port (Orbit's `incus.acl.ensure` on `instance:database:add` and `instance:websocket:add`).
+//! - the Instance's own ACL [`instance_acl`], on its NIC from its create ([`instance_nic`]): egress to each attached
+//!   server's address and port (Orbit's `incus.acl.ensure` on `instance:database:add` and `instance:websocket:add`),
+//!   nothing while none is attached. A copy of another Instance's seed gets its own, never its source's.
 //!
 //! Incus applies a `reject` rule before an `allow` rule, so the guard is a set of `allow` rules around the guarded
 //! endpoints rather than a `reject` of them; the Instance's own `allow` rule then opens one endpoint. Incus matches the
@@ -31,6 +32,12 @@ pub fn guard_acl(s: &Settings) -> String {
 /// The ACL of one Instance container: the servers it attached.
 pub fn instance_acl(s: &Settings, instance_id: u64) -> String {
     format!("{}-instance-{instance_id}", s.prefix)
+}
+
+/// The NIC of every container of one Instance: the guard and the Instance's own ACL ([`nic`]).
+pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> {
+    let acls = format!("{},{}", guard_acl(s), instance_acl(s, instance_id));
+    nic(&super::instances::bridge(s), &acls)
 }
 
 /// The ports the guard closes on the node's addresses: PostgreSQL's and Reverb's Instance listener.

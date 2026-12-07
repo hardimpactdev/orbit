@@ -33,6 +33,7 @@ mod release;
 pub mod render;
 mod source;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -295,15 +296,18 @@ fn create_from_image(
     Ok("image")
 }
 
-/// Copies the seed snapshot: a clone on a ZFS or btrfs pool, with the seed's own configuration and devices. The copy
-/// gets its own machine id before it starts ([`own_machine_id`]), and its first start shifts its files back
-/// ([`start_container`]).
+/// Copies the default's seed into the stopped container `name` of Instance `instance_id`: a clone on a ZFS or btrfs pool,
+/// with the seed's own configuration and devices but its own NIC. The NIC names the copy's own ACL, made first and
+/// allowing nothing, never the default's (Orbit's `--device eth0,security.acls=` on the copy). The copy gets its own
+/// machine id before it starts ([`own_machine_id`]), and its first start shifts its files back ([`start_container`]).
 fn copy_seed(
-    project: &str,
+    s: &Settings,
+    instance_id: u64,
     name: &str,
     source: &str,
     snapshot: &str,
 ) -> Result<&'static str, String> {
+    let project = &project(s);
     let seed = incus::instance(project, source)?
         .ok_or_else(|| format!("instance.default_seed_missing: {source} not found"))?;
     if !seed.snapshots.iter().any(|s| s == snapshot) {
@@ -311,14 +315,27 @@ fn copy_seed(
             "instance.default_seed_moved: {source} has no snapshot {snapshot}"
         ));
     }
+    attach::own_acl(s, instance_id, &BTreeSet::new())?;
     incus::ensure(
         project,
         name,
         600,
-        json!({"state": "stopped", "profiles": ["default"], "config": settings(),
-            "source": {"project": project, "instance": source, "snapshot": snapshot}}),
+        copy_order(s, instance_id, project, source, snapshot),
     )?;
     Ok("seed")
+}
+
+/// The copy's create: the seed's snapshot with the copy's own NIC ([`copy_seed`]).
+fn copy_order(
+    s: &Settings,
+    instance_id: u64,
+    project: &str,
+    source: &str,
+    snapshot: &str,
+) -> Value {
+    json!({"state": "stopped", "profiles": ["default"], "config": settings(),
+        "devices": {"eth0": access::instance_nic(s, instance_id)},
+        "source": {"project": project, "instance": source, "snapshot": snapshot}})
 }
 
 /// Writes a stopped copy's own machine id, from its Incus UUID, as Orbit's create writes it before the first start. The
@@ -882,6 +899,21 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feature copy's NIC names its own ACL, never its default's: the seed's NIC carries what the default attached.
+    #[test]
+    fn a_seed_copy_takes_its_own_nic() {
+        let s = &crate::executor::tests::ctx().roles;
+        let order = copy_order(s, 9, "orbit-dev", "instance-3", "seed-c1");
+        let nic = &order["devices"]["eth0"];
+        assert_eq!(
+            nic["security.acls"],
+            format!("{},{}", access::guard_acl(s), access::instance_acl(s, 9))
+        );
+        assert_eq!(nic["security.acls.default.egress.action"], "reject");
+        assert_eq!(nic["network"], instances::bridge(s));
+        assert_eq!(order["source"]["instance"], "instance-3");
+    }
 
     #[test]
     fn mailpit_setup_needs_the_setting_and_a_workspace_application() {

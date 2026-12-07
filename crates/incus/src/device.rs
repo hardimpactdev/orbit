@@ -32,6 +32,10 @@ struct Input {
     config: Option<BTreeMap<String, String>>,
     #[serde(default)]
     grow_only: bool,
+    /// Lay `config` over the device as the instance holds it (its own, or else its profiles'), so every other key stays:
+    /// a NIC keeps its reserved `ipv4.address` when its ACLs change. One read and one conditional write.
+    #[serde(default)]
+    merge: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,7 +59,8 @@ pub fn device_bind_guarded(raw: &Value, guard: &Value) -> Result<u32, Failure> {
 /// Ensures one device of one instance.
 ///
 /// It reads the instance's own devices, never its profiles', and writes them back with only this key changed, under the
-/// `ETag` it read, so a concurrent change refuses instead of being lost. Answers the number of changes, 0 on a repeat.
+/// `ETag` it read, so a concurrent change refuses instead of being lost. With `merge`, `config` changes only its own keys
+/// of the device (the instance's own, or else its profiles'). Answers the number of changes, 0 on a repeat.
 ///
 /// # Errors
 ///
@@ -122,6 +127,12 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
             ));
         }
     }
+    if input.merge && (input.state != State::Present || input.grow_only || guard.is_some()) {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "merge takes a present device without grow_only or a guard",
+        ));
+    }
     if input.grow_only
         && !desired.as_ref().is_some_and(|device| {
             device["type"] == "disk" && device["path"] == "/" && size(device).is_some()
@@ -182,6 +193,19 @@ fn ensure(input: &Input, guard: Option<&BindGuard>) -> Result<u32, Failure> {
         ));
     }
     let current = instance["devices"].get(&input.device);
+    let desired = if input.merge {
+        let mut base = current
+            .or_else(|| instance["expanded_devices"].get(&input.device))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(Value::Object(overlay)) = &desired {
+            base.extend(overlay.clone());
+        }
+        Some(Value::Object(base))
+    } else {
+        desired
+    };
     let at_least = |current: Option<&Value>, desired: &Value| {
         let current = current.ok_or_else(|| not_converged(&input.device))?;
         let (Some(own), Some(want)) = (size(current), size(desired)) else {

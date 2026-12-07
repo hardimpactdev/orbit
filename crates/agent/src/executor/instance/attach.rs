@@ -4,7 +4,9 @@
 //!
 //! 1. The container's access ([`Access`], the whole desired set each time):
 //!    - its own network ACL with one rule per attached server ([`access::instance_acl`]), on its NIC beside the guard
-//!      ACL; with no server left, the NIC goes back to the profile's and the ACL goes.
+//!      ACL. With no server left the ACL allows nothing; the NIC keeps it and every other key, such as a release's
+//!      reserved address. The ACL is shared by every container of the Instance, so only the Instance's destroy deletes
+//!      it.
 //!    - Orbit's managed lines in `/etc/hosts` (`<address> <name> # <prefix>`), such as `reverb.orbit`.
 //!    - the certificate authorities it trusts for those names, as `/usr/local/share/ca-certificates/<prefix>-<name>.crt`.
 //! 2. The keys in `.env`, changed in place by Orbit's `.env` editor ([`orbit_host::dotenv_edit`]); the lines Orbit wrote for keys
@@ -25,7 +27,7 @@ use super::incus;
 use super::incus::{exec, push_file};
 use super::release;
 use super::{Context, container_name, in_workspace, parse, project};
-use crate::executor::roles::{Settings, access, instances};
+use crate::executor::roles::{Settings, access};
 use orbit_host::{DotenvPair as Pair, DotenvWritten as Written, dotenv_check, dotenv_edit};
 
 #[derive(Debug, Deserialize)]
@@ -235,7 +237,37 @@ pub fn connection_environment(ctx: &Context, params: &Value) -> Result<Value, St
     }))
 }
 
-/// The Instance's own ACL and its NIC. Answers whether anything changed.
+/// The order for the Instance's own ACL with one rule per attached server. With none it stays, allowing nothing: every
+/// container of the Instance (its development container, or its preparation and every release) names it on its NIC, so
+/// only the Instance's destroy deletes it.
+fn own_acl_order(s: &Settings, instance_id: u64, endpoints: &BTreeSet<access::Endpoint>) -> Value {
+    json!({
+        "project": "default", "name": access::instance_acl(s, instance_id), "state": "present",
+        "timeout_ms": 60_000,
+        "description": format!("Orbit: the servers Instance {instance_id} attached"),
+        "egress": access::instance_rules(endpoints),
+    })
+}
+
+/// The order for the container's NIC: it names the guard and the Instance's own ACL, and every other key it holds stays
+/// (a release's reserved `ipv4.address`). It is never removed.
+fn nic_order(s: &Settings, instance_id: u64, project: &str, name: &str) -> Value {
+    json!({
+        "project": project, "instance": name, "device": "eth0", "state": "present", "merge": true,
+        "timeout_ms": 60_000, "config": access::instance_nic(s, instance_id),
+    })
+}
+
+/// Ensures the Instance's own ACL ([`own_acl_order`]). Answers the number of changes.
+pub(super) fn own_acl(
+    s: &Settings,
+    instance_id: u64,
+    endpoints: &BTreeSet<access::Endpoint>,
+) -> Result<u32, String> {
+    orbit_incus::acl_ensure(&own_acl_order(s, instance_id, endpoints)).map_err(incus::incus_error)
+}
+
+/// The Instance's own ACL, then the container's NIC ([`nic_order`]). Answers whether anything changed.
 fn converge_acl(
     s: &Settings,
     instance_id: u64,
@@ -243,39 +275,14 @@ fn converge_acl(
     name: &str,
     endpoints: &BTreeSet<access::Endpoint>,
 ) -> Result<bool, String> {
-    let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let gateway = access::bridge_gateway(s)?
         .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
     let guard = access::guard_acl(s);
     // The node's addresses may have changed since the role ran; the guard follows them.
     let mut changes = access::guard_ensure(&guard, &access::guarded_ports(s), gateway)?;
-    let own = access::instance_acl(s, instance_id);
-    let device = |state: &str, config: Option<Value>| {
-        let mut order = json!({"project": project, "instance": name, "device": "eth0", "state": state,
-            "timeout_ms": 60_000});
-        if let Some(config) = config {
-            order["config"] = config;
-        }
-        orbit_incus::device_ensure(&order).map_err(incus_err)
-    };
-    let acl = |state: &str, egress: Vec<Value>| {
-        let mut order =
-            json!({"project": "default", "name": own, "state": state, "timeout_ms": 60_000});
-        if state == "present" {
-            order["description"] = json!(format!("Orbit: the servers {name} attached"));
-            order["egress"] = json!(egress);
-        }
-        orbit_incus::acl_ensure(&order).map_err(incus_err)
-    };
-    if endpoints.is_empty() {
-        // The NIC goes back to the profile's first, so the ACL is no longer in use.
-        changes += device("absent", None)?;
-        changes += acl("absent", Vec::new())?;
-    } else {
-        changes += acl("present", access::instance_rules(endpoints))?;
-        let nic = access::nic(&instances::bridge(s), &format!("{guard},{own}"));
-        changes += device("present", Some(json!(nic)))?;
-    }
+    changes += own_acl(s, instance_id, endpoints)?;
+    changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
+        .map_err(incus::incus_error)?;
     Ok(changes > 0)
 }
 
@@ -434,6 +441,37 @@ mod tests {
                 .is_err()
         );
         assert!(serde_json::from_value::<Access>(json!({"paths": []})).is_err());
+    }
+
+    /// Detaching the last server empties the Instance's ACL and keeps it: a release or a copy may still name it, and the
+    /// NIC keeps its reserved address. Nothing here removes the NIC or deletes the ACL.
+    #[test]
+    fn the_last_detach_empties_the_acl_and_keeps_the_nic() {
+        let s = &crate::executor::tests::ctx().roles;
+        let none = own_acl_order(s, 7, &BTreeSet::new());
+        assert_eq!(none["state"], "present");
+        assert_eq!(none["name"], access::instance_acl(s, 7));
+        assert_eq!(none["egress"], json!([]));
+        let one = BTreeSet::from([access::Endpoint {
+            address: "10.0.0.7".parse().unwrap(),
+            port: 5432,
+        }]);
+        assert_eq!(
+            own_acl_order(s, 7, &one)["egress"][0]["destination"],
+            "10.0.0.7"
+        );
+
+        let nic = nic_order(s, 7, "orbit-releases", "instance-7-abc");
+        assert_eq!(nic["state"], "present");
+        assert_eq!(
+            nic["merge"], true,
+            "the NIC keeps ipv4.address and its other keys"
+        );
+        assert!(nic["config"].get("ipv4.address").is_none());
+        assert_eq!(
+            nic["config"]["security.acls"],
+            format!("{},{}", access::guard_acl(s), access::instance_acl(s, 7))
+        );
     }
 
     #[test]

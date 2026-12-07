@@ -380,6 +380,50 @@ fn device_repeat_answers_zero_and_absent_removes_only_its_key() {
 }
 
 #[test]
+fn device_merge_keeps_the_other_keys_of_the_nic() {
+    let acls = json!({"type": "nic", "security.acls": "guard,own"});
+    let merged = |base: Value| {
+        let mut nic = base;
+        nic["security.acls"] = json!("guard,own");
+        nic
+    };
+    // The instance's own NIC keeps its reserved address.
+    let own = json!({"type": "nic", "network": "br0", "ipv4.address": "10.0.0.5", "security.acls": "guard,default"});
+    let fake = Fake::new(vec![
+        ok(instance(json!({"eth0": own}))),
+        ok(json!({})),
+        ok(instance(json!({"eth0": merged(own.clone())}))),
+    ]);
+    let order = json!({"socket": fake.socket(), "project": "p1", "instance": "c1", "device": "eth0",
+        "state": "present", "timeout_ms": 2000, "merge": true, "config": acls});
+    assert_eq!(device_ensure(&order), Ok(1));
+    assert_eq!(fake.seen()[1].body["devices"]["eth0"], merged(own.clone()));
+    let fake = Fake::new(vec![ok(instance(json!({"eth0": merged(own)})))]);
+    let mut repeat = order.clone();
+    repeat["socket"] = json!(fake.socket());
+    assert_eq!(device_ensure(&repeat), Ok(0));
+
+    // Without its own NIC, the profile's is the base.
+    let profile = json!({"type": "nic", "network": "br0", "security.port_isolation": "true"});
+    let mut read = instance(json!({}));
+    read["expanded_devices"]["eth0"] = profile.clone();
+    let mut after = instance(json!({"eth0": merged(profile.clone())}));
+    after["expanded_devices"]["eth0"] = merged(profile.clone());
+    let fake = Fake::new(vec![ok(read), ok(json!({})), ok(after)]);
+    let mut over = order.clone();
+    over["socket"] = json!(fake.socket());
+    assert_eq!(device_ensure(&over), Ok(1));
+    assert_eq!(fake.seen()[1].body["devices"]["eth0"], merged(profile));
+
+    let fake = Fake::new(vec![]);
+    let mut absent = order;
+    absent["socket"] = json!(fake.socket());
+    absent["state"] = json!("absent");
+    absent.as_object_mut().unwrap().remove("config");
+    assert_eq!(codes(device_ensure(&absent)), Err("incus.input_invalid"));
+}
+
+#[test]
 fn device_refusals() {
     let fake = Fake::new(vec![missing()]);
     assert_eq!(

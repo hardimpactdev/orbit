@@ -41,13 +41,13 @@ sequenceDiagram
     alt development Instance
       Note over A: Update container ACL and edit .env<br/>drop ACL rule · remove matched lines · reload units
       %%> What it does:
-      %%> - targets `instance-{id}`: drops the server's `allow` rule from the container's network ACL unless another attachment shares that server (and deletes the container's own ACL when no attachments remain)
+      %%> - targets `instance-{id}`: drops the server's `allow` rule from the container's network ACL unless another attachment shares that server (with no attachments left the Instance's own ACL stays and allows nothing; the NIC keeps its address)
       %%> - removes each `<PREFIX>_*` line matching its fingerprint; keeps hand-edited or `${...}` lines under `kept`
       %%> - when `.env` changed, removes `bootstrap/cache/config.php` and reloads active container units
     else production Instance with live release
       Note over A: Lock release, update ACL, and edit .env<br/>release lock · live container · reload units
       %%> What it does:
-      %%> - holds the release lock and updates the live release container (`instance-{id}-{sha12}`) in place: drops the unused ACL rule, removes matched `<PREFIX>_*` lines, clears `bootstrap/cache/config.php`, and reloads active units
+      %%> - holds the release lock and updates the live release container (`instance-{id}-{sha12}`) in place: drops the unused rule from the Instance's ACL (shared by preparation and every release, so it never goes and the NIC keeps its pinned address), removes matched `<PREFIX>_*` lines, clears `bootstrap/cache/config.php`, and reloads active units
     else production Instance with no release yet
       Note over A: Defer container update<br/>status: deferred
       %%> What it does:

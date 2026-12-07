@@ -82,6 +82,9 @@ pub trait Machine {
     fn address(&mut self) -> Result<String, String>;
     /// The Instance's Conn Server running and published; answers `{environment_id, version}`.
     fn start_conn(&mut self) -> Result<Value, String>;
+    /// Converges the running container's access to a new Instance's: its own ACL allowing nothing on its NIC, no managed
+    /// hosts lines and no trusted authorities. A copy brings its default's from the seed. Answers what changed.
+    fn own_access(&mut self) -> Result<Value, String>;
 
     /// The commit the workspace was checked out at for this Instance, from its checkout mark.
     fn checkout_mark(&mut self) -> Result<Option<String>, String>;
@@ -205,6 +208,8 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
             Ok(Outcome::Done(json!(from)))
         }
     })?;
+    // Before anything runs in it: a copy must not reach the servers its default attached.
+    let access = phases.run("access", || m.own_access().map(Outcome::Done))?;
     let address = m.address()?;
     let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
         Some(commit) => Ok(Outcome::Skipped((None, commit))),
@@ -233,6 +238,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     Ok(json!({
         "container_from": from,
         "address": address,
+        "access": access,
         "branch": branch,
         "commit": commit,
         "environment": environment,
@@ -577,6 +583,10 @@ mod tests {
             self.call("start_conn")?;
             Ok(json!({"environment_id": "env-3", "version": "0.7.2"}))
         }
+        fn own_access(&mut self) -> Result<Value, String> {
+            self.call("own_access")?;
+            Ok(json!({"acl": false, "hosts": false, "trust": false}))
+        }
         fn checkout_mark(&mut self) -> Result<Option<String>, String> {
             Ok(self.mark.clone())
         }
@@ -792,6 +802,7 @@ mod tests {
             [
                 "make_container",
                 "start_container",
+                "own_access",
                 "first_checkout",
                 "write_env",
                 "set_up_mail",
@@ -828,6 +839,7 @@ mod tests {
             m.calls,
             [
                 "start_container",
+                "own_access",
                 "write_env",
                 "set_up_mail",
                 "step:npm",
@@ -854,6 +866,7 @@ mod tests {
             m.calls,
             [
                 "start_container",
+                "own_access",
                 "write_env",
                 "set_up_mail",
                 "install_processes",
@@ -861,6 +874,25 @@ mod tests {
                 "start_conn"
             ]
         );
+    }
+
+    /// A copy brings its default's access from the seed: its own is set before the checkout and any step runs, and a run
+    /// that fails there checks out nothing.
+    #[test]
+    fn a_create_sets_its_own_access_before_anything_runs_in_it() {
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("own_access".into());
+        let err = create(&mut m, &plan(&steps)).unwrap_err();
+        assert!(err.starts_with("access: own_access broke"), "{err}");
+        assert_eq!(m.calls, ["make_container", "start_container", "own_access"]);
+        m.calls.clear();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(
+            &m.calls[..3],
+            ["start_container", "own_access", "first_checkout"]
+        );
+        assert_eq!(out["phases"]["access"]["state"], "done");
     }
 
     /// A crash between the snapshot and its rename leaves `next-` whole: the next run gives it the seed's name and takes

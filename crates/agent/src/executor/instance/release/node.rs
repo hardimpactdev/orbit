@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::super::super::Context;
 use super::super::super::processes::{self, container::Container};
-use super::super::super::roles::{Settings, instances, runtime::Flavor};
+use super::super::super::roles::{Settings, access, instances, runtime::Flavor};
 use super::super::super::route;
 use super::super::attach;
 use super::super::phases::Step;
@@ -174,7 +174,7 @@ pub fn ensure_volume(s: &Settings, id: u64) -> Result<String, String> {
     Ok(name)
 }
 
-/// Every release container, the volume, the mirror and the node's files of the Instance.
+/// Every release container, the Instance's own ACL, the volume, the mirror and the node's files of the Instance.
 pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
     let listed = cli(s, 60, &["list", "--format", "json"])?;
     let all: Value = serde_json::from_str(&listed).map_err(|e| format!("incus list: {e}"))?;
@@ -196,6 +196,11 @@ pub fn destroy(s: &Settings, id: u64) -> Result<Value, String> {
             removed.push(name.to_owned());
         }
     }
+    // Every container that named the Instance's own ACL is gone, so it goes too.
+    orbit_incus::acl_ensure(&json!({
+        "project": "default", "name": access::instance_acl(s, id), "state": "absent", "timeout_ms": 60_000,
+    }))
+    .map_err(incus::incus_error)?;
     let pool = instances::pool(s, FLAVOR);
     let volume = volume_name(id);
     // Its data goes with the Instance; no snapshot or backup of it is ever taken.

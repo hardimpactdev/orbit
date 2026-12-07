@@ -57,6 +57,10 @@ struct Input {
     /// With `source`: instance keys set in the copy's create, and converged and read back on an existing copy.
     #[serde(default, deserialize_with = "map")]
     config: Option<BTreeMap<String, String>>,
+    /// With `source`: whole devices set in the copy's create. Each replaces the snapshot's device of that name, so a copy
+    /// never starts with its source's own NIC. An existing copy is left as it is.
+    #[serde(default)]
+    devices: Option<BTreeMap<String, BTreeMap<String, String>>>,
     /// The source whose recorded id map applies: a stopped copy's root is shifted back by it before its start.
     #[serde(default, deserialize_with = "given")]
     unshift: Option<Unshift>,
@@ -503,6 +507,21 @@ fn validate(input: &Input) -> Result<(), Failure> {
             )));
         }
     }
+    if let Some(devices) = &input.devices {
+        if input.source.is_none() {
+            return Err(invalid("devices needs source"));
+        }
+        let plain_device = |(name, config): (&String, &BTreeMap<String, String>)| {
+            NAME.is_match(name)
+                && config.get("type").is_some_and(|kind| !kind.is_empty())
+                && config
+                    .iter()
+                    .all(|(key, value)| crate::NAME.is_match(key) && crate::plain(value))
+        };
+        if !devices.iter().all(plain_device) {
+            return Err(invalid("devices"));
+        }
+    }
     if let Some(unshift) = &input.unshift {
         let copied = input.source.as_ref().is_none_or(|source| {
             source.project == unshift.project && source.instance == unshift.instance
@@ -885,13 +904,17 @@ fn copy(incus: &NodeSystem, input: &Input, source: &Source) -> Result<(), Failur
         config.insert("security.idmap.isolated".to_owned(), "true".to_owned());
     }
     config.insert(SOURCE_KEY.to_owned(), source.marker());
-    let body = json!({
+    let mut body = json!({
         "name": input.name,
         "type": kind,
         "profiles": profiles,
         "config": config,
         "source": {"type": "copy", "source": format!("{}/{}", source.instance, source.snapshot), "project": source.project},
     });
+    if let Some(devices) = &input.devices {
+        // Incus keeps the snapshot's devices the body does not name; one it names is replaced whole.
+        body["devices"] = json!(devices);
+    }
     settle(incus, incus.request("POST", &url, Some(&body))?, &url)
 }
 

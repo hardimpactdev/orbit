@@ -6,7 +6,7 @@ sequenceDiagram
   %% deviation: single whole-action instance.create order over NATS JetStream (orders, progress, receipts) replaces Swamp, Ansible, and ssh steps
   %% deviation: covers both default (image + seed) and copied Instances (seed clone) in one chart; Route publication and withdrawal use route.caddy_converge
   %% deviation: admission returns 422 for unknown Project or node and 409 for eligibility conflicts
-  %% not built yet: per-container NIC ACL and hostname files before first start
+  %% not built yet: hostname files before first start
   %% not built yet: Phpactor index build before taking the default seed
   %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
   autonumber
@@ -43,9 +43,10 @@ sequenceDiagram
     %%> What it does:
     %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
     N->>A: Deliver order<br/>journal check first
-    Note over A: Run container phases in Incus<br/>container · checkout · environment · steps · processes · start · seed
+    Note over A: Run container phases in Incus<br/>container · access · checkout · environment · steps · processes · start · seed
     %%> What it does:
-    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (writing its own machine ID and unshifting ID maps), then starts it
+    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (with its own NIC, writing its own machine ID and unshifting ID maps), then starts it
+    %%> - `access`: gives the container its own network ACL, allowing nothing, on its NIC and removes Orbit's `/etc/hosts` lines and trusted CAs, so a copy never reaches the servers its `default` attached
     %%> - `checkout`: fetches the branch into the node's mirror, pushes a bundle to `/srv/workspace` as `agent`, checks out the branch, and writes the checkout mark
     %%> - `environment`: merges rendered `.env` into the application folder (copies drop and guard default attachment keys and rewrite the default's domain) and excludes `.env` in Git
     %%> - `steps`: runs each Project setup step as `agent` in the application folder, skipping steps whose record in `.git/orbit-deploy-steps/done` matches
@@ -53,10 +54,10 @@ sequenceDiagram
     %%> - `seed` (`default` only): stops active units, writes `/etc/orbit/seed-manifest.json`, snapshots `next-{commit}`, renames to `seed-{commit}`, starts units again, and removes older seeds
     %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
     opt Not built yet (Orbit container steps)
-      %% not built yet: per-container NIC ACL and hostname files before first start
+      %% not built yet: hostname files before first start
       %% not built yet: Phpactor index build before taking the default seed
       %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-      Note over A: NIC ACL · hostname · Phpactor index · mail<br/>not built yet
+      Note over A: hostname · Phpactor index · mail<br/>not built yet
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress

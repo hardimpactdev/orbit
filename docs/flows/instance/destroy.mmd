@@ -65,6 +65,7 @@ sequenceDiagram
       %%> What it does:
       %%> - runs no teardown steps
       %%> - force-deletes `prepare-instance-{id}` and every `instance-{id}-{sha12}` release container in `orbit-releases`
+      %%> - deletes the Instance's own network ACL, which every release container named
       %%> - deletes the custom volume `instance-{id}-shared` (and its data), the bare mirror, and `/var/lib/orbit/production/{id}/`
     end
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
