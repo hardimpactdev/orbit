@@ -1155,3 +1155,394 @@ fn route_create_rolls_back_when_app_url_write_fails() {
         );
     }));
 }
+
+/// A failed `route:create` for an active Instance (whether Caddy converge or APP_URL write failed)
+/// leaves the Route `failed`, and `route:destroy` removes it so the Instance can take a new Route.
+/// A `pending` Route of an active Instance (when no publication holds the node) can also be
+/// destroyed, while an `active` Route of an active Instance is still refused.
+#[test]
+fn failed_route_create_for_active_instance_can_be_destroyed_and_recreated() {
+    fn fail_shop_converge(kind: &str, params: &Value) -> Result<Value, String> {
+        if kind == action::ROUTE_CADDY_CONVERGE
+            && params["sites"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|site| site["domain"] == "shop.orbit"))
+        {
+            return Err("caddy validation failed".into());
+        }
+        Ok(json!({}))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(fail_shop_converge);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let i = dev_instance_without_route(&agent).await;
+
+        // 1. Initial route:create fails on Caddy converge -> Route is `failed`.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let route_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "failed");
+
+        // 2. route:destroy removes the failed Route even though its Instance is active.
+        let (status, res) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/routes/{route_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(rdb::get(route_id).await.unwrap().is_none());
+
+        // 3. A pending Route of an active Instance (with no running publication) can also go.
+        let pending_id = route("pending.orbit", Some(i), "pending").await;
+        let (status, res) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/routes/{pending_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(rdb::get(pending_id).await.unwrap().is_none());
+
+        // 4. The Instance and domain are free again: a new route:create succeeds.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "store.orbit", "instance_id": i})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let new_route_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            rdb::get(new_route_id).await.unwrap().unwrap().status,
+            "active"
+        );
+        assert_eq!(
+            idb::get(i).await.unwrap().unwrap().domain.as_deref(),
+            Some("store.orbit")
+        );
+
+        // 5. Once active, route:destroy refuses to detach the active Instance's Route.
+        for body in [None, Some(json!({"force": true}))] {
+            let (status, res) = call(
+                &s,
+                Method::DELETE,
+                &format!("/api/v1/routes/{new_route_id}"),
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "route.target_conflict");
+        }
+    }));
+}
+
+/// An identical `route:create` after a failed create restarts the same Route under the per-node
+/// publication hold, re-runs converge and APP_URL sync, and activates it — also after a Gateway
+/// restart and for custom proxy Routes.
+#[test]
+fn identical_route_create_restarts_failed_route_and_activates_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FAILING: AtomicBool = AtomicBool::new(true);
+    fn maybe_fail(kind: &str, params: &Value) -> Result<Value, String> {
+        if !FAILING.load(Ordering::SeqCst) {
+            return Ok(json!({}));
+        }
+        if kind == action::INSTANCE_SYNC_ENVIRONMENT {
+            return Err("instance.environment_write_failed: disk full".into());
+        }
+        if kind == action::ROUTE_CADDY_CONVERGE
+            && params["sites"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|site| site["domain"] == "proxy.orbit"))
+        {
+            return Err("caddy reload failed".into());
+        }
+        Ok(json!({}))
+    }
+
+    FAILING.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(maybe_fail);
+
+    // Gateway #1: APP_URL write fails and rolls back, leaving the Route `failed`.
+    let (inst_id, route_id, proxy_id) = {
+        let app = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            let i = dev_instance_without_route(&agent).await;
+
+            // App Route fails during APP_URL write and rolls back to `failed`.
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({"domain": "shop.orbit", "instance_id": i})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let r_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(rdb::get(r_id).await.unwrap().unwrap().status, "failed");
+            assert_eq!(idb::get(i).await.unwrap().unwrap().domain, None);
+
+            // Custom proxy Route fails on converge -> `failed`.
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({
+                    "domain": "proxy.orbit",
+                    "node": "prod",
+                    "upstream": "http://10.0.0.9:8080",
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let p_id = res["data"]["input"]["route_id"].as_i64().unwrap();
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert_eq!(rdb::get(p_id).await.unwrap().unwrap().status, "failed");
+
+            (i, r_id, p_id)
+        }))
+    };
+
+    // Gateway #2 boots on the same SQLite DB after the node issue is resolved.
+    let runs_before = agent.runs().len();
+    FAILING.store(false, Ordering::SeqCst);
+    let app2 = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app2.scope(async || {
+        let s = state(&app2).await;
+        db::record_heartbeat("prod", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+
+        // Hold the agent to prove the restarted create runs under the per-node publication hold.
+        agent.hold(true);
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "instance_id": inst_id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(
+            res["data"]["input"]["route_id"].as_i64(),
+            Some(route_id),
+            "identical retry must restart the existing failed Route"
+        );
+        wait_pending(&agent, 1).await;
+
+        // While the restarted create runs, another Route publication on the node is held.
+        let (held_status, held_res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "other.orbit",
+                "node": "prod",
+                "upstream": "http://10.0.0.9:8080",
+            })),
+        )
+        .await;
+        assert_eq!(held_status, StatusCode::CONFLICT, "{held_res}");
+        assert_eq!(held_res["error"]["code"], "route.publication_held");
+
+        s.bus.release_held();
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["app_url_written"], true, "{done}");
+
+        assert_eq!(rdb::get(route_id).await.unwrap().unwrap().status, "active");
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("shop.orbit"));
+        assert_eq!(app_url(&inst), "https://shop.orbit");
+
+        let all_runs = agent.runs();
+        let restart_runs = &all_runs[runs_before..];
+        let kinds: Vec<_> = restart_runs.iter().map(|run| run.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
+            ]
+        );
+        let sites = restart_runs[0].params["sites"].as_array().unwrap();
+        assert!(
+            sites.iter().any(|site| site["id"] == route_id),
+            "restarted Route must be included in converge sites: {sites:?}"
+        );
+
+        // Identical retry of the failed custom proxy Route also restarts and activates it.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "proxy.orbit",
+                "node": "prod",
+                "upstream": "http://10.0.0.9:8080/",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["route_id"].as_i64(), Some(proxy_id));
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(rdb::get(proxy_id).await.unwrap().unwrap().status, "active");
+    }));
+}
+
+/// After a failed create, conflicting creates follow Orbit's rules: a different domain for the same
+/// Instance refuses `route.target_conflict`, the same domain with different intent refuses
+/// `route.retry_conflict` (same kind) or `route.domain_conflict` (different kind), and `target:set`
+/// still refuses failed Routes until removed with `route:destroy`.
+#[test]
+fn different_route_create_after_failed_create_follows_orbit_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let first = dev_instance_without_route(&agent).await;
+        let project_id = idb::get(first).await.unwrap().unwrap().project_id;
+        let second = second_dev_instance(project_id, "other", "10.253.0.21").await;
+        let third = second_dev_instance(project_id, "third", "10.253.0.22").await;
+
+        let failed_route = route("shop.orbit", Some(first), "failed").await;
+        let active_route = route("third.orbit", Some(third), "active").await;
+
+        // 1. Different domain for the same Instance -> 409 route.target_conflict (domain stays free).
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "store.orbit", "instance_id": first})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+        assert!(!rdb::domain_taken("store.orbit", None).await.unwrap());
+
+        // 2. Same domain, different publication -> 409 route.retry_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "publication": "public", "instance_id": first})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.retry_conflict");
+
+        // 3. Same domain, different Instance -> 409 route.retry_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "shop.orbit", "instance_id": second})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.retry_conflict");
+
+        // 4. Same domain, different kind (custom proxy vs app Route) -> 409 route.domain_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "shop.orbit",
+                "node": "prod",
+                "upstream": "http://10.0.0.9:8080",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.domain_conflict");
+
+        // 5. target:set refuses retargeting a failed Route, and refuses assigning an Instance that
+        //    already holds a failed Route.
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/routes/{failed_route}/target"),
+            Some(json!({"instance_id": second})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+
+        idb::set_status(third, idb::status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/routes/{active_route}/target"),
+            Some(json!({"instance_id": first})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+
+        // 6. Destroying the failed Route unblocks creating a different domain for `first`.
+        let (status, res) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/routes/{failed_route}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "store.orbit", "instance_id": first})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            idb::get(first).await.unwrap().unwrap().domain.as_deref(),
+            Some("store.orbit")
+        );
+    }));
+}

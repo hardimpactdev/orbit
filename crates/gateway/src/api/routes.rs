@@ -187,8 +187,36 @@ pub(crate) fn domain_conflict(domain: &str) -> ApiError {
     )
 }
 
-/// One Route per Instance (Orbit's `RouteAssociationGuard::assertTargetAssignable`): an Instance another Route
-/// already serves cannot take this one. `route` is the Route that would serve it, if it exists yet.
+/// Another Route holds the domain with conflicting create intent (Orbit's `route.retry_conflict`).
+fn retry_conflict(domain: &str) -> ApiError {
+    ApiError::conflict(
+        "route.retry_conflict",
+        format!("route domain {domain} already exists with conflicting intent"),
+    )
+}
+
+/// Whether `existing` and `new` have the same Route kind (both app Routes or both custom proxies).
+fn same_route_kind(existing: &Route, new: &NewRoute) -> bool {
+    existing.instance_id.is_some() == new.instance_id.is_some()
+        && existing.upstream.is_some() == new.upstream.is_some()
+}
+
+/// Whether `new` repeats `existing`'s create intent verbatim (same domain, publication, serving
+/// node, target Instance, web root, and upstream), matching Orbit's
+/// `CreateRouteAction::assertIdenticalRetry` and `assertIdenticalCustomProxyRetry`.
+fn same_create_intent(existing: &Route, new: &NewRoute) -> bool {
+    existing.domain == new.domain
+        && existing.publication == new.publication
+        && existing.node == new.node
+        && existing.instance_id == new.instance_id
+        && existing.web_root == new.web_root
+        && existing.upstream == new.upstream
+}
+
+/// One Route per Instance (Orbit's `RouteAssociationGuard::assertTargetAssignable` and
+/// `assertTargetUnassociated`): an Instance another Route already holds (including a `failed` or
+/// `pending` Route, which can be restarted by an identical `route:create` or removed with
+/// `route:destroy`) cannot take this one. `route` is the Route that would serve it, if it exists yet.
 async fn assert_assignable(instance_id: i64, route: Option<i64>) -> ApiResult<()> {
     if let Some(other) = rdb::for_instance(instance_id)
         .await?
@@ -399,11 +427,32 @@ async fn create(
                     format!("instance {instance} moved to another node"),
                 ));
             }
-            assert_assignable(instance, None).await?;
         }
-        let id = rdb::insert(&new, Utc::now())
-            .await?
-            .ok_or_else(|| domain_conflict(&new.domain))?;
+        let now = Utc::now();
+        let id = match rdb::by_domain(&new.domain).await? {
+            Some(existing) if existing.status == "failed" => {
+                if !same_route_kind(&existing, &new) {
+                    return Err(domain_conflict(&new.domain));
+                }
+                if !same_create_intent(&existing, &new) {
+                    return Err(retry_conflict(&new.domain));
+                }
+                if let Some(instance) = new.instance_id {
+                    assert_assignable(instance, Some(existing.id)).await?;
+                }
+                rdb::set_status(existing.id, "pending", now).await?;
+                existing.id
+            }
+            Some(_) => return Err(domain_conflict(&new.domain)),
+            None => {
+                if let Some(instance) = new.instance_id {
+                    assert_assignable(instance, None).await?;
+                }
+                rdb::insert(&new, now)
+                    .await?
+                    .ok_or_else(|| domain_conflict(&new.domain))?
+            }
+        };
         let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
             "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
         let op = operations::record(&new.node, kind::CREATE, input).await?;
@@ -715,9 +764,14 @@ async fn destroy(
     Ok(accepted(op))
 }
 
-/// Orbit's `RouteAssociationGuard::assertTargetsDetachable`: an active Instance keeps its Route, even when forced. Its
-/// domain, `APP_URL` and every later release need it; destroy the Instance first.
+/// Orbit's `route_destroy::project_success` and `RouteAssociationGuard::assertTargetsDetachable`:
+/// an active Instance keeps its live (`active` or `activating`) Route, even when forced. Its
+/// domain, `APP_URL` and every later release need it; destroy the Instance first. A `pending` or
+/// `failed` Route was never activated and can be destroyed.
 async fn assert_detachable(route: &Route) -> ApiResult<()> {
+    if !matches!(route.status.as_str(), "active" | "activating") {
+        return Ok(());
+    }
     let Some(id) = route.instance_id else {
         return Ok(());
     };
@@ -1930,18 +1984,55 @@ mod tests {
             .unwrap();
             ids.push(id);
         }
-        // Forced or not, an active Instance keeps its Route, and the Route keeps its status.
+        // Only an active Route keeps its active Instance; pending and failed Routes can be destroyed.
+        rdb::set_status(ids[0], "active", Utc::now()).await.unwrap();
+        // Forced or not, an active Instance keeps its active Route, and the Route keeps its status.
         for body in [None, Some(json!({"force": true}))] {
             let uri = format!("/api/v1/routes/{}", ids[0]);
             let (status, res) = call(&s, Method::DELETE, &uri, body).await;
             assert_eq!(status, StatusCode::CONFLICT, "{res}");
             assert_eq!(res["error"]["code"], "route.target_conflict");
-            assert_eq!(rdb::get(ids[0]).await.unwrap().unwrap().status, "pending");
+            assert_eq!(rdb::get(ids[0]).await.unwrap().unwrap().status, "active");
         }
-        // The Route of an Instance that is not active can go.
+        // The Route of an Instance that is not active can go (also when the Route is active).
+        rdb::set_status(ids[1], "active", Utc::now()).await.unwrap();
         let uri = format!("/api/v1/routes/{}", ids[1]);
         let (status, res) = call(&s, Method::DELETE, &uri, Some(json!({"force": true}))).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        for _ in 0..100 {
+            if rdb::get(ids[1]).await.unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // A failed or pending Route of an active Instance can be destroyed.
+        for route_status in ["failed", "pending"] {
+            let id = rdb::insert(
+                &NewRoute {
+                    domain: format!("{route_status}.orbit"),
+                    publication: "private".into(),
+                    node: "web".into(),
+                    instance_id: Some(active),
+                    web_root: None,
+                    upstream: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            rdb::set_status(id, route_status, Utc::now()).await.unwrap();
+            let uri = format!("/api/v1/routes/{id}");
+            let (status, res) = call(&s, Method::DELETE, &uri, Some(json!({"force": true}))).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{route_status}: {res}");
+            for _ in 0..100 {
+                if rdb::get(id).await.unwrap().is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(rdb::get(id).await.unwrap().is_none(), "{route_status}");
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]
