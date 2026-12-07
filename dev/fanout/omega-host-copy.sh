@@ -5,6 +5,7 @@
 #   dev/fanout/omega-host-copy.sh sabre --snapshot base-20261207-1348-9b980541abd9
 #   dev/fanout/omega-host-copy.sh shark --rebind-only      # only rebind Beast's bridge address in an existing omega-base
 #   dev/fanout/omega-host-copy.sh --preflight shark        # LAN route and sizes only, no change (no sudo)
+#   dev/fanout/omega-host-copy.sh --record-only shark      # step 2 only: the ACL and the container record (no sudo)
 #   dev/fanout/omega-host-copy.sh --runtime beast:omega-beast-1 sabre:omega-sabre-1   # relay a built runtime over the LAN
 #   --keep-existing                                        # preserve destination and LAN holding snapshots
 #
@@ -48,6 +49,7 @@ HOST=""
 SNAP=""
 REBIND_ONLY=0
 PREFLIGHT=0
+RECORD_ONLY=0
 RUNTIME_FROM=""
 KEEP_ARGS=""
 while [ $# -gt 0 ]; do
@@ -56,6 +58,7 @@ while [ $# -gt 0 ]; do
     --snapshot) SNAP=$2; shift ;;
     --rebind-only) REBIND_ONLY=1 ;;
     --preflight) PREFLIGHT=1 ;;
+    --record-only) RECORD_ONLY=1 ;;
     --runtime) RUNTIME_FROM=$2; shift ;;
     --keep-existing) KEEP_ARGS=--keep-existing ;;
     -*) die "unknown option $1 (see --help)" ;;
@@ -259,6 +262,7 @@ if [ "$PREFLIGHT" = 1 ]; then
   say "preflight only: nothing changed. The copy itself runs sudo -n zfs on Beast and $HOST."
   exit 0
 fi
+if [ "$RECORD_ONLY" = 0 ]; then
 source_bytes=$(on "$BEAST" "sudo -n zfs get -Hp -o value volsize $SRC_POOL/$SRC_INNER@snapshot-$SNAP")
 [[ "$source_bytes" =~ ^[1-9][0-9]*$ ]] || die "cannot read the size of Beast's $source_volume/$SNAP"
 
@@ -271,6 +275,7 @@ t1=$SECONDS
 sync_one "$SRC_CT" base-ct
 sync_one "$SRC_INNER" base-inner
 say "LAN sync done in $((SECONDS - t1))s: ${STATS:-nothing to send}"
+fi
 
 # 2. The host's ACL and, on a first copy, the container record: an empty container with the base's config, the host's address,
 # the default profile, no proxy device.
@@ -284,24 +289,44 @@ on "$HOST" "incus network acl show $NAME >/dev/null 2>&1 && incus network acl ed
 rm -f "${TMPDIR:-/tmp}/acl-$NAME-$HOST.json"
 
 np="localhost,127.0.0.1,::1,$bridge_ip,10.45.0.1,10.45.0.0/24,10.232.2.0/24"
+# The base's own config keys, as Beast holds them (no volatile, image or user keys): -c pairs for init, key=value for set.
+# They go in at init: the project restricts containers to an isolated ID map (restricted.containers.privilege=isolated), so an
+# empty record without security.idmap.isolated=true is refused. Set again on every run, so a partial run is completed.
+cfg=()
+while IFS= read -r kv; do cfg+=("$kv"); done < <(on "$BEAST" "incus query '/1.0/instances/$BEAST_BASE?project=$PROJECT'" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for k, v in sorted(d["config"].items()):
+    if not k.startswith(("volatile.", "image.", "user.")):
+        print(k + "=" + v)')
+printf '%s\n' "${cfg[@]}" | grep -qx 'security.idmap.isolated=true' || die "Beast's $BEAST_BASE has no security.idmap.isolated=true; the project requires it"
+init_args=()
+for kv in "${cfg[@]}"; do init_args+=(-c "$kv"); done
 if ! inc_on "$HOST" info "$NAME" >/dev/null 2>&1; then
   on "$HOST" "incus list --all-projects -c n4 -f csv | grep -q '$address ' && exit 1 || exit 0" || die "$address is in use on $HOST"
-  say "first copy: creating the $NAME record on $HOST"
-  inc_on "$HOST" init --empty "$NAME" --storage "$POOL" --profile default
-  on "$BEAST" "incus query /1.0/instances/$BEAST_BASE?project=$PROJECT" | python3 -c '
-import json, shlex, sys
-d = json.load(sys.stdin)
-keys = {k: v for k, v in d["config"].items() if not k.startswith(("volatile.", "image.", "user."))}
-print(" ".join(shlex.quote(k + "=" + v) for k, v in sorted(keys.items())))' >"${TMPDIR:-/tmp}/cfg-$HOST"
-  # shellcheck disable=SC2046 # one word per key=value, quoted by shlex
-  eval "inc_on \"\$HOST\" config set \"\$NAME\" $(cat "${TMPDIR:-/tmp}/cfg-$HOST")"
-  rm -f "${TMPDIR:-/tmp}/cfg-$HOST"
-  inc_on "$HOST" config device override "$NAME" root size=40GiB >/dev/null 2>&1 || inc_on "$HOST" config device add "$NAME" root disk pool="$POOL" path=/ size=40GiB
+  say "first copy: creating the $NAME record on $HOST (${cfg[*]})"
+  inc_on "$HOST" init --empty "$NAME" --storage "$POOL" --profile default "${init_args[@]}" -c boot.autostart=false
+fi
+inc_on "$HOST" config set "$NAME" "${cfg[@]}"
+# The devices, each added when missing (a rerun after a partial run completes them).
+if [ "$(inc_on "$HOST" config device get "$NAME" root size 2>/dev/null || true)" != 40GiB ]; then
+  inc_on "$HOST" config device override "$NAME" root size=40GiB >/dev/null 2>&1 || inc_on "$HOST" config device set "$NAME" root size=40GiB >/dev/null 2>&1 \
+    || inc_on "$HOST" config device add "$NAME" root disk pool="$POOL" path=/ size=40GiB
+fi
+if inc_on "$HOST" config device get "$NAME" eth0 network >/dev/null 2>&1; then
+  inc_on "$HOST" config device set "$NAME" eth0 ipv4.address="$address" security.acls="orbitinst0-proxy,$NAME"
+else
+  on "$HOST" "incus list --all-projects -c n4 -f csv | grep -v '^$NAME,' | grep -q '$address ' && exit 1 || exit 0" || die "$address is in use on $HOST"
   inc_on "$HOST" config device add "$NAME" eth0 nic network=orbitinst0 name=eth0 ipv4.address="$address" security.acls="orbitinst0-proxy,$NAME" \
     security.acls.default.egress.action=reject security.acls.default.ingress.action=reject security.ipv4_filtering=true security.mac_filtering=true security.port_isolation=true
 fi
 inc_on "$HOST" config set "$NAME" environment.NO_PROXY="$np" environment.no_proxy="$np" user.fanout-base="$NAME" boot.autostart=false
 inc_on "$HOST" config set "$NAME" --property description="Omega fan-out base: copy of Beast $BEAST_BASE/$SNAP"
+if [ "$RECORD_ONLY" = 1 ]; then
+  say "--record-only: the ACL and the $NAME record on $HOST are in place; nothing else changed"
+  inc_on "$HOST" config show "$NAME" | grep -vE '^  volatile\.' | sed 's/^/  /'
+  exit 0
+fi
 
 # 3. The container's root file system, updated in place from the holding snapshot (rsync): the base keeps its snapshots, which
 # the host's clones were made from. Both sides are unshifted on disk (idmapped mounts), so ownership copies as it is.
