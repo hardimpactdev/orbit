@@ -1,0 +1,38 @@
+sequenceDiagram
+  %% kind: schedule.install_instance_definitions
+  autonumber
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Instance container<br/>systemd · /etc/orbit/schedules
+  Note over GW: Record Project schedules for Instance<br/>environments includes development
+  %%> What it does:
+  %%> - during `instance.create`, loads Project schedules that name `development`
+  %%> - records one Schedule per matching Project schedule with `desired_timer_state: disabled` and `status: provisioning`, adopting prior copies on a resumed create (`schedule.retry_conflict` if another Schedule already uses the name)
+  GW->>A: Publish schedule.install_instance_definitions<br/>orbit.agent.{node}.orders
+  %%> What it does:
+  %%> - sends every recorded Schedule for the Instance (even an empty list) with sealed params over NATS JetStream (5-minute timeout)
+  A->>N: Remove other container Schedules<br/>cascade removal of seed Schedules
+  %%> What it does:
+  %%> - finds every Orbit-managed Schedule file in the container whose UUID is not in the list (such as Schedules copied from a seed) and removes them with cascade enabled
+  loop each recorded Schedule
+    A->>N: Install script, service, and timer<br/>timer disabled
+    %%> What it does:
+    %%> - validates calendar and working directory, writes `/etc/orbit/schedules/{id}.sh`, stages and verifies candidate units, reloads systemd, and leaves the timer disabled
+  end
+  alt install succeeds
+    N-->>A: Installed and removed IDs
+    Note over A: Record in results journal<br/>ack order after receipt stored
+    A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+    Note over GW: Mark Schedules active<br/>keep timers disabled
+    %%> Result:
+    %%> - marks each recorded Schedule `active` with `desired_timer_state: disabled`; activate any with `schedule:activate`
+  else agent error or timeout
+    N--xA: Install failed
+    A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+    Note over GW: Mark Schedules failed<br/>fail instance.create
+    %%> Result:
+    %%> - marks each recorded Schedule `failed` with `failed_step` and `error_code` (fallback `schedule.install_failed`), and fails `instance.create`
+  end

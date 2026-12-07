@@ -9,7 +9,7 @@ description: "Add a Schedule every new development Instance of a Project gets."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Records the Project schedule and answers `201 Created`. No node contact. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Enable one with [`schedule:enable`](/api/schedule/enable).
+- **Execution**: Records the Project schedule and answers `201 Created`. No node contact. Each later [`instance:create`](/api/instance/create) records one Schedule per Project schedule that names `development`, with its timer `disabled`, and installs them in the container. Enable one with [`schedule:activate`](/api/schedule/activate).
 - **Validation** (all members required, unknown members refused):
   - `name`: the Schedule name rule, 1 to 63 lowercase letters or digits in hyphen-joined parts, unique in the Project.
   - `environments`: one or two of `production` and `development`, no repeats. An Instance gets a Schedule only from Project schedules that name `development`.

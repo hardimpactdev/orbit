@@ -1,24 +1,32 @@
 ---
 title: "schedule:disable"
 sidebarTitle: "schedule:disable"
+openapi: "/openapi.json POST /api/v1/schedules/{schedule}/disable"
 description: "Stop and disable a Schedule's timer."
 ---
-
-`POST /api/v1/schedules/{schedule}/disable`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Starts a `schedule.disable` Operation. The node stops and disables the timer, then records `desired_timer_state: disabled`. A run that already started finishes. A failure keeps the Schedule `active` and records `failed_step` and `error_code`.
-- **Admission**: Only an `active` Schedule that no other Operation holds.
-- **Operation**: Answers `202 Accepted` with the Operation; follow it with [`operation:show`](/api/operation/show). Its input names the Schedule and Instance only, never the command.
+- **Execution**: Starts a `schedule.disable` Operation (5-minute agent action timeout; resumable if the Gateway stops and starts again). The Gateway sends a `schedule.disable` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` stops and disables the systemd timer in the Instance's container and publishes a journaled receipt on `orbit.agent.{node}.receipts`. Any run already in flight finishes. On success, the Gateway records `desired_timer_state: "disabled"` and clears `failed_step` and `error_code`. On failure, the Schedule stays `active` with `failed_step` and `error_code` recorded (fallback `schedule.activation_failed`).
+- **Admission**: Only an `active` Schedule that no other running Schedule Operation holds.
+- **Operation**: Answers `202 Accepted` with the Operation (`kind: "schedule.disable"`). Follow it with [`operation:show`](/api/operation/show). Its input holds only `schedule_id` and `instance_id`, never `command`. On success, `result` holds `schedule_id` and `timer` (`service`, `timer`, `enabled`, `active`).
+
+## Flow
+
+<div className="flow-at" data-chart="schedule/disable"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard peer and node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp trigger removal and SSH steps with a `schedule.disable` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Schedule has this id. |
+| `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `schedule.state_invalid` | The Schedule is not `active`. |
-| `409` | `operation.target_busy` | Another Operation runs for this Schedule. |
+| `409` | `operation.target_busy` | Another Schedule Operation is running for this Schedule. |
 | `500` | `internal` | Internal database error. |

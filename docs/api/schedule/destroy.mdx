@@ -1,23 +1,32 @@
 ---
 title: "schedule:destroy"
 sidebarTitle: "schedule:destroy"
+openapi: "/openapi.json DELETE /api/v1/schedules/{schedule}"
 description: "Remove a Schedule from its Instance."
 ---
-
-`DELETE /api/v1/schedules/{schedule}`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Marks the Schedule `removing` and starts a `schedule.destroy` Operation. The node disables the timer and deletes the Schedule's files; then the record goes. A run that is still active refuses with `schedule.run_active`; the Schedule is then `failed` and can be destroyed again.
-- **Instances**: When an Instance is destroyed, its Schedules go with its container and records.
-- **Operation**: Answers `202 Accepted` with the Operation; follow it with [`operation:show`](/api/operation/show). Its input names the Schedule and Instance only, never the command.
+- **Execution**: Marks the Schedule `removing` (clearing `failed_step` and `error_code`) and starts a `schedule.destroy` Operation (5-minute agent action timeout; resumable if the Gateway stops and starts again). The Gateway sends a `schedule.destroy` order (`cascade: false`) over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` verifies file markers, disables and stops the timer, checks that no run is active (refusing with `schedule.run_active` if active), removes the timer, service, and script files, reloads systemd, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. On success, the Gateway deletes the Schedule record. On failure, the Schedule becomes `failed` with `failed_step` and `error_code` (fallback `schedule.remove_failed`) and keeps its record so you can run `schedule:destroy` again.
+- **Instances**: When an Instance is destroyed, its Schedules are removed with its container and database records.
+- **Operation**: Answers `202 Accepted` with the Operation (`kind: "schedule.destroy"`). Follow it with [`operation:show`](/api/operation/show). Its input holds only `schedule_id` and `instance_id`, never `command`. On success, `result` holds `schedule_id` and `removed` (boolean indicating whether any files were present).
+
+## Flow
+
+<div className="flow-at" data-chart="schedule/destroy"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane (including `--yes` confirmation and `--project` definition deletion) with `HTTP / MCP` and bearer token authentication (`401 unauthorized`). Project schedules are deleted through [`project:schedule:destroy`](/api/project-schedule/destroy).
+- Replaced Swamp trigger/workflow deletion and SSH/`cfgmgmt` removal steps with a `schedule.destroy` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
+- Standalone removal still checks that the container service is idle and refuses with `schedule.run_active` while a run is active; failed removals mark the Schedule `failed` for retry.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Schedule has this id. |
-| `409` | `operation.target_busy` | The Schedule is being removed or another Operation holds it. |
+| `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
+| `409` | `operation.target_busy` | The Schedule is already `removing` or another Schedule Operation is running for it. |
 | `500` | `internal` | Internal database error. |

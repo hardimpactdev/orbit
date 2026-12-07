@@ -6354,6 +6354,495 @@
           }
         }
       }
+    },
+    "/api/v1/schedules": {
+      "get": {
+        "operationId": "schedule-list",
+        "summary": "List Schedules",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Lists Schedules ordered by name, then ID, omitting `command`.",
+        "parameters": [
+          {
+            "name": "target_type",
+            "in": "query",
+            "required": false,
+            "description": "Optional target type filter (only `instance` is accepted).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "instance"
+              ]
+            }
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional numeric Instance ID filter.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated Schedules without commands.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ScheduleListItem"
+                      }
+                    },
+                    "meta": {
+                      "$ref": "#/components/schemas/CursorMeta"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "422": {
+            "description": "Invalid query parameter (`validation_failed`) or unsupported `target_type` (`schedule.target_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "schedule-create",
+        "summary": "Create a Schedule",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Records a Schedule on an active Instance and starts a `schedule.create` Operation.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "target_type",
+                  "target_id",
+                  "name",
+                  "calendar",
+                  "command"
+                ],
+                "properties": {
+                  "target_type": {
+                    "type": "string",
+                    "enum": [
+                      "instance"
+                    ],
+                    "description": "Target kind (`instance`)."
+                  },
+                  "target_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Numeric ID of an active Instance."
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                    "description": "Schedule name, unique within the Instance.",
+                    "example": "scheduler"
+                  },
+                  "calendar": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "systemd calendar expression (cron syntax is refused).",
+                    "example": "minutely"
+                  },
+                  "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "Single-line shell command without NUL, CR, or LF.",
+                    "example": "php artisan schedule:run"
+                  },
+                  "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 86400,
+                    "default": 3600,
+                    "description": "Execution timeout in seconds (1 to 86400, default 3600)."
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable and start the timer (`true`, default) or install it disabled (`false`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted; `schedule.create` Operation started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Target Instance is not active (`schedule.target_unavailable`), name exists with another specification (`schedule.retry_conflict`), Schedule is removing (`schedule.state_invalid`), or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid field (`schedule.target_invalid`, `schedule.name_invalid`, `schedule.calendar_invalid`, `schedule.command_invalid`, `schedule.timeout_invalid`, or `validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{schedule}": {
+      "get": {
+        "operationId": "schedule-show",
+        "summary": "Show a Schedule",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Returns one Schedule, including its decrypted `command`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Schedule record including `command`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Schedule"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "schedule-destroy",
+        "summary": "Destroy a Schedule",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Marks the Schedule `removing` and starts a `schedule.destroy` Operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted; `schedule.destroy` Operation started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Schedule is already removing or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{schedule}/activate": {
+      "post": {
+        "operationId": "schedule-activate",
+        "summary": "Activate a Schedule",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Starts a `schedule.enable` Operation to enable and start the Schedule's timer.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted; `schedule.enable` Operation started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{schedule}/disable": {
+      "post": {
+        "operationId": "schedule-disable",
+        "summary": "Disable a Schedule",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Starts a `schedule.disable` Operation to stop and disable the Schedule's timer.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted; `schedule.disable` Operation started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{schedule}/run": {
+      "post": {
+        "operationId": "schedule-run",
+        "summary": "Run a Schedule now",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Starts a `schedule.run` Operation to trigger one immediate run of the Schedule without changing its timer state.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted; `schedule.run` Operation started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Schedule is not `active` (`schedule.state_invalid`) or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/schedules/{schedule}/logs": {
+      "get": {
+        "operationId": "schedule-logs",
+        "summary": "Read Schedule logs",
+        "tags": [
+          "Schedules"
+        ],
+        "description": "Returns the newest journal entries of the Schedule's service, newest first, with Instance `.env` values and the Schedule command redacted.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ScheduleId"
+          },
+          {
+            "name": "lines",
+            "in": "query",
+            "required": false,
+            "description": "Number of newest journal entries to return (1 to 1000, default 100).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted Schedule journal output.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ScheduleLogs"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Schedule is not `active` (`schedule.state_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "502": {
+            "description": "The node failed to read the journal (`schedule.logs_failed` or a specific `schedule.*` agent error code).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Instance's node is offline (`schedule.node_unreachable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -6611,6 +7100,17 @@
           "minimum": 1
         },
         "example": 3
+      },
+      "ScheduleId": {
+        "name": "schedule",
+        "in": "path",
+        "required": true,
+        "description": "Schedule UUID.",
+        "schema": {
+          "type": "string",
+          "format": "uuid",
+          "example": "7f3c9a2e-41d0-4b8a-9c11-2f6e0d5b7a10"
+        }
       }
     },
     "responses": {
@@ -9294,6 +9794,256 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "ScheduleListItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "target_type",
+          "target_id",
+          "project_schedule_id",
+          "name",
+          "calendar",
+          "timeout_seconds",
+          "desired_timer_state",
+          "status",
+          "failed_step",
+          "error_code",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Schedule UUID."
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "instance"
+            ],
+            "description": "Target kind (always `instance`)."
+          },
+          "target_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Numeric Instance ID."
+          },
+          "project_schedule_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "UUID of the Project schedule this Schedule came from, or null."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "description": "Schedule name, unique within the Instance."
+          },
+          "calendar": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "systemd OnCalendar expression.",
+            "example": "minutely"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "description": "Execution timeout in seconds.",
+            "example": 3600
+          },
+          "desired_timer_state": {
+            "type": "string",
+            "enum": [
+              "enabled",
+              "disabled"
+            ],
+            "description": "Desired systemd timer state."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "provisioning",
+              "active",
+              "failed",
+              "removing"
+            ],
+            "description": "Lifecycle status of the Schedule."
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last failed step name, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last recorded error code, or null."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Schedule": {
+        "type": "object",
+        "required": [
+          "id",
+          "target_type",
+          "target_id",
+          "project_schedule_id",
+          "name",
+          "calendar",
+          "timeout_seconds",
+          "desired_timer_state",
+          "status",
+          "failed_step",
+          "error_code",
+          "created_at",
+          "updated_at",
+          "command"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Schedule UUID."
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "instance"
+            ],
+            "description": "Target kind (always `instance`)."
+          },
+          "target_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Numeric Instance ID."
+          },
+          "project_schedule_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "UUID of the Project schedule this Schedule came from, or null."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "description": "Schedule name, unique within the Instance."
+          },
+          "calendar": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "systemd OnCalendar expression.",
+            "example": "minutely"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400,
+            "description": "Execution timeout in seconds.",
+            "example": 3600
+          },
+          "desired_timer_state": {
+            "type": "string",
+            "enum": [
+              "enabled",
+              "disabled"
+            ],
+            "description": "Desired systemd timer state."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "provisioning",
+              "active",
+              "failed",
+              "removing"
+            ],
+            "description": "Lifecycle status of the Schedule."
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last failed step name, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last recorded error code, or null."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Single-line shell command run as `www-data`. Stored encrypted and returned only by `schedule:show`.",
+            "example": "php artisan schedule:run"
+          }
+        }
+      },
+      "ScheduleLogs": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "lines",
+          "output"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Schedule UUID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Schedule name."
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Number of log entries requested."
+          },
+          "output": {
+            "type": "string",
+            "description": "Newest journal entries, newest first, with Instance `.env` secrets and the Schedule command redacted."
           }
         }
       }

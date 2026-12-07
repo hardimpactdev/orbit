@@ -197,7 +197,7 @@
               "api/schedule/list",
               "api/schedule/create",
               "api/schedule/show",
-              "api/schedule/enable",
+              "api/schedule/activate",
               "api/schedule/disable",
               "api/schedule/run",
               "api/schedule/logs",

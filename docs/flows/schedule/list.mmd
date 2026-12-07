@@ -1,0 +1,34 @@
+sequenceDiagram
+  %% command: schedule:list
+  %% kind: schedule.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: schedule:list<br/>GET /api/v1/schedules
+  %%> Request:
+  %%> - `GET /api/v1/schedules` with a bearer token
+  %%> - optional query: `target_type` (`instance`), `target_id` (Instance ID), `limit` (`1` to `200`, default `50`), `cursor`
+  %%> - MCP: `tools/call schedule-list`
+  Note over G: Authenticate and validate query<br/>bearer token · target · paging
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown query parameters or invalid `limit`/`cursor` (`422 validation_failed`)
+  %%> - rejects `target_type` other than `instance` (`422 schedule.target_invalid`)
+  alt allowed
+    G->>D: Read Schedules<br/>schedules (ordered by name, id)
+    %%> What it does:
+    %%> - lists Schedules filtered by optional `target_id`, ordered by `name`, then `id`
+    %%> - omits `command` from every list item
+    %%> Not included:
+    %%> - no node contact, no Operation, no JetStream order
+    D-->>G: Schedule rows
+    G-->>C: 200 OK<br/>data[] · meta.next_cursor
+  else refused
+    G--xC: Error reply<br/>401 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `422 schedule.target_invalid`, `422 validation_failed`, or `500 internal`
+  end

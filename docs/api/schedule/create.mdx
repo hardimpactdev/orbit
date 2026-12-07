@@ -1,41 +1,73 @@
 ---
 title: "schedule:create"
 sidebarTitle: "schedule:create"
+openapi: "/openapi.json POST /api/v1/schedules"
 description: "Install a Schedule in an Instance."
 ---
 
-`POST /api/v1/schedules`
+Use `schedule:create` to install one shell command on a systemd calendar inside an Instance's container. Orbit renders the command into a restricted script, checks the candidate service and timer units with `systemd-analyze verify`, installs them, and sets the timer to its desired state.
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Records the Schedule as `provisioning` and starts a `schedule.create` Operation. The node writes the Schedule's script, service and timer in the Instance's container and sets the timer. On success the Schedule is `active`; on failure it is `failed` with `failed_step` and `error_code`.
-- **Retries**: Sending the same Schedule again (same Instance, name, calendar, command and timeout) starts its install again. Other values under a taken name are refused.
-- **Validation**:
-  - `target_type`: required, `instance`. Orbit's node Schedules do not exist in Omega.
-  - `target_id`: required Instance id. The Instance must be `active`.
+- **Execution**: Records the Schedule as `provisioning` and starts a `schedule.create` Operation (5-minute agent action timeout; resumable if the Gateway stops and starts again). The Gateway sends a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, params sealed to the node's key). `orbit-agent` writes the script, service, and timer in the Instance's container, sets the timer, and publishes a journaled receipt on `orbit.agent.{node}.receipts`. On success the Schedule becomes `active`; on failure it becomes `failed` with `failed_step` and `error_code`.
+- **Working directory**: The command runs as `www-data` in a login Bash shell inside the Instance container: in the application folder for Laravel Projects, and in `/srv/workspace` for other Projects.
+- **Retries**: Sending the same Schedule again (same `target_id`, `name`, `calendar`, `command`, and `timeout_seconds`) starts its install again, keeping its existing ID and `desired_timer_state`. Sending different values under a taken name is refused (`409 schedule.retry_conflict`).
+- **Validation** (unknown JSON fields are refused with `422 validation_failed`):
+  - `target_type`: required, `instance`.
+  - `target_id`: required numeric Instance ID (`>= 1`). The Instance must be `active`.
   - `name`: required, 1 to 63 lowercase ASCII letters or digits in hyphen-joined parts (`^[a-z0-9]+(-[a-z0-9]+)*$`), unique per Instance.
-  - `calendar`: required systemd calendar such as `minutely`, `daily` or `*:0/5`, 1 to 255 printable ASCII characters. A cron expression such as `*/5 * * * *` is refused; systemd in the container checks the rest.
-  - `command`: required, 1 to 4,096 bytes, no NUL, CR or LF. It runs in a login Bash shell as `www-data`.
-  - `timeout_seconds`: how long one run may take, 1 to 86,400 seconds. Optional, default `3600`.
-  - `start`: optional boolean, default `true`: the timer is `enabled`; `false` installs it `disabled`.
-- **Secrets**: The command is stored encrypted with `APP_KEY`.
-- **Operation**: Answers `202 Accepted` with the Operation; follow it with [`operation:show`](/api/operation/show). Its input names the Schedule and Instance only, never the command.
+  - `calendar`: required systemd calendar such as `minutely`, `daily`, or `*:0/5`, 1 to 255 printable ASCII characters. Cron expressions such as `*/5 * * * *` are refused; systemd in the container validates the calendar expression.
+  - `command`: required, 1 to 4,096 bytes, no NUL, CR, or LF.
+  - `timeout_seconds`: optional integer from `1` to `86400` (default `3600`).
+  - `start`: optional boolean (default `true`). `true` installs the timer `enabled`; `false` installs it `disabled`.
+- **Secrets**: `command` is stored encrypted with `APP_KEY` and sent only inside sealed order params. It never appears in Operation input, result, or error fields.
+- **Operation**: Answers `202 Accepted` with the Operation (`kind: "schedule.create"`). Follow it with [`operation:show`](/api/operation/show). On success, `result` holds `schedule_id` and `timer` (`service`, `timer`, `enabled`, `active`).
+
+## Flow
+
+<div className="flow-at" data-chart="schedule/create"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard peer and node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp workflows, SSH, and `cfgmgmt` steps with a `schedule.create` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
+- Schedules target Instances only (`target_type: "instance"`) and run exclusively as systemd timers inside the Instance container; cron expressions are refused at admission (`422 schedule.calendar_invalid`).
+- Project-level schedules are managed through [`project:schedule:create`](/api/project-schedule/create) rather than `--project` flags on `schedule:create`.
+</Accordion>
+
+### schedule.install_instance_definitions
+
+During [`instance:create`](/api/instance/create), the Gateway installs the Instance's [Project schedules](/api/project-schedule/list) with a `schedule.install_instance_definitions` order on NATS JetStream:
+
+1. The Gateway loads the Project's Project schedules whose `environments` include `development` and records one Schedule per match with `desired_timer_state: "disabled"` and `status: "provisioning"`. A resumed create adopts the Schedules it recorded earlier; if another Schedule already holds the name, it refuses with `schedule.retry_conflict`.
+2. It publishes `schedule.install_instance_definitions` with every recorded Schedule (including an empty list) over NATS JetStream.
+3. Inside the container, `orbit-agent` removes every Orbit-managed Schedule not in the list (such as Schedules a copy inherited from its seed) with cascade removal, then installs each recorded Schedule with its timer disabled.
+4. On receipt, the Gateway marks every recorded Schedule `active` (still `disabled` until activated with [`schedule:activate`](/api/schedule/activate)). On failure, it marks them `failed` and fails `instance.create`.
+
+<div className="flow-at" data-chart="schedule/install-instance-definitions"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced Swamp and `cfgmgmt` child steps with one `schedule.install_instance_definitions` order over NATS JetStream (`orbit.agent.{node}.orders`, sealed params) and a journaled receipt (`orbit.agent.{node}.receipts`).
+- Always sends the order during `instance.create` (even with an empty list) so `orbit-agent` purges Schedules a copied Instance inherited from its seed.
+- Matches Project schedules naming `development` and installs them with timers disabled inside the Instance container.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Instance has this id. |
+| `404` | `not_found` | No Instance has this ID. |
 | `409` | `schedule.target_unavailable` | The Instance is not `active`. |
-| `409` | `schedule.retry_conflict` | The Instance has a Schedule of this name with other values. |
-| `409` | `schedule.state_invalid` | The Schedule of this name is being removed. |
-| `409` | `operation.target_busy` | Another Operation runs for this Schedule. |
-| `422` | `schedule.target_invalid` | `target_type` is not `instance` or `target_id` is below 1. |
-| `422` | `schedule.name_invalid` | The name breaks the name rule. |
-| `422` | `schedule.calendar_invalid` | The calendar is empty, too long, not printable ASCII, or a cron expression. |
-| `422` | `schedule.command_invalid` | The command is empty, too long, or holds NUL, CR or LF. |
-| `422` | `schedule.timeout_invalid` | The timeout is outside 1 to 86,400. |
-| `422` | `validation_failed` | A field is missing, of the wrong type, or unknown. |
+| `409` | `schedule.retry_conflict` | The Instance already has a Schedule of this name with different values. |
+| `409` | `schedule.state_invalid` | The Schedule of this name is currently `removing`. |
+| `409` | `operation.target_busy` | Another Schedule Operation is running for this Schedule. |
+| `422` | `schedule.target_invalid` | `target_type` is not `instance` or `target_id` is below `1`. |
+| `422` | `schedule.name_invalid` | `name` breaks the Schedule name rule. |
+| `422` | `schedule.calendar_invalid` | `calendar` is empty, over 255 bytes, not printable ASCII, or a cron expression. |
+| `422` | `schedule.command_invalid` | `command` is empty, over 4,096 bytes, or contains NUL, CR, or LF. |
+| `422` | `schedule.timeout_invalid` | `timeout_seconds` is outside `1` to `86400`. |
+| `422` | `validation_failed` | A required field is missing, has the wrong type, or an unknown field was sent. |
 | `500` | `internal` | Internal database error. |
+
+When the `schedule.create` Operation fails on the node, the Schedule is marked `failed` with `failed_step` and `error_code` (such as `schedule.target_unavailable`, `schedule.calendar_invalid`, `schedule.artifact_conflict`, `schedule.rollback_failed`, `schedule.failed`, or fallback `schedule.install_failed`).

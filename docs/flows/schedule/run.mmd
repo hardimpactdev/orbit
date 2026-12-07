@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% command: schedule:run
+  %% kind: schedule.run
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Instance container<br/>systemd oneshot service
+  C->>GW: schedule:run<br/>POST /api/v1/schedules/{schedule}/run
+  %%> Request:
+  %%> - `POST /api/v1/schedules/{schedule}/run` with a bearer token
+  %%> - path parameter: `schedule` (UUID)
+  %%> - MCP: `tools/call schedule-run`
+  Note over GW: Admit active Schedule<br/>schedule.run Operation
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - Schedule and its Instance exist (`404 not_found`)
+  %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> Result:
+  %%> - records a `schedule.run` Operation holding only `schedule_id` and `instance_id`; the timer keeps its state
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish schedule.run order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online, seals order params to the node's key, and publishes `schedule.run` on NATS JetStream (30-second timeout)
+    %%> - agent checks its results journal first so a resent order never runs twice
+    A->>N: Verify script and start service<br/>systemctl start --no-block
+    %%> What it does:
+    %%> - verifies the container exists, `/etc/orbit/schedules/{id}.sh` carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`), and `www-data` can enter the working directory (`schedule.target_unavailable`)
+    %%> - starts the oneshot service without waiting for completion; the timer keeps its state
+    alt run queued
+      N-->>A: Service started<br/>service unit name
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Finish Operation<br/>operation succeeded
+      %%> Result:
+      %%> - finishes `schedule.run` as `succeeded` with `{schedule_id, run: {service}}`
+    else node offline, agent error, or timeout
+      N--xA: Run failed to start
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Keep Schedule active<br/>record failed_step · error_code
+      %%> Result:
+      %%> - keeps the Schedule `active`, records `failed_step` and `error_code` (fallback `schedule.run_failed`), and marks `schedule.run` as `failed`
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

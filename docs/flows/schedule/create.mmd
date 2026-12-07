@@ -1,0 +1,69 @@
+sequenceDiagram
+  %% command: schedule:create
+  %% kind: schedule.create
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Instance container<br/>systemd · /etc/orbit/schedules
+  C->>GW: schedule:create<br/>POST /api/v1/schedules
+  %%> Request:
+  %%> - `POST /api/v1/schedules` with `target_type` (`instance`), `target_id` (Instance ID), `name`, `calendar`, and `command`
+  %%> - optional: `timeout_seconds` (`1` to `86400`, default `3600`), `start` (default `true`)
+  %%> - MCP: `tools/call schedule-create`
+  Note over GW: Validate and record<br/>Schedule: provisioning · schedule.create
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and known JSON fields only (`422 validation_failed`)
+  %%> - valid `target_type`/`target_id` (`422 schedule.target_invalid`), `name` (`schedule.name_invalid`), systemd `calendar` without cron syntax (`schedule.calendar_invalid`), `command` (`schedule.command_invalid`), and `timeout_seconds` (`schedule.timeout_invalid`)
+  %%> - Instance exists (`404 not_found`) and is `active` (`409 schedule.target_unavailable`)
+  %%> - same `(target_id, name)` with identical `calendar`, `command`, and `timeout_seconds` retries install unless `removing` (`409 schedule.state_invalid`) or busy (`409 operation.target_busy`); other values refuse (`409 schedule.retry_conflict`)
+  %%> Result:
+  %%> - encrypts `command` at rest, sets status `provisioning`, and records a `schedule.create` Operation without `command` in its input
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> What you get:
+    %%> - the Operation ID and poll hint at once; follow with `operation:show`
+    GW->>A: Publish schedule.create order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online, resolves `working_directory` (application folder for Laravel Projects, else `/srv/workspace`), seals order params to the node's key, and publishes one `schedule.create` order on NATS JetStream (5-minute timeout)
+    %%> - agent checks its results journal first so a resent order never runs twice
+    Note over A: Check container, directory, calendar<br/>incus exec · systemd-analyze calendar
+    %%> Checks:
+    %%> - container exists and `www-data` can enter `working_directory` (`schedule.target_unavailable`)
+    %%> - existing files carry `X-Orbit-Schedule-ID={id}` (`schedule.artifact_conflict`)
+    %%> - `systemd-analyze calendar` accepts the calendar (`schedule.calendar_invalid`)
+    A->>N: Stage script and candidate units<br/>0750 script · systemd-analyze verify
+    %%> What it does:
+    %%> - disables any prior timer, writes `/etc/orbit/schedules/{id}.sh` (`root:www-data`, mode `0750`), writes candidate `.service` and `.timer` files, and runs `systemd-analyze verify`
+    A->>N: Install units, reload, set timer<br/>daemon-reload · enable or disable --now
+    %%> What it does:
+    %%> - renames candidates into `/etc/systemd/system`, runs `systemctl daemon-reload`, and sets the timer to `desired_timer_state`; on failure restores previous files and timer state (`schedule.rollback_failed` if restore fails)
+    alt install succeeds
+      N-->>A: Timer state<br/>service · timer · enabled · active
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Record active Schedule<br/>status: active · operation succeeded
+      %%> Result:
+      %%> - marks the Schedule `active`, clears `failed_step` and `error_code`, and finishes `schedule.create` as `succeeded`
+    else node offline, agent error, or timeout
+      N--xA: Step failed
+      %%> When:
+      %%> - container or directory unavailable (`schedule.target_unavailable`), invalid calendar (`schedule.calendar_invalid`), foreign file (`schedule.artifact_conflict`), rollback error (`schedule.rollback_failed`), or container step failure (`schedule.failed`)
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Mark Schedule failed<br/>status: failed · failed_step · error_code
+      %%> Result:
+      %%> - marks the Schedule `failed` with `failed_step` and `error_code` (fallback `schedule.install_failed`), and marks `schedule.create` as `failed`
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

@@ -1,28 +1,38 @@
 ---
 title: "schedule:logs"
 sidebarTitle: "schedule:logs"
+openapi: "/openapi.json GET /api/v1/schedules/{schedule}/logs"
 description: "Read the newest journal entries of a Schedule's runs."
 ---
-
-`GET /api/v1/schedules/{schedule}/logs`
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Asks the node for the newest journal entries of the Schedule's service and answers at once; no Operation. Entries come newest first, at most 1 MiB, each cut at 256 KiB.
-- **Query**: `lines`, 1 to 1,000, default `100`.
-- **Redaction**: The Instance's `.env` values and the Schedule's command are replaced before the answer.
+- **Execution**: Synchronous read; starts no Operation. Checks that the Schedule is `active` and its node is online (`503 schedule.node_unreachable` if offline), then sends a `schedule.logs` order over NATS JetStream (`orbit.agent.{node}.orders`, 30-second timeout, params sealed to the node's key) and waits for the receipt on `orbit.agent.{node}.receipts`. `orbit-agent` verifies the container and service unit ownership marker, then reads the newest journal entries in reverse order, cutting any entry at 256 KiB and stopping at 1 MiB.
+- **Query parameters** (unknown parameters are refused with `422 validation_failed`):
+  - `lines`: optional integer from `1` to `1000` (default `100`).
+- **Redaction**: The Gateway replaces the Instance's `.env` secret values and the Schedule's `command` before returning `200 OK`.
 - **Response**: `{"data": {"id", "name", "lines", "output"}}`.
 - **Admission**: Only an `active` Schedule.
+
+## Flow
+
+<div className="flow-at" data-chart="schedule/logs"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane and `--follow` refusal branch with `HTTP / MCP` and bearer token authentication (`401 unauthorized`).
+- Replaced Swamp/Ansible journal reads and vault output transport with a synchronous `schedule.logs` order over NATS JetStream (`orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`), bounded to 1 to 1,000 entries and 1 MiB total (256 KiB per entry).
+- Aligned error codes (`409 schedule.state_invalid`, `502 schedule.logs_failed` or the agent's `schedule.*` code, `503 schedule.node_unreachable`) with the handler.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Schedule has this id. |
+| `404` | `not_found` | No Schedule has this ID (or its Instance no longer exists). |
 | `409` | `schedule.state_invalid` | The Schedule is not `active`. |
-| `422` | `validation_failed` | `lines` is outside 1 to 1,000 or a query parameter is unknown. |
-| `502` | `schedule.logs_failed` | The node could not read the journal; an agent code such as `schedule.not_found` replaces it when the node names one. |
+| `422` | `validation_failed` | `lines` is outside `1` to `1000`, or an unknown query parameter was sent. |
+| `502` | `schedule.logs_failed` | The node failed to read the journal or timed out; when the agent returns a `schedule.*` code (such as `schedule.not_found`, `schedule.target_unavailable`, or `schedule.artifact_conflict`), that code is returned instead. |
 | `503` | `schedule.node_unreachable` | The Instance's node is offline. |
 | `500` | `internal` | Internal database error. |

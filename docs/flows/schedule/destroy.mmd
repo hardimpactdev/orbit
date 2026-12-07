@@ -1,0 +1,61 @@
+sequenceDiagram
+  %% command: schedule:destroy
+  %% kind: schedule.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Instance container<br/>systemd · /etc/orbit/schedules
+  C->>GW: schedule:destroy<br/>DELETE /api/v1/schedules/{schedule}
+  %%> Request:
+  %%> - `DELETE /api/v1/schedules/{schedule}` with a bearer token
+  %%> - path parameter: `schedule` (UUID)
+  %%> - MCP: `tools/call schedule-destroy`
+  Note over GW: Admit and mark removing<br/>Schedule: removing · schedule.destroy
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - Schedule and its Instance exist (`404 not_found`)
+  %%> - Schedule is not already `removing` and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> Result:
+  %%> - marks the Schedule `removing` (clearing `failed_step` and `error_code`) and records a `schedule.destroy` Operation
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 500
+    %%> Failure:
+    %%> - changes no record and contacts no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish schedule.destroy order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online, seals order params (`cascade: false`) to the node's key, and publishes `schedule.destroy` on NATS JetStream (5-minute timeout)
+    %%> - agent checks its results journal first so a resent order never runs twice
+    A->>N: Verify markers, disable timer, check idle<br/>systemctl disable --now · is-active
+    %%> What it does:
+    %%> - confirms existing files carry `X-Orbit-Schedule-ID={id}` (`schedule.artifact_conflict`), disables and stops the timer, and checks the service is `inactive`, `failed`, or `unknown` (refuses `schedule.run_active` if a run is active)
+    A->>N: Remove files and reload systemd<br/>timer · service · script · daemon-reload
+    %%> What it does:
+    %%> - removes the timer, service, and `/etc/orbit/schedules/{id}.sh`, runs `systemctl daemon-reload`, and resets any failed state
+    alt removal succeeds
+      N-->>A: Removed flag
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Delete Schedule record<br/>operation succeeded
+      %%> Result:
+      %%> - deletes the Schedule row from the Gateway database and finishes `schedule.destroy` as `succeeded` with `{schedule_id, removed}`
+    else node offline, run active, error, or timeout
+      N--xA: Removal failed or refused
+      %%> When:
+      %%> - a run is still active (`schedule.run_active`), container missing (`schedule.target_unavailable`), foreign file (`schedule.artifact_conflict`), or container command error (`schedule.failed`)
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Mark Schedule failed<br/>keep record for retry
+      %%> Result:
+      %%> - marks the Schedule `failed` with `failed_step` and `error_code` (fallback `schedule.remove_failed`) and keeps the record so `schedule:destroy` can be tried again
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

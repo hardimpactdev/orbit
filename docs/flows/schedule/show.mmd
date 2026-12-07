@@ -1,0 +1,33 @@
+sequenceDiagram
+  %% command: schedule:show
+  %% kind: schedule.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: schedule:show<br/>GET /api/v1/schedules/{schedule}
+  %%> Request:
+  %%> - `GET /api/v1/schedules/{schedule}` with a bearer token
+  %%> - path parameter: `schedule` (UUID)
+  %%> - MCP: `tools/call schedule-show`
+  Note over G: Authenticate and load Schedule<br/>bearer token · schedules
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  G->>D: Read one Schedule<br/>schedules (decrypt command)
+  %%> What it does:
+  %%> - looks up the Schedule by UUID (`404 not_found` if absent) and decrypts `command`
+  %%> Not included:
+  %%> - no node contact, no Operation, no JetStream order
+  alt found
+    D-->>G: Schedule row
+    G-->>C: 200 OK<br/>data (includes command)
+    %%> Returns:
+    %%> - the Schedule record including its decrypted `command`
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, or `500 internal`
+  end

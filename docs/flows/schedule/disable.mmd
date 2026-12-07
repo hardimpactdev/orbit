@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% command: schedule:disable
+  %% kind: schedule.disable
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane A icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant A as Node agent<br/>orbit-agent
+  participant N as Instance container<br/>systemd timer
+  C->>GW: schedule:disable<br/>POST /api/v1/schedules/{schedule}/disable
+  %%> Request:
+  %%> - `POST /api/v1/schedules/{schedule}/disable` with a bearer token
+  %%> - path parameter: `schedule` (UUID)
+  %%> - MCP: `tools/call schedule-disable`
+  Note over GW: Admit active Schedule<br/>schedule.disable Operation
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - Schedule and its Instance exist (`404 not_found`)
+  %%> - Schedule is `active` (`409 schedule.state_invalid`) and has no running Schedule Operation (`409 operation.target_busy`)
+  %%> Result:
+  %%> - records a `schedule.disable` Operation holding only `schedule_id` and `instance_id`
+  alt refused
+    GW--xC: Error reply<br/>401 · 404 · 409 · 500
+    %%> Failure:
+    %%> - records nothing and changes no node
+  else admitted
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW->>A: Publish schedule.disable order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online, seals order params to the node's key, and publishes `schedule.disable` on NATS JetStream (5-minute timeout)
+    %%> - agent checks its results journal first so a resent order never runs twice
+    A->>N: Verify marker and disable timer<br/>systemctl disable --now
+    %%> What it does:
+    %%> - confirms the container exists (`schedule.target_unavailable`) and the timer carries `X-Orbit-Schedule-ID={id}` (`schedule.not_found` or `schedule.artifact_conflict`)
+    %%> - disables and stops the timer and verifies `is-enabled` is `disabled` and `is-active` is `inactive` or `failed`; any run already in flight finishes
+    alt timer disabled
+      N-->>A: Timer state<br/>service · timer · enabled · active
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Record desired_timer_state: disabled<br/>clear failure · operation succeeded
+      %%> Result:
+      %%> - updates `desired_timer_state` to `disabled`, clears `failed_step` and `error_code`, and finishes `schedule.disable` as `succeeded`
+    else node offline, agent error, or timeout
+      N--xA: Disable failed
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Keep Schedule active<br/>record failed_step · error_code
+      %%> Result:
+      %%> - keeps the Schedule `active`, records `failed_step` and `error_code` (fallback `schedule.activation_failed`), and marks `schedule.disable` as `failed`
+    end
+    loop until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end
