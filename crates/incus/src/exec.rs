@@ -194,6 +194,80 @@ impl Inner {
             .map(|(state, _)| state["status"].as_str().unwrap_or_default().to_owned()))
     }
 
+    /// The entry names in folder `path` inside a running or stopped instance, or `None` when `path` does not exist.
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for an invalid name or path; `incus.api_failed` if `path` is not a folder or Incus refuses the
+    /// read; `incus.operation_timeout` past the deadline.
+    pub fn list_dir(
+        &self,
+        project: &str,
+        name: &str,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<Option<Vec<String>>, Failure> {
+        names(project, name)?;
+        if path != "/" && !plain_path(path) {
+            return Err(Failure::new("incus.input_invalid", "directory path"));
+        }
+        let server = self.server.until(deadline);
+        let url = format!(
+            "/1.0/instances/{name}/files?project={}&path={}",
+            encoded(project),
+            encoded(path)
+        );
+        let Some((metadata, _)) = server.get(&url)? else {
+            return Ok(None);
+        };
+        let items = metadata.as_array().ok_or_else(|| {
+            Failure::new(API_FAILED, format!("GET {url}: {path} is not a directory"))
+        })?;
+        items
+            .iter()
+            .map(|entry| {
+                entry.as_str().map(str::to_owned).ok_or_else(|| {
+                    Failure::new(API_FAILED, format!("GET {url}: non-string directory entry"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
+
+    /// Deletes a file or symbolic link at `path` inside a running or stopped instance without following a final link.
+    /// Answers whether an entry was removed (`false` when `path` was already absent).
+    ///
+    /// # Errors
+    ///
+    /// `incus.input_invalid` for an invalid name or path; `incus.api_failed` or `incus.operation_timeout` when Incus refuses
+    /// or answers late.
+    pub fn delete_file(
+        &self,
+        project: &str,
+        name: &str,
+        path: &str,
+        deadline: Instant,
+    ) -> Result<bool, Failure> {
+        names(project, name)?;
+        if !plain_path(path) {
+            return Err(Failure::new("incus.input_invalid", "file path"));
+        }
+        let server = self.server.until(deadline);
+        let url = format!(
+            "/1.0/instances/{name}/files?project={}&path={}",
+            encoded(project),
+            encoded(path)
+        );
+        match server.request("DELETE", &url, None)? {
+            Answer::Sync(_) => Ok(true),
+            Answer::Error(404, _) => Ok(false),
+            answer => Err(Failure::new(
+                API_FAILED,
+                format!("DELETE {url}: {answer:?}"),
+            )),
+        }
+    }
+
     /// Runs `argv` inside the instance and answers how it ended, within `deadline`. Both recorded output files, whose names
     /// Incus derives from the operation, are deleted whatever else failed; a deletion Incus does not confirm fails the call.
     ///

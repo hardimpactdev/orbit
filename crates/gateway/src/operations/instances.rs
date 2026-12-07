@@ -52,7 +52,8 @@ pub fn web_root(i: &Instance, p: &Project) -> Option<String> {
 }
 
 /// The application folder: the web root without its last `public` segment, else the workspace (Orbit's
-/// `ApplicationDirectory`). It holds `.env` and is where setup steps and FrankenPHP run.
+/// `ApplicationDirectory`). It holds `.env` and is where FrankenPHP and default Processes and Schedules run;
+/// setup, dev deploy, and teardown steps run in the workspace root (ADR 0196).
 pub fn application(i: &Instance, p: &Project) -> String {
     let root = i.root.as_deref().or(p.root.as_deref()).unwrap_or(".");
     match root.rsplit_once('/') {
@@ -451,6 +452,30 @@ pub fn holding_kinds() -> Vec<&'static str> {
     kinds
 }
 
+/// Builds the `instance.deploy` action payload for a development default. Dev deploy steps always
+/// run in the workspace root (ADR 0196), while `web` and `processes` carry the application folder.
+fn deploy_default_params(
+    i: &Instance,
+    p: &Project,
+    source_token: Option<&str>,
+    branch: &str,
+    commit: Option<&str>,
+    steps: &[crate::db::steps::DevDeployStep],
+    processes: &[Value],
+) -> Value {
+    json!({
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "repository_url": p.repository_url,
+        "source_token": source_token,
+        "branch": branch,
+        "commit": commit,
+        "steps": steps,
+        "web": web(i, p),
+        "processes": processes,
+    })
+}
+
 async fn deploy_default(
     state: &AppState,
     i: &Instance,
@@ -474,18 +499,15 @@ async fn deploy_default(
         crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
             .await?
             .map(|t| t.token);
-    let params = json!({
-        "instance_id": i.id,
-        "instance_name": i.name,
-        "repository_url": p.repository_url,
-        "source_token": source_token,
-        "branch": branch,
-        "commit": commit,
-        "application": application(&i, &p),
-        "steps": steps,
-        "web": web(&i, &p),
-        "processes": jobs::instance_params(&prepared.records),
-    });
+    let params = deploy_default_params(
+        &i,
+        &p,
+        source_token.as_deref(),
+        &branch,
+        commit.as_deref(),
+        &steps,
+        &jobs::instance_params(&prepared.records),
+    );
     let out = send_action(state, &i.node, action::INSTANCE_DEPLOY, params).await?;
     let commit = out["commit"]
         .as_str()
@@ -826,5 +848,15 @@ mod tests {
             idb::get(i.id).await.unwrap().unwrap().status,
             status::FAILED
         );
+    }
+
+    #[test]
+    fn deploy_default_params_keep_application_in_web_only_so_steps_run_at_workspace_root() {
+        let p = project(Some("apps/gateway/public"), "laravel");
+        let i = instance(None);
+        let params = deploy_default_params(&i, &p, None, "main", None, &[], &[]);
+        assert!(params.get("application").is_none(), "{params}");
+        assert_eq!(params["web"]["root"], "/srv/workspace/apps/gateway/public");
+        assert_eq!(params["web"]["application"], "/srv/workspace/apps/gateway");
     }
 }

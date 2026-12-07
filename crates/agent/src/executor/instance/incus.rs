@@ -211,6 +211,20 @@ pub fn remove_file(project: &str, name: &str, path: &str) -> Result<(), String> 
     .map_err(host_error)
 }
 
+/// Lists entry names in folder `path` inside a running or stopped container; `None` when absent.
+pub fn list_dir(project: &str, name: &str, path: &str) -> Result<Option<Vec<String>>, String> {
+    node()?
+        .list_dir(project, name, path, after(30))
+        .map_err(incus_error)
+}
+
+/// Deletes a file or symbolic link at `path` inside a running or stopped container without following a final link.
+pub fn delete_file(project: &str, name: &str, path: &str) -> Result<bool, String> {
+    node()?
+        .delete_file(project, name, path, after(30))
+        .map_err(incus_error)
+}
+
 /// A plain file of the container: its numeric owner, group and mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {

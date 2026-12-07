@@ -27,6 +27,7 @@ pub(super) mod incus;
 mod machine;
 pub(super) mod mail;
 mod phases;
+mod prepare;
 mod release;
 pub mod render;
 mod source;
@@ -105,6 +106,51 @@ pub(super) fn in_workspace(p: &str) -> bool {
     (p == WORKSPACE || p.starts_with(&format!("{WORKSPACE}/")))
         && !p.split('/').any(|s| s == "..")
         && !p.contains(['\n', '\r', '\0'])
+}
+
+/// Builds the argv that executes a 0600 step script file under `timeout`, dropping stdout and
+/// replacing `sh` with `bash -eu -- <script>` so neither the command text nor `$1` reaches the
+/// script, its sourced files, `ps`, or Incus operation metadata.
+fn step_argv<'a>(secs: &'a str, script: &'a str) -> [&'a str; 8] {
+    [
+        "timeout",
+        "--kill-after=10",
+        secs,
+        "sh",
+        "-c",
+        "exec >/dev/null; exec bash -eu -- \"$1\"",
+        "sh",
+        script,
+    ]
+}
+
+/// Runs one step's bash `command` as `agent` in `cwd` from a temporary `0600` file owned by
+/// `agent:agent` that is always removed afterwards. The command never appears in `argv`,
+/// `/proc/<pid>/cmdline`, or Incus operation metadata, stdout is discarded, and the script sees
+/// no `$1`.
+pub(super) fn run_step_command(
+    project: &str,
+    name: &str,
+    cwd: &str,
+    timeout_seconds: u64,
+    env: &[(&str, &str)],
+    command: &str,
+) -> Result<(), String> {
+    let script = format!("/tmp/orbit-step-{}.sh", uuid::Uuid::new_v4().simple());
+    push_file(
+        project,
+        name,
+        &script,
+        AGENT_UID,
+        AGENT_UID,
+        "0600",
+        command.as_bytes(),
+    )?;
+    let secs = timeout_seconds.to_string();
+    let argv = step_argv(&secs, &script);
+    let result = as_agent(project, name, cwd, timeout_seconds + 30, env, &argv);
+    let _ = incus::remove_file(project, name, &script);
+    result.map(drop)
 }
 
 /// Runs `argv` in `dir` as `agent`, through `runuser` so it gets agent's groups.
@@ -826,28 +872,14 @@ fn teardown(
     let mut report = Vec::new();
     for step in steps {
         let seconds = teardown_step(step, || {
-            let secs = step.timeout_seconds.to_string();
-            // Standard output is dropped, as for the setup steps; a failure answers the tail of standard error.
-            let argv = [
-                "timeout",
-                "--kill-after=10",
-                &secs,
-                "bash",
-                "-eu",
-                "-c",
-                "exec >/dev/null; eval \"$1\"",
-                "bash",
-                &step.command,
-            ];
-            as_agent(
+            run_step_command(
                 project,
                 name,
                 WORKSPACE,
-                step.timeout_seconds + 30,
+                step.timeout_seconds,
                 &env,
-                &argv,
+                &step.command,
             )
-            .map(drop)
         })?;
         report.push(json!({"name": step.name, "seconds": seconds}));
     }
@@ -1036,5 +1068,59 @@ mod tests {
     fn params_refuse_unknown_members() {
         let err = parse::<DestroyParams>(&json!({"instance_id": 1, "x": 1})).unwrap_err();
         assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn step_argv_runs_script_file_without_command_in_argv_or_dollar_one_leak() {
+        let dir = std::env::temp_dir().join(format!("orbit-step-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sourced = dir.join("sourced.sh");
+        let script = dir.join("step.sh");
+        let out_file = dir.join("out.txt");
+        let secret = "SUPER_SECRET_TOKEN_98765";
+        std::fs::write(
+            &sourced,
+            "echo \"argc=$# arg1=${1:-unset}\" > \"$OUT_FILE\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "# {secret}\necho stdout-should-vanish\nsource \"{}\"\nps -p $$ -o args= >> \"$OUT_FILE\"\n",
+                sourced.display()
+            ),
+        )
+        .unwrap();
+        let script_str = script.to_str().unwrap();
+        let argv = step_argv("10", script_str);
+        assert!(
+            argv.iter().all(|arg| !arg.contains(secret)),
+            "secret must never appear in argv: {argv:?}"
+        );
+        let ran = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .env("OUT_FILE", &out_file)
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert!(
+            ran.stdout.is_empty(),
+            "stdout must be discarded: {:?}",
+            String::from_utf8_lossy(&ran.stdout)
+        );
+        let recorded = std::fs::read_to_string(&out_file).unwrap();
+        assert!(
+            recorded.lines().next() == Some("argc=0 arg1=unset"),
+            "sourced script must see no $1: {recorded:?}"
+        );
+        assert!(
+            !recorded.contains(secret),
+            "command must stay out of ps args: {recorded:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

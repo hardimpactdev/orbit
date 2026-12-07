@@ -789,28 +789,14 @@ impl Releases for Node<'_> {
             ("ORBIT_INSTANCE_ID", id.as_str()),
             ("ORBIT_INSTANCE_NAME", p.instance_name.as_str()),
         ];
-        let secs = step.timeout_seconds.to_string();
-        // Standard output is dropped, as in Orbit; a failing step answers the tail of its standard error.
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        as_agent(
+        super::super::run_step_command(
             &self.project,
             &container,
             &p.application,
-            step.timeout_seconds + 30,
+            step.timeout_seconds,
             &env,
-            &argv,
+            &step.command,
         )
-        .map(drop)
     }
 
     fn digest(&mut self, release: Option<&str>) -> Result<String, String> {

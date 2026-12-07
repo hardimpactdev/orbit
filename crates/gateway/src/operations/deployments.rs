@@ -165,6 +165,12 @@ mod tests {
             outcome("public: deployment.switch_failed: restored the previous selection: down"),
             (Some("public".into()), "deployment.switch_failed".into())
         );
+        assert_eq!(
+            outcome(
+                "steps: deployment.step_failed: step migrate failed: runuser exited with 1: foo.bar: boom"
+            ),
+            (Some("steps".into()), "deployment.step_failed".into())
+        );
     }
 
     #[test]

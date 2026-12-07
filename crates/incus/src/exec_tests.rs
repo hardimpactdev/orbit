@@ -508,3 +508,91 @@ fn network_address_reads_the_bridge_in_the_default_project() {
         Err("incus.input_invalid")
     );
 }
+
+#[test]
+fn list_dir_and_delete_file_reach_stopped_or_running_container_files() {
+    let fake = Fake::new(vec![
+        Reply::Json(
+            200,
+            json!({"type": "sync", "metadata": ["orbit-schedule-a.timer", "apt-daily.timer"]}),
+        ),
+        Reply::Json(
+            404,
+            json!({"type": "error", "error_code": 404, "error": "not found"}),
+        ),
+        Reply::Raw(200, "not a directory"),
+        deleted(),
+        Reply::Json(
+            404,
+            json!({"type": "error", "error_code": 404, "error": "not found"}),
+        ),
+    ]);
+    let node = fake.node();
+    assert_eq!(
+        node.list_dir(
+            "orbit-instances",
+            "instance-2",
+            "/etc/systemd/system/timers.target.wants",
+            deadline()
+        ),
+        Ok(Some(vec![
+            "orbit-schedule-a.timer".to_owned(),
+            "apt-daily.timer".to_owned()
+        ]))
+    );
+    assert_eq!(
+        node.list_dir(
+            "orbit-instances",
+            "instance-2",
+            "/etc/orbit/schedules",
+            deadline()
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        node.list_dir(
+            "orbit-instances",
+            "instance-2",
+            "/etc/machine-id",
+            deadline()
+        )
+        .map_err(|f| f.code),
+        Err("incus.api_failed")
+    );
+    assert_eq!(
+        node.delete_file(
+            "orbit-instances",
+            "instance-2",
+            "/etc/systemd/system/timers.target.wants/orbit-schedule-a.timer",
+            deadline()
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        node.delete_file(
+            "orbit-instances",
+            "instance-2",
+            "/etc/systemd/system/timers.target.wants/gone.timer",
+            deadline()
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        fake.seen()[0],
+        "GET /1.0/instances/instance-2/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Ftimers.target.wants"
+    );
+    assert_eq!(
+        fake.seen()[3],
+        "DELETE /1.0/instances/instance-2/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Ftimers.target.wants%2Forbit-schedule-a.timer"
+    );
+    assert_eq!(
+        node.list_dir("orbit-instances", "instance-2", "relative/path", deadline())
+            .map_err(|f| f.code),
+        Err("incus.input_invalid")
+    );
+    assert_eq!(
+        node.delete_file("orbit-instances", "instance-2", "/etc/../etc/a", deadline())
+            .map_err(|f| f.code),
+        Err("incus.input_invalid")
+    );
+}

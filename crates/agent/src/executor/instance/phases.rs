@@ -426,7 +426,10 @@ fn steps(
         if let Err(e) = outcome {
             progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
             if step.required {
-                return Err(format!("step {} failed: {e}", step.name));
+                return Err(format!(
+                    "deployment.step_failed: step {} failed: {e}",
+                    step.name
+                ));
             }
             // A best-effort step that failed keeps no record, so the next deploy runs it again.
             report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": exit_code(&e)}));
@@ -810,7 +813,10 @@ mod tests {
         let mut m = fresh();
         m.fail_at = Some("step:npm".into());
         let err = create(&mut m, &plan(&steps)).unwrap_err();
-        assert!(err.starts_with("steps: step npm failed"), "{err}");
+        assert!(
+            err.starts_with("steps: deployment.step_failed: step npm failed"),
+            "{err}"
+        );
         m.calls.clear();
         let out = create(&mut m, &plan(&steps)).unwrap();
         assert_eq!(
@@ -1025,7 +1031,10 @@ mod tests {
         m.origin = "c4".into();
         m.fail_at = Some("step:migrate".into());
         let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
-        assert!(err.starts_with("steps: step migrate failed"), "{err}");
+        assert!(
+            err.starts_with("steps: deployment.step_failed: step migrate failed"),
+            "{err}"
+        );
         assert_eq!(exit_code("runuser exited with 3: boom"), Some(3));
         assert_eq!(exit_code("runuser did not finish within 70s"), None);
     }
@@ -1048,7 +1057,10 @@ mod tests {
             );
             create(&mut m, &plan(&steps)).unwrap_err()
         };
-        assert!(err.starts_with("steps: step migrate failed"), "{err}");
+        assert!(
+            err.starts_with("steps: deployment.step_failed: step migrate failed"),
+            "{err}"
+        );
         let seen = seen.lock().expect("seen");
         let last = |phase: &str| {
             seen.iter()

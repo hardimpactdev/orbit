@@ -8,14 +8,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::phases::{self, Machine, Relation, Step, Workspace};
+use super::prepare::purge_seed_units;
 use super::render::{self, Names, Web};
 use super::transfer::{SeedArchive, import_seed_archive};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy_seed, create_from_image, exec, fetch, git_error, in_workspace,
     incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project, pull_file,
-    push_file, remote_head, snapshot, start_container, valid_branch, valid_seed, wait_active,
-    wait_port, write_env,
+    push_file, remote_head, run_step_command, snapshot, start_container, valid_branch, valid_seed,
+    wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::instances;
@@ -77,7 +78,6 @@ struct DeployParams {
     /// The commit to deploy; none deploys the branch head.
     #[serde(default)]
     commit: Option<String>,
-    application: String,
     #[serde(default)]
     steps: Vec<Step>,
     #[serde(default)]
@@ -93,7 +93,7 @@ fn check_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_steps(steps: &[Step]) -> Result<(), String> {
+fn check_steps(steps: &mut [Step]) -> Result<(), String> {
     for step in steps {
         let name_ok = (1..=63).contains(&step.name.len())
             && step
@@ -107,22 +107,28 @@ fn check_steps(steps: &[Step]) -> Result<(), String> {
         if !(1..=900).contains(&step.timeout_seconds) {
             return Err(format!("step {}: timeout out of range", step.name));
         }
-        if step.inputs.len() > 32 || step.inputs.iter().any(|p| !valid_input(p)) {
+        if step.inputs.len() > 32 {
             return Err(format!(
                 "step {}: inputs must be at most 32 workspace paths",
                 step.name
             ));
         }
+        for path in &mut step.inputs {
+            let Some(clean) = normalize_input(path) else {
+                return Err(format!(
+                    "step {}: inputs must be at most 32 workspace paths",
+                    step.name
+                ));
+            };
+            *path = clean.to_owned();
+        }
     }
     Ok(())
 }
 
-/// A path relative to the workspace's root, without `..` or a control character.
-fn valid_input(p: &str) -> bool {
-    (1..=1024).contains(&p.len())
-        && !p.starts_with('/')
-        && !p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-        && !p.bytes().any(|b| b.is_ascii_control())
+/// Normalizes a workspace-relative step input path via the shared Gateway/agent rule.
+fn normalize_input(p: &str) -> Option<&str> {
+    orbit_proto::normalize_step_input(p, 1024)
 }
 
 fn check_web(web: Option<&Web>) -> Result<(), String> {
@@ -136,7 +142,7 @@ fn check_web(web: Option<&Web>) -> Result<(), String> {
 
 /// Params [`CreateParams`]. Answers `{container, address, branch, commit, from, seed, units, processes, phases}`.
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: CreateParams = parse(params)?;
+    let mut p: CreateParams = parse(params)?;
     if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
         return Err("params.branch is not a branch name".into());
     }
@@ -156,7 +162,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("params.application must be inside the workspace".into());
     }
     check_url(&p.repository_url)?;
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     check_web(p.web.as_ref())?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.github_token;
@@ -180,23 +186,19 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 /// Params [`DeployParams`]. Answers `{deployed, commit, seed, phases, ...}`.
 pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: DeployParams = parse(params)?;
+    let mut p: DeployParams = parse(params)?;
     if !valid_branch(&p.branch) || p.branch == UNBORN {
         return Err("params.branch is not a branch name".into());
     }
     if p.commit.as_deref().is_some_and(|c| !is_commit(c)) {
         return Err("params.commit is not a full commit id".into());
     }
-    if !in_workspace(&p.application) {
-        return Err("params.application must be inside the workspace".into());
-    }
     check_url(&p.repository_url)?;
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     check_web(p.web.as_ref())?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.source_token;
     m.branch = Some(p.branch.clone());
-    m.application = p.application;
     m.web = p.web;
     m.processes = p.processes;
     if !incus::exists(&m.project, &m.name)? {
@@ -226,11 +228,11 @@ struct SetupParams {
 /// `instance.setup`: the Project's setup steps in the running container, from the start of the list ([`phases::setup`]).
 /// Answers `{steps, seconds}`.
 pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: SetupParams = parse(params)?;
+    let mut p: SetupParams = parse(params)?;
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
-    check_steps(&p.steps)?;
+    check_steps(&mut p.steps)?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new());
     m.application = p.application;
     if !incus::exists(&m.project, &m.name)? {
@@ -387,8 +389,12 @@ impl Machine for Container<'_> {
             .ok_or_else(|| format!("container {} not found", self.name))?
             .status
             != "Running";
-        // A copy and an adopted seed carry another container's machine id.
+        // A copy and an adopted seed carry another container's machine id and may hold the seed's
+        // boot-enabled `<prefix>` units and timers; purge them before the first boot so neither
+        // Schedules nor Processes run against the seed's `.env` before the new Instance's own are
+        // installed.
         if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
+            purge_seed_units(&self.project, &self.name, &self.ctx.roles.prefix)?;
             own_machine_id(&self.project, &self.name)?;
         }
         start_container(&self.project, &self.name, unshift.as_deref())
@@ -716,28 +722,15 @@ impl Machine for Container<'_> {
             ("ORBIT_INSTANCE_ID", id.as_str()),
             ("ORBIT_INSTANCE_NAME", self.instance_name.as_str()),
         ];
-        let secs = step.timeout_seconds.to_string();
-        // Standard output is dropped, as in Orbit; a failing step answers the tail of its standard error.
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        as_agent(
+        // Setup and dev deploy steps run in the workspace root (ADR 0196), never the application subfolder.
+        run_step_command(
             &self.project,
             &self.name,
-            &self.application,
-            step.timeout_seconds + 30,
+            WORKSPACE,
+            step.timeout_seconds,
             &env,
-            &argv,
+            &step.command,
         )
-        .map(drop)
     }
 
     fn install_processes(&mut self) -> Result<Value, String> {
@@ -832,7 +825,8 @@ impl Machine for Container<'_> {
     }
 
     fn stop_units(&mut self) -> Result<Vec<String>, String> {
-        let pattern = format!("{}-*.service", self.ctx.roles.prefix);
+        let timer_pattern = format!("{}-*.timer", self.ctx.roles.prefix);
+        let service_pattern = format!("{}-*.service", self.ctx.roles.prefix);
         let listed = exec(
             &self.project,
             &self.name,
@@ -844,20 +838,36 @@ impl Machine for Container<'_> {
                 "--no-legend",
                 "--state=active",
                 "--",
-                &pattern,
+                &timer_pattern,
+                &service_pattern,
             ],
         )?;
-        let units: Vec<String> = listed
+        // Stop timers before services so a timer does not fire while the seed snapshot is taken.
+        let mut timers = Vec::new();
+        let mut services = Vec::new();
+        for unit in listed
             .lines()
             .filter_map(|l| l.split_whitespace().next())
             .map(str::to_owned)
-            .collect();
-        if !units.is_empty() {
+        {
+            if unit.ends_with(".timer") {
+                timers.push(unit);
+            } else {
+                services.push(unit);
+            }
+        }
+        let stopped: Vec<String> = timers.into_iter().chain(services).collect();
+        if !stopped.is_empty() {
             let mut stop = vec!["systemctl", "stop", "--"];
-            stop.extend(units.iter().map(String::as_str));
+            stop.extend(stopped.iter().map(String::as_str));
             exec(&self.project, &self.name, 120, &stop)?;
         }
-        Ok(units)
+        let schedule_prefix = format!("{}-schedule-", self.ctx.roles.prefix);
+        // Oneshot schedule services must not be re-triggered on resume; their timers resume.
+        Ok(stopped
+            .into_iter()
+            .filter(|u| !(u.starts_with(&schedule_prefix) && u.ends_with(".service")))
+            .collect())
     }
 
     fn resume_units(&mut self, units: &[String]) -> Result<(), String> {
@@ -925,19 +935,43 @@ mod tests {
 
     #[test]
     fn inputs_are_workspace_relative_paths() {
-        for ok in ["composer.lock", "apps/web/package.json", ".env.example"] {
-            assert!(valid_input(ok), "{ok}");
+        for (raw, want) in [
+            ("composer.lock", "composer.lock"),
+            ("apps/web/package.json", "apps/web/package.json"),
+            ("apps/web/", "apps/web"),
+            (".env.example", ".env.example"),
+        ] {
+            assert_eq!(normalize_input(raw), Some(want), "{raw}");
         }
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a\nb"] {
-            assert!(!valid_input(bad), "{bad:?}");
+        for bad in [
+            "",
+            "/",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            "apps/web//",
+            "a/./b",
+            "a\nb",
+        ] {
+            assert_eq!(normalize_input(bad), None, "{bad:?}");
         }
+        let mut steps = vec![Step {
+            name: "install".into(),
+            command: "true".into(),
+            timeout_seconds: 60,
+            inputs: vec!["apps/web/".into(), "composer.lock".into()],
+            required: true,
+        }];
+        check_steps(&mut steps).unwrap();
+        assert_eq!(steps[0].inputs, vec!["apps/web", "composer.lock"]);
     }
 
     #[test]
     fn params_refuse_bad_shapes() {
         let ctx = crate::executor::tests::ctx();
         let base = json!({"instance_id": 1, "instance_name": "default", "repository_url": "https://x/y",
-            "branch": "main", "application": "/srv/workspace"});
+            "branch": "main"});
         let mut bad = base.clone();
         bad["commit"] = json!("abc");
         assert_eq!(

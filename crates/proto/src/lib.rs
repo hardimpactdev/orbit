@@ -63,6 +63,30 @@ pub fn is_role(role: &str) -> bool {
     ROLES.contains(&role)
 }
 
+/// Normalizes one workspace-relative step input path, stripping a single trailing `/`.
+///
+/// Returns `None` when the path is empty, longer than `max_bytes`, starts with `/`, has an
+/// empty inner segment, `.`, or `..` segment, or contains an ASCII control character or Unicode
+/// line/paragraph separator. Both Gateway validation and the agent share this rule.
+#[must_use]
+pub fn normalize_step_input(path: &str, max_bytes: usize) -> Option<&str> {
+    if path.is_empty() || path.len() > max_bytes || path.starts_with('/') {
+        return None;
+    }
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if trimmed.is_empty()
+        || trimmed
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Action kinds the Gateway sends to an agent.
 pub mod action {
     /// Answers with the hostname and uptimes.
@@ -831,5 +855,39 @@ mod tests {
         let req: ActionRequest =
             serde_json::from_value(json!({"id": Uuid::nil(), "kind": "ping"})).unwrap();
         assert_eq!(req.params, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn step_input_normalizes_single_trailing_slash() {
+        assert_eq!(
+            normalize_step_input("composer.lock", 255),
+            Some("composer.lock")
+        );
+        assert_eq!(normalize_step_input("apps/web/", 255), Some("apps/web"));
+        assert_eq!(
+            normalize_step_input(".env.example", 255),
+            Some(".env.example")
+        );
+        assert_eq!(normalize_step_input("a..b/c/", 255), Some("a..b/c"));
+        for bad in [
+            "",
+            "/",
+            "/etc/passwd",
+            "apps/web//",
+            "a//b",
+            ".",
+            "./a",
+            "a/./b",
+            "..",
+            "../x",
+            "a/../b",
+            "a\nb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert_eq!(normalize_step_input(bad, 255), None, "{bad:?}");
+        }
+        assert!(normalize_step_input(&"a".repeat(255), 255).is_some());
+        assert_eq!(normalize_step_input(&"a".repeat(256), 255), None);
     }
 }

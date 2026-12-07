@@ -96,27 +96,33 @@ fn check_command(c: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// At most 32 distinct paths relative to the workspace's root, without `.`, `..`, empty parts or control characters.
-fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
-    let bad = |p: &String| {
-        p.is_empty()
-            || p.len() > 1024
-            || p.starts_with('/')
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-            || p.bytes().any(|b| b.is_ascii_control())
-    };
-    if inputs.len() > MAX_INPUTS
-        || inputs.iter().any(bad)
-        || inputs
-            .iter()
-            .enumerate()
-            .any(|(i, p)| inputs[..i].contains(p))
+/// At most 32 distinct paths relative to the workspace's root, without `.`, `..`, empty inner parts or control
+/// characters. A single trailing `/` is normalized through [`orbit_proto::normalize_step_input`].
+fn check_inputs(inputs: &[String]) -> Result<Vec<String>, ApiError> {
+    if inputs.len() > MAX_INPUTS {
+        return Err(ApiError::validation(format!(
+            "inputs: at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(inputs.len());
+    for raw in inputs {
+        let Some(clean) = orbit_proto::normalize_step_input(raw, 1024) else {
+            return Err(ApiError::validation(format!(
+                "inputs: at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
+            )));
+        };
+        normalized.push(clean.to_owned());
+    }
+    if normalized
+        .iter()
+        .enumerate()
+        .any(|(i, p)| normalized[..i].contains(p))
     {
         return Err(ApiError::validation(format!(
             "inputs: at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
         )));
     }
-    Ok(())
+    Ok(normalized)
 }
 
 pub(crate) fn check_timeout(t: i64) -> Result<(), ApiError> {
@@ -269,12 +275,12 @@ async fn create(
         check_command(&b.command)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
-        check_inputs(&b.inputs)?;
+        let inputs = check_inputs(&b.inputs)?;
         let step = SetupStep {
             name: b.name.clone(),
             command: b.command,
             timeout_seconds: timeout,
-            inputs: b.inputs,
+            inputs,
         };
         let previous = idb::setup_steps(p.id).await?;
         let mut steps = previous.clone();
@@ -319,9 +325,7 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
-        if let Some(i) = &b.inputs {
-            check_inputs(i)?;
-        }
+        let inputs = b.inputs.as_deref().map(check_inputs).transpose()?;
         let previous = idb::setup_steps(p.id).await?;
         let mut steps = previous.clone();
         let at = steps
@@ -335,7 +339,7 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             step.timeout_seconds = t;
         }
-        if let Some(i) = b.inputs {
+        if let Some(i) = inputs {
             step.inputs = i;
         }
         if b.before.is_none() && b.after.is_none() {
@@ -387,8 +391,25 @@ mod tests {
 
     #[test]
     fn inputs_are_distinct_workspace_paths() {
-        assert!(check_inputs(&["composer.lock".into(), "apps/web/package.json".into()]).is_ok());
-        for bad in ["/etc/passwd", "../x", "a//b", "a/./b", ""] {
+        assert_eq!(
+            check_inputs(&[
+                "composer.lock".into(),
+                "apps/web/package.json".into(),
+                "apps/web/".into()
+            ])
+            .unwrap(),
+            vec!["composer.lock", "apps/web/package.json", "apps/web"]
+        );
+        assert!(check_inputs(&["apps/web".into(), "apps/web/".into()]).is_err());
+        for bad in [
+            "/",
+            "/etc/passwd",
+            "../x",
+            "a//b",
+            "apps/web//",
+            "a/./b",
+            "",
+        ] {
             assert!(check_inputs(&[bad.into()]).is_err(), "{bad}");
         }
         assert!(check_inputs(&["a".into(), "a".into()]).is_err());

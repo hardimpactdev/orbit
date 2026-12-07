@@ -1,5 +1,5 @@
 //! A Project's dev deploy steps: named bash commands that `instance.deploy` runs in its dev default, in order, as
-//! `agent` in the application folder, before the seed is taken again. Rules follow Orbit's `DevelopmentDeployStep`,
+//! `agent` in the workspace root, before the seed is taken again. Rules follow Orbit's `DevelopmentDeployStep`,
 //! `ProjectDevelopmentDeployStepStore` and its requests: names are unique tokens, a step runs for 1 to 900 seconds (300
 //! by default), a list holds at most 32 steps whose timeouts total at most 3,600 seconds. A step that is not `required`
 //! may fail: the deploy records its exit code and goes on. A step's `inputs` name at most 16 workspace paths: a deploy
@@ -58,31 +58,37 @@ fn check_timeout(t: i64) -> Result<(), ApiError> {
 }
 
 /// Orbit's `DevelopmentDeployStep::validInputs`: at most 16 unique paths of 1 to 255 bytes relative to the workspace,
-/// without a leading `/`, a glob character (`*`, `?`, `[`), a control or line separator character, or a `..` part. The
-/// agent also refuses empty and `.` parts, so they are refused here.
-fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
-    let bad = |p: &String| {
-        p.is_empty()
-            || p.len() > 255
-            || p.starts_with('/')
-            || p.contains(['*', '?', '['])
-            || p.chars()
-                .any(|c| c.is_ascii_control() || c == '\u{2028}' || c == '\u{2029}')
-            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
-    };
-    if inputs.len() > MAX_INPUTS || inputs.iter().any(bad) {
+/// without a leading `/`, a glob character (`*`, `?`, `[`), a control or line separator character, or an empty inner,
+/// `.`, or `..` part. A single trailing `/` (such as `"apps/web/"`) is normalized through
+/// [`orbit_proto::normalize_step_input`], which the agent shares.
+fn check_inputs(inputs: &[String]) -> Result<Vec<String>, ApiError> {
+    if inputs.len() > MAX_INPUTS {
         return Err(ApiError::validation(format!(
             "inputs: at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
         )));
     }
-    if inputs
+    let mut normalized = Vec::with_capacity(inputs.len());
+    for raw in inputs {
+        let Some(clean) = orbit_proto::normalize_step_input(raw, 255) else {
+            return Err(ApiError::validation(format!(
+                "inputs: at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
+            )));
+        };
+        if clean.contains(['*', '?', '[']) {
+            return Err(ApiError::validation(format!(
+                "inputs: at most {MAX_INPUTS} paths relative to the workspace, without glob characters or . or .. parts"
+            )));
+        }
+        normalized.push(clean.to_owned());
+    }
+    if normalized
         .iter()
         .enumerate()
-        .any(|(i, p)| inputs[..i].contains(p))
+        .any(|(i, p)| normalized[..i].contains(p))
     {
         return Err(ApiError::validation("inputs: the paths must be unique"));
     }
-    Ok(())
+    Ok(normalized)
 }
 
 /// At most 32 steps whose timeouts total at most 3,600 seconds.
@@ -162,8 +168,7 @@ async fn create(
         check_command(&b.command)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
-        let inputs = b.inputs.flatten().unwrap_or_default();
-        check_inputs(&inputs)?;
+        let inputs = check_inputs(&b.inputs.flatten().unwrap_or_default())?;
         let step = DevDeployStep {
             name: b.name,
             command: b.command,
@@ -210,9 +215,11 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
-        if let Some(Some(i)) = &b.inputs {
-            check_inputs(i)?;
-        }
+        let inputs = match b.inputs {
+            Some(Some(i)) => Some(check_inputs(&i)?),
+            Some(None) => Some(Vec::new()),
+            None => None,
+        };
         let mut steps = sdb::dev_deploy_steps(p.id).await?;
         let at = steps
             .iter()
@@ -228,8 +235,8 @@ async fn update(
         if let Some(r) = b.required {
             step.required = r;
         }
-        if let Some(i) = b.inputs {
-            step.inputs = i.unwrap_or_default();
+        if let Some(i) = inputs {
+            step.inputs = i;
         }
         if b.before.is_none() && b.after.is_none() {
             steps.insert(at, step.clone());
@@ -280,8 +287,19 @@ mod tests {
 
     #[test]
     fn inputs_follow_orbits_rule() {
-        assert!(check_inputs(&["composer.lock".into(), "apps/web/package.json".into()]).is_ok());
+        assert_eq!(
+            check_inputs(&[
+                "composer.lock".into(),
+                "apps/web/package.json".into(),
+                "apps/web/".into()
+            ])
+            .unwrap(),
+            vec!["composer.lock", "apps/web/package.json", "apps/web"]
+        );
+        // Trailing-slash duplicates collide after normalization.
+        assert!(check_inputs(&["apps/web".into(), "apps/web/".into()]).is_err());
         for bad in [
+            "/",
             "/etc/passwd",
             "../x",
             "a/../b",
@@ -291,6 +309,7 @@ mod tests {
             "a\nb",
             "a\u{2028}",
             "a//b",
+            "apps/web//",
             "./a",
             "",
         ] {
