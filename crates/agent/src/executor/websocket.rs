@@ -267,6 +267,8 @@ struct Listener {
 }
 
 /// The listener's Caddy site: `hostname` on the Instance port at `binds`, to Reverb on `upstream`.
+/// Ported from Orbit's `WebSocketCaddySiteRenderer`: `/internal/*` answers 403 because the agent
+/// reaches `/internal/orbit/registry-changed` directly on `127.0.0.1`.
 pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> String {
     let binds = binds
         .iter()
@@ -275,7 +277,16 @@ pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> Strin
         .join(" ");
     format!(
         "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
-         https://{hostname}:{port} {{\n\tbind {binds}\n\ttls internal\n\treverse_proxy 127.0.0.1:{upstream}\n}}\n",
+         https://{hostname}:{port} {{\n\
+         \tbind {binds}\n\
+         \ttls internal\n\
+         \thandle /internal/* {{\n\
+         \t\trespond 403\n\
+         \t}}\n\
+         \thandle {{\n\
+         \t\treverse_proxy 127.0.0.1:{upstream}\n\
+         \t}}\n\
+         }}\n",
         port = access::INSTANCE_REVERB_PORT,
     )
 }
@@ -681,6 +692,29 @@ mod tests {
             )
         );
         assert!(site.contains("reverse_proxy 127.0.0.1:8790\n"));
+    }
+
+    #[test]
+    fn the_listener_rejects_internal_paths_with_403() {
+        let site = listener_site(
+            "reverb.orbit",
+            &["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()],
+            8790,
+        );
+        assert_eq!(
+            site,
+            "# Managed by Orbit. websocket.registry_apply rewrites this file. Reverb's listener for Instances.\n\
+             https://reverb.orbit:8443 {\n\
+             \tbind 10.0.0.7 10.253.0.1\n\
+             \ttls internal\n\
+             \thandle /internal/* {\n\
+             \t\trespond 403\n\
+             \t}\n\
+             \thandle {\n\
+             \t\treverse_proxy 127.0.0.1:8790\n\
+             \t}\n\
+             }\n"
+        );
     }
 
     #[test]
