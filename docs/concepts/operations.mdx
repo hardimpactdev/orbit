@@ -44,6 +44,7 @@ Every Operation exposes the same fields:
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
 | `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`. |
+| `progress` | array | Included by [`operation:show`](/api/operation/show): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. |
 | `created_at` | timestamp | ISO 8601 UTC timestamp when the Operation was admitted. |
 | `finished_at` | timestamp or `null` | ISO 8601 UTC timestamp when the Operation ended, or `null` while `running`. |
 | `poll_after_seconds` | integer or `null` | Suggested seconds to wait before calling [`operation:show`](/api/operation/show) again (`2` while `running`, `null` once finished). |
@@ -83,7 +84,7 @@ An Operation moves through three states:
 
 If the Gateway recovers after downtime while Operations are in flight, startup recovery handles every `running` record automatically:
 
-- **Resumable Operations** (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) run their job again and send the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
+- **Resumable Operations** (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.deploy`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) run their job again and send the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
 - **Other kinds** are marked `failed` so nothing remains stuck in `running`.
 
 ## Operation kinds
@@ -95,7 +96,7 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 | Family | Operation kinds |
 | --- | --- |
 | Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.converge`, `fleet.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
-| Instances | `instance.create`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
+| Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
 | Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
 | Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
 | Databases | `database_server.create`, `database.create`, `database.destroy`, `database_user.create` |
@@ -109,7 +110,7 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 
 | Family | Operation kinds |
 | --- | --- |
-| Instances | `instance.deploy`, `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer` |
+| Instances | `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer` |
 | Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
 | Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
 | Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |

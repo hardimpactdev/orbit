@@ -45,14 +45,14 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
 
 <Note>
-  **What is built vs. being built:** Development Instance creation, listing, inspection, destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. `instance:deploy`, production release containers on `app-prod`, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
+  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. Production release containers and rollback on `app-prod`, automatic per-minute deploys, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
 </Note>
 
 ### Runtime inside each container
 
 - **Web traffic** for web-serving Projects is served by **FrankenPHP** listening on port `8080` inside the container. The node's web proxy forwards the Instance's [Route](/concepts/routes) directly to it.
 - **CLI commands** use **static PHP** (and Composer on `app-dev` nodes) mounted read-only from the node's shared runtime folder.
-- **Background and dev services** run inside the container through the [Process family](/concepts/processes) (`process.install_instance_definitions` creates one Process record per development Project process during Instance creation, and `instance.start` starts them alongside FrankenPHP).
+- **Background and dev services** run inside the container through the [Process family](/concepts/processes): during `instance:create`, the Gateway records one Process per matching development Project process, and `orbit-agent` installs and starts them alongside FrankenPHP inside the single whole `instance.create` action.
 
 ### Development vs. production Instances
 
@@ -84,7 +84,7 @@ You cannot destroy a `default` Instance while copies made from it still exist (`
 
 A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing dependencies, compiling assets, or initializing application state.
 
-Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order (`instance.run_steps`) during `instance:create`.
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance:create` and [`instance:deploy`](/api/instance/deploy) (which skips steps whose `inputs` and command have not changed since their last passed run).
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -106,12 +106,8 @@ See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these 
 
 ## Deploys
 
-<Note>
-  **Being built:** [`instance:deploy`](/api/instance/deploy) and production release containers are under active development.
-</Note>
-
-- **Development default deploys** update a Project's `default` container in place on its `app-dev` node and retake its `seed-<commit>` snapshot so new clones start from the latest commit. Clones are refused while a default deploy is in flight (`instance.default_seed_in_flight`).
-- **Production deploys** on `app-prod` nodes build each release in an isolated preparation container, clone a verified candidate container, check readiness privately, switch traffic through the Instance's `upstream.caddy` file, hand over Processes and Schedules, and keep the previous release stopped for fast rollback.
+- **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs only setup steps whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
+- **Production deploys (being built):** On `app-prod` nodes, deploys build each release in an isolated preparation container, clone a verified candidate container, check readiness privately, switch traffic through the Instance's `upstream.caddy` file, hand over Processes and Schedules, and keep the previous release stopped for fast rollback.
 
 ## Routes and service attachments
 

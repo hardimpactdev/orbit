@@ -1,9 +1,9 @@
 ---
 title: "Follow an Operation"
-description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect results and error codes, and find unfinished Operations with operation:list."
+description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect progress phases, results, and error codes, and find unfinished Operations with operation:list."
 ---
 
-Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Gateway's schedule, read the final outcome, and list unfinished work if you ever lose track of an ID.
+Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Gateway's schedule, read progress and the final outcome, and list unfinished work if you ever lose track of an ID.
 
 ## Before you start
 
@@ -58,7 +58,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
       -H "Authorization: Bearer $ORBIT_TOKEN"
     ```
 
-    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop.
+    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it.
 
     ```bash
     OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
@@ -87,7 +87,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
 
-    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record: `node.add` Operations resume waiting up to their original deadline, and other interrupted Operations end as `failed` so nothing stays stuck in `running`.
+    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record automatically: resumable kinds (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.deploy`, `instance.destroy`, and `process.*`) resume and send the same deterministic order IDs so the agent answers completed orders from its results journal without running them twice. Other kinds end as `failed` so nothing stays stuck in `running`.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">
@@ -112,6 +112,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
           "roles_added": ["app-dev"]
         },
         "error": null,
+        "progress": [],
         "created_at": "2026-12-07T09:00:00Z",
         "finished_at": "2026-12-07T09:00:08Z",
         "poll_after_seconds": null
@@ -140,6 +141,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
           ]
         },
         "error": null,
+        "progress": [],
         "created_at": "2026-12-07T09:05:00Z",
         "finished_at": "2026-12-07T09:05:24Z",
         "poll_after_seconds": null
@@ -165,6 +167,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
         "status": "failed",
         "result": null,
         "error": "role database: node app-dev is offline",
+        "progress": [],
         "created_at": "2026-12-07T09:05:00Z",
         "finished_at": "2026-12-07T09:05:01Z",
         "poll_after_seconds": null
@@ -178,7 +181,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     {
       "error": {
         "code": "role.busy",
-        "message": "role database on node app-dev is pending"
+        "message": "role database on node app-dev is changing"
       }
     }
     ```
@@ -189,7 +192,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     | --- | --- | --- |
     | `401` | `unauthorized` | Missing or invalid bearer token. |
     | `404` | `not_found` | Resource does not exist, or the Operation UUID is invalid. |
-    | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `role.exists`, or `role.busy`). |
+    | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `node.busy`, `role.exists`, or `role.busy`). |
     | `422` | `validation_failed` | Invalid field, filter, limit, or cursor. |
     | `500` | `internal` | Internal Gateway error. |
 
@@ -242,5 +245,5 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 ## Next steps
 
 - Put this loop to use in [Add a node](/guides/add-a-node) and [First project and instance](/guides/first-project-and-instance).
-- Read [Operations](/concepts/operations) for the full Operation lifecycle and list of Operation kinds.
+- Read [Operations](/concepts/operations) for the full Operation lifecycle, progress phases, and list of Operation kinds.
 - Review envelopes and error conventions in [Using the API](/api/overview).

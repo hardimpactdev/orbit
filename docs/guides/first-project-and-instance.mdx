@@ -1,9 +1,9 @@
 ---
 title: "First project and instance"
-description: "Create a Project, add its Project processes, launch its first development Instance on an app-dev node, attach services, and open it on its .orbit domain."
+description: "Create a Project, add its Project processes, launch its default development Instance on an app-dev node, attach services, and open it on its .orbit domain."
 ---
 
-This guide takes a Git repository from zero to a running development copy on an `app-dev` node. You register the repository as a Project, define its Project processes, create its first development Instance, attach a database or websocket app, and reach it at its `.orbit` domain.
+This guide takes a Git repository from zero to a running development copy on an `app-dev` node. You register the repository as a Project, define its Project processes, create its `default` development Instance, attach a database or websocket app, and reach it at its `.orbit` domain.
 
 ## Before you start
 
@@ -88,15 +88,11 @@ This guide takes a Git repository from zero to a running development copy on an 
     }
     ```
 
-    Repeat `project:process:create` for any other Project processes your app requires (for example, a `development`-only asset server or a `docker` sidecar). Any values placed in `spec.environment` are stored as secrets and returned as `[REDACTED]`. You can list all Project processes on the Project with [`project:process:list`](/api/project-process/list) (MCP tool: `project-process-list`).
+    Repeat `project:process:create` for any other `systemd` Project processes your app requires (for example, a `development`-only asset server). Values placed in `spec.environment` are stored encrypted and returned as `[REDACTED]`. You can list all Project processes on the Project with [`project:process:list`](/api/project-process/list) (MCP tool: `project-process-list`).
   </Step>
 
-  <Step title="Create the first development Instance" titleSize="h2">
-    <Note>
-      [`instance:create`](/api/instance/create) and the Instance endpoints are still being built.
-    </Note>
-
-    Launch the Project's first development Instance on your `app-dev` node with [`instance:create`](/api/instance/create) (MCP tool: `instance-create`).
+  <Step title="Create the default development Instance" titleSize="h2">
+    A Project's first Instance must be its `default` Instance (pass `"name": "default"` or the Project's `default_branch`, `"main"`). Launch it on your `app-dev` node with [`instance:create`](/api/instance/create) (MCP tool: `instance-create`).
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/instances" \
@@ -105,13 +101,13 @@ This guide takes a Git repository from zero to a running development copy on an 
       -d '{
         "project": "acme",
         "node": "app-dev",
-        "name": "acme-dev",
+        "name": "default",
         "branch": "main",
         "domain": "acme-dev.orbit"
       }'
     ```
 
-    The Gateway admits an `instance.create` Operation and returns HTTP `202 Accepted`:
+    The Gateway reserves the Instance and its Route, admits an `instance.create` Operation, and returns HTTP `202 Accepted`:
 
     ```json
     {
@@ -120,11 +116,9 @@ This guide takes a Git repository from zero to a running development copy on an 
         "node": "app-dev",
         "kind": "instance.create",
         "input": {
+          "instance_id": 1,
           "project": "acme",
-          "node": "app-dev",
-          "name": "acme-dev",
-          "branch": "main",
-          "domain": "acme-dev.orbit"
+          "name": "default"
         },
         "status": "running",
         "result": null,
@@ -136,27 +130,23 @@ This guide takes a Git repository from zero to a running development copy on an 
     }
     ```
 
-    For the first development Instance of a Project on an `app-dev` node, `orbit-agent` creates the Project's seed container, checks out the branch, provisions its `.orbit` Route, runs any Project setup steps, installs matching Project processes, and starts the Instance. Later development Instances clone from that seed container.
+    On the node, `orbit-agent` runs `instance.create` as one whole action: creates the container from the stock image, checks out the branch, writes `.env`, runs any Project setup steps, installs and starts FrankenPHP and matching development Processes, takes the `seed-<commit>` snapshot, and publishes the `.orbit` Route. Later development Instances clone from that seed snapshot on the same node.
   </Step>
 
   <Step title="Follow the Operation and verify the Instance" titleSize="h2">
-    Poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) after `poll_after_seconds` until `status` is `succeeded` or `failed`:
+    Poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) after `poll_after_seconds` until `status` is `succeeded` or `failed`. While running, `data.progress` lists each phase as the node reports it (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, `seed`).
 
     ```bash
     curl -sS "https://gateway.orbit/api/v1/operations/7f3a1c8e-9b2d-4e5a-8c1f-6a2b3c4d5e6f" \
       -H "Authorization: Bearer $ORBIT_TOKEN"
     ```
 
-    See [Follow an Operation](/guides/follow-an-operation) for handling polling intervals and error states.
+    See [Follow an Operation](/guides/follow-an-operation) for handling polling intervals, progress phases, and error states.
 
-    <Note>
-      [`instance:show`](/api/instance/show) is still being built.
-    </Note>
-
-    Once the Operation succeeds, inspect the Instance with [`instance:show`](/api/instance/show) (MCP tool: `instance-show`):
+    Once the Operation succeeds, inspect the Instance by its numeric `id` (`1`) with [`instance:show`](/api/instance/show) (MCP tool: `instance-show`):
 
     ```bash
-    curl -sS "https://gateway.orbit/api/v1/instances/acme-dev" \
+    curl -sS "https://gateway.orbit/api/v1/instances/1" \
       -H "Authorization: Bearer $ORBIT_TOKEN"
     ```
 
@@ -167,14 +157,26 @@ This guide takes a Git repository from zero to a running development copy on an 
       "data": {
         "id": 1,
         "project": "acme",
+        "project_id": 1,
         "node": "app-dev",
-        "name": "acme-dev",
-        "environment": "development",
+        "name": "default",
+        "default": true,
+        "status": "active",
         "branch": "main",
-        "root": "public",
+        "root": null,
+        "effective_root": "public",
         "domain": "acme-dev.orbit",
         "url": "https://acme-dev.orbit",
-        "status": "active",
+        "container": "orbit-instance-1",
+        "address": "10.90.0.12",
+        "web_port": 8080,
+        "checkout_path": "/srv/workspace",
+        "starting_commit": "a1b2c3d4e5f678901234567890abcdef12345678",
+        "source_instance_id": null,
+        "seed": {
+          "snapshot": "seed-a1b2c3d4e5f6",
+          "commit": "a1b2c3d4e5f678901234567890abcdef12345678"
+        },
         "created_at": "2026-12-07T09:20:00Z",
         "updated_at": "2026-12-07T09:20:42Z"
       }
@@ -183,96 +185,87 @@ This guide takes a Git repository from zero to a running development copy on an 
   </Step>
 
   <Step title="Attach a database or websocket app" titleSize="h2">
-    Instead of copying credentials by hand into `.env`, attach managed services through the Gateway. The Gateway writes the environment keys into the Instance and never prints secret values in API responses.
+    Instead of copying credentials by hand into `.env`, attach managed services through the Gateway. Each change starts a short Operation (`202 Accepted`) that writes the environment keys into the container's `.env`, cycles running units, and records the attachment without printing secret values. (Repeating an unchanged attachment returns `200 OK` with `changed: false`.)
 
-    **Attach a database** with [`instance:database:add`](/api/instance/database-add) (MCP tool: `instance-database-add`):
+    **Attach a database** (hosted on the same node) with [`instance:database:add`](/api/instance/database-add) (MCP tool: `instance-database-add`):
 
     ```bash
-    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/acme-dev/database-connections/acme-dev" \
+    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/database-connections/acme-dev" \
       -H "Authorization: Bearer $ORBIT_TOKEN" \
       -H "Content-Type: application/json" \
       -d '{}'
     ```
 
-    Response (`200 OK`):
+    Response (`202 Accepted` with an `instance.database_add` Operation):
 
     ```json
     {
       "data": {
-        "instance_id": 1,
-        "slug": "acme-dev",
-        "prefix": "DB",
-        "keys": [
-          "DB_CONNECTION",
-          "DB_HOST",
-          "DB_PORT",
-          "DB_DATABASE",
-          "DB_USERNAME",
-          "DB_PASSWORD"
-        ],
-        "host": "10.0.0.3",
-        "port": 5432,
-        "operation": "attached",
-        "changed": true,
-        "key_count": 6
+        "id": "2c8e1a9f-3b4d-4e5a-9c1f-7a8b9c0d1e2f",
+        "node": "app-dev",
+        "kind": "instance.database_add",
+        "input": {
+          "instance_id": 1,
+          "slug": "acme-dev",
+          "prefix": "DB"
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:22:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
       }
     }
     ```
 
-    Pass `"replace": true` to replace existing keys for that prefix, or `"prefix"` to write a secondary connection under another uppercase prefix.
+    Pass `"replace": true` to replace existing stored keys for that prefix, or `"prefix"` to write a secondary connection under another uppercase prefix. Poll `operation:show` until `status` is `succeeded`.
 
-    **Attach a websocket app** with [`instance:websocket:add`](/api/instance/websocket-add) (MCP tool: `instance-websocket-add`):
+    **Attach a websocket app** with [`instance:websocket:add`](/api/instance/websocket-add) (MCP tool: `instance-websocket-add`, no request body):
 
     ```bash
-    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/acme-dev/websocket-apps/acme-dev" \
-      -H "Authorization: Bearer $ORBIT_TOKEN" \
-      -H "Content-Type: application/json" \
-      -d '{"public": false}'
+    curl -sS -X PUT "https://gateway.orbit/api/v1/instances/1/websocket-apps/acme" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
     ```
 
-    Response (`200 OK`):
+    Response (`202 Accepted` with an `instance.websocket_add` Operation):
 
     ```json
     {
       "data": {
-        "instance_id": 1,
-        "name": "acme-dev",
-        "keys": [
-          "BROADCAST_CONNECTION",
-          "REVERB_APP_ID",
-          "REVERB_APP_KEY",
-          "REVERB_APP_SECRET",
-          "REVERB_HOST",
-          "REVERB_PORT",
-          "REVERB_SCHEME"
-        ],
-        "operation": "attached",
-        "changed": true,
-        "key_count": 7
+        "id": "8b7a6c5d-4e3f-4a2b-8c1d-9e0f1a2b3c4d",
+        "node": "app-dev",
+        "kind": "instance.websocket_add",
+        "input": {
+          "instance_id": 1,
+          "name": "acme"
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:23:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
       }
     }
     ```
 
-    Set `"public": true` if browsers should reach the websocket endpoint through the Instance's public Route instead of the private `reverb.orbit` endpoint.
+    Poll `operation:show` until `status` is `succeeded` to confirm `BROADCAST_CONNECTION` and `REVERB_*` keys were written.
   </Step>
 
   <Step title="Open the Instance on its .orbit domain" titleSize="h2">
-    <Note>
-      Automatic `.orbit` Route provisioning and web proxy convergence are still being built alongside Instances.
-    </Note>
-
     Your Instance is served at the URL shown by `instance:show` (`https://acme-dev.orbit`). Check it from any machine on your fleet network or open it in a browser:
 
     ```bash
     curl -sSI "https://acme-dev.orbit"
     ```
 
-    The node's web proxy terminates TLS and forwards requests straight to your Instance without needing container IP addresses or port numbers.
+    The node's web proxy terminates TLS and forwards requests directly to FrankenPHP inside your Instance container without needing container IP addresses or port numbers.
   </Step>
 </Steps>
 
 ## Next steps
 
 - Learn how to track and recover asynchronous jobs in [Follow an Operation](/guides/follow-an-operation).
-- Read [Projects and instances](/concepts/projects-and-instances) for setup steps, deploys, and Instance removal.
+- Read [Projects and instances](/concepts/projects-and-instances) for setup steps, `default` deploys, clones, and Instance removal.
 - Explore [Processes](/concepts/processes), [Routes](/concepts/routes), [Databases](/concepts/databases), and [Websockets](/concepts/websockets).

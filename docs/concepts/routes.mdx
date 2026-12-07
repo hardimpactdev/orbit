@@ -29,7 +29,7 @@ Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) t
 
 The Gateway is the single source of truth for every Route on a node. Orbit does not patch individual proxy files by hand or rely on incremental edits that can drift over time.
 
-Whenever a Route is created, retargeted, or removed—or when you call `POST /api/v1/routes/converge`—Orbit runs a full web proxy convergence (`route.caddy_converge`) on the serving node:
+Whenever a Route is created, retargeted, or removed—or when you call [`route:converge`](/api/route/converge) (`POST /api/v1/routes/converge`)—Orbit runs a full web proxy convergence (`route.caddy_converge`) on the serving node:
 
 1. **Record desired state.** The Gateway validates the Route change and commits the updated Route set.
 2. **Send full state to the agent.** The Gateway sends the node's complete set of Routes to `orbit-agent`.
@@ -63,6 +63,7 @@ All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/con
 | [`route:create`](/api/route/create) | `route.create` | Reserve a domain, point it at a target, and converge the node's web proxy. |
 | [`route:target:set`](/api/route/target-set) | `route.target_set` | Change the target behind an existing Route and converge the web proxy. |
 | [`route:destroy`](/api/route/destroy) | `route.destroy` | Remove a Route and withdraw it from the node's web proxy. |
+| [`route:converge`](/api/route/converge) | `route.caddy_converge` | Re-render and converge every Route served by a node. |
 | `POST /api/v1/routes/converge` | `route.caddy_converge` | Re-render and converge every Route on a node. |
 
 ## Next steps

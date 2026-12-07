@@ -1,64 +1,36 @@
 ---
 title: "Add a node"
-description: "Prepare a Linux machine, register it with the Gateway, follow its enrollment Operation, verify liveness, and manage its roles."
+description: "Prepare a Linux machine over SSH, register it with the Gateway, follow its enrollment Operation, inspect health and drift, manage roles, and converge node state."
 ---
 
-Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. You prepare the machine once over SSH so `orbit-agent` connects to your fleet, then register the node and manage its roles through the Gateway API or MCP server.
+Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. `node:add` uses a short SSH bootstrap path to bring `orbit-agent` online, after which the agent takes over all ongoing management over NATS.
 
 ## Before you start
 
 - A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
-- A new Linux machine reachable over SSH as `root` (or an already-bootstrapped machine reachable as `orbit`).
-- The runtime folder on the machine with `/opt/orbit-runtime/current/bin/orbit-agent` pointing to the active version.
-- An SSH key pair: the private key on the machine running Swamp, and its public key line ready for the `orbit` login user.
+- A Linux machine reachable over SSH as `root` (or as `orbit` if already prepared).
+- The versioned runtime folder on the machine with `/opt/orbit-runtime/current/bin/orbit-agent` pointing to the active binary.
 
 <Steps>
-  <Step title="Bootstrap the machine" titleSize="h2">
-    Run the `node-bootstrap` workflow from the `swamp/` directory so Orbit prepares the machine and starts `orbit-agent`.
+  <Step title="Prepare the machine over SSH" titleSize="h2">
+    <Note>
+      **Being built:** Running this short SSH bootstrap directly inside [`node:add`](/api/node/add) is being wired into the Gateway. Today, prepare the machine over SSH first so `orbit-agent` connects and publishes heartbeats, then call `node:add` in the next step.
+    </Note>
 
-    Write the inputs to a JSON file and pass it to Swamp:
+    The short SSH bootstrap performs these idempotent steps once per machine:
 
-    ```bash
-    cat > /tmp/app-dev.json <<'EOF'
-    {
-      "host": "10.0.0.2",
-      "ssh_identity_file": "/home/me/.ssh/id_ed25519",
-      "public_key": "ssh-ed25519 AAAA... orbit",
-      "node": "app-dev",
-      "nats_url": "nats://10.0.0.1:4222"
-    }
-    EOF
-    swamp workflow run node-bootstrap --stdin < /tmp/app-dev.json
-    ```
+    1. **Create the `orbit` login user.** Create user `orbit` with a bash shell, install your SSH public key in `/home/orbit/.ssh/authorized_keys`, grant passwordless sudo in `/etc/sudoers.d/orbit-orbit` (mode `0440`, validated with `visudo -cf`), and confirm key login and `sudo -n true` work over a new SSH connection.
+    2. **Install `gnupg` and verify the runtime folder.** Install `gnupg` if missing (signed apt repositories need it) and verify `/opt/orbit-runtime/current/bin/orbit-agent` is present.
+    3. **Configure and start `orbit-agent`.** Write `/etc/orbit/agent.env` (mode `0600`) with `ORBIT_NATS_URL`, `ORBIT_NODE` (matching the node `name` you register next), and `ORBIT_SUBJECT_PREFIX=orbit`, then install, enable, and start `orbit-agent.service` running `/opt/orbit-runtime/current/bin/orbit-agent`.
+    4. **Disable root SSH login.** Once key login as `orbit` and the agent service check pass, disable root SSH login (`PermitRootLogin no`) and verify `orbit` can still connect by key.
 
-    Optional inputs let you adjust defaults when needed:
-
-    | Input | Default | Meaning |
-    | --- | --- | --- |
-    | `ssh_user` | `root` | SSH user for connecting. Use `root` on a new machine, and `orbit` on later runs. |
-    | `ssh_port` | `22` | SSH port on the machine. |
-    | `login_user` | `orbit` | Login user Orbit creates on the machine (cannot be `root`). |
-    | `name_prefix` | `orbit` | Prefix for Orbit paths, the agent service name and every name the agent makes (`ORBIT_NAME_PREFIX`). |
-    | `subject_prefix` | `orbit` | NATS subject prefix matching the Gateway. |
-    | `http_port` | `80` | Port the node's Caddy serves HTTP on (`ORBIT_HTTP_PORT`). |
-    | `https_port` | `443` | Port the node's Caddy serves HTTPS on (`ORBIT_HTTPS_PORT`). |
-    | `harden_ssh` | `true` | Lock root SSH login as the last step. Pass `false` on a machine another system still reaches as `root`. |
-
-    What Orbit does on the machine:
-
-    1. Connects over SSH as `root` on a new machine (or as `ssh_user` on later runs).
-    2. Creates the `orbit` login user, adds `public_key`, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
-    3. Installs `gnupg` if it is missing (signed apt repositories need it), and confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder.
-    4. Writes `/etc/orbit/agent.env` (with `ORBIT_NAME_PREFIX`), sets up and starts `orbit-agent.service`, and checks that the agent stays active.
-    5. Locks root SSH login as the last step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops. With `harden_ssh` set to `false`, Orbit skips this step and root login stays as it was.
-
-    Every step is idempotent. Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step.
+    Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step. After check-in, `orbit-agent` owns all ongoing node work.
   </Step>
 
   <Step title="Register the node with initial roles" titleSize="h2">
-    Register the machine in the Gateway with [`node:add`](/api/node/add) (MCP tool: `node-add`). Pass the same node `name` used during bootstrap, its `host`, and the initial `roles` you want applied.
+    Register the machine in the Gateway with [`node:add`](/api/node/add) (MCP tool: `node-add`). Pass the same node `name` configured in `ORBIT_NODE`, its `host`, and any initial `roles` you want applied.
 
-    Available roles are `gateway`, `app-dev`, `app-prod`, `database`, and `websocket`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role owns.
+    Available roles are `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, and `vpn`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role provides.
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes" \
@@ -124,6 +96,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
           "roles_added": ["app-dev"]
         },
         "error": null,
+        "progress": [],
         "created_at": "2026-12-07T09:00:00Z",
         "finished_at": "2026-12-07T09:00:08Z",
         "poll_after_seconds": null
@@ -134,8 +107,8 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     If `status` is `failed`, read `data.error` for the reason (for example, no heartbeat arrived within 600 seconds). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
   </Step>
 
-  <Step title="Check the node" titleSize="h2">
-    Inspect the enrolled node with [`node:show`](/api/node/show) (MCP tool: `node-show`) to confirm it is online and its roles are active.
+  <Step title="Check node health and drift" titleSize="h2">
+    Inspect the enrolled node with [`node:show`](/api/node/show) (MCP tool: `node-show`) to confirm it is online, healthy, and has no drifted items.
 
     ```bash
     curl -sS "https://gateway.orbit/api/v1/nodes/app-dev" \
@@ -157,14 +130,29 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
           }
         ],
         "online": true,
+        "health": "healthy",
         "last_seen": "2026-12-07T09:00:10Z",
         "version": "0.1.0",
-        "created_at": "2026-12-07T09:00:00Z"
+        "created_at": "2026-12-07T09:00:00Z",
+        "drift": {
+          "reported_at": "2026-12-07T09:00:09Z",
+          "observed_at": "2026-12-07T09:00:09Z",
+          "items": [
+            {
+              "family": "role",
+              "resource": "app-dev",
+              "expected": "in_sync",
+              "observed": "in_sync",
+              "matches": true,
+              "unverifiable": false
+            }
+          ]
+        }
       }
     }
     ```
 
-    Confirm that `online` is `true` (last heartbeat arrived within 15 seconds) and every requested role reports `"status": "active"`.
+    Confirm that `online` is `true` (last heartbeat arrived within 15 seconds), `health` is `"healthy"`, and every requested role reports `"status": "active"`.
   </Step>
 
   <Step title="Add or remove roles later" titleSize="h2">
@@ -179,34 +167,22 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
       -d '{"role": "database"}'
     ```
 
-    This returns HTTP `202 Accepted` with a `node.role_add` Operation:
+    This returns HTTP `202 Accepted` with a `node.role_add` Operation. Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again.
 
-    ```json
-    {
-      "data": {
-        "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
-        "node": "app-dev",
-        "kind": "node.role_add",
-        "input": {
-          "role": "database"
-        },
-        "status": "running",
-        "result": null,
-        "error": null,
-        "created_at": "2026-12-07T09:05:00Z",
-        "finished_at": null,
-        "poll_after_seconds": 2
-      }
-    }
-    ```
-
-    Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again.
-
-    To remove an `active` or `failed` role, call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`), which returns a `node.role_remove` Operation:
+    To remove an `active` or `failed` role while keeping its data (such as database volumes), call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`), which returns a `node.role_remove` Operation:
 
     ```bash
     curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
       -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    To also delete the role's data during removal, pass both `purge_data` and `force` as `true` (`purge_data: true` without `force: true` is refused with `422`):
+
+    ```bash
+    curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"purge_data": true, "force": true}'
     ```
 
     To list only a node's current roles and statuses without starting an Operation, call [`node:role:list`](/api/node/role-list) (MCP tool: `node-role-list`):
@@ -218,11 +194,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   </Step>
 
   <Step title="Converge node state" titleSize="h2">
-    <Note>
-      [`node:converge`](/api/node/converge) is still being built.
-    </Note>
-
-    When you want a node's roles and Tools to match what Orbit expects again, call [`node:converge`](/api/node/converge) (MCP tool: `node-converge`).
+    When `node:show` reports drift—or after an agent upgrade changes a role's steps—bring the node back into sync with [`node:converge`](/api/node/converge) (MCP tool: `node-converge`).
 
     ```bash
     curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/converge" \
@@ -231,7 +203,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
       -d '{}'
     ```
 
-    Pass an empty body to converge the whole node, `{"base": true}` for Orbit-owned base files only, `{"roles": ["app-dev"]}` to limit convergence to specific assigned roles, or add `"full": true` to run every phase even when inputs have not changed.
+    Send an empty body (or `{}`) to converge every assigned role and Tool, `{"roles": ["app-dev"]}` to limit convergence to specific assigned roles, or add `"full": true` to run every item even when the node reports a match. Nodes and roles that already match are skipped.
 
     Response (`202 Accepted`):
 
@@ -241,7 +213,10 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
         "id": "b1c9d3e4-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
         "node": "app-dev",
         "kind": "node.converge",
-        "input": {},
+        "input": {
+          "roles": null,
+          "full": false
+        },
         "status": "running",
         "result": null,
         "error": null,
@@ -252,12 +227,12 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     }
     ```
 
-    Poll `operation:show` until `status` is `succeeded` or `failed`.
+    Poll `operation:show` until `status` is `succeeded` or `failed`. To converge multiple nodes in parallel, use [`fleet:converge`](/api/fleet/converge) (`POST /api/v1/fleet/converge`).
   </Step>
 </Steps>
 
 ## Next steps
 
 - Put your new `app-dev` node to work in [First project and instance](/guides/first-project-and-instance).
-- Learn how to handle polling, errors, and unfinished jobs in [Follow an Operation](/guides/follow-an-operation).
-- Read [Nodes and roles](/concepts/nodes-and-roles) for role lifecycle rules and node removal.
+- Learn how to handle polling, progress phases, errors, and unfinished jobs in [Follow an Operation](/guides/follow-an-operation).
+- Read [Nodes and roles](/concepts/nodes-and-roles) for role lifecycle rules, drift, and node removal.
