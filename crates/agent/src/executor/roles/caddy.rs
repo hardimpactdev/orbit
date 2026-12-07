@@ -53,7 +53,12 @@ impl Server {
     /// A systemd drop-in named `name` for this Caddy's unit. A role adds its settings to whichever Caddy serves the
     /// node through one, so the adopted unit and `<prefix>-caddy` get them the same way.
     pub fn dropin(&self, name: &str) -> String {
-        format!("/etc/systemd/system/{}.d/{name}.conf", self.unit)
+        format!("{}/{name}.conf", self.dropin_dir())
+    }
+
+    /// The unit's drop-in folder. Other drop-ins may live in it, so a role never removes it.
+    pub fn dropin_dir(&self) -> String {
+        format!("/etc/systemd/system/{}.d", self.unit)
     }
 
     /// The environment `caddy validate` and `caddy adapt` run with, so they see the Caddy user's own folders.

@@ -176,6 +176,7 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             ),
             check: None,
         },
+        Step::Dir(Owned::root(server.dropin_dir(), 0o755)),
         Step::File {
             owned: Owned::root(dropin.clone(), 0o644),
             content: render(CADDY_DROPIN, &[("registry_env", &registry_env(s))]),
@@ -409,6 +410,18 @@ mod tests {
         assert!(!plan.contains("orbit-omega-caddy"), "{plan}");
         // The adopted unit reads the registry token from a drop-in and reloads with it.
         let dropin = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket-registry.conf";
+        // An adopted unit has no drop-in folder yet: the role makes it before the drop-in.
+        let dir = steps
+            .iter()
+            .position(|st| {
+                *st == Step::Dir(Owned::root("/etc/systemd/system/caddy.service.d", 0o755))
+            })
+            .expect("drop-in folder");
+        let file = steps
+            .iter()
+            .position(|st| matches!(st, Step::File { owned, .. } if owned.path == dropin))
+            .unwrap();
+        assert!(dir < file);
         assert!(
             file(&steps, dropin)
                 .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
