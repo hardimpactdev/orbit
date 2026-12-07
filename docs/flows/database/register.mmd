@@ -1,0 +1,100 @@
+sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/database/create.mmd (registration path; no separate register chart in hardimpactdev/orbit or panel-old)
+  %% command: database:register
+  %% kind: database.register
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  %% deviation: dedicated POST /api/v1/database-connections/register endpoint and resumable database.register Operation (202 Accepted) replace synchronous registration on database:create (201 Created without server) — managed server registration now proves live ownership and tags the role before recording
+  %% deviation: HTTP / MCP caller lane and bearer token auth (401 unauthorized) with optional Idempotency-Key (password stripped from plain fingerprint and verified via encrypted verifier) replace CLI / MCP lane, CLI flag opt blocks, and WireGuard node-access checks — Orbit has no CLI or WireGuard auth
+  %% deviation: sealed whole-action JetStream database.register order/receipt replaces direct record-only insertion — whole-action JetStream orders (ADR 0271)
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Target node<br/>orbit-agent
+  participant PG as Database server<br/>PostgreSQL · MySQL
+  C->>G: database:register<br/>POST /api/v1/database-connections/register
+  %%> Request:
+  %%> - `POST /api/v1/database-connections/register` with a bearer token in `Authorization` and optional `Idempotency-Key` header
+  %%> Input:
+  %%> - `slug`: 1 to 63 lowercase letters or digits joined by single hyphens
+  %%> - `server`: slug of an active PostgreSQL (`pgsql`) or MySQL (`mysql`) database server (`422 database.driver_unsupported` on `redis`)
+  %%> - `database`: existing database name (plain identifier of letters, digits, or `_`; `422 database.system_database` for system databases)
+  %%> - `username`: existing plain owner login (`1` to `32` letters, digits, or `_`, not starting with a digit; `422 database.user_reserved` for reserved accounts)
+  %%> - `password`: existing owner password (`1` to `1024` chars without NUL or line breaks; printable ASCII on PostgreSQL)
+  Note over G: Authenticate, validate and check server<br/>active SQL server · online node · free names
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `202` replay on match; `409 operation.idempotency_conflict` on mismatch)
+  %%> - valid fields with no unknown fields (`422 validation.failed`); `server` exists (`404 database.server_missing`), is `pgsql` or `mysql` (`422 database.driver_unsupported`), and is `active` (`409 database.server_inactive`)
+  %%> - server node exists (`404 not_found`), holds an active `database` role (`409 database.node_role_missing`), and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
+  %%> - `slug` is free (`409 database.slug_conflict`) and `database`/`username` are not already recorded on this server (`409 database.name_conflict`); database errors return `500` (`internal`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
+    %%> Failure:
+    %%> - records nothing and starts no Operation
+  else external or SQLite registration without a server (being built)
+    %% not built yet: synchronous registration of external (non-managed) MySQL/PostgreSQL/Redis or SQLite databases without a managed Database server (201 Created)
+    Note over G: Record external or SQLite connection (being built)<br/>201 Created · no node contact
+    %%> Status:
+    %%> - being built: registering an external or SQLite connection synchronously without a managed Database server
+  else managed SQL server admitted
+    Note over G: Store encrypted secret and start Operation<br/>database.register · attempt tag
+    %%> What it does:
+    %%> - generates a 32-hex `attempt` ownership tag, stores `password` encrypted in `operation_secrets` (never in Operation `input` or logs), and starts a resumable `database.register` Operation
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running `database.register` Operation
+    %%> Next:
+    %%> - poll `operation:show` until `status` is `succeeded` or `failed`
+    G->>A: Order database.register<br/>&lt;op&gt;.database.register.0 on orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - reads the encrypted password from `operation_secrets` and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (30 s timeout) with `driver`, private `address`, `port`, `root_password`, `database`, `username`, `password`, and `attempt`
+    alt PostgreSQL (pgsql)
+      A->>PG: Inspect role, memberships and database<br/>sqlx · pg_authid · pg_database
+      %%> What it does:
+      %%> - connects as admin over `sqlx` on the server's private address; refuses missing role (`database.ownership_unproven`), elevated attributes or inherited elevated role memberships (`database.role_elevated`), `NOLOGIN` or missing password (`database.owner_login_failed`), and roles tagged by another record (`database.name_conflict`)
+      %%> - verifies `database` exists (`database.not_found`) and is owned by `username` (`database.ownership_unproven`), and reads any builtin `C` or `C.UTF-8` locale
+      A->>PG: Prove wrong-password refusal and TCP login<br/>sqlx · SELECT current_user
+      %%> What it does:
+      %%> - proves a random wrong password is refused over TCP, then connects as `username` to `database` and verifies `current_user` and `current_database()` (`database.owner_login_failed` on failure)
+      A->>PG: Lock pg_authid, re-verify and tag role<br/>COMMENT ON ROLE IS attempt
+      %%> What it does:
+      %%> - locks `pg_catalog.pg_authid` in `SHARE ROW EXCLUSIVE MODE`, verifies role OID unchanged (`database.stale`) and ownership intact, and writes `attempt` to the role comment without altering data or password
+    else MySQL (mysql)
+      A->>PG: Inspect account, hosts, grants and schema<br/>sqlx TLS · mysql.user · USER_ATTRIBUTES
+      %%> What it does:
+      %%> - connects over TLS as admin via `sqlx`; refuses missing `'<user>'@'%'` or accounts at other hosts (`database.ownership_unproven`), elevated privileges (`database.role_elevated`), locked or passwordless accounts (`database.owner_login_failed`), and accounts tagged by another record (`database.name_conflict`)
+      %%> - verifies `database` exists (`database.not_found`) and `'<user>'@'%'` holds grants on it (`database.ownership_unproven`)
+      A->>PG: Prove wrong-password refusal and TLS login<br/>sqlx TLS · CURRENT_USER · DATABASE
+      %%> What it does:
+      %%> - proves a random wrong password is refused over TLS, then connects as `username` to `database` and verifies `CURRENT_USER()` and `DATABASE()` (`database.owner_login_failed` on failure)
+      A->>PG: Re-verify and tag account attribute<br/>ALTER USER ATTRIBUTE attempt
+      %%> What it does:
+      %%> - re-verifies account and schema grants and writes `{"attempt":"<attempt>"}` into `USER_ATTRIBUTES` without altering data, password, or privileges
+    end
+    alt ownership and login verified
+      PG-->>A: Role tagged without changing database
+      A-->>G: Receipt on orbit.agent.{node}.receipts<br/>journaled · registered: true
+      %%> Returns:
+      %%> - `database`, `username`, detected `locale`, `login_checked: true`, and `registered: true`
+      Note over G: Record active connection and scrub secret<br/>status: active · succeeded
+      %%> Result:
+      %%> - inserts the `active` row in `database_connections` with encrypted password, detected `locale`, and `attempt` tag (failing with `database.slug_conflict` or `database.name_conflict` if raced), scrubs `operation_secrets`, and marks `database.register` as `succeeded`
+    else verification failed or timeout
+      A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
+      %%> When:
+      %%> - database missing (`database.not_found`), role elevated (`database.role_elevated`), login missing or not owner (`database.ownership_unproven`), role tagged elsewhere (`database.name_conflict`), login check failed (`database.owner_login_failed`), role OID changed (`database.stale`), SQL failed (`database.query_failed`), or the 30 s order timed out
+      Note over G: Record nothing, scrub secret and fail<br/>no database_connections row
+      %%> Result:
+      %%> - leaves no row in `database_connections`, scrubs `operation_secrets`, and marks `database.register` as `failed`
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - the Operation status and final `result` or `error`
+    end
+  end
