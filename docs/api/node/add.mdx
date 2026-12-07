@@ -9,21 +9,18 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request fields** (unknown fields are rejected with `422` `validation_failed`):
-
-| Field | Type | Required / Default | Validation |
-| --- | --- | --- | --- |
-| `name` | string | Required | 1 to 63 ASCII letters, digits, `-`, or `_`. Must not already exist (`409` `node.exists`). |
-| `host` | string | Required | Trimmed DNS name (up to 253 characters; labels of 1 to 63 ASCII letters, digits, or `-`, not starting or ending with `-`) or IPv4/IPv6 address. |
-| `ssh_host_fingerprint` | string | Required (no default) | `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it). |
-| `ssh_port` | integer | Optional (`22`) | `1` to `65535`. |
-| `ssh_user` | string | Optional (`"root"`) | 1 to 64 ASCII letters, digits, `_`, or `-`, starting with an ASCII letter or `_`. |
-| `ssh_key` | string | Optional (`"gateway"`) | Name of an SSH key file in the Gateway's key folder (never a raw private key): 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`. |
-| `login_user` | string | Optional (`"orbit"`) | Linux user name other than `root`: 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`. |
-| `http_port` | integer | Optional (`80`) | `1` to `65535`; must differ from `https_port`. |
-| `https_port` | integer | Optional (`443`) | `1` to `65535`; must differ from `http_port`. |
-| `harden_ssh` | boolean | Optional (`true`) | When `true`, `node.setup` closes root SSH login after verifying `login_user` key access. |
-| `instance_proxy` | string or `null` | Optional (`null`) | `http://<host>:<port>` where `<host>` is 1 to 253 ASCII letters, digits, `.`, or `-` and `<port>` is `1` to `65535` (no user, path, or query). Written into the agent's config as `ORBIT_INSTANCE_PROXY` for Instance containers and the Instance image build container (containers get no DNS of their own). |
-| `roles` | array of strings | Optional (`[]`) | Subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`. Sorted and deduplicated before saving. |
+  - `name` (`string`, **required**): 1 to 63 ASCII letters, digits, `-`, or `_`. Must not already exist (`409` `node.exists`).
+  - `host` (`string`, **required**): trimmed DNS name (up to 253 characters; labels of 1 to 63 ASCII letters, digits, or `-`, not starting or ending with `-`) or IPv4/IPv6 address.
+  - `ssh_host_fingerprint` (`string`, **required**, no default): `SHA256:<base64>` (32-byte digest in unpadded base64, as `ssh-keygen -l` prints it).
+  - `ssh_port` (`integer`, optional, default `22`): `1` to `65535`.
+  - `ssh_user` (`string`, optional, default `"root"`): 1 to 64 ASCII letters, digits, `_`, or `-`, starting with an ASCII letter or `_`.
+  - `ssh_key` (`string`, optional, default `"gateway"`): name of an SSH key file in the Gateway's key folder (never a raw private key); 1 to 64 ASCII letters, digits, `_`, `-`, or `.`, not starting with `.`.
+  - `login_user` (`string`, optional, default `"orbit"`): Linux user name other than `root`; 1 to 32 lowercase ASCII letters, digits, `_`, or `-`, starting with a lowercase letter or `_`.
+  - `http_port` (`integer`, optional, default `80`): `1` to `65535`; must differ from `https_port`.
+  - `https_port` (`integer`, optional, default `443`): `1` to `65535`; must differ from `http_port`.
+  - `harden_ssh` (`boolean`, optional, default `true`): when `true`, `node.setup` closes root SSH login after verifying `login_user` key access.
+  - `instance_proxy` (`string` or `null`, optional, default `null`): `http://<host>:<port>` where `<host>` is 1 to 253 ASCII letters, digits, `.`, or `-` and `<port>` is `1` to `65535` (no user, path, or query). Written into the agent's config as `ORBIT_INSTANCE_PROXY` for Instance containers and the Instance image build container (containers get no DNS of their own).
+  - `roles` (`array` of strings, optional, default `[]`): subset of `gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`. Sorted and deduplicated before saving.
 
 - **Execution**:
   1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`, starts a `node.add` Operation with all validated target fields in `input`, and returns HTTP `202 Accepted` containing only the Operation in `data`.
