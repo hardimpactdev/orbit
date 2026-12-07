@@ -5,10 +5,12 @@
 //! minus task, maintenance, review-and-merge, container and engine settings. Projects are
 //! Gateway records only: no Node contact and no Operation.
 
+pub(crate) mod detect;
 mod dev_deploy_steps;
 pub(crate) mod processes;
 pub(crate) mod rules;
 mod schedules;
+pub(crate) mod source;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,7 @@ pub fn routes(route: &mut Router) {
     processes::routes(route);
     schedules::routes(route);
     dev_deploy_steps::routes(route);
+    source::routes(route);
 }
 
 fn view(p: Project) -> Value {

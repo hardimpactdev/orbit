@@ -1792,6 +1792,32 @@
                     "maxLength": 253,
                     "description": "Optional Route domain for web-serving Projects (reserved together with the Instance).",
                     "example": "acme-dev.orbit"
+                  },
+                  "seed_archive": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": false,
+                    "required": [
+                      "name",
+                      "sha256",
+                      "bytes"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "bytes": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    },
+                    "description": "Only for a Project's default: create its container from this uploaded seed archive (`POST /api/v1/seed-archives`) in place of the Instance image. The adopted `.env` keeps its `APP_KEY`, so the default records none."
                   }
                 }
               }
@@ -11152,6 +11178,196 @@
               "text/plain": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{project}/source": {
+      "post": {
+        "operationId": "project-source",
+        "summary": "Read and classify a Project's source",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Starts a `project.detect` Operation: the node fetches the Project's default branch (or `commit` on it) into its mirror and reads `composer.json`, the framework entry point, `.env.example` and `package.json`; the Gateway classifies them as Orbit's source facts. The result holds `branch`, `head`, `php_version`, `laravel`, `source_profile_error`, `detected_type`, `type_matches` and `template`, never file contents. Nothing is stored.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "node"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "An app-dev node that reads the source."
+                  },
+                  "commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                    "description": "A commit on the default branch; omitted reads its head."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `project.detect` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A generic Project holds no repository (`project.repository_required`), or the node has no active app-dev role (`instance.host_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/setup": {
+      "post": {
+        "operationId": "instance-setup",
+        "summary": "Run the Project's setup steps in an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.setup` Operation: every setup step of the Instance's Project, in list order from the start, in the running container, stopping at the first failure (`instance.setup_step_failed`). The run's budget is 540 seconds. A list that changed after admission fails with `instance.step_not_admitted`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `instance.setup` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The Instance is not an active development Instance (`instance.setup_unavailable`), or another Operation holds it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/seed-archives": {
+      "post": {
+        "operationId": "seed-archive-create",
+        "summary": "Upload a seed archive",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Takes an Incus export (`incus export --instance-only`) of a container that becomes a Project's default, and keeps it in the transfer object store for a day. `POST /api/v1/instances` with `seed_archive` set to the answer creates the default from it, adopting an existing seed. At most 16 GiB.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The archive's `name`, `sha256` and `bytes`, in `data`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "description": "Larger than 16 GiB (`seed_archive.too_large`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is empty.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The object store is not reachable (`seed_archive.store_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

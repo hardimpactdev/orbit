@@ -29,6 +29,7 @@ pub(super) mod mail;
 mod phases;
 mod release;
 pub mod render;
+mod source;
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -43,8 +44,9 @@ use orbit_incus::Session;
 
 pub use attach::connection_environment;
 pub use environment::sync_environment;
-pub use machine::source_read;
+pub use machine::{setup, source_read};
 pub use release::{capacity_read, release_environment, release_read, rollback};
+pub use source::project_source;
 mod power;
 mod rootfs;
 mod transfer;

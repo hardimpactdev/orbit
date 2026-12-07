@@ -243,6 +243,47 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     }))
 }
 
+/// The whole budget of one setup run, as Orbit's `instance:setup` (540 s).
+pub const SETUP_BUDGET_SECONDS: u64 = 540;
+
+/// `instance.setup` (Orbit's `instance:setup`): every setup step in list order, from the start, whatever a step's record
+/// says. It stops at the first failure; each step keeps its own timeout, cut to what is left of the run's budget.
+pub fn setup(m: &mut impl Machine, steps: &[Step], budget_seconds: u64) -> Result<Value, String> {
+    let started = Instant::now();
+    let mut report = Vec::new();
+    for step in steps {
+        let left = budget_seconds.saturating_sub(started.elapsed().as_secs());
+        if left == 0 {
+            return Err(format!(
+                "command.deadline_exceeded: the setup budget of {budget_seconds}s ran out before step {}",
+                step.name
+            ));
+        }
+        let bounded = Step {
+            timeout_seconds: step.timeout_seconds.min(left),
+            ..step.clone()
+        };
+        progress::report(&format!("step:{}", step.name), "running", None, None);
+        let t = Instant::now();
+        if let Err(e) = m.run_step(&bounded) {
+            progress::report(
+                &format!("step:{}", step.name),
+                "failed",
+                Some(seconds(t)),
+                None,
+            );
+            return Err(format!(
+                "instance.setup_step_failed: step {} failed: {e}",
+                step.name
+            ));
+        }
+        let secs = seconds(t);
+        progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
+        report.push(json!({"name": step.name, "state": "done", "seconds": secs}));
+    }
+    Ok(json!({"steps": report, "seconds": seconds(started)}))
+}
+
 /// What the deploy phases need besides the machine.
 #[derive(Debug)]
 pub struct DeployPlan<'a> {
@@ -694,6 +735,40 @@ mod tests {
             steps,
             seed: true,
         }
+    }
+
+    #[test]
+    fn a_setup_runs_every_step_from_the_start_whatever_its_record() {
+        let mut m = fresh();
+        m.records.insert("composer".into(), "anything".into());
+        let out = setup(&mut m, &steps(), SETUP_BUDGET_SECONDS).unwrap();
+        assert_eq!(m.calls, ["step:composer", "step:npm", "step:migrate"]);
+        assert_eq!(out["steps"].as_array().unwrap().len(), 3);
+        // The records are the deploy's: a setup leaves them as they were.
+        assert_eq!(
+            m.records.get("composer").map(String::as_str),
+            Some("anything")
+        );
+    }
+
+    #[test]
+    fn a_setup_stops_at_the_first_failure() {
+        let mut m = fresh();
+        m.fail_at = Some("step:npm".into());
+        let err = setup(&mut m, &steps(), SETUP_BUDGET_SECONDS).unwrap_err();
+        assert!(
+            err.starts_with("instance.setup_step_failed: step npm failed"),
+            "{err}"
+        );
+        assert_eq!(m.calls, ["step:composer", "step:npm"]);
+    }
+
+    #[test]
+    fn a_setup_with_no_budget_left_runs_nothing() {
+        let mut m = fresh();
+        let err = setup(&mut m, &steps(), 0).unwrap_err();
+        assert!(err.starts_with("command.deadline_exceeded"), "{err}");
+        assert!(m.calls.is_empty());
     }
 
     #[test]

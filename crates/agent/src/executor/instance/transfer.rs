@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt as _;
 
 use super::{
-    Context, address, container_name, incus, parse, power_discard, project, start_container,
+    Context, address, container_name, incus, parse, power_discard, project, settings,
+    start_container,
 };
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
@@ -252,6 +253,153 @@ pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> 
     Ok(json!({"container": name, "address": address}))
 }
 
+/// A seed archive: the export of a container that becomes a Project's default, read from the transfer bucket.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SeedArchive {
+    pub name: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl SeedArchive {
+    pub(super) fn check(&self) -> Result<(), String> {
+        if !valid_transfer(&self.name) {
+            return Err("params.seed_archive.name is 8 to 64 letters, digits, - or _".into());
+        }
+        if !valid_sha256(&self.sha256) {
+            return Err("params.seed_archive.sha256 is 64 lowercase hexadecimal characters".into());
+        }
+        if self.bytes == 0 || self.bytes > BYTE_LIMIT {
+            return Err(format!("params.seed_archive.bytes is 1 to {BYTE_LIMIT}"));
+        }
+        Ok(())
+    }
+}
+
+/// The local devices a seed archive may carry: its root disk only. The project's profile gives the network and the
+/// runtime, so the container gets this node's.
+pub(super) fn foreign_devices(devices: &serde_json::Map<String, Value>) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|(name, d)| !(name.as_str() == "root" && d["type"] == "disk" && d["path"] == "/"))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Makes the stopped container `name` from a seed archive: receives it, checks its SHA-256 and size, imports it into
+/// the Instance pool, refuses one that carries a device other than its root disk, and gives it the project's profile,
+/// [`settings`] and a new ID map. The workspace mark of the old Instance goes, so the create checks out on its own.
+/// The archive leaves the bucket once imported.
+pub(super) fn import_seed_archive(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+    archive: &SeedArchive,
+) -> Result<&'static str, String> {
+    archive.check()?;
+    let nats = ctx
+        .nats
+        .as_ref()
+        .ok_or("NATS is not available on this agent")?;
+    let file = self::archive(ctx, &archive.name)?;
+    let file_arg = file.to_string_lossy().into_owned();
+    let pool = super::super::roles::instances::pool(&ctx.roles, super::FLAVOR);
+    let received = nats.runtime.block_on(receive(
+        &nats.client,
+        bucket(ctx),
+        &archive.name,
+        &file,
+        archive.bytes,
+    ));
+    let imported = received.and_then(|(sha256, bytes)| {
+        if sha256 != archive.sha256 || bytes != archive.bytes {
+            return Err("instance.seed_archive_mismatch: the received archive is not the one that was uploaded".into());
+        }
+        incus::command(
+            MOVE_SECONDS,
+            &["incus", "import", "--project", project, "--storage", &pool, &file_arg, name],
+        )
+        .map(drop)
+    });
+    let _ = fs::remove_file(&file);
+    imported?;
+    if let Err(e) = shape_seed(ctx, project, name) {
+        let _ = incus::ensure(
+            project,
+            name,
+            120,
+            json!({"state": "absent", "force": true}),
+        );
+        return Err(e);
+    }
+    delete_object(ctx, &archive.name);
+    Ok("archive")
+}
+
+fn shape_seed(ctx: &Context, project: &str, name: &str) -> Result<(), String> {
+    let url = format!("/1.0/instances/{name}?project={project}");
+    let read: Value = serde_json::from_str(&incus::command(60, &["incus", "query", &url])?)
+        .map_err(|e| format!("read the imported container: {e}"))?;
+    let foreign = read["devices"]
+        .as_object()
+        .map(foreign_devices)
+        .unwrap_or_default();
+    if !foreign.is_empty() {
+        return Err(format!(
+            "instance.seed_archive_shape: the archive carries the devices {}; only its root disk may come",
+            foreign.join(", ")
+        ));
+    }
+    incus::command(
+        60,
+        &[
+            "incus",
+            "profile",
+            "assign",
+            "--project",
+            project,
+            name,
+            "default",
+        ],
+    )?;
+    // A new ID map from this node's free ranges on the first start.
+    incus::command(
+        60,
+        &[
+            "incus",
+            "config",
+            "unset",
+            "--project",
+            project,
+            name,
+            "volatile.idmap.base",
+            "volatile.idmap.next",
+        ],
+    )?;
+    let mut set = vec![
+        "incus".to_owned(),
+        "config".into(),
+        "set".into(),
+        "--project".into(),
+        project.into(),
+        name.into(),
+    ];
+    if let Some(keys) = settings().as_object() {
+        set.extend(
+            keys.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default())),
+        );
+    }
+    let argv: Vec<&str> = set.iter().map(String::as_str).collect();
+    incus::command(60, &argv)?;
+    incus::remove_file(
+        project,
+        name,
+        &format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix),
+    )
+}
+
 fn delete_object(ctx: &Context, transfer: &str) {
     if let Some(nats) = &ctx.nats {
         let result = nats.runtime.block_on(async {
@@ -355,6 +503,65 @@ mod tests {
             )
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_seed_archive_brings_only_its_root_disk() {
+        let devices = |v: Value| foreign_devices(v.as_object().unwrap());
+        assert!(
+            devices(json!({"root": {"type": "disk", "path": "/", "pool": "p", "size": "40GiB"}}))
+                .is_empty()
+        );
+        assert_eq!(
+            devices(
+                json!({"root": {"type": "disk", "path": "/"}, "eth0": {"type": "nic"},
+                "orbit-runtime": {"type": "disk", "path": "/opt/orbit-runtime"}})
+            ),
+            vec!["eth0".to_owned(), "orbit-runtime".to_owned()]
+        );
+        assert_eq!(
+            devices(json!({"root": {"type": "disk", "path": "/data"}})),
+            vec!["root".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_seed_archive_is_checked_before_any_work() {
+        let ok = SeedArchive {
+            name: "seed-archive-0001".into(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+        };
+        assert!(ok.check().is_ok());
+        let bad = SeedArchive {
+            name: "../x".into(),
+            ..ok
+        };
+        assert!(
+            bad.check()
+                .unwrap_err()
+                .starts_with("params.seed_archive.name")
+        );
+        let bad = SeedArchive {
+            name: "seed-archive-0001".into(),
+            sha256: "x".into(),
+            bytes: 1,
+        };
+        assert!(
+            bad.check()
+                .unwrap_err()
+                .starts_with("params.seed_archive.sha256")
+        );
+        let bad = SeedArchive {
+            name: "seed-archive-0001".into(),
+            sha256: "a".repeat(64),
+            bytes: 0,
+        };
+        assert!(
+            bad.check()
+                .unwrap_err()
+                .starts_with("params.seed_archive.bytes")
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::phases::{self, Machine, Relation, Step, Workspace};
 use super::render::{self, Names, Web};
+use super::transfer::{SeedArchive, import_seed_archive};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
     checkout, container_name, copy_seed, create_from_image, exec, fetch, git_error, in_workspace,
@@ -39,6 +40,9 @@ struct CreateParams {
     /// The default's seed to copy; none makes the container from the Instance image.
     #[serde(default)]
     source: Option<Source>,
+    /// A default's container from a seed archive in place of the Instance image: an existing seed it adopts.
+    #[serde(default)]
+    seed_archive: Option<SeedArchive>,
     /// The application folder, which holds `.env`.
     application: String,
     /// The `.env` the Gateway rendered and how it merges into the file already there. Secrets.
@@ -142,6 +146,12 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     if p.seed && p.source.is_some() {
         return Err("params.seed: only a default takes the seed".into());
     }
+    if p.seed_archive.is_some() && !p.seed {
+        return Err("params.seed_archive: only a default comes from a seed archive".into());
+    }
+    if let Some(a) = &p.seed_archive {
+        a.check()?;
+    }
     if !in_workspace(&p.application) {
         return Err("params.application must be inside the workspace".into());
     }
@@ -152,6 +162,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     m.token = p.github_token;
     m.branch = p.branch;
     m.source = p.source;
+    m.seed_archive = p.seed_archive;
     m.application = p.application;
     m.environment = Some(p.environment);
     m.mail = p.mail;
@@ -202,6 +213,36 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Params of `instance.setup`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupParams {
+    instance_id: u64,
+    instance_name: String,
+    application: String,
+    steps: Vec<Step>,
+}
+
+/// `instance.setup`: the Project's setup steps in the running container, from the start of the list ([`phases::setup`]).
+/// Answers `{steps, seconds}`.
+pub fn setup(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: SetupParams = parse(params)?;
+    if !in_workspace(&p.application) {
+        return Err("params.application must be inside the workspace".into());
+    }
+    check_steps(&p.steps)?;
+    let mut m = Container::new(ctx, p.instance_id, p.instance_name, String::new());
+    m.application = p.application;
+    if !incus::exists(&m.project, &m.name)? {
+        return Err(format!(
+            "instance.setup_unavailable: container {} not found",
+            m.name
+        ));
+    }
+    m.start_container()?;
+    phases::setup(&mut m, &p.steps, phases::SETUP_BUDGET_SECONDS)
+}
+
 /// Params of `instance.source_read`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,6 +283,7 @@ struct Container<'a> {
     token: Option<String>,
     branch: Option<String>,
     source: Option<Source>,
+    seed_archive: Option<SeedArchive>,
     application: String,
     environment: Option<Environment>,
     web: Option<Web>,
@@ -264,6 +306,7 @@ impl<'a> Container<'a> {
             token: None,
             branch: None,
             source: None,
+            seed_archive: None,
             application: WORKSPACE.to_owned(),
             environment: None,
             web: None,
@@ -323,9 +366,12 @@ impl Machine for Container<'_> {
     }
 
     fn make_container(&mut self) -> Result<String, String> {
-        let from = match &self.source {
-            None => create_from_image(&self.ctx.roles, FLAVOR, &self.name, &json!({}))?,
-            Some(src) => copy_seed(
+        let from = match (&self.source, &self.seed_archive) {
+            (None, Some(archive)) => {
+                import_seed_archive(self.ctx, &self.project, &self.name, archive)?
+            }
+            (None, None) => create_from_image(&self.ctx.roles, FLAVOR, &self.name, &json!({}))?,
+            (Some(src), _) => copy_seed(
                 &self.project,
                 &self.name,
                 &container_name(src.instance_id),
@@ -341,7 +387,8 @@ impl Machine for Container<'_> {
             .ok_or_else(|| format!("container {} not found", self.name))?
             .status
             != "Running";
-        if unshift.is_some() && stopped {
+        // A copy and an adopted seed carry another container's machine id.
+        if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
             own_machine_id(&self.project, &self.name)?;
         }
         start_container(&self.project, &self.name, unshift.as_deref())
@@ -368,12 +415,13 @@ impl Machine for Container<'_> {
             Some(b) => b.clone(),
             None => remote_head(&self.url, self.token.as_deref())?,
         };
-        let fresh = self.source.is_none();
+        // An adopted seed's workspace holds its old checkout, which moves to the branch as a copy's does.
+        let fresh = self.source.is_none() && self.seed_archive.is_none();
         let fetched = fetch(
             &self.mirror,
             &self.url,
             &branch,
-            fresh,
+            self.source.is_none(),
             self.token.as_deref(),
         )?;
         let commit = checkout(
@@ -924,6 +972,21 @@ mod tests {
         assert_eq!(
             create(&ctx, &create_bad).unwrap_err(),
             "params.seed: only a default takes the seed"
+        );
+        let archive = json!({"name": "seed-archive-0001", "sha256": "a".repeat(64), "bytes": 10});
+        let copy_from_archive = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
+            "application": "/srv/workspace", "environment": {"content": ""}, "seed_archive": archive});
+        assert_eq!(
+            create(&ctx, &copy_from_archive).unwrap_err(),
+            "params.seed_archive: only a default comes from a seed archive"
+        );
+        let mut bad_archive = copy_from_archive;
+        bad_archive["seed"] = json!(true);
+        bad_archive["seed_archive"]["sha256"] = json!("nope");
+        assert!(
+            create(&ctx, &bad_archive)
+                .unwrap_err()
+                .starts_with("params.seed_archive.sha256")
         );
     }
 }

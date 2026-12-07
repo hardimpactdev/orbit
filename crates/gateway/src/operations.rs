@@ -83,6 +83,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::CADDY_ADOPT_RESTORE => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
+        | action::INSTANCE_SETUP
+        | action::PROJECT_SOURCE
         | action::INSTANCE_DESTROY
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
@@ -300,7 +302,14 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["purge_data"].as_bool()?,
             op.input["previous"].as_str()?.to_owned(),
         )),
-        instances::CREATE => Box::pin(instances::create(s, int("instance_id")?)),
+        instances::CREATE => Box::pin(instances::create(
+            s,
+            int("instance_id")?,
+            op.input
+                .get("seed_archive")
+                .filter(|v| !v.is_null())
+                .cloned(),
+        )),
         instances::DEPLOY => Box::pin(instances::deploy(
             s,
             int("instance_id")?,
@@ -370,7 +379,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             return crate::api::databases::resume(state, op)
                 .or_else(|| crate::api::websockets::resume(state, op))
                 .or_else(|| crate::api::routes::resume(state, op))
-                .or_else(|| crate::api::instances::attachments::resume(state, op));
+                .or_else(|| crate::api::instances::attachments::resume(state, op))
+                .or_else(|| crate::api::projects::source::resume(state, op))
+                .or_else(|| crate::api::instances::setup::resume(state, op));
         }
     })
 }

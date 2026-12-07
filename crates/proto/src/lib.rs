@@ -176,6 +176,12 @@ pub mod action {
     /// Params `{"instance_id"}`. A development Instance's workspace branch, commit and whether it is dirty, for
     /// `instance:clone`.
     pub const INSTANCE_SOURCE_READ: &str = "instance.source_read";
+    /// Params `{"instance_id", "instance_name", "application", "steps"}`. Runs the Project's setup steps in the running
+    /// container, every step from the start of the list, and stops at the first failure.
+    pub const INSTANCE_SETUP: &str = "instance.setup";
+    /// Params `{"project_id", "repository_url", "branch"?, "commit"?, "paths"}`. Fetches the branch into the node's
+    /// mirror of the Project's repository and answers each path's mode and text at its head or at the commit.
+    pub const PROJECT_SOURCE: &str = "project.source";
     /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
     /// a Process's systemd unit, then starts it or leaves it stopped. Every `process.*` action
     /// takes an optional `instance_id`: the unit is then in that Instance's container.

@@ -15,6 +15,7 @@ mod logs;
 pub(crate) mod power;
 mod production;
 mod rename;
+pub(crate) mod setup;
 pub(crate) mod setup_steps;
 mod teardown_steps;
 mod transfer;
@@ -54,6 +55,7 @@ pub fn routes(route: &mut Router) {
     route.get("/instances/{instance}", show);
     route.delete("/instances/{instance}", destroy);
     route.post("/instances/{instance}/deploy", deploy);
+    route.post("/instances/{instance}/setup", setup::start);
     production::routes(route);
     deploy_steps::routes(route);
     deployments::routes(route);
@@ -160,6 +162,7 @@ struct CreateBody {
     branch: Option<Value>,
     root: Option<Value>,
     domain: Option<Value>,
+    seed_archive: Option<Value>,
 }
 
 struct Create {
@@ -169,6 +172,35 @@ struct Create {
     branch: Option<String>,
     root: Option<String>,
     domain: Option<String>,
+    seed_archive: Option<Value>,
+}
+
+/// The largest seed archive, as the transfer of an Instance's export allows.
+pub const SEED_ARCHIVE_LIMIT: u64 = 16 << 30;
+
+/// A seed archive's object name, as `POST /seed-archives` gave it: 8 to 64 letters, digits, `-` or `_`.
+pub fn valid_archive_name(n: &str) -> bool {
+    (8..=64).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `{name, sha256, bytes}` of an uploaded seed archive.
+fn check_seed_archive(e: &mut Errors, v: &Value) {
+    let ok = v.as_object().is_some_and(|o| o.len() == 3)
+        && v["name"].as_str().is_some_and(valid_archive_name)
+        && v["sha256"].as_str().is_some_and(|s| {
+            s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        && v["bytes"]
+            .as_u64()
+            .is_some_and(|b| (1..=SEED_ARCHIVE_LIMIT).contains(&b));
+    if !ok {
+        e.add(
+            "seed_archive",
+            "must be {name, sha256, bytes} as POST /seed-archives answered",
+        );
+    }
 }
 
 /// An Instance name: lowercase letters, digits and inner hyphens, at most 63.
@@ -221,6 +253,10 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
             "must be a lowercase domain name of at most 253 characters",
         );
     }
+    let seed_archive = b.seed_archive.clone().filter(|v| !v.is_null());
+    if let Some(a) = &seed_archive {
+        check_seed_archive(&mut e, a);
+    }
     e.finish()?;
     Ok(Create {
         project: project.expect("validated").to_owned(),
@@ -229,6 +265,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         branch: branch.map(str::to_owned),
         root: root.map(str::to_owned),
         domain: domain.map(str::to_owned),
+        seed_archive,
     })
 }
 
@@ -243,11 +280,13 @@ fn resolve_name(p: &Project, name: &str) -> String {
 
 /// Orbit's development `.env` values: the Project's name, `development`, debug on, the Instance's own Route URL when
 /// it has a domain, and for a Laravel app a new `APP_KEY`, or a copy's default's key, which the copied data is
-/// encrypted with.
+/// encrypted with. An adopted seed (`adopted`) keeps the key its `.env` holds, so its default records none, and a copy
+/// of it then renders none either: the copy keeps the seed's.
 fn environment(
     p: &Project,
     domain: Option<&str>,
     default: Option<&Instance>,
+    adopted: bool,
 ) -> ApiResult<Map<String, Value>> {
     let mut env = Map::new();
     env.insert("APP_NAME".into(), json!(p.name));
@@ -257,11 +296,14 @@ fn environment(
         env.insert("APP_URL".into(), json!(format!("https://{d}")));
     }
     if p.kind == ProjectType::LaravelApp.as_str() {
-        let key = match default.and_then(|d| d.environment.get("APP_KEY")) {
-            Some(k) => k.clone(),
-            None => json!(laravel_key()?),
+        let key = match default {
+            Some(d) => d.environment.get("APP_KEY").cloned(),
+            None if adopted => None,
+            None => Some(json!(laravel_key()?)),
         };
-        env.insert("APP_KEY".into(), key);
+        if let Some(key) = key {
+            env.insert("APP_KEY".into(), key);
+        }
     }
     Ok(env)
 }
@@ -341,6 +383,11 @@ async fn create(
             ));
         }
         let name = resolve_name(&p, &c.name);
+        if c.seed_archive.is_some() && name != DEFAULT {
+            return Err(ApiError::validation(
+                "seed_archive: only a Project's default comes from a seed archive",
+            ));
+        }
         if idb::by_name(p.id, &name).await?.is_some() {
             return Err(ApiError::conflict(
                 "instance.exists",
@@ -407,7 +454,12 @@ async fn create(
             root: c.root.clone(),
             domain: c.domain.clone(),
             source_instance_id: default.as_ref().map(|d| d.id),
-            environment: environment(&p, c.domain.as_deref(), default.as_ref())?,
+            environment: environment(
+                &p,
+                c.domain.as_deref(),
+                default.as_ref(),
+                c.seed_archive.is_some(),
+            )?,
         };
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
@@ -444,9 +496,11 @@ async fn create(
     })
     .await?;
     let id = instance.id;
-    let input = json!({"instance_id": id, "project": c.project, "name": instance.name});
+    let input = json!({"instance_id": id, "project": c.project, "name": instance.name,
+        "seed_archive": c.seed_archive});
+    let archive = c.seed_archive.clone();
     let op = operations::start(&state, &instance.node, ops::CREATE, input, move |s| {
-        ops::create(s, id)
+        ops::create(s, id, archive)
     })
     .await?;
     Ok(accepted(op))

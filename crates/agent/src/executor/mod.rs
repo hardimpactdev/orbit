@@ -100,6 +100,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_RELEASE_ENVIRONMENT => instance::release_environment(ctx, &req.params),
         action::INSTANCE_CAPACITY_READ => instance::capacity_read(ctx, &req.params),
         action::INSTANCE_SOURCE_READ => instance::source_read(ctx, &req.params),
+        action::INSTANCE_SETUP => instance::setup(ctx, &req.params),
+        action::PROJECT_SOURCE => instance::project_source(ctx, &req.params),
         action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params),

@@ -73,7 +73,7 @@ pub fn serves_web_kind(kind: &str) -> bool {
     !matches!(kind, "laravel-package" | "node-package")
 }
 
-pub(super) async fn load(id: i64) -> Result<(Instance, Project), String> {
+pub(crate) async fn load(id: i64) -> Result<(Instance, Project), String> {
     let i = idb::get(id)
         .await
         .map_err(db_err)?
@@ -186,9 +186,10 @@ pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
 }
 
 /// instance.create: makes the container and its checkout, runs the setup steps, starts the Instance, and seeds a
-/// default. Every phase's seconds go into the result.
-pub async fn create(state: AppState, id: i64) -> JobResult {
-    let res = create_phases(&state, id).await;
+/// default. A default with `seed_archive` adopts an existing seed: its container comes from that archive in place of
+/// the Instance image. Every phase's seconds go into the result.
+pub async fn create(state: AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
+    let res = create_phases(&state, id, seed_archive).await;
     let next = if res.is_ok() {
         status::ACTIVE
     } else {
@@ -297,7 +298,7 @@ fn web(i: &Instance, p: &Project) -> Value {
     )
 }
 
-async fn create_phases(state: &AppState, id: i64) -> JobResult {
+async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -> JobResult {
     let started = Instant::now();
     let (i, p) = load(id).await?;
     require_online(state, &i.node).await?;
@@ -338,6 +339,7 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         "web": web(&i, &p),
         "processes": jobs::instance_params(&prepared.records),
         "seed": i.is_default(),
+        "seed_archive": seed_archive,
     });
     let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
         Ok(made) => made,
@@ -443,6 +445,7 @@ pub fn holding_kinds() -> Vec<&'static str> {
         super::power::WAKE,
         super::transfer::TRANSFER,
         super::environment::KIND,
+        crate::api::instances::setup::SETUP,
     ];
     kinds.extend(attach::kind::ALL);
     kinds

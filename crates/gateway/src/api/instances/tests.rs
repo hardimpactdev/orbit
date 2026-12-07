@@ -574,3 +574,172 @@ async fn a_deploy_holds_the_default_and_refuses_clones_meanwhile(app: Applicatio
     );
     settle(&s, &body["data"]).await;
 }
+
+/// An agent that answers each action as a finished one would: a create with a container and a seed, every other
+/// action with an empty result.
+fn answering_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|kind, _| {
+            Ok(if kind == orbit_proto::action::INSTANCE_CREATE {
+                json!({"container": "instance-1", "address": "10.253.0.30", "branch": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
+                    "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
+                    "phases": {}, "started": []})
+            } else {
+                json!({"steps": []})
+            })
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// The app-dev node `dev`, online with the fake agent's seal key.
+async fn online_dev(s: &TestState) {
+    nodes().await;
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    db::record_heartbeat("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+}
+
+fn archive() -> Value {
+    json!({"name": "seed-0123456789abcdef", "sha256": "ab".repeat(32), "bytes": 4096})
+}
+
+/// An adopted seed: the default's container comes from the archive, and its `.env` keeps its own key, so the default
+/// records none and its copies render none.
+#[laravel::test(app = answering_agent)]
+async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    project(&s, "shop", "laravel-app").await;
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default", "seed_archive": archive()}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    let i = idb::get(id).await.unwrap().unwrap();
+    assert!(
+        !i.environment.contains_key("APP_KEY"),
+        "{:?}",
+        i.environment
+    );
+    assert_eq!(i.status, status::ACTIVE);
+    let runs = s.bus.agent().unwrap().runs();
+    let made = runs
+        .iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
+        .unwrap();
+    assert_eq!(made.params["seed_archive"], archive());
+    assert_eq!(made.params["seed"], true);
+    let content = made.params["environment"]["content"].as_str().unwrap();
+    assert!(!content.contains("APP_KEY"), "{content}");
+    assert!(
+        !made.params["environment"]["merge"]["own"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("APP_KEY"))
+    );
+
+    // A copy of the adopted seed renders no key: it keeps the seed's.
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    let copy = idb::get(body["data"]["input"]["instance_id"].as_i64().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!copy.environment.contains_key("APP_KEY"));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_seed_archive_is_only_for_a_default_and_must_be_whole(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    project(&s, "shop", "laravel-app").await;
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature", "seed_archive": archive()}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body.to_string().contains("only a Project's default"),
+        "{body}"
+    );
+    for bad in [
+        json!({"name": "short", "sha256": "ab".repeat(32), "bytes": 1}),
+        json!({"name": "seed-0123456789abcdef", "sha256": "AB".repeat(32), "bytes": 1}),
+        json!({"name": "seed-0123456789abcdef", "sha256": "ab".repeat(32), "bytes": 0}),
+        json!({"name": "seed-0123456789abcdef", "sha256": "ab".repeat(32), "bytes": 1, "x": 1}),
+        json!("seed-0123456789abcdef"),
+    ] {
+        let (st, body) = create(
+            &s,
+            json!({"project": "shop", "node": "dev", "name": "default", "seed_archive": bad}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.to_string().contains("seed_archive"), "{body}");
+    }
+    assert!(idb::by_name(1, "default").await.unwrap().is_none());
+    // An empty upload is refused before any store work.
+    let (st, body) = call(&s, Method::POST, "/api/v1/seed-archives", None).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// instance:setup runs the Project's list on an active development Instance and refuses anything else.
+#[laravel::test(app = answering_agent)]
+async fn setup_runs_the_admitted_list_on_an_active_development_instance(app: Application) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let p = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let step = idb::SetupStep {
+        name: "composer".into(),
+        command: "composer install".into(),
+        timeout_seconds: 240,
+        inputs: vec!["composer.lock".into()],
+    };
+    idb::save_setup_steps(p.id, std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    let url = format!("{I}/{id}/setup");
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "instance.setup");
+    let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = s.bus.agent().unwrap().runs();
+    let run = runs
+        .iter()
+        .find(|r| r.kind == orbit_proto::action::INSTANCE_SETUP)
+        .unwrap();
+    assert_eq!(run.params["steps"][0]["name"], "composer");
+    assert_eq!(run.params["application"], "/srv/workspace");
+
+    idb::set_status(id, status::FAILED, Utc::now())
+        .await
+        .unwrap();
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.setup_unavailable");
+    let (st, _) = call(&s, Method::POST, &format!("{I}/999/setup"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

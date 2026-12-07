@@ -19,6 +19,7 @@ pub(crate) mod projects;
 mod realtime;
 pub(crate) mod routes;
 pub(crate) mod schedules;
+mod seed_archives;
 mod tools;
 pub(crate) mod websockets;
 
@@ -74,6 +75,7 @@ pub fn routes(route: &mut Router) {
             databases::routes(route);
             websockets::routes(route);
             schedules::routes(route);
+            seed_archives::routes(route);
             tools::routes(route);
             extensions::routes(route);
         });

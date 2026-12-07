@@ -29,6 +29,8 @@ hmac = "0.12"
 ring = "0.17"
 nkeys = "0.4"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+# Streams a seed archive's upload into the transfer object store.
+tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
 uuid.workspace = true
 
