@@ -1,14 +1,17 @@
 # Omega dev Instance (outer container)
 
-Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus working and an inner fleet of three containers
-(`gateway`, `app-dev`, `app-prod`). The Gateway and NATS run on `gateway`. `app-dev` and `app-prod` are fresh, not bootstrapped.
+Status on 2026-12-07 14:30 UTC: **ready**. Instance 4401 runs on Beast with nested Incus working and an inner fleet of three
+containers (`gateway`, `app-dev`, `app-prod`) on Ubuntu 26.04. The Gateway (main `c93deb2`, NATS authentication on) and NATS run
+on `gateway`. `app-dev` and `app-prod` joined through node:add and are online; their roles stop at the Instance image (see
+"Node add proof").
 
 ## Instance
 
 - Orbit Instance **4401**, `default` of Project 97, Node 9 (beast), status `active`.
 - Incus project `orbit-instances-nested`, container `instance-4401`, address 10.253.0.99.
 - Created by Operation 57555 (`instance.create`), succeeded 2026-12-07 10:12 UTC.
-- Checkout `/srv/workspace` at `main` 17c0b4d (no `origin` remote inside; Orbit fetches and pushes from the Node).
+- Checkout `/srv/workspace` on `main` with remote `origin` (https://github.com/hardimpactdev/orbit-omega.git): `git pull --ff-only
+  origin main` as `agent` works through the proxy. At `c93deb2` on 2026-12-07.
 - Shell (from Mini or nick.local):
 
   ```
@@ -16,6 +19,8 @@ Status on 2026-12-07: **ready**. Instance 4401 runs on Beast with nested Incus w
   ```
 
   `agent` has passwordless sudo. Drop `su - agent` for a root shell.
+- On 2026-12-07 4401 was found `FROZEN` at 11:26 UTC while Orbit showed it `active` (resumed with `incus start`), and it
+  restarted on its own about 14:04 UTC. Neither came from this work; the inner fleet came back by `boot.autostart`.
 
 ## Toolchain (login shell of `agent`)
 
@@ -63,18 +68,18 @@ Disk device `inner-pool`: volume `inner-4401` (pool `orbit-instances`) at `/srv/
 
 ## Inner fleet
 
-Copied from 2454's inner fleet (`nested-gateway`, `nested-app-dev`, `nested-app-prod`), with Omega's names and Ubuntu 24.04
-(the version Omega's bootstrap tests target; 2454's inner nodes run 26.04).
+Copied from 2454's inner fleet (`nested-gateway`, `nested-app-dev`, `nested-app-prod`), with Omega's names. `app-dev` and
+`app-prod` run Ubuntu 26.04, as Orbit's nodes do (recreated 2026-12-07 14:20 UTC). `gateway` still runs 24.04 with its data.
 
 All commands below run as root in 4401 (`ssh beast incus exec instance-4401 --project orbit-instances-nested -- bash`).
 
 | Container | Address | CPU / memory | Extra |
 | --- | --- | --- | --- |
 | `gateway` | 10.232.2.11 | 2 / 4 GiB | NATS and Gateway services |
-| `app-dev` | 10.232.2.12 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk |
-| `app-prod` | 10.232.2.13 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk |
+| `app-dev` | 10.232.2.12 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk, `instance-pool` volume |
+| `app-prod` | 10.232.2.13 | 2 / 5 GiB | `mknod`/`setxattr` intercept, `apparmor-off` disk, `release-pool` volume |
 
-- Image `images:ubuntu/24.04/cloud`, storage pool `inner`, no profiles, `security.nesting=true`, `boot.autostart=true`,
+- Image `images:ubuntu/26.04/cloud` (app nodes), storage pool `inner`, no profiles, `security.nesting=true`, `boot.autostart=true`,
   label `user.omega.role=<name>`.
 - Network `oe-nested`: bridge 10.232.2.1/24, NAT, no IPv6, `raw.dnsmasq: no-resolv` (same as 2454). Static addresses on `eth0`.
 - Egress goes through the Beast proxy, as in 2454: `environment.{HTTP,HTTPS}_PROXY=http://10.253.0.1:3128` (and lowercase),
@@ -84,22 +89,38 @@ All commands below run as root in 4401 (`ssh beast incus exec instance-4401 --pr
 - `app-dev` and `app-prod` bind-mount `/etc/orbit/apparmor-off` (`N`) read-only over
   `/sys/module/apparmor/parameters/enabled`, as 2454's app nodes do.
 - Cloud-init: disables the `wg`/`wg-quick` AppArmor profiles (as 2454), no default user (`users: []`), `disable_root: false`,
-  `ssh_pwauth: false`, installs `openssh-server`, writes the fleet key to `/root/.ssh/authorized_keys`. So each node is a fresh
-  server with root login by key only, as Orbit's node add and Omega's `node-bootstrap` expect for the first run.
-- The setup script is `/root/inner-setup.sh` in 4401 (idempotent: it skips containers that exist).
+  installs `openssh-server`, writes the fleet key to `/root/.ssh/authorized_keys`. So each node is a fresh server with root
+  login by key only, as node:add expects. Password login is off through `/etc/ssh/sshd_config.d/60-cloudimg-settings.conf`, as
+  on a stock cloud image. Not `ssh_pwauth: false`: on 26.04 it runs before `openssh-server` is installed and writes a one-line
+  `sshd_config` without the `Include` of `sshd_config.d`, so node.setup's drop-in had no effect and it refused, as it should.
+- Fleet plumbing on the app nodes, all in cloud-init, none of it node setup:
+  - `/etc/systemd/system.conf.d/90-fleet-proxy.conf`: `DefaultEnvironment` with the proxy, because services do not inherit the
+    container's `environment.*` keys and the fleet has no DNS.
+  - `/etc/systemd/network/10-netplan-eth0.network.d/proxy-route.conf`: a host route to the proxy `10.253.0.1` via
+    `10.232.2.1`, loaded by `runcmd: networkctl reload`. The nested Instance host picks its bridge from `10.253.0.0/16` and
+    took `10.253.0.0/24`, which hid the proxy; the route marks that range as used.
+  - `/etc/systemd/system/incus.service.d/50-orbit-nested.conf`: `INCUS_SECURITY_APPARMOR=false`, as Orbit's
+    `instance-fleet-node.yml`; nested Incus cannot load AppArmor profiles.
+  - A btrfs volume from pool `inner` at `/var/lib/orbit/instance-pool` (app-dev) or `/var/lib/orbit/release-pool` (app-prod),
+    which the nested Instance host requires.
+- The setup script is `/root/inner-setup.sh` in 4401 (idempotent: it skips containers that exist). Its 24.04 version is
+  `/root/inner-setup.sh.bak-2404`.
 
 ### SSH
 
 - Key: `/home/agent/.ssh/omega-fleet` (ed25519, no passphrase, owner `agent`), public half `omega-fleet.pub`.
 - From 4401 as `agent`: `ssh -i ~/.ssh/omega-fleet root@10.232.2.12`. Host keys of all three are in `agent`'s `known_hosts`.
-- For `node-bootstrap`: `ssh_identity_file=/home/agent/.ssh/omega-fleet`, `public_key` = the contents of `omega-fleet.pub`.
+- The inner Gateway's SSH key is a copy of it: `/etc/orbit/ssh/gateway` in `gateway` (owner `orbit-gateway`, mode 0600, folder
+  0700). node:add logs in as root with it and gives the login user `orbit` its public half.
+- After node:add, root login is refused; log in as `orbit` (`ssh -i ~/.ssh/omega-fleet orbit@10.232.2.12`, passwordless sudo).
 - Without SSH: `incus exec app-dev -- bash`.
 
 ## Runtime folder
 
-`/srv/omega-runtime` in 4401 is mounted read-only at `/opt/orbit-runtime` in all three containers (disk device `runtime`,
+`/srv/omega-runtime` in 4401 is mounted read-only at `/opt/orbit-runtime` in `gateway` only (disk device `runtime`,
 `readonly=true`, `shift=false`). 4401's own `/opt/orbit-runtime` is Orbit's toolchain mount from Beast, so the folder lives
-elsewhere in 4401.
+elsewhere in 4401. The app nodes have their own `/opt/orbit-runtime`, as real nodes do: node:add copied the Gateway's agent
+there, and the app-dev role builds its PHP versions in it, which a read-only mount would refuse.
 
 ```
 /srv/omega-runtime/
@@ -115,7 +136,7 @@ elsewhere in 4401.
 Everything is owned by 1,000,000:1,000,000 in 4401, which is root inside the inner containers (their map base), so the nodes see
 `root:root` files, as on a real node.
 
-Current version: commit 17c0b4d (the checkout in 4401), built 2026-12-07.
+Current version: `a2ead1426b57`, commit `c93deb2`, built 2026-12-07.
 
 ### Rebuild and refresh
 
@@ -125,8 +146,8 @@ su - agent -c 'cd /srv/workspace && cargo build --release -p orbit-gateway -p or
 ```
 
 The refresh copies `target/release/orbit-{gateway,agent}` and NATS into a new version folder, switches `current` atomically,
-restarts `nats-server` and `orbit-gateway` on `gateway` and `orbit-agent` on the app nodes where those units are enabled, and
-keeps the 3 newest versions. A release build takes about 1 minute cold.
+restarts `nats-server` and `orbit-gateway` on `gateway`, and keeps the 3 newest versions. It no longer restarts agents on the
+app nodes: a new agent reaches them through the agent Tool (`tool.update`). A release build takes 2 to 5 minutes.
 
 ## Gateway and NATS (container `gateway`)
 
@@ -136,13 +157,21 @@ keeps the 3 newest versions. A release build takes about 1 minute cold.
 - `orbit-gateway.service`: user `orbit-gateway`, `/opt/orbit-runtime/current/bin/orbit-gateway`, `EnvironmentFile=/etc/orbit/gateway.env`,
   `StateDirectory=orbit`, `Restart=always`, `ProtectSystem=strict`.
 - `/etc/orbit/gateway.env` (root, mode 0600): `ORBIT_TOKEN` (random 32 bytes, hex), `ORBIT_DB=/var/lib/orbit/gateway.db`,
-  `ORBIT_LISTEN=0.0.0.0:8080`, `ORBIT_NATS_URL=nats://127.0.0.1:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
+  `ORBIT_LISTEN=0.0.0.0:8080`, `ORBIT_NATS_URL=nats://127.0.0.1:4222`, `ORBIT_SUBJECT_PREFIX=orbit`,
+  `ORBIT_AGENT_NATS_URL=nats://10.232.2.11:4222` (what node:add writes into each agent's config), `APP_KEY` and
+  `ORBIT_NATS_SEED` (both made in the guest, never printed).
+- NATS authentication: `/etc/nats/nats-auth.conf` (root:nats, 0640) from `orbit-gateway nats-config`, included by `nats.conf`.
+  Anonymous clients get `Authorization Violation`. The old JetStream store and the rusqlite-era `gateway.db` are in
+  `/var/lib/orbit-backups/<time>-nats-auth`.
+- `/etc/systemd/system/orbit-gateway.service.d/start-limit.conf`: `StartLimitIntervalSec=0`, so the Gateway keeps retrying while
+  NATS boots slowly.
 - SQLite at `/var/lib/orbit/gateway.db`, WAL mode (header bytes 18-19 are 2, `-wal` and `-shm` files present).
 - One-time step for the laravel-rust Gateway (`dev/laravel-rust-move.md`, step 2): its schema comes from one baseline
   migration recorded in a `migrations` table, not `PRAGMA user_version`. A database the rusqlite Gateway made has no
   `migrations` table, so the new Gateway fails on `CREATE TABLE nodes`. Its rows are test data, so stop
   `orbit-gateway`, move `gateway.db`, `-wal` and `-shm` aside, and start it again: it builds a fresh database.
-- Agents on the app nodes use `ORBIT_NATS_URL=nats://10.232.2.11:4222`, `ORBIT_SUBJECT_PREFIX=orbit`.
+- Agents on the app nodes use `ORBIT_NATS_URL=nats://10.232.2.11:4222`, `ORBIT_SUBJECT_PREFIX=orbit` and their nkey seed in
+  `/etc/orbit/nats.nkey`, all written by node:add.
 - Both units are enabled and came back after `incus restart gateway`.
 
 Health check from 4401 (2026-12-07 10:30 UTC), with the token read into a shell variable from the env file, never printed:
@@ -157,10 +186,27 @@ curl -H "Authorization: Bearer $TOKEN" http://10.232.2.11:8080/api/v1/gateway/st
 
 Without the token, `/api/v1/gateway/status` answers 401.
 
-## Next
+## Node add proof (2026-12-07 14:22 UTC, main `c93deb2`)
 
-`app-dev` and `app-prod` are not bootstrapped and have no agent. The reworked Swamp `node-bootstrap` runs against them next
-(as root by key, then as `orbit`).
+`/root/proof-node-add.py` in 4401 reads each node's host key fingerprint through `incus exec`, calls node:add for both nodes
+at once and follows the Operations (token read from `gateway.env`, never printed). Both succeeded:
+
+| Node | SSH step ends | First heartbeat | Call to end |
+| --- | --- | --- | --- |
+| app-dev | 3.0 s | 4.0 s | 5.4 s |
+| app-prod | 3.2 s | 4.2 s | 5.4 s |
+
+- The SSH step copied the Gateway's agent (`agent_copied: true`, version `a2ead1426b57`) and the node's NATS seed to
+  `/etc/orbit/nats.nkey` (root, 0600). Both nodes are online with a NATS key and a seal key.
+- `node.setup` closed root login: `ssh root@10.232.2.1x` answers `Permission denied (publickey)`; `orbit` logs in by key and
+  `sudo -n` works; `sshd -T` shows `permitrootlogin no`.
+- The first heartbeat comes 1 s after the SSH step: node.add polls once a second.
+
+Roles (`/root/proof-roles.py`): `role.add app-dev` and `app-prod` fail at the Instance image: `the image build container has
+no network`. `node/scripts/instance-image.sh` waits for `getent hosts archive.ubuntu.com` inside a third-level container, and
+this fleet has no DNS at any level (4401 itself cannot resolve; egress is the proxy only, `raw.dnsmasq: no-resolv` as in
+2454). Open: DNS for the inner fleet, or an image step that needs only the proxy. Earlier failures, fixed in the fleet above:
+the proxy route, nested AppArmor and the btrfs pool mounts.
 
 ## Work Instances
 
