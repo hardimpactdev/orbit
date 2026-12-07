@@ -16,7 +16,7 @@ description: "Create a Route and publish it through the node's web proxy."
   - `domain`: required fleet-unique hostname (at most 253 characters, normalized to lowercase), such as `acme-dev.orbit`.
   - `publication`: optional, `private` (default) or `public`.
   - Choose one target shape:
-    - **Instance app Route**: `instance_id` (required) and optional `web_root` (normalized relative path inside the checkout, such as `docs/public`).
+    - **Instance app Route**: `instance_id` (required). The Instance must be `active` and its Project must serve web pages. The Route forwards to the Instance's FrankenPHP on port 8080 at its container address; `web_root` is refused, because that FrankenPHP serves the Instance's own root.
     - **Private custom proxy**: `node_id` (required) with either `upstream` (`http://` or `https://` URL) or `process_id`.
     - **Public custom proxy**: `publication: "public"` with `process_id` (required) and optional `ingress_node_id`.
 - **Execution**:
@@ -52,10 +52,10 @@ Every mutating Route Operation (`route.create`, `route.destroy`, `route.target_s
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The named Instance, node, or Process does not exist. |
-| `409` | `route.target_conflict` | Another Route already serves this domain or conflicts with the target. |
+| `409` | `route.target_conflict` | Another Route already serves this domain, or the target Instance serves no web pages. |
 | `409` | `route.publication_held` | Another Route change already holds the serving node. |
 | `409` | `route.executor_unavailable` | The serving node's agent is offline or missing Route support. |
 | `422` | `validation_failed` | One or more fields are invalid or conflicting target fields were combined. |
 | `422` | `route.upstream_invalid` | `upstream` is not a valid `http` or `https` URL. |
-| `422` | `route.target_web_root_unsupported` | The target Instance cannot serve a custom `web_root`. |
+| `409` | `route.target_inactive` | The target Instance is not `active`. |
 | `500` | `internal` | Internal database error. |

@@ -183,10 +183,6 @@ This guide takes a Git repository from zero to a running development copy on an 
   </Step>
 
   <Step title="Attach a database or websocket app" titleSize="h2">
-    <Note>
-      [`instance:database:add`](/api/instance/database-add) and [`instance:websocket:add`](/api/instance/websocket-add) are still being built.
-    </Note>
-
     Instead of copying credentials by hand into `.env`, attach managed services through the Gateway. The Gateway writes the environment keys into the Instance and never prints secret values in API responses.
 
     **Attach a database** with [`instance:database:add`](/api/instance/database-add) (MCP tool: `instance-database-add`):

@@ -124,10 +124,56 @@ pub fn list(conn: &Connection, after: Option<&str>, limit: usize) -> rusqlite::R
     stmt.query_map(params![after, limit as i64], row)?.collect()
 }
 
-/// The Instances that attach an app. The instance family records attachments
-/// (instance:websocket:add); until it does, none exist.
-pub fn attached_instance_ids(_conn: &Connection, _app: i64) -> rusqlite::Result<Vec<i64>> {
-    Ok(Vec::new())
+/// The Instances that attach an app (`instance:websocket:add`), by id.
+pub fn attached_instance_ids(conn: &Connection, app: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT instance_id FROM websocket_app_targets WHERE websocket_app_id = ?1 ORDER BY instance_id",
+    )?;
+    stmt.query_map([app], |r| r.get(0))?.collect()
+}
+
+/// The app an Instance attaches; an Instance holds at most one.
+pub fn target(conn: &Connection, instance_id: i64) -> rusqlite::Result<Option<App>> {
+    conn.query_row(
+        &format!(
+            "SELECT {} FROM websocket_app_targets t JOIN websocket_apps a ON a.id = t.websocket_app_id
+             WHERE t.instance_id = ?1",
+            COLUMNS
+                .split(", ")
+                .map(|c| format!("a.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        [instance_id],
+        row,
+    )
+    .optional()
+}
+
+/// Records the Instance's app, replacing the one it held.
+pub fn set_target(
+    conn: &Connection,
+    instance_id: i64,
+    app: i64,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO websocket_app_targets (instance_id, websocket_app_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT (instance_id) DO UPDATE SET
+             websocket_app_id = excluded.websocket_app_id, updated_at = excluded.updated_at",
+        params![instance_id, app, now],
+    )?;
+    Ok(())
+}
+
+/// Removes the Instance's attachment of `app`. Returns false when it held another app or none.
+pub fn delete_target(conn: &Connection, instance_id: i64, app: i64) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM websocket_app_targets WHERE instance_id = ?1 AND websocket_app_id = ?2",
+        params![instance_id, app],
+    )?;
+    Ok(n > 0)
 }
 
 /// The whole registry as Reverb loads it, with secrets (Orbit's `WebSocketRegistry::snapshot`).

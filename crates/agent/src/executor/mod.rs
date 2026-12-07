@@ -62,6 +62,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
             schedules::install_instance_definitions_action(ctx, &req.params)
         }
+        action::INSTANCE_CONNECTION_ENVIRONMENT => {
+            instance::connection_environment(ctx, &req.params)
+        }
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {
@@ -118,11 +121,11 @@ pub async fn run(client: async_nats::Client, subject: String, ctx: Context) -> a
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn ctx() -> Context {
+    pub(crate) fn ctx() -> Context {
         Context {
             started_at: Utc::now(),
             agent_unit: "next-agent.service".into(),

@@ -39,8 +39,60 @@ async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
     call(s, Method::POST, I, Some(body)).await
 }
 
+/// Records Project `slug` of `kind` with an Instance on `node` in `status`, as a finished create leaves it, with the
+/// container address 10.253.0.20. Answers its id.
+pub(crate) fn instance_on(
+    s: &crate::AppState,
+    node: &str,
+    slug: &str,
+    kind: &str,
+    status: &str,
+) -> i64 {
+    let conn = s.db.lock().unwrap();
+    let f = crate::db::projects::ProjectFields {
+        name: slug.into(),
+        slug: slug.into(),
+        code: slug.to_uppercase()[..3].into(),
+        kind: kind.into(),
+        repository_url: Some(format!("https://github.com/a/{slug}")),
+        repository_identity: Some(format!("github.com/a/{slug}")),
+        source_access: "github_app".into(),
+        default_branch: Some("main".into()),
+        root: Some("public".into()),
+        node: None,
+    };
+    let p = crate::db::projects::insert_project(&conn, &f, Utc::now()).unwrap();
+    let i = idb::insert(
+        &conn,
+        &idb::NewInstance {
+            project_id: p.id,
+            node: node.into(),
+            name: "default".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::from_iter([("APP_KEY".into(), json!("k"))]),
+        },
+        Utc::now(),
+    )
+    .unwrap();
+    idb::set_container(
+        &conn,
+        i.id,
+        "instance-1",
+        "10.253.0.20",
+        "main",
+        "abc1234",
+        Utc::now(),
+    )
+    .unwrap();
+    idb::set_status(&conn, i.id, status, Utc::now()).unwrap();
+    i.id
+}
+
 /// Waits for the Operation's job to end (it fails: no node answers).
-async fn settle(s: &TestState, op: &Value) {
+pub(crate) async fn settle(s: &TestState, op: &Value) {
     let id = op["id"].as_str().unwrap();
     for _ in 0..100 {
         let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
@@ -380,4 +432,69 @@ fn default_names_resolve() {
     assert_eq!(resolve_name(&p, "trunk"), "default");
     assert_eq!(resolve_name(&p, "default"), "default");
     assert_eq!(resolve_name(&p, "x"), "x");
+}
+
+#[tokio::test]
+async fn create_reserves_the_instance_route_with_its_domain() {
+    let s = state().await;
+    nodes(&s);
+    project(&s, "shop", "laravel-app").await;
+    project(&s, "pkg", "laravel-package").await;
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default", "domain": "shop.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &body["data"]).await;
+    let routes = crate::db::routes::for_instance(&s.db.lock().unwrap(), id).unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].domain, "shop.orbit");
+    assert_eq!(routes[0].publication, "private");
+    assert_eq!(routes[0].node, "dev");
+    // No node answered: the create failed and could not withdraw the Route either, so it stays reserved.
+    let (_, op) = call(
+        &s,
+        Method::GET,
+        &format!(
+            "/api/v1/operations/{}",
+            body["data"]["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert!(
+        op["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("withdrawing the Route also failed"),
+        "{op}"
+    );
+
+    // A domain another Route holds refuses the create and records no Instance.
+    project(&s, "blog", "laravel-app").await;
+    let (status, body) = create(
+        &s,
+        json!({"project": "blog", "node": "dev", "name": "default", "domain": "shop.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "route.target_conflict");
+    let blog = crate::db::projects::get_project(&s.db.lock().unwrap(), "blog")
+        .unwrap()
+        .unwrap();
+    assert!(
+        idb::by_name(&s.db.lock().unwrap(), blog.id, "default")
+            .unwrap()
+            .is_none()
+    );
+
+    // A package serves no pages, so it gets no Route.
+    let (status, body) = create(
+        &s,
+        json!({"project": "pkg", "node": "dev", "name": "default", "domain": "pkg.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }

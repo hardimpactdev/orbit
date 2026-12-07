@@ -196,6 +196,25 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX processes_node_name ON processes (node, name) WHERE instance_id IS NULL;
     CREATE UNIQUE INDEX processes_instance_name ON processes (instance_id, name)
         WHERE instance_id IS NOT NULL;",
+    // What an Instance attaches (Orbit's `database_connection_targets` and `websocket_app_targets`): a database under a
+    // key prefix, and at most one websocket app. A destroyed Instance takes its attachments along; an attached database
+    // or app cannot go.
+    "CREATE TABLE database_connection_targets (
+        instance_id            INTEGER NOT NULL REFERENCES instances (id) ON DELETE CASCADE,
+        prefix                 TEXT NOT NULL,
+        database_connection_id INTEGER NOT NULL REFERENCES database_connections (id),
+        created_at             TEXT NOT NULL,
+        updated_at             TEXT NOT NULL,
+        PRIMARY KEY (instance_id, prefix)
+    );
+    CREATE INDEX database_connection_targets_connection ON database_connection_targets (database_connection_id);
+    CREATE TABLE websocket_app_targets (
+        instance_id      INTEGER PRIMARY KEY REFERENCES instances (id) ON DELETE CASCADE,
+        websocket_app_id INTEGER NOT NULL REFERENCES websocket_apps (id),
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL
+    );
+    CREATE INDEX websocket_app_targets_app ON websocket_app_targets (websocket_app_id);",
 ];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {

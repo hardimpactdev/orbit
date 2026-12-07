@@ -2,19 +2,18 @@
 title: "instance:websocket:remove"
 sidebarTitle: "instance:websocket:remove"
 openapi: "/openapi.json DELETE /api/v1/instances/{instance}/websocket-apps/{websocket_app}"
-description: "Detach a WebSocket app from an Instance and clear its Reverb keys."
+description: "Detach a WebSocket app from an Instance and remove its Reverb keys from the Instance's .env."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Requirements**: The Instance holds this app, the Instance is `active`, its node is online, and no other change of the Instance is running.
 - **Execution**:
-  - Detaches the WebSocket app from the Instance, removes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` from its stored environment and `.env`, and keeps all other environment keys intact.
-  - Returns HTTP `200 OK` with the cleared key names and change status.
+  1. Starts an `instance.websocket_remove` Operation and answers HTTP `202 Accepted`.
+  2. The node removes each of the seven keys' lines that is exactly what Orbit wrote, so the app's secret does not stay in the file. A line someone changed stays and is reported under `kept`. When `.env` changed, Laravel's cached configuration goes and the running units restart.
+  3. After the node answers, the Gateway deletes the attachment and the stored keys. The app stays registered.
+- **Result**: the same fields as [`instance:websocket:add`](/api/instance/websocket-add), with `operation` `detach`.
 
 ## Flow
 
@@ -27,4 +26,6 @@ description: "Detach a WebSocket app from an Instance and clear its Reverb keys.
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `404` | `websocket.attachment_missing` | This WebSocket app is not attached to the Instance. |
+| `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
+| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
 | `500` | `internal` | Internal database error. |

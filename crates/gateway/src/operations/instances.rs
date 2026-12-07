@@ -2,8 +2,10 @@
 //! sends one order per phase:
 //!
 //! - `instance.create`: `instance.create` (the container and its checkout), `instance.run_steps` (the Project's setup
-//!   steps), `instance.start` (FrankenPHP and the Project processes) and, for the Project's default, `instance.seed`.
-//! - `instance.destroy`: `instance.destroy`, then the record goes.
+//!   steps), `instance.start` (FrankenPHP and the Project processes), the Instance's Route (`route.caddy_converge`) and,
+//!   for the Project's default, `instance.seed`. A failed create withdraws the Route.
+//! - `instance.destroy`: the Instance's Routes go from the node's Caddy (`route.caddy_converge`), then `instance.destroy`,
+//!   then the records go; its attachments go with it.
 //!
 //! A failed Operation leaves the Instance `failed`, to destroy and create again.
 
@@ -14,12 +16,16 @@ use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
 use super::{JobResult, db_err, require_online, send_action};
+use std::collections::BTreeSet;
+
+use super::attach;
 use crate::{
     AppState,
     db::{
         Operation,
         instances::{self as idb, Instance, status},
         projects::{self as pdb, Project},
+        routes as rdb,
     },
 };
 
@@ -55,7 +61,12 @@ pub fn application(i: &Instance, p: &Project) -> String {
 
 /// Whether the Project serves web pages: every repository type but a package.
 pub fn serves_web(p: &Project) -> bool {
-    !matches!(p.kind.as_str(), "laravel-package" | "node-package")
+    serves_web_kind(&p.kind)
+}
+
+/// [`serves_web`] by the Project's type.
+pub fn serves_web_kind(kind: &str) -> bool {
+    !matches!(kind, "laravel-package" | "node-package")
 }
 
 fn load(state: &AppState, id: i64) -> Result<(Instance, Project), String> {
@@ -111,28 +122,81 @@ pub fn render_env(values: &Map<String, Value>) -> String {
     entries.sort_by_key(|(k, _)| *k);
     let mut out = String::new();
     for (k, v) in entries {
-        let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
-        if v.contains([' ', '#', '"', '\'', '$', '\\', '\n']) {
-            let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
-            out.push_str(&format!("{k}=\"{escaped}\"\n"));
-        } else {
-            out.push_str(&format!("{k}={v}\n"));
-        }
+        out.push_str(&format!("{k}={}\n", render_value(v)));
     }
     out
 }
 
+/// One value as its `.env` line holds it after `=`: bare, or double-quoted with `\` and `"` escaped where phpdotenv
+/// would otherwise read it differently. A secret.
+pub fn render_value(v: &Value) -> String {
+    let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    if v.contains([' ', '#', '"', '\'', '$', '\\', '\n']) {
+        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        v
+    }
+}
+
+/// What a copy's `.env` merge needs from its default: its domain and what it attaches.
+#[derive(Debug, Default)]
+pub struct SeedSource {
+    pub domain: Option<String>,
+    /// The key prefixes of the default's attached databases.
+    pub prefixes: Vec<String>,
+    /// Whether the default attaches a websocket app.
+    pub websocket: bool,
+}
+
+impl SeedSource {
+    pub fn read(conn: &rusqlite::Connection, default: &Instance) -> rusqlite::Result<Self> {
+        Ok(Self {
+            domain: default.domain.clone(),
+            prefixes: crate::db::databases::targets(conn, default.id)?
+                .into_iter()
+                .map(|t| t.prefix)
+                .collect(),
+            websocket: crate::db::websockets::target(conn, default.id)?.is_some(),
+        })
+    }
+
+    /// Orbit's seed merge lists (`gw:families/instance/alias_intents/attachments.rs`, `seed_merge`): a copy drops every
+    /// key of its default's attachments, and the values of their credentials may not reach it under any key. Omega has no
+    /// shared attachments and only PostgreSQL, so every attachment counts and its database name is guarded too.
+    pub fn drop_and_guard(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut drop = BTreeSet::new();
+        let mut guard = BTreeSet::new();
+        for prefix in &self.prefixes {
+            let key = |suffix: &str| format!("{prefix}_{suffix}");
+            drop.extend(
+                attach::DATABASE_SUFFIXES
+                    .iter()
+                    .chain(&["URL"])
+                    .map(|s| key(s)),
+            );
+            guard.extend(["USERNAME", "PASSWORD", "DATABASE"].map(key));
+        }
+        if self.websocket {
+            drop.extend(attach::REVERB_KEYS.map(str::to_owned));
+            guard.insert("REVERB_APP_SECRET".to_owned());
+        }
+        (drop, guard)
+    }
+}
+
 /// The names the node merges the render with (Orbit's `cloneKeys`): the Instance owns every key the Gateway renders; a
-/// copy's values that name its default's domain move to its own. No attachment exists yet, so nothing is dropped or
-/// guarded; instance:database:add adds the default's connection keys here.
-pub fn merge_names(i: &Instance, default_domain: Option<String>) -> Value {
+/// copy drops and guards its default's attachment keys, and its values that name its default's domain move to its own.
+pub fn merge_names(i: &Instance, source: Option<&SeedSource>) -> Value {
+    let (drop, guard) = source.map(SeedSource::drop_and_guard).unwrap_or_default();
+    let from: Vec<&String> = source.and_then(|s| s.domain.as_ref()).into_iter().collect();
     let mut own: Vec<_> = i.environment.keys().collect();
     own.sort();
     json!({
         "own": own,
-        "drop": [],
-        "guard": [],
-        "hosts": {"from": default_domain.into_iter().collect::<Vec<_>>(), "to": i.domain},
+        "drop": drop,
+        "guard": guard,
+        "hosts": {"from": from, "to": i.domain},
     })
 }
 
@@ -140,15 +204,77 @@ pub fn merge_names(i: &Instance, default_domain: Option<String>) -> Value {
 /// default. Every phase's seconds go into the result.
 pub async fn create(state: AppState, id: i64) -> JobResult {
     let res = create_phases(&state, id).await;
-    let now = Utc::now();
-    let conn = state.db.lock().unwrap();
     let next = if res.is_ok() {
         status::ACTIVE
     } else {
         status::FAILED
     };
-    idb::set_status(&conn, id, next, now).map_err(db_err)?;
-    res
+    idb::set_status(&state.db.lock().unwrap(), id, next, Utc::now()).map_err(db_err)?;
+    match res {
+        Ok(out) => Ok(out),
+        // As Orbit: a failed create withdraws the Instance's Route; the record stays for the destroy.
+        Err(e) => match withdraw_routes(&state, id, false).await {
+            Ok(()) => Err(e),
+            Err(w) => Err(format!("{e}; withdrawing the Route also failed: {w}")),
+        },
+    }
+}
+
+/// Marks the Instance's pending Routes active and renders the node's Caddy. Answers the Instance's own domain, if any.
+async fn publish_routes(state: &AppState, i: &Instance) -> Result<Option<String>, String> {
+    let ids: Vec<i64> = {
+        let conn = state.db.lock().unwrap();
+        rdb::for_instance(&conn, i.id)
+            .map_err(db_err)?
+            .into_iter()
+            .filter(|r| r.status == "pending")
+            .map(|r| r.id)
+            .collect()
+    };
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    crate::api::routes::converge(state, &i.node, None)
+        .await
+        .map_err(|e| format!("route: {e}"))?;
+    let conn = state.db.lock().unwrap();
+    for id in ids {
+        rdb::set_status(&conn, id, "active", Utc::now()).map_err(db_err)?;
+    }
+    Ok(i.domain.clone())
+}
+
+/// Takes the Instance's Routes off its node's Caddy: `failed` after a failed create, so the domain stays reserved for the
+/// destroy, and deleted when the Instance goes. A failed converge leaves each Route as it was.
+async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
+    let (node, routes) = {
+        let conn = state.db.lock().unwrap();
+        let Some(i) = idb::get(&conn, id).map_err(db_err)? else {
+            return Ok(());
+        };
+        (i.node, rdb::for_instance(&conn, id).map_err(db_err)?)
+    };
+    if routes.is_empty() {
+        return Ok(());
+    }
+    require_online(state, &node)?;
+    {
+        let conn = state.db.lock().unwrap();
+        for r in &routes {
+            rdb::set_status(&conn, r.id, "removing", Utc::now()).map_err(db_err)?;
+        }
+    }
+    let res = crate::api::routes::converge(state, &node, None).await;
+    let conn = state.db.lock().unwrap();
+    for r in &routes {
+        match (&res, delete) {
+            (Ok(_), true) => rdb::delete(&conn, r.id),
+            (Ok(_), false) => rdb::set_status(&conn, r.id, "failed", Utc::now()),
+            (Err(_), _) => rdb::set_status(&conn, r.id, &r.status, Utc::now()),
+        }
+        .map_err(db_err)?;
+    }
+    res.map(|_| ()).map_err(|e| format!("route: {e}"))
 }
 
 async fn create_phases(state: &AppState, id: i64) -> JobResult {
@@ -156,14 +282,15 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
     let mut phases = Map::new();
     let (i, p) = load(state, id)?;
     require_online(state, &i.node)?;
-    let mut default_domain = None;
+    let mut seed_source = None;
     let source = match i.source_instance_id {
         None => Value::Null,
         Some(src) => {
-            let d = idb::get(&state.db.lock().unwrap(), src)
+            let conn = state.db.lock().unwrap();
+            let d = idb::get(&conn, src)
                 .map_err(db_err)?
                 .ok_or("the default Instance was removed")?;
-            default_domain.clone_from(&d.domain);
+            seed_source = Some(SeedSource::read(&conn, &d).map_err(db_err)?);
             let snapshot = d
                 .seed_snapshot
                 .ok_or("instance.default_seed_missing: the default has no seed")?;
@@ -177,7 +304,7 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         "branch": i.branch,
         "source": source,
         "application": app,
-        "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, default_domain)},
+        "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
     });
     let t = Instant::now();
     let made = send_action(state, &i.node, action::INSTANCE_CREATE, params)
@@ -224,8 +351,6 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         phases.insert("run_steps".into(), json!(secs(t)));
     }
 
-    // Check point: the route family publishes the Instance's Route (`domain`) and instance:database:add attaches its
-    // database before the start; both write their keys into `.env`.
     let t = Instant::now();
     let web = (serves_web(&p))
         .then(|| web_root(&i, &p))
@@ -240,6 +365,13 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
     .await
     .map_err(|e| format!("start: {e}"))?;
     phases.insert("start".into(), json!(secs(t)));
+
+    // The Instance's own Route, reserved at admission, goes live now that FrankenPHP answers.
+    let t = Instant::now();
+    let route = publish_routes(state, &i).await?;
+    if route.is_some() {
+        phases.insert("route".into(), json!(secs(t)));
+    }
 
     let mut seed = Value::Null;
     if i.is_default() {
@@ -273,6 +405,7 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         "from": made["from"],
         "seed": seed,
         "units": started_units["units"],
+        "route": route,
         "phases": phases,
         "node_seconds": made["seconds"],
         "seconds": secs(started),
@@ -285,8 +418,9 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
         let (i, _) = load(&state, id)?;
         require_online(&state, &i.node)?;
-        // Check point: the route family withdraws the Instance's Routes and instance:database:remove detaches its
-        // database here, before the container goes.
+        // The Routes go first, so Caddy never proxies to a container that is gone. The attachments go with the record:
+        // the container and its `.env` go too.
+        withdraw_routes(&state, id, true).await?;
         send_action(
             &state,
             &i.node,
@@ -402,11 +536,56 @@ mod tests {
         let mut i = instance(None);
         i.environment = values;
         i.domain = Some("feature.shop.orbit".into());
-        let names = merge_names(&i, Some("shop.orbit".into()));
+        let source = SeedSource {
+            domain: Some("shop.orbit".into()),
+            ..Default::default()
+        };
+        let names = merge_names(&i, Some(&source));
         assert_eq!(names["own"], json!(["APP_KEY", "APP_NAME", "Q"]));
+        assert_eq!(names["drop"], json!([]));
         assert_eq!(
             names["hosts"],
             json!({"from": ["shop.orbit"], "to": "feature.shop.orbit"})
+        );
+        assert_eq!(merge_names(&i, None)["hosts"]["from"], json!([]));
+    }
+
+    // Ported from Orbit's `seed_merge` rules: the default's attachment keys are dropped and its credentials guarded.
+    #[test]
+    fn a_copy_drops_and_guards_its_defaults_attachment_keys() {
+        let source = SeedSource {
+            domain: None,
+            prefixes: vec!["DB".into(), "REPORTING".into()],
+            websocket: true,
+        };
+        let (drop, guard) = source.drop_and_guard();
+        for key in [
+            "DB_CONNECTION",
+            "DB_HOST",
+            "DB_PORT",
+            "DB_DATABASE",
+            "DB_USERNAME",
+            "DB_PASSWORD",
+            "DB_URL",
+            "REPORTING_HOST",
+            "BROADCAST_CONNECTION",
+            "REVERB_APP_SECRET",
+            "REVERB_HOST",
+        ] {
+            assert!(drop.contains(key), "{key}");
+        }
+        assert_eq!(drop.len(), 7 + 7 + 7);
+        assert_eq!(
+            guard.into_iter().collect::<Vec<_>>(),
+            [
+                "DB_DATABASE",
+                "DB_PASSWORD",
+                "DB_USERNAME",
+                "REPORTING_DATABASE",
+                "REPORTING_PASSWORD",
+                "REPORTING_USERNAME",
+                "REVERB_APP_SECRET"
+            ]
         );
     }
 

@@ -2,21 +2,21 @@
 title: "instance:database:remove"
 sidebarTitle: "instance:database:remove"
 openapi: "/openapi.json DELETE /api/v1/instances/{instance}/database-connections/{database_connection}"
-description: "Detach a database connection from an Instance and clear its environment keys."
+description: "Detach a database connection from an Instance and remove its keys from the Instance's .env."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body** (optional):
   - `prefix`: uppercase environment key prefix matching `^[A-Z][A-Z0-9_]{0,31}$`. Defaults to `DB`.
+- **Requirements**: The Instance attaches this database under the prefix, the Instance is `active`, its node is online, and no other change of the Instance is running.
 - **Execution**:
-  - Detaches the database connection from the Instance, removes the `<PREFIX>_*` keys from its stored environment and `.env`, and leaves all other environment keys intact.
-  - Returns HTTP `200 OK` with the cleared key names and change status.
+  1. Starts an `instance.database_remove` Operation and answers HTTP `202 Accepted`.
+  2. The node removes each `<PREFIX>_*` line that is exactly what Orbit wrote. A line someone changed by hand, or one that holds a `${...}` reference, stays and is reported under `kept`. Every other line stays.
+  3. The container's path to the server goes unless another attachment of the Instance uses the same server. When `.env` changed, Laravel's cached configuration goes and the Instance's running units restart.
+  4. After the node answers, the Gateway deletes the attachment and the stored keys. The database itself stays.
+- **Result**: the same fields as [`instance:database:add`](/api/instance/database-add), with `operation` `detach` and the node's `removed` and `kept` key names.
 
 ## Flow
 
@@ -27,6 +27,9 @@ description: "Detach a database connection from an Instance and clear its enviro
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | The Instance or database connection attachment does not exist. |
+| `404` | `not_found` | The Instance or database connection does not exist. |
+| `404` | `database.attachment_missing` | The Instance does not attach this database under the prefix. |
+| `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
+| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
 | `422` | `validation_failed` | `prefix` is invalid. |
 | `500` | `internal` | Internal database error. |

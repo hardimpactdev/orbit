@@ -206,6 +206,20 @@ pub fn set_seed(
     Ok(())
 }
 
+/// Replaces the Instance's stored `.env` values.
+pub fn set_environment(
+    conn: &Connection,
+    id: i64,
+    environment: &Map<String, Value>,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE instances SET environment = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, Value::Object(environment.clone()).to_string(), now],
+    )?;
+    Ok(())
+}
+
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM instances WHERE id = ?1", [id])?;
     Ok(())

@@ -4,6 +4,7 @@
 //! its container comes from the Instance image and becomes the Project's seed. Every other Instance is a copy of the
 //! default's seed on the default's node. Creates and destroys run as Operations (202).
 
+mod attachments;
 mod setup_steps;
 
 use std::io::Read as _;
@@ -25,9 +26,10 @@ use crate::{
         self,
         instances::{self as idb, DEFAULT, Instance, NewInstance, status},
         projects::{self as pdb, Project},
+        routes::{self as rdb, NewRoute},
     },
     operations::{
-        self,
+        self, attach,
         instances::{self as ops, DEVELOPMENT, WORKSPACE},
     },
 };
@@ -40,6 +42,7 @@ pub fn routes(route: &mut Router) {
     route.get("/instances/{instance}", show);
     route.delete("/instances/{instance}", destroy);
     setup_steps::routes(route);
+    attachments::routes(route);
 }
 
 /// The Instance as the API shows it. Its `.env` values never show.
@@ -343,7 +346,40 @@ async fn create(
             source_instance_id: default.as_ref().map(|d| d.id),
             environment: environment(&p, c.domain.as_deref(), default.as_ref())?,
         };
-        idb::insert(&conn, &new, Utc::now())?
+        // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
+        // goes live once the Instance serves.
+        let tx = conn.unchecked_transaction()?;
+        let instance = idb::insert(&tx, &new, Utc::now())?;
+        if let Some(domain) = &c.domain {
+            let suffix = format!(".{}", state.domain_suffix);
+            let route = NewRoute {
+                domain: domain.clone(),
+                publication: if domain.ends_with(&suffix) {
+                    "private"
+                } else {
+                    "public"
+                }
+                .into(),
+                node: instance.node.clone(),
+                instance_id: Some(instance.id),
+                web_root: None,
+                upstream: None,
+            };
+            if !ops::serves_web(&p) {
+                return Err(ApiError::validation(format!(
+                    "domain: project {} serves no web pages, so its Instances have no Route",
+                    p.slug
+                )));
+            }
+            if rdb::insert(&tx, &route, Utc::now())?.is_none() {
+                return Err(ApiError::conflict(
+                    "route.target_conflict",
+                    format!("another Route already serves {domain}"),
+                ));
+            }
+        }
+        tx.commit()?;
+        instance
     };
     let id = instance.id;
     let input = json!({"instance_id": id, "project": c.project, "name": instance.name});
@@ -424,7 +460,14 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         let i = find(&conn, &id)?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
-            || idb::busy(&conn, i.id, &[ops::CREATE, ops::DESTROY])?
+            || idb::busy(
+                &conn,
+                i.id,
+                &[ops::CREATE, ops::DESTROY]
+                    .into_iter()
+                    .chain(attach::kind::ALL)
+                    .collect::<Vec<_>>(),
+            )?
         {
             return Err(ApiError::conflict(
                 "operation.target_busy",
@@ -452,4 +495,4 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

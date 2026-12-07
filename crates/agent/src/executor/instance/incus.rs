@@ -8,6 +8,11 @@ use serde_json::Value;
 
 /// Runs `argv` under `timeout <secs>`, with `stdin` as its input, and returns its standard output.
 pub fn run(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+    run_bytes(secs, argv, stdin).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// [`run`], with the standard output's bytes as they came.
+pub fn run_bytes(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let label = match argv {
         [program, verb, ..] if !verb.starts_with('-') => format!("{program} {verb}"),
         [program, ..] => (*program).to_owned(),
@@ -36,7 +41,7 @@ pub fn run(secs: u64, argv: &[&str], stdin: Option<&[u8]>) -> Result<String, Str
         .map_err(|e| format!("{label}: {e}"))?;
     if out.status.success() {
         written.map_err(|e| format!("{label}: write input: {e}"))?;
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        return Ok(out.stdout);
     }
     if out.status.code() == Some(124) {
         return Err(format!("{label} did not finish within {secs}s"));

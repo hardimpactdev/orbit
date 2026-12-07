@@ -2,23 +2,22 @@
 title: "instance:websocket:add"
 sidebarTitle: "instance:websocket:add"
 openapi: "/openapi.json PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}"
-description: "Attach a WebSocket app to an Instance and write its Reverb credentials."
+description: "Attach a WebSocket app to an Instance and write its Reverb keys into the Instance's .env."
 ---
-
-<Note>
-  This endpoint is being built.
-</Note>
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body** (optional):
-  - `public`: when `true`, publishes the app's Pusher paths on the Instance's existing public app Route and sets `REVERB_HOST` to that Route's domain (`REVERB_PORT=443`). When `false`, uses the private `reverb.orbit` endpoint (`REVERB_PORT=8443`). Omitting `public` preserves a same-app public selection.
+- **Request body**: none.
+- **Requirements**: The app is not the reserved `gateway` app, the Instance is `active`, its node is online, and no other change of the Instance is running.
 - **Execution**:
-  - Attaches the WebSocket app to the Instance (replacing any previously attached app) and writes `BROADCAST_CONNECTION`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` into the Instance's stored environment and `.env`.
-  - When `public` is `true`, verifies there are no conflicting `/app` or `/apps` routes and updates the serving node's Caddy configuration.
-  - Returns HTTP `200 OK` with the key names written and change status. Secret values are never returned.
-  - The reserved `gateway` app cannot be attached (`409` `websocket.app_reserved`).
+  1. Builds the seven keys `BROADCAST_CONNECTION=reverb`, `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST=reverb.<suffix>` (the Gateway's domain suffix, such as `reverb.orbit`), `REVERB_PORT=8443` and `REVERB_SCHEME=https`.
+  2. When the Instance already holds this app with the same stored values, answers HTTP `200 OK` with `changed: false` and `code: websocket.attachment_unchanged`.
+  3. Otherwise starts an `instance.websocket_add` Operation and answers HTTP `202 Accepted`. The node writes the keys into `.env` in place, removes Laravel's cached configuration and restarts the Instance's running units. An Instance holds one app, so adding another app replaces the first one's values.
+  4. After the node wrote `.env`, the Gateway records the attachment and stores the keys.
+- **Result**: `instance_id`, `name`, `keys`, `operation` (`attach`), `changed`, `key_count` and the node's report of key names. Values never appear.
+
+Omega's websocket role has no private Reverb listener on port 8443 yet, so the keys point where Orbit's would, but an Instance cannot reach Reverb through them yet. Publishing an app on a public Route (Orbit's `public`) is not supported.
 
 ## Flow
 
@@ -31,5 +30,6 @@ description: "Attach a WebSocket app to an Instance and write its Reverb credent
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Instance or WebSocket app does not exist. |
 | `409` | `websocket.app_reserved` | The reserved `gateway` WebSocket app cannot be attached to an Instance. |
-| `422` | `validation_failed` | `public` is not a boolean or the JSON body is invalid. |
+| `409` | `env.owner_unavailable` | The Instance is not `active`, or its node is offline. |
+| `409` | `instance.lifecycle_busy` | Another create, destroy or attach change of the Instance is running. |
 | `500` | `internal` | Internal database error. |

@@ -1,6 +1,7 @@
 //! Operations: recorded, async units of work. A start records the Operation as `running`,
 //! spawns its job and returns at once; the job's outcome finishes it.
 
+pub mod attach;
 pub mod instances;
 
 use std::{future::Future, time::Duration};
@@ -28,6 +29,9 @@ pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// timeout before it starts it again.
 pub const PROCESS_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// How long the Gateway waits for `instance.connection_environment`: a device change, a `.env` edit and unit restarts.
+pub const ATTACH_ACTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
@@ -42,6 +46,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::PROCESS_STOP
         | action::PROCESS_RESTART
         | action::PROCESS_DESTROY => PROCESS_ACTION_TIMEOUT,
+        // Restarting the Instance's units may take up to 2 minutes.
+        action::INSTANCE_CONNECTION_ENVIRONMENT => ATTACH_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }

@@ -8,9 +8,13 @@
 //! - `instance.start`: FrankenPHP and the development Project processes as units in the container, started.
 //! - `instance.seed`: the default's `seed-<commit>` snapshot, taken with its units stopped; older seeds go.
 //! - `instance.destroy`: the container and the node's mirror of its repository.
+//! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
+//!   path to its server ([`attach`]).
 //!
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
+mod attach;
+mod dotenv;
 mod env;
 pub(super) mod incus;
 pub mod render;
@@ -26,6 +30,8 @@ use super::Context;
 use super::roles::{Settings, instances, runtime::Flavor};
 use incus::{query, run};
 use render::{Names, Process, Web};
+
+pub use attach::connection_environment;
 
 /// The workspace inside the container.
 const WORKSPACE: &str = instances::WORKSPACE;

@@ -2,12 +2,12 @@
 
 mod databases;
 mod gateway;
-mod instances;
+pub(crate) mod instances;
 mod nodes;
 mod operations;
 mod processes;
 mod projects;
-mod routes;
+pub(crate) mod routes;
 mod websockets;
 
 #[cfg(test)]

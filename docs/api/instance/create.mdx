@@ -18,7 +18,7 @@ description: "Create and start an Instance on a node."
   - `name`: required Instance name (1 to 63 lowercase letters, digits, or inner hyphens).
   - `branch`: optional Git branch name; defaults to the Project's `default_branch`.
   - `root`: optional relative web-root override; defaults to the Project's `root`.
-  - `domain`: optional Route domain (such as `app-dev.orbit`).
+  - `domain`: optional Route domain (such as `app-dev.orbit`). The create reserves a Route with this domain together with the Instance: a domain another Route holds is refused (`409` `route.target_conflict`), and a Project that serves no web pages takes none (`422`). The Route is `private` when the domain ends in the Gateway's domain suffix, else `public`. It goes live after the Instance starts; a failed create withdraws it from the node's web proxy and keeps the domain until the destroy.
   - `database_server`: optional database server name used to provision a database for the Instance before setup steps run.
 - **Execution**:
   1. Validates the request and checks that the Project, target node, and Instance name are eligible.

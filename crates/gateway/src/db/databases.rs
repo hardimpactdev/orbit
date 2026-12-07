@@ -261,10 +261,77 @@ pub fn set_database_status(
     Ok(())
 }
 
-/// How many Instances attach the database. The instance family records attachments
-/// (instance:database:add); until it does, none exist.
-pub fn instance_attachments(_conn: &Connection, _connection_id: i64) -> rusqlite::Result<i64> {
-    Ok(0)
+/// How many Instance attachments (`instance:database:add`) name the database.
+pub fn instance_attachments(conn: &Connection, connection_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM database_connection_targets WHERE database_connection_id = ?1",
+        [connection_id],
+        |r| r.get(0),
+    )
+}
+
+// ---- Instance attachments (Orbit's database_connection_targets) ----
+
+/// A database an Instance attaches under a key prefix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub prefix: String,
+    pub database: Database,
+}
+
+/// The Instance's attachments by prefix.
+pub fn targets(conn: &Connection, instance_id: i64) -> rusqlite::Result<Vec<Target>> {
+    let columns = DATABASE_COLUMNS
+        .split(", ")
+        .map(|c| format!("c.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The prefix comes last, so the database's columns keep the indices `database_row` reads.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {columns}, t.prefix FROM database_connection_targets t
+         JOIN database_connections c ON c.id = t.database_connection_id
+         WHERE t.instance_id = ?1 ORDER BY t.prefix"
+    ))?;
+    stmt.query_map([instance_id], |r| {
+        Ok(Target {
+            prefix: r.get(12)?,
+            database: database_row(r)?,
+        })
+    })?
+    .collect()
+}
+
+/// Records the attachment under `prefix`, replacing whatever the prefix named.
+pub fn set_target(
+    conn: &Connection,
+    instance_id: i64,
+    prefix: &str,
+    connection_id: i64,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO database_connection_targets (instance_id, prefix, database_connection_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT (instance_id, prefix) DO UPDATE SET
+             database_connection_id = excluded.database_connection_id, updated_at = excluded.updated_at",
+        params![instance_id, prefix, connection_id, now],
+    )?;
+    Ok(())
+}
+
+/// Removes the attachment of `connection_id` under `prefix`. Returns false when there was none.
+pub fn delete_target(
+    conn: &Connection,
+    instance_id: i64,
+    prefix: &str,
+    connection_id: i64,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM database_connection_targets
+         WHERE instance_id = ?1 AND prefix = ?2 AND database_connection_id = ?3",
+        params![instance_id, prefix, connection_id],
+    )?;
+    Ok(n > 0)
 }
 
 /// Deletes a database and (by cascade) its users.

@@ -122,20 +122,6 @@ pub fn valid_upstream(upstream: &str) -> bool {
     host_ok && port_ok && upstream.len() <= 253
 }
 
-/// A web root is a normalized relative path inside the checkout: never `.`, absolute, or `..`.
-pub fn valid_web_root(root: &str) -> bool {
-    !root.is_empty()
-        && root.len() <= 255
-        && root.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        })
-}
-
 fn domain_conflict(domain: &str) -> ApiError {
     ApiError::conflict(
         "route.target_conflict",
@@ -244,14 +230,14 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
                     "instance_id must be a positive integer",
                 ));
             }
-            if let Some(root) = &b.web_root
-                && !valid_web_root(root)
-            {
+            // Orbit's container site serves the container's FrankenPHP whatever the web root says; a Route that names
+            // another root would serve the wrong pages.
+            if b.web_root.is_some() {
                 return Err(ApiError::validation(
-                    "web_root must be a relative path inside the checkout, without . or ..",
+                    "web_root is not supported: an Instance's FrankenPHP serves the Instance's own root",
                 ));
             }
-            Ok(route(String::new(), Some(id), b.web_root.clone(), None))
+            Ok(route(String::new(), Some(id), None, None))
         }
         (Some(_), _, _) => Err(ApiError::validation(
             "instance_id cannot be combined with node or upstream",
@@ -286,6 +272,7 @@ async fn create(
     if let Some(id) = new.instance_id {
         let target = rdb::instance_target(&state.db.lock().unwrap(), id)?
             .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?;
+        servable(&target)?;
         new.node = target.node;
     }
     serving_node(&state, &new.node)?;
@@ -432,6 +419,23 @@ async fn target_set(
     Ok(accepted(op))
 }
 
+/// An app Route serves an active Instance whose Project serves web pages.
+fn servable(target: &rdb::InstanceTarget) -> ApiResult<()> {
+    if !target.active {
+        return Err(ApiError::conflict(
+            "route.target_inactive",
+            format!("instance {} is not active", target.id),
+        ));
+    }
+    if target.web_port.is_none() {
+        return Err(ApiError::conflict(
+            "route.target_conflict",
+            format!("instance {} serves no web pages", target.id),
+        ));
+    }
+    Ok(())
+}
+
 /// The target must be an active Instance of the Route's Project on the Route's node.
 fn check_target(state: &AppState, route: &Route, target: &rdb::InstanceTarget) -> ApiResult<()> {
     let Some(current) = route.instance_id else {
@@ -447,12 +451,7 @@ fn check_target(state: &AppState, route: &Route, target: &rdb::InstanceTarget) -
             format!("instance {} belongs to another Project", target.id),
         ));
     }
-    if !target.active {
-        return Err(ApiError::conflict(
-            "route.target_inactive",
-            format!("instance {} is not active", target.id),
-        ));
-    }
+    servable(target)?;
     if target.node != route.node {
         return Err(ApiError::conflict(
             "route.target_conflict",
@@ -503,21 +502,35 @@ async fn converge_node(
     Ok(accepted(op))
 }
 
-/// The site the agent renders for one Route.
-pub fn site(r: &Route) -> Result<Value, String> {
-    match &r.upstream {
-        Some(upstream) => Ok(json!({
-            "id": r.id, "domain": r.domain, "publication": r.publication, "upstream": upstream,
-        })),
-        None => Err(format!(
-            "route {} serves an Instance; app Routes are rendered once Instances exist",
-            r.id
-        )),
-    }
+/// The site the agent renders for one Route: a custom proxy's upstream, or the FrankenPHP port of the Instance an app
+/// Route serves (Orbit's container site: `<address>:8080` on the node's Instance bridge). `None` while that Instance has
+/// no container yet.
+pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Value>, String> {
+    let upstream = match (&r.upstream, r.instance_id) {
+        (Some(upstream), _) => upstream.clone(),
+        (None, Some(id)) => {
+            let t = target
+                .ok_or_else(|| format!("route {} serves instance {id}, which is gone", r.id))?;
+            let Some(address) = &t.address else {
+                return Ok(None);
+            };
+            let port = t.web_port.ok_or_else(|| {
+                format!(
+                    "route {} serves instance {id}, which serves no web pages",
+                    r.id
+                )
+            })?;
+            format!("http://{address}:{port}")
+        }
+        (None, None) => return Err(format!("route {} has no target", r.id)),
+    };
+    Ok(Some(json!({
+        "id": r.id, "domain": r.domain, "publication": r.publication, "upstream": upstream,
+    })))
 }
 
 /// Sends the node every Route it serves; `retarget` points one Route at another Instance.
-async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>) -> JobResult {
+pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>) -> JobResult {
     let sites = {
         let conn = state.db.lock().unwrap();
         let mut routes = rdb::served_on(&conn, node).map_err(db_err)?;
@@ -526,7 +539,15 @@ async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>) ->
                 r.instance_id = Some(instance);
             }
         }
-        routes.iter().map(site).collect::<Result<Vec<_>, _>>()?
+        let mut sites = Vec::with_capacity(routes.len());
+        for r in &routes {
+            let target = match r.instance_id {
+                Some(id) => rdb::instance_target(&conn, id).map_err(db_err)?,
+                None => None,
+            };
+            sites.extend(site(r, target.as_ref())?);
+        }
+        sites
     };
     operations::send_action(
         state,
@@ -592,14 +613,6 @@ mod tests {
             "http://[::1]x",
         ] {
             assert!(!valid_upstream(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn web_roots_stay_inside_the_checkout() {
-        assert!(valid_web_root("docs/public"));
-        for bad in ["", ".", "/abs", "a/../b", "a/", "a//b", "a b"] {
-            assert!(!valid_web_root(bad), "{bad:?}");
         }
     }
 
@@ -799,11 +812,65 @@ mod tests {
             updated_at: Utc::now(),
         };
         assert_eq!(
-            site(&r).unwrap(),
-            json!({"id": 4, "domain": "a.orbit", "publication": "private", "upstream": "http://127.0.0.1:9000"})
+            site(&r, None).unwrap(),
+            Some(
+                json!({"id": 4, "domain": "a.orbit", "publication": "private", "upstream": "http://127.0.0.1:9000"})
+            )
         );
+        // An app Route serves the Instance's FrankenPHP on its bridge address.
         r.upstream = None;
         r.instance_id = Some(1);
-        assert!(site(&r).is_err());
+        let mut t = rdb::InstanceTarget {
+            id: 1,
+            project_id: 1,
+            node: "web".into(),
+            active: true,
+            address: Some("10.253.0.20".into()),
+            domain: Some("a.orbit".into()),
+            web_port: Some(rdb::WEB_PORT),
+        };
+        assert_eq!(
+            site(&r, Some(&t)).unwrap().unwrap()["upstream"],
+            "http://10.253.0.20:8080"
+        );
+        // Not served before the container exists; refused when the Instance is gone or serves no web.
+        t.address = None;
+        assert_eq!(site(&r, Some(&t)).unwrap(), None);
+        assert!(site(&r, None).is_err());
+        t.address = Some("10.253.0.20".into());
+        t.web_port = None;
+        assert!(site(&r, Some(&t)).is_err());
+    }
+
+    #[tokio::test]
+    async fn app_routes_need_an_active_instance_that_serves_web() {
+        let s = state().await;
+        web_node(&s, "app-dev", true);
+        let id =
+            crate::api::instances::tests::instance_on(&s, "web", "shop", "laravel-app", "creating");
+        let (status, res) = post_route(&s, json!({"domain": "a.orbit", "instance_id": id})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(res["error"]["code"], "route.target_inactive");
+        let id = crate::api::instances::tests::instance_on(
+            &s,
+            "web",
+            "pkg",
+            "laravel-package",
+            "active",
+        );
+        let (_, res) = post_route(&s, json!({"domain": "b.orbit", "instance_id": id})).await;
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+        let id =
+            crate::api::instances::tests::instance_on(&s, "web", "app", "laravel-app", "active");
+        let (status, res) = post_route(
+            &s,
+            json!({"domain": "c.orbit", "instance_id": id, "web_root": "docs"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        let (status, res) = post_route(&s, json!({"domain": "c.orbit", "instance_id": id})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["node"], "web");
+        assert_eq!(res["data"]["input"]["instance_id"], id);
     }
 }

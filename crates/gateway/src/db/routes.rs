@@ -128,12 +128,46 @@ pub struct InstanceTarget {
     pub project_id: i64,
     pub node: String,
     pub active: bool,
+    /// The container's address on the node's Instance bridge, once the create made it.
+    pub address: Option<String>,
+    /// The Route domain the Instance was created with.
+    pub domain: Option<String>,
+    /// FrankenPHP's port in the container; none for a Project that serves no web pages.
+    pub web_port: Option<u16>,
 }
 
-/// The Instance an app Route would serve. The instance family reads its Instance record here;
-/// until it does, no Instance exists.
-pub fn instance_target(_conn: &Connection, _id: i64) -> rusqlite::Result<Option<InstanceTarget>> {
-    Ok(None)
+/// FrankenPHP's port in every Instance container.
+pub const WEB_PORT: u16 = 8080;
+
+/// The Instance an app Route would serve, from the instances table.
+pub fn instance_target(conn: &Connection, id: i64) -> rusqlite::Result<Option<InstanceTarget>> {
+    conn.query_row(
+        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type
+         FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
+        [id],
+        |r| {
+            let status: String = r.get(3)?;
+            let kind: String = r.get(6)?;
+            Ok(InstanceTarget {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                node: r.get(2)?,
+                active: status == crate::db::instances::status::ACTIVE,
+                address: r.get(4)?,
+                domain: r.get(5)?,
+                web_port: crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT),
+            })
+        },
+    )
+    .optional()
+}
+
+/// Every Route that serves the Instance.
+pub fn for_instance(conn: &Connection, instance_id: i64) -> rusqlite::Result<Vec<Route>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM routes WHERE instance_id = ?1 ORDER BY id"
+    ))?;
+    stmt.query_map([instance_id], row)?.collect()
 }
 
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {

@@ -95,6 +95,10 @@ pub mod action {
     /// "command", "timeout_seconds", "desired"}]}`. Installs a new Instance's Schedules and
     /// removes every other Schedule its container holds.
     pub const SCHEDULE_INSTALL_INSTANCE_DEFINITIONS: &str = "schedule.install_instance_definitions";
+    /// Params `{"instance_id", "application", "environment": {"set": [{"key", "value"}], "remove": [{"key",
+    /// "fingerprint"}]}, "paths": [{"name", "port", "present"}]}`. Opens or closes the container's paths to the servers of
+    /// its attached databases, writes and removes their keys in `.env`, and restarts the running units after a change.
+    pub const INSTANCE_CONNECTION_ENVIRONMENT: &str = "instance.connection_environment";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.
