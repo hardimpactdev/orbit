@@ -24,20 +24,20 @@ sequenceDiagram
   %%> - validates `name`, `environments` (`production`, `development`), `spec.runtime` (`systemd` or `docker`), `spec.command`, `restart_policy`, `keep_alive`, and runtime- or development-only fields (`image`, `ports`, `volumes`, `environment`, `environment_file`, `restart_on_deploy`, `required_mount_paths`, `preset`, `preset_version`)
   %%> - removes scalar `null`s and normalizes omitted volume `read_only` to `false`
   alt valid and name free
-    G->>D: Check name and insert row<br/>project_processes
+    G->>D: Check name and insert row<br/>project_processes (spec encrypted)
     %%> What it does:
     %%> - checks `name` is unique within the Project (`409 project_process.name_taken`)
-    %%> - inserts the Project process record with a new UUID
+    %%> - inserts the Project process with a new UUID and its `spec` encrypted at rest
     %%> Not included:
-    %%> - makes no node contact and starts no Operation; new Instances copy matching Project processes when created
+    %%> - makes no node contact and starts no Operation; `instance:create` and `instance:deploy` install matching development templates as Processes
     D-->>G: Saved Project process
     G-->>C: 201 Created<br/>data (environment redacted)
     %%> Returns:
     %%> - HTTP `201 Created` with the saved record (including `spec.command`, with `spec.environment` values replaced by `[REDACTED]`)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`, `404 not_found`
     %%> - `409 project_process.name_taken` when another Project process on this Project uses `name`
-    %%> - `422 validation_failed` on invalid JSON, unsupported keys, or failed validation
+    %%> - `422 validation_failed` on invalid JSON, unsupported keys, or failed validation; `500 internal` on database error
   end

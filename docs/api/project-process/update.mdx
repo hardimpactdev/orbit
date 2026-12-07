@@ -8,7 +8,7 @@ description: "Update a Project process template."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Replaces `name` and `environments`, merges sent `spec` fields onto the stored `spec`, and returns HTTP `200 OK` with the updated Project process (including `spec.command`). Makes no node contact and starts no Operation.
+- **Execution**: Replaces `name` and `environments`, merges sent `spec` fields onto the stored `spec` (stored encrypted at rest), and returns HTTP `200 OK` with the updated Project process (including `spec.command`). Makes no node contact and starts no Operation; existing Processes on Instances change only when [`instance:deploy`](/api/instance/deploy) converges them or a new Instance is created.
 - **Partial `spec` merge**:
   - `name`, `environments`, and `spec` are all required in the body.
   - Omitted `spec` fields keep their stored values.

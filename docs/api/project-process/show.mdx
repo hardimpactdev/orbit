@@ -8,7 +8,7 @@ description: "Show one Project process template by name, including its command."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one Project process from SQLite by Project `slug` and process `name`. Makes no node contact and starts no Operation.
+- **Execution**: Reads one Project process from the Gateway database by Project `slug` and process `name`. Makes no node contact and starts no Operation.
 - **Redaction**: Includes `spec.command` and all stored `spec` fields. Every value in `spec.environment` is returned as `[REDACTED]`.
 
 ## Flow

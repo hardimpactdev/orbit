@@ -8,7 +8,7 @@ description: "Delete a Project process template."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Deletes the Project process from SQLite and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation.
+- **Execution**: Deletes the Project process from the Gateway database and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation. Existing Processes already installed on Instances stay intact with `project_process_id` set to `null`.
 
 ## Flow
 

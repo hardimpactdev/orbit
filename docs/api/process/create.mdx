@@ -63,20 +63,19 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 ### process.install_instance_definitions
 
-[`instance:create`](/api/instance/create) installs an Instance's Project processes by running `process.install_instance_definitions` as one of its phases, after setup steps and before `instance.start`.
+[`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy) install and converge an Instance's Project processes inside their whole-action JetStream orders (`instance.create` and `instance.deploy`), using the same container install behavior as the `process.install_instance_definitions` agent action.
 
-1. The Gateway selects the Project's [Project processes](/concepts/processes#project-processes) whose `environments` include `development`, in name order. If any matching Project process uses `docker`, the whole install is refused with `process.target_unsupported` before anything changes.
-2. It records one Process per matching Project process for the Instance, with `desired_state: "stopped"` and `working_directory` defaulted to the application folder when omitted. A rerun keeps the records it already made for the same Project process.
-3. The Gateway publishes one `process.install_instance_definitions` order on `orbit.agent.{node}.orders`.
-4. Inside the Instance's container, `orbit-agent` removes every other Orbit-marked Process unit and its environment file (such as units a copy brings from its default's seed), leaving unmarked units alone, and installs each listed Process stopped and disabled.
-5. On the receipt (`orbit.agent.{node}.receipts`), each installed Process becomes `active` with `desired_state: "stopped"`. `instance.start` starts them right after and sets each one's `desired_state` to `running`. On failure, every Process recorded by the phase becomes `failed` and the Instance create fails.
+1. Before sending the order, the Gateway selects the Project's [Project processes](/concepts/processes#project-processes) whose `environments` include `development`, in name order. If any matching Project process uses `docker`, the install is refused with `process.target_unsupported` before anything changes.
+2. It prepares one Process record per matching Project process (with `desired_state: "running"` and `working_directory` defaulted to the application folder when omitted), keeps any Process the Instance already owns (from `process:create` or a deleted Project process), updates changed specs on reruns or deploys, and during deploy marks Processes whose Project process no longer matches as `removing`.
+3. Inside the Instance's container, `orbit-agent` removes every other Orbit-marked Process unit and its environment file (such as units a copy brings from its default's seed, or units removed on deploy), leaving unmarked units alone, and installs each planned unit stopped and disabled. The start phase starts every Process whose `desired_state` is `running`.
+4. On the receipt (`orbit.agent.{node}.receipts`), each installed Process becomes `active` with its observed `runtime_status` (or `failed` if create fails). After a deploy that moved commits, Processes marked `removing` are deleted; if nothing deployed, they return to `active`.
 
 <div className="flow-at" data-chart="process/install-instance-definitions"></div>
 
 <Accordion title="Changes from Orbit">
 - Adapted from Orbit's `schedule.install_instance_definitions` chart (no dedicated `process.install_instance_definitions` chart existed).
-- Replaced Swamp and `cfgmgmt` steps with a whole-action `process.install_instance_definitions` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`).
-- Documented installing `development` Project processes into an Instance container (production Instances and Docker Processes are not built yet).
+- Replaced Swamp and `cfgmgmt` steps with whole-action NATS JetStream orders (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
+- Aligned with whole-action `instance.create` and `instance.deploy` (installing `development` Project processes into the Instance container, keeping Instance-owned Processes, and removing stale Project-process units on deploy; production Instances and Docker Processes are not built yet).
 </Accordion>
 
 ## Error codes

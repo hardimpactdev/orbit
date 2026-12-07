@@ -26,7 +26,7 @@ Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page).
 | `instance_id` | The owning Instance, or `null` for a node's own Process. |
 | `project_process_id` | The [Project process](/concepts/processes#project-processes) it was installed from, or `null`. |
 | `desired_state` | `running` or `stopped`. |
-| `status` | `creating`, `active`, or `failed`. |
+| `status` | `creating`, `active`, `removing`, or `failed`. |
 | `runtime_status` | The unit state from the last action, such as `active` or `inactive`, or `null`. |
 | `runtime_config` | The stored `command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, and `user`. Environment values are always `[REDACTED]`. |
 | `created_at`, `updated_at` | Timestamps for the Process record. |

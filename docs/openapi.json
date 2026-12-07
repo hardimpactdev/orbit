@@ -5302,7 +5302,7 @@
           "runtime",
           "command"
         ],
-        "additionalProperties": true,
+        "additionalProperties": false,
         "description": "Runtime specification for a Project process template. Environment values are returned as `[REDACTED]`.",
         "properties": {
           "runtime": {
@@ -5438,7 +5438,7 @@
         "required": [
           "runtime"
         ],
-        "additionalProperties": true,
+        "additionalProperties": false,
         "description": "Project process spec summary returned by `project:process:list`. Omits `command` and redacts `environment` values as `[REDACTED]`.",
         "properties": {
           "runtime": {
@@ -5539,7 +5539,7 @@
       },
       "ProjectProcessSpecUpdate": {
         "type": "object",
-        "additionalProperties": true,
+        "additionalProperties": false,
         "description": "Partial spec merged onto the stored spec. Changing `runtime` starts from an empty spec. Setting a scalar field to `null` removes it. Send `[REDACTED]` for an existing `environment` key to keep its stored secret.",
         "properties": {
           "runtime": {
@@ -6031,9 +6031,10 @@
             "enum": [
               "creating",
               "active",
+              "removing",
               "failed"
             ],
-            "description": "Record lifecycle: `creating` while `process.create` runs, `active` once installed, `failed` when the install failed."
+            "description": "Record lifecycle: `creating` while `process.create` runs, `active` once installed, `removing` while `instance:deploy` removes a stale Project-process unit, `failed` when the install failed."
           },
           "runtime_status": {
             "type": [

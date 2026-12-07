@@ -20,16 +20,16 @@ sequenceDiagram
   alt found
     G->>D: Delete Project process row<br/>project_processes
     %%> What it does:
-    %%> - deletes the Project process from the Gateway database
+    %%> - deletes the Project process from the Gateway database (`processes.project_process_id` on existing Instances becomes `null`)
     %%> Not included:
     %%> - changes Project configuration only; makes no node contact and starts no Operation
     D-->>G: Deleted
     G-->>C: 200 OK<br/>data (environment redacted)
     %%> Returns:
     %%> - HTTP `200 OK` with the deleted record in `data` (including `spec.command`, with `spec.environment` values replaced by `[REDACTED]`)
-  else missing or unauthorized
-    G--xC: Error reply<br/>401 · 404
+  else missing or error
+    G--xC: Error reply<br/>401 · 404 · 500
     %%> Errors:
     %%> - `401 unauthorized` on missing or invalid bearer token
-    %%> - `404 not_found` when the Project or Project process does not exist
+    %%> - `404 not_found` when the Project or Project process does not exist; `500 internal` on database error
   end

@@ -7,38 +7,37 @@ sequenceDiagram
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
   participant N as Instance container<br/>systemd units
-  Note over GW: Record the Instance's Processes<br/>one per development Project process
+  Note over GW: Prepare the Instance's Processes<br/>matching development Project processes
   %%> When:
-  %%> - runs as a phase of `instance:create`, after `instance.run_steps` and before `instance.start`
+  %%> - runs as the `processes` phase inside whole-action `instance.create` and `instance.deploy` (and is also available as the `process.install_instance_definitions` agent action)
   %%> Requirements:
-  %%> - selects the Project processes whose environments include `development`, in name order; a Docker one refuses the install (`process.target_unsupported`) before anything changes
-  %%> - records one Process per Project process for the Instance, desired state `stopped`; a rerun keeps the records it made
-  %%> - a Project process without a working directory runs in the application folder
-  GW->>A: Publish install order<br/>orbit.agent.{node}.orders
+  %%> - selects Project processes whose environments include `development`, in name order; a Docker one refuses (`process.target_unsupported`) before anything changes
+  %%> - records one Process per matching Project process (`desired_state: "running"`, defaulting `working_directory` to the application folder), updates changed specs on reruns/deploys, keeps Instance-owned Processes, and marks stale Project-process records `removing` on deploy
+  GW->>A: Publish whole-action order<br/>orbit.agent.{node}.orders
   %%> Inputs:
-  %%> - checks the node is online and publishes one `process.install_instance_definitions` order on NATS JetStream with `instance_id` and each Process spec (`start: false`)
+  %%> - checks the node is online and publishes the order on NATS JetStream carrying `instance_id` and each prepared Process spec
   %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication and sealed credentials are being built
   A->>N: Remove other Process units<br/>marked units not in the list
   %%> What it does:
   %%> - verifies the Instance container exists (`process.target_unavailable`)
-  %%> - stops and deletes every `orbit-process-*` unit with an Orbit marker not in the list, and its environment file, such as a copy's units from its default's seed
+  %%> - stops and deletes every `orbit-process-*` unit with an Orbit marker not in the list, and its environment file, such as a copy's units from its default's seed or stale units on deploy
   %%> - leaves units without the marker alone
   loop each Process
     A->>N: Install the unit stopped<br/>verify · 0600 env file
     %%> What it does:
-    %%> - renders the unit for `www-data` (group `www-data`, umask `0007`, container `PATH`), writes any values to a root-only `0600` file, checks a candidate with `systemd-analyze verify`, publishes it, and leaves it stopped and disabled
+    %%> - renders the unit for `www-data` (group `www-data`, umask `0007`, container `PATH`), writes any values to a root-only `0600` file, checks a candidate with `systemd-analyze verify`, publishes it, and leaves it stopped and disabled until the start phase
   end
   alt all Processes installed
     Note over A: Record in results journal<br/>ack order after receipt stored
     A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
-    Note over GW: Mark Processes active<br/>desired: stopped
+    Note over GW: Mark Processes active<br/>clean up removing records
     %%> Result:
-    %%> - each Process is `active` with `desired_state: "stopped"` and observed `runtime_status`
-    %%> - `instance.start` starts them next and sets each `desired_state` to `running`
+    %%> - each Process becomes `active` with the observed `runtime_status` after the start phase starts `running` Processes
+    %%> - after a deploy that moved commits, `removing` records are deleted (if nothing deployed, they return to `active`)
   else node offline or a step fails
     N--xA: Install failed
     A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
-    Note over GW: Mark Processes failed<br/>Instance create fails
+    Note over GW: Record failure<br/>Operation fails
     %%> Result:
-    %%> - every Process the phase recorded is `failed`, and `instance.create` fails
+    %%> - on create failure, prepared Processes become `failed` and `instance.create` fails
   end

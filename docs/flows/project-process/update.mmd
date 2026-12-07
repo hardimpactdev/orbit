@@ -27,10 +27,10 @@ sequenceDiagram
   %%> - replaces exact `"[REDACTED]"` values in `spec.environment` with the stored secret for that key (`422` if the key does not exist)
   %%> - normalizes omitted volume `read_only` to `false`
   alt valid and name free
-    G->>D: Check rename and save row<br/>project_processes
+    G->>D: Check rename and save row<br/>project_processes (spec encrypted)
     %%> What it does:
     %%> - if renamed, confirms the new `name` is free on the Project (`409 project_process.name_taken`)
-    %%> - saves the updated Project process record
+    %%> - saves the updated Project process with `spec` encrypted at rest
     %%> Not included:
     %%> - makes no node contact and starts no Operation
     D-->>G: Updated Project process
@@ -38,9 +38,9 @@ sequenceDiagram
     %%> Returns:
     %%> - HTTP `200 OK` with the updated record (including `spec.command`, with `spec.environment` values replaced by `[REDACTED]`)
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`, `404 not_found`
     %%> - `409 project_process.name_taken` when renaming to a name already used on this Project
-    %%> - `422 validation_failed` on invalid fields, duplicate or unsupported keys, or invalid `[REDACTED]` usage
+    %%> - `422 validation_failed` on invalid fields, duplicate or unsupported keys, or invalid `[REDACTED]` usage; `500 internal` on database error
   end
