@@ -446,7 +446,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Marks a role as `removing` and starts a `node.role_remove` Operation to remove it from the node. Data the role keeps (the database role's volume and password) stays unless `purge_data` is `true`.",
+        "description": "Marks a role as `removing` and starts a `node.role_remove` Operation to remove it from the node. Data the role keeps (the database role's volume and password) stays unless `purge_data` is `true`, which needs `force: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -470,11 +470,20 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Consent to a destructive removal. Must be `true` when `purge_data` is `true`."
+                  },
                   "purge_data": {
                     "type": "boolean",
                     "default": false,
                     "description": "Also delete the data the role keeps: the database role's volume and password."
                   }
+                },
+                "example": {
+                  "force": true,
+                  "purge_data": true
                 }
               }
             }
@@ -498,7 +507,14 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "The body is not a JSON object of `force` and `purge_data` booleans, or `purge_data` is `true` without `force: true` (`validation_failed`, message `The force field must be true when purge data is requested.`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "409": {
             "description": "The role is already changing (`role.busy`).",

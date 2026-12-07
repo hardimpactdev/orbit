@@ -13,12 +13,13 @@ sequenceDiagram
   C->>GW: node:role:remove<br/>DELETE /api/v1/nodes/{node}/roles/{role}
   %%> Request:
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
-  %%> - optional body `{"purge_data": true}` also deletes the data the role keeps (the database role's volume and password)
+  %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes the data the role keeps (the database role's volume and password) and needs `force: true`
   Note over GW: Validate<br/>token · node · role · status
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - checks that the node exists and holds the role (`404 not_found`), and that the role is not `pending` or `removing` (`409 role.busy`)
-  %%> - a body holds only `purge_data`, as a JSON boolean (`422 validation_failed`)
+  %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation_failed`)
+  %%> - `purge_data: true` without `force: true` is refused: `The force field must be true when purge data is requested.` (`422 validation_failed`)
   %%> - both `active` and `failed` roles can be removed; database errors return `500` (`internal`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422

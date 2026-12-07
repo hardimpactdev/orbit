@@ -89,7 +89,7 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 | `node.remove` | [`node:remove`](/api/node/remove) | Stop an online node's agent and delete the node record. |
 | `node.role_add` | [`node:role:add`](/api/node/role-add) | Apply a role on a node. |
 | `node.role_remove` | [`node:role:remove`](/api/node/role-remove) | Remove a role from a node. |
-| `node.action` | `POST /api/v1/nodes/{node}/actions` | Send a diagnostic action (such as `ping`) to a node agent. |
+| `node.action` | `POST /api/v1/nodes/{node}/actions` | Send a diagnostic action (such as `ping`) to a node agent. Only kinds with no endpoint of their own and no secret in their params or answer are accepted; params that hold a secret are refused. |
 
 ### Being built
 

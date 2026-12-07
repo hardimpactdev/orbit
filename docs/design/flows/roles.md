@@ -159,7 +159,7 @@ From gateway-rust's `node-role-*-review.md` and this reading:
 All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; the orchestrator picks the slice.
 
 1. **One action per role or orders per phase.** Decided: one whole action per role (whole actions, see
-   [README](README.md#decided)). The action reports its phases (prerequisites, role, sites, firewall, check) as progress and
+   [README](/design/flows#decided)). The action reports its phases (prerequisites, role, sites, firewall, check) as progress and
    in the receipt, so a failure names the phase. Converges skip unchanged items by digest; that is the fast-converge work in
    slice 5.
 2. **Pool on Beast.** Decided: the Gateway names the parent dataset (`fast/omega-instances`) in the order; the agent creates

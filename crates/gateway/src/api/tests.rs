@@ -405,6 +405,9 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
         json!({"purge_data": 1}),
         json!({"purge": true}),
         json!([true]),
+        json!({"force": "yes"}),
+        json!({"purge_data": true}),
+        json!({"purge_data": true, "force": false}),
     ] {
         let (status, res) = call(
             &state,
@@ -423,7 +426,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
         &state,
         Method::DELETE,
         "/api/v1/nodes/n/roles/database",
-        Some(json!({"purge_data": true})),
+        Some(json!({"purge_data": true, "force": true})),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -448,7 +451,7 @@ async fn role_remove_takes_purge_data_as_orbit_does(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn debug_action_refuses_kinds_with_own_endpoint(app: Application) {
+async fn role_remove_purge_needs_force_with_orbits_error(app: Application) {
     let state = state(&app).await;
     call(
         &state,
@@ -457,24 +460,110 @@ async fn debug_action_refuses_kinds_with_own_endpoint(app: Application) {
         Some(json!({"name": "n", "host": "h"})),
     )
     .await;
-    let (status, _) = call(
+    db::set_role("n", "database", "active", Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(
         &state,
-        Method::POST,
-        "/api/v1/nodes/n/actions",
-        Some(json!({"kind": "node.remove"})),
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/database",
+        Some(json!({"purge_data": true})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    for kind in ["process.create", "process.logs"] {
+    assert_eq!(
+        res["error"]["message"],
+        "The force field must be true when purge data is requested."
+    );
+    // force alone, without purge_data, is accepted and purges nothing.
+    let (status, body) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n/roles/database",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body["data"]["input"],
+        json!({"role": "database", "purge_data": false})
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Application) {
+    let state = state(&app).await;
+    call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({"name": "n", "host": "h"})),
+    )
+    .await;
+    let secret = "debug-secret-value-0123456789";
+    for kind in [
+        "node.remove",
+        "role.add",
+        "node.converge",
+        "instance.create",
+        "instance.connection_environment",
+        "database.create",
+        "process.create",
+        "process.logs",
+        "websocket.registry_apply",
+        "no.such_action",
+    ] {
         let (status, _) = call(
             &state,
             Method::POST,
             "/api/v1/nodes/n/actions",
-            Some(json!({"kind": kind, "params": {"environment": {"A": "secret"}}})),
+            Some(json!({"kind": kind, "params": {"environment": {"set": [{"key": "APP_KEY", "value": secret}]}}})),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
     }
+    for params in [
+        json!({"password": secret}),
+        json!({"auth": format!("Bearer {secret}")}),
+        json!({"url": format!("https://user:{secret}@example.test")}),
+    ] {
+        let (status, _) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/actions",
+            Some(json!({"kind": "ping", "params": params})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{params}");
+    }
+    // Every accepted kind refuses params with a secret and stores the params of its documented shape.
+    for kind in super::nodes::DEBUG_ACTIONS {
+        let params = json!({"instance_id": 1, "instance_ids": [1], "schedule_id": 1, "import": "i",
+            "domains": ["a.test"], "probes": [], "id": "r", "port": 22, "protocol": "tcp", "source": "any"});
+        let mut leaking = params.clone();
+        leaking["secret"] = json!(secret);
+        let (status, _) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/actions",
+            Some(json!({"kind": kind, "params": leaking})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}");
+        let (status, body) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n/actions",
+            Some(json!({"kind": kind, "params": params})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{kind}");
+        assert_eq!(
+            body["data"]["input"],
+            json!({"kind": kind, "params": params})
+        );
+    }
+    assert_operations_hold_none_of(&[secret]).await;
 }
 
 #[laravel::test(app = crate::app::testing)]

@@ -156,7 +156,7 @@ All decided by Nick on 2026-12-07. His rule: every feature Orbit has is ported; 
    slice 4, with the same admission.
 2. **Clone during deploy.** Decided: keep Orbit's refusal (`instance.default_seed_in_flight`) for the whole deploy.
 3. **Orders.** Decided: one whole `instance.deploy` action on the agent, sent as one JetStream order with one receipt (see
-   [README](README.md#decided)). The steps above run inside it; the receipt and progress name the failed step.
+   [README](/design/flows#decided)). The steps above run inside it; the receipt and progress name the failed step.
 
 ## Built code compared
 

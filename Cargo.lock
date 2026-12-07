@@ -2901,6 +2901,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-database",
  "orbit-proto",
+ "orbit-redact",
  "serde",
  "serde_json",
  "sha1_smol",

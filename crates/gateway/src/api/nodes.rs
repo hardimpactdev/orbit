@@ -243,8 +243,9 @@ async fn role_add(
     Ok(accepted(op))
 }
 
-/// The optional body of a role removal: `{"purge_data": true}` also deletes the data the role keeps (the database role's
-/// volume and password), as Orbit's `RemoveNodeRoleRequest` does. Only that key, as a JSON boolean.
+/// The optional body of a role removal, as Orbit's `RemoveNodeRoleRequest` reads it: `purge_data` also deletes the
+/// data the role keeps (the database role's volume and password), and needs `force: true` as consent. Only those keys,
+/// each a JSON boolean.
 fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(false);
@@ -254,14 +255,25 @@ fn purge_data(body: &[u8]) -> Result<bool, ApiError> {
     let Value::Object(v) = v else {
         return Err(ApiError::validation("body: must be a JSON object"));
     };
-    if v.keys().any(|k| k != "purge_data") {
-        return Err(ApiError::validation("body: only purge_data is supported"));
+    if v.keys().any(|k| k != "force" && k != "purge_data") {
+        return Err(ApiError::validation(
+            "body: only force and purge_data are supported",
+        ));
     }
-    match v.get("purge_data") {
+    let flag = |key: &str| match v.get(key) {
         None => Ok(false),
-        Some(Value::Bool(purge)) => Ok(*purge),
-        Some(_) => Err(ApiError::validation("purge_data: must be true or false")),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ApiError::validation(format!(
+            "{key}: must be true or false"
+        ))),
+    };
+    let (force, purge) = (flag("force")?, flag("purge_data")?);
+    if purge && !force {
+        return Err(ApiError::validation(
+            "The force field must be true when purge data is requested.",
+        ));
     }
+    Ok(purge)
 }
 
 async fn role_remove(
@@ -312,31 +324,52 @@ struct ActionBody {
     params: Value,
 }
 
-/// Debugging: sends the agent an action (such as `ping`) as Operation `node.action`.
-/// Kinds with their own endpoint are refused so the Gateway's records stay right; Process
-/// actions also carry environment secrets, which an Operation input would show.
+/// The action kinds the debug route sends. Each has no endpoint of its own, so the Gateway's records stay right, and
+/// neither its params nor its answer hold a secret, which the Operation would store. Every other kind is refused.
+pub(super) const DEBUG_ACTIONS: &[&str] = &[
+    action::PING,
+    action::TLS_CERTIFICATE_REQUEST,
+    action::CLUSTER_ROUTER_PREPARE,
+    action::CLUSTER_ROUTER_PROBE,
+    action::CLUSTER_ROUTER_WITHDRAW,
+    action::DATABASE_IMPORT_READ,
+    action::INSTANCE_SLEEP,
+    action::INSTANCE_WAKE,
+    action::INSTANCE_ACTIVITY,
+    action::SCHEDULE_ENABLE,
+    action::SCHEDULE_DISABLE,
+    action::SCHEDULE_RUN,
+    action::FIREWALL_ALLOW,
+    action::FIREWALL_DENY,
+    action::FIREWALL_REMOVE,
+    action::FIREWALL_LIST,
+    action::TOOL_SCAN,
+    action::TOOL_MANAGER_LIST,
+];
+
+/// Debugging: sends the agent one of [`DEBUG_ACTIONS`] as Operation `node.action`. The params are stored as the
+/// Operation input, so params the shared redactor would change (a password, token or key) are refused too.
 async fn run_action(
     state: Inject<AppState>,
     Path(node): Path<String>,
     body: Result<Json<ActionBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    if [
-        action::NODE_REMOVE,
-        action::ROLE_ADD,
-        action::ROLE_REMOVE,
-        action::NODE_CONVERGE,
-    ]
-    .contains(&body.kind.as_str())
-        || body.kind.starts_with("process.")
-    {
+    if !DEBUG_ACTIONS.contains(&body.kind.as_str()) {
         return Err(ApiError::validation(format!(
-            "{} has its own endpoint",
-            body.kind
+            "kind: {} is not a debug action; debug actions are {}",
+            body.kind,
+            DEBUG_ACTIONS.join(", ")
         )));
     }
-    find_node(&node).await?;
     let input = json!({"kind": body.kind, "params": body.params});
+    let text = input.to_string();
+    if orbit_redact::redact_text(&text) != text {
+        return Err(ApiError::validation(
+            "params: must not hold a secret, which the Operation would store",
+        ));
+    }
+    find_node(&node).await?;
     let n2 = node.clone();
     let op = operations::start(&state, &node, kind::ACTION, input, move |s| {
         operations::node_action(s, n2, body.kind, body.params)

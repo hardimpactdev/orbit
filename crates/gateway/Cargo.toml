@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 orbit-proto = { path = "../proto" }
+orbit-redact = { path = "../redact" }
 anyhow.workspace = true
 laravel-rust.workspace = true
 laravel-database.workspace = true

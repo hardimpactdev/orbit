@@ -179,7 +179,7 @@ waits for everything.
 ## Open questions
 
 1. **Long orders over request/reply.** Decided: JetStream orders and receipts as in ADR 0271, one per whole action, with
-   the agent's results journal and progress acknowledgements (see [README](README.md#decided)).
+   the agent's results journal and progress acknowledgements (see [README](/design/flows#decided)).
 2. **Primitives or phase actions.** Decided: whole actions. The steps in the table run inside one `instance.create`
    action on the agent; they are not separate orders. `AGENTS.md` stays as it is.
 3. **Phpactor index.** Decided (Nick, 2026-12-07): port Orbit's Phpactor index for PHP and Laravel Projects. It is built before the seed
