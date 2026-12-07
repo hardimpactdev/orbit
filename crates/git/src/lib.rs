@@ -15,12 +15,14 @@
 //! could redirect a transport or run a program is refused before anything runs, unless a fixed setting of the same key
 //! overrides that configuration on every call.
 
+mod blob;
 mod bundle;
 mod checkout;
 mod fetch;
 mod read;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -32,10 +34,12 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
-pub use fetch::fetch;
+pub use fetch::{fetch, fetch_with_private};
 pub use read::worktree_read;
+pub use tree::tree_read;
 
 const GIT: &str = "/usr/bin/git";
 const TIMEOUT: &str = "/usr/bin/timeout";
@@ -43,6 +47,7 @@ const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
+const GETENT: &str = "/usr/bin/getent";
 const REALPATH: &str = "/usr/bin/realpath";
 const CAT: &str = "/usr/bin/cat";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
@@ -71,6 +76,14 @@ impl Failure {
             unresolved: false,
             detail: redact(&detail.into(), &[]),
         }
+    }
+
+    /// A temporary helper bind could not be changed under its verified guest identity.
+    pub fn from_guest_bind() -> Self {
+        Self::new(
+            "git.checkout_refused",
+            "could not change the guarded rename helper device",
+        )
     }
 
     fn unresolved(mut self) -> Self {
@@ -112,13 +125,37 @@ pub(crate) fn invalid(detail: impl Into<String>) -> Failure {
     Failure::new("git.input_invalid", detail)
 }
 
-/// The host Git runs on, and the content an action hands its primitives, such as a credential line.
+/// A non-root identity for a Git command on the Node.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostUser {
+    uid: u32,
+    gid: u32,
+}
+
+impl HostUser {
+    pub(crate) fn apply(
+        &self,
+        system: &NodeSystem,
+        at: Option<&At>,
+    ) -> Result<NodeSystem, Failure> {
+        if at.is_some() || self.uid == 0 || self.gid == 0 {
+            return Err(invalid(
+                "user names one non-root account on the Node and takes no at",
+            ));
+        }
+        Ok(system.as_user(self.uid, self.gid))
+    }
+}
+
+/// The host this family runs on: Git itself and the executor's blob cache.
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     /// Content by its SHA-256, which an input names as `{"blob": {"sha256": "…"}}`.
     blobs: std::collections::HashMap<String, Vec<u8>>,
     /// The instance Git runs in, when the order names `at`.
     guest: Option<Guest>,
+    guest_bind: Option<GuestBind>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
@@ -127,17 +164,32 @@ pub struct NodeSystem {
     /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
     home: Option<String>,
     /// The account Git and a file read run as, when the order names one. Empty means the executor's own account.
-    identity: Option<(u32, u32)>,
+    pub(crate) identity: Option<(u32, u32)>,
     /// The most standard-output bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stdout_limit: Option<usize>,
     /// The most standard-error bytes one call keeps. Past this the call is killed and answers [`OUTPUT_LIMIT`].
     stderr_limit: Option<usize>,
+    /// The index file Git uses instead of the repository's own (`GIT_INDEX_FILE`), for a snapshot that must not touch it.
+    index_file: Option<String>,
     /// The admitted directory. Git and a file read open beneath it, never by a path that can be swapped for another.
     root: Option<PathBuf>,
     /// That directory, opened once. Repository, source, discovery and body reads use this handle.
     opened: Option<Arc<OwnedFd>>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
+    /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
+    #[cfg(test)]
+    pub(crate) expire_at: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+/// A host checkout account, pinned by its current passwd entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostAccount {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: String,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -335,6 +387,9 @@ pub(crate) struct Ran {
     pub(crate) stderr: String,
 }
 
+/// Conditionally update the temporary read-only device for a verified guest.
+pub type GuestBind = fn(&serde_json::Value, &serde_json::Value) -> Result<u32, Failure>;
+
 impl Default for NodeSystem {
     fn default() -> Self {
         Self::new()
@@ -342,23 +397,34 @@ impl Default for NodeSystem {
 }
 
 impl NodeSystem {
-    /// A system that holds no content yet.
+    /// A system with no content; [`NodeSystem::blob_of`] adds some.
     #[must_use]
     pub fn new() -> Self {
         Self {
             blobs: std::collections::HashMap::new(),
             guest: None,
+            guest_bind: None,
             deadline: None,
             settings: Vec::new(),
             home: None,
             identity: None,
             stdout_limit: None,
             stderr_limit: None,
+            index_file: None,
             root: None,
             opened: None,
             #[cfg(test)]
             script: None,
+            #[cfg(test)]
+            expire_at: None,
         }
+    }
+
+    /// Permit the fixed guarded-rename helper to mount its verified executable.
+    #[must_use]
+    pub fn with_guest_bind(mut self, bind: GuestBind) -> Self {
+        self.guest_bind = Some(bind);
+        self
     }
 
     /// The same system, stopped at `deadline`: every Git call, and any check that reads [`Self::within_budget`].
@@ -366,6 +432,49 @@ impl NodeSystem {
     pub fn until(&self, deadline: Instant) -> Self {
         let mut system = self.clone();
         system.deadline = Some(deadline);
+        system
+    }
+
+    /// The same system, running Git and a file read as `uid` and `gid` rather than as the executor.
+    pub(crate) fn as_user(&self, uid: u32, gid: u32) -> Self {
+        let mut system = self.clone();
+        system.identity = Some((uid, gid));
+        system
+    }
+
+    /// The same system, opening Git and file reads beneath `root`.
+    #[must_use]
+    pub(crate) fn beneath(&self, root: impl Into<PathBuf>) -> Self {
+        let mut system = self.clone();
+        system.root = Some(root.into());
+        system
+    }
+
+    /// The admitted directory opened once. A system that already holds it keeps that handle.
+    ///
+    /// # Errors
+    ///
+    /// `git.run_failed` when the directory cannot be opened, or `git.input_invalid` when the path is not a normal directory.
+    pub(crate) fn pin_directory(&self, root: &Path) -> Result<Self, Failure> {
+        if self.opened.is_some() {
+            return Ok(self.clone());
+        }
+        let mut system = self.clone();
+        system.opened = Some(Arc::new(open_directory(root)?));
+        Ok(system)
+    }
+
+    /// The same system, keeping at most `limit` bytes of one call's standard error.
+    pub(crate) fn limit_stderr(&self, limit: usize) -> Self {
+        let mut system = self.clone();
+        system.stderr_limit = Some(limit);
+        system
+    }
+
+    /// The same system, keeping at most `limit` bytes of one call's standard output.
+    pub(crate) fn capped(&self, limit: usize) -> Self {
+        let mut system = self.clone();
+        system.stdout_limit = Some(limit);
         system
     }
 
@@ -393,6 +502,57 @@ impl NodeSystem {
         budget_ms: Option<u64>,
     ) -> Result<Self, Failure> {
         self.targeted_since(at, budget_ms, Instant::now())
+    }
+
+    pub(crate) fn checkout_account(
+        &self,
+        account: Option<&HostAccount>,
+        at: Option<&At>,
+    ) -> Result<Self, Failure> {
+        let Some(account) = account else {
+            return Ok(self.clone());
+        };
+        let valid = !account.name.is_empty()
+            && account.name.len() <= 32
+            && !account.name.starts_with('-')
+            && account
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if at.is_some()
+            || !valid
+            || [0, u32::MAX].contains(&account.uid)
+            || [0, u32::MAX].contains(&account.gid)
+        {
+            return Err(invalid("checkout account"));
+        }
+        path(&account.home, "checkout account home")?;
+        let argv = [TIMEOUT, "5", GETENT, "passwd", "--", account.name.as_str()]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let held = self.capped(4096).limit_stderr(1024).exec(&argv, &[], &[])?;
+        let passwd = std::str::from_utf8(&held.stdout)
+            .ok()
+            .filter(|_| held.code == Some(0));
+        let fields = passwd.map(|line| line.trim_end_matches('\n').split(':').collect::<Vec<_>>());
+        let Some(fields) = fields.filter(|fields| fields.len() == 7) else {
+            return Err(Failure::new(
+                "git.account_changed",
+                "the pinned host checkout account was not found",
+            ));
+        };
+        if fields[0] != account.name
+            || fields[2].parse::<u32>().ok() != Some(account.uid)
+            || fields[3].parse::<u32>().ok() != Some(account.gid)
+            || fields[5] != account.home
+        {
+            return Err(Failure::new(
+                "git.account_changed",
+                "the pinned host checkout account changed",
+            ));
+        }
+        Ok(self.as_user(account.uid, account.gid))
     }
 
     /// [`Self::targeted`], with the budget counted from `since`: the moment the order's work began.
@@ -433,6 +593,32 @@ impl NodeSystem {
         }
         system.guest = guest;
         Ok(system)
+    }
+
+    /// `git.read_timeout` once the order's budget is spent, so work done after the last call never answers late.
+    pub(crate) fn within_budget(&self) -> Result<(), Failure> {
+        if self.deadline.is_some_and(|deadline| self.now() >= deadline) {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "the order's budget is spent",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The clock the budget rules of `git.history.read` read.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only a test's clock reads the system")
+    )]
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some((_, expired)) = &self.expire_at {
+            if expired.load(std::sync::atomic::Ordering::SeqCst) {
+                return Instant::now() + Duration::from_secs(3600);
+            }
+        }
+        Instant::now()
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
@@ -559,6 +745,11 @@ impl NodeSystem {
             ("GIT_ASKPASS", "/bin/false"),
             ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
         ])
+        .chain(
+            self.index_file
+                .as_deref()
+                .map(|file| ("GIT_INDEX_FILE", file)),
+        )
         .collect();
         let Some(guest) = &self.guest else {
             // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
@@ -1001,11 +1192,24 @@ impl NodeSystem {
         env: &[(String, String)],
         _stdin: &[u8],
     ) -> Result<Ran, Failure> {
-        use std::os::unix::process::CommandExt as _;
         #[cfg(test)]
         if let Some(script) = &self.script {
             return script.answer(argv, env);
         }
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
+        self.exec_with_file(program, arguments, env, None)
+    }
+
+    fn exec_with_file(
+        &self,
+        program: &str,
+        arguments: &[impl AsRef<std::ffi::OsStr>],
+        env: &[(String, String)],
+        inherited: Option<&OwnedFd>,
+    ) -> Result<Ran, Failure> {
+        use std::os::unix::process::CommandExt as _;
         if self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1015,9 +1219,6 @@ impl NodeSystem {
                 "the order's budget is spent",
             ));
         }
-        let (program, arguments) = argv
-            .split_first()
-            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
         let mut command = Command::new(program);
         if program != INCUS {
             command.env_clear();
@@ -1032,10 +1233,20 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some((uid, gid)) = self.identity {
-            // SAFETY: `pre_exec` runs `drop_to` in the child after `fork` and before `exec`. It only sets that child's ids.
+        let identity = self.identity;
+        let inherited = inherited.map(AsRawFd::as_raw_fd);
+        if inherited.is_some() || identity.is_some() {
+            // SAFETY: this changes descriptor flags and identities only in the child before exec.
             unsafe {
-                command.pre_exec(move || drop_to(uid, gid));
+                command.pre_exec(move || {
+                    if let Some(fd) = inherited {
+                        clear_close_on_exec(fd)?;
+                    }
+                    if let Some((uid, gid)) = identity {
+                        drop_to(uid, gid)?;
+                    }
+                    Ok(())
+                });
             }
         }
         let mut child = command.spawn().map_err(|error| {
@@ -1309,6 +1520,14 @@ pub(crate) fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
 }
 
 /// Lets a child inherit `fd`. The caller keeps it open until that child has started.
+fn clear_close_on_exec(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: F_SETFD takes an integer argument and reports invalid descriptors as errors.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn inheritable(fd: &OwnedFd) -> Result<(), Failure> {
     let raw = fd.as_raw_fd();
     // SAFETY: `fcntl` reads the descriptor flags of an open file.
@@ -1876,9 +2095,10 @@ pub(crate) fn head_branch(
 }
 
 /// How a name Git answers as bytes becomes text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Decoding {
     /// Exactly: a name that is not UTF-8 fails.
+    #[default]
     Exact,
     /// As UTF-8 with U+FFFD for each invalid sequence.
     Lossy,
@@ -1949,4 +2169,37 @@ pub(crate) fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// A relative path of a listing below a folder.
 pub(crate) fn below(folder: &Path, relative: &[u8]) -> PathBuf {
     folder.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(relative))
+}
+
+/// An exclusive `flock` on a descriptor, released when the guard drops.
+///
+/// Closing our descriptor alone does not release the lock while a process forked by another thread
+/// still shares it before exec, so the guard unlocks explicitly.
+#[derive(Debug)]
+pub(crate) struct Flock<T: AsRawFd>(T);
+
+impl<T: AsRawFd> Flock<T> {
+    /// Takes the lock without waiting.
+    pub(crate) fn try_new(held: T) -> std::io::Result<Self> {
+        // SAFETY: the live descriptor is owned by `held`, which the guard keeps.
+        if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(held))
+    }
+}
+
+impl<T: AsRawFd> std::ops::Deref for Flock<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: AsRawFd> Drop for Flock<T> {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor stays open until the field drops after this call.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }

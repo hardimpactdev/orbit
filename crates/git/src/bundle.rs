@@ -1,4 +1,4 @@
-//! `git.bundle.ensure`: one bundle file of one ref, written from a repository on the Node.
+//! `git.bundle.ensure`: one bundle file of one ref, written on the Node from a local or guest repository.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use crate::{
 const CODE: &str = "git.bundle_failed";
 /// How many commits the bundle may assume the receiver holds.
 const EXCLUDE: usize = 16;
+const MAX_GUEST_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +29,17 @@ struct BundleInput {
     path: String,
     /// Its permission bits, as four octal digits such as `0644`.
     mode: String,
+    #[serde(default, deserialize_with = "crate::given")]
+    guest: Option<GuestExport>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestExport {
+    at: crate::At,
+    expected_head: String,
+    max_bytes: usize,
+    budget_ms: u64,
 }
 
 /// What a bundle ensure answers.
@@ -65,6 +77,10 @@ pub struct Head {
 ///
 /// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.ref_missing` or
 /// `git.bundle_failed`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep validation, execution, and settlement of this primitive together"
+)]
 pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Failure> {
     let input: BundleInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
@@ -79,17 +95,36 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
         .collect::<Result<Vec<_>, _>>()?;
     let target = path(&input.path, "path")?;
     let mode = mode(&input.mode)?;
-    if !repository.exists() {
+    let guest = input.guest.as_ref();
+    let expected_head = guest
+        .map(|source| commit(&source.expected_head))
+        .transpose()?;
+    if guest
+        .is_some_and(|source| !(1..=MAX_GUEST_BYTES).contains(&source.max_bytes) || mode != 0o600)
+    {
+        return Err(invalid("guest export requires bounded bytes and mode 0600"));
+    }
+    let at = guest.map(|source| &source.at);
+    crate::trustable(at, &repository)?;
+    let system = &system.targeted(at, guest.map(|source| source.budget_ms))?;
+    if system.probe(CODE, &repository)?.0 == crate::Entry::Missing {
         return Err(Failure::new(
             "git.repository_missing",
             repository.display().to_string(),
         ));
     }
     require_repository(system, CODE, &repository, crate::Kind::Root)?;
-    if resolve(system, CODE, &repository, reference)?.is_none() {
+    let resolved = resolve(system, CODE, &repository, reference)?;
+    if resolved.is_none() {
         return Err(Failure::new(
             "git.ref_missing",
             format!("{reference} names no object"),
+        ));
+    }
+    if expected_head.is_some_and(|expected| resolved.as_deref() != Some(expected)) {
+        return Err(Failure::new(
+            "git.bundle_head_mismatch",
+            "the ref moved before export",
         ));
     }
     let mut kept = Vec::new();
@@ -106,19 +141,40 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
     }
     let temporary = Temporary::beside(&target)?;
     let name = temporary.file().display().to_string();
-    let mut args = vec!["bundle", "create", "--quiet", "--", &name, reference];
+    let output = if guest.is_some() { "-" } else { &name };
+    let mut args = vec!["bundle", "create", "--quiet", "--", output, reference];
     args.extend(kept.iter().map(String::as_str));
-    system.text(CODE, &repository, &args)?;
-    system.text(
-        CODE,
-        &repository,
-        &["bundle", "verify", "--quiet", "--", &name],
-    )?;
-    let bytes =
-        std::fs::read(temporary.file()).map_err(|error| Failure::new(CODE, error.to_string()))?;
+    let bytes = if let Some(source) = guest {
+        // Git emits the pack as bytes inside the guest. The executor alone owns the staged Node file.
+        let bytes = system
+            .capped(source.max_bytes)
+            .bytes(CODE, &repository, &args)?;
+        std::fs::write(temporary.file(), &bytes)
+            .map_err(|error| Failure::new(CODE, error.to_string()))?;
+        bytes
+    } else {
+        system.text(CODE, &repository, &args)?;
+        system.text(
+            CODE,
+            &repository,
+            &["bundle", "verify", "--quiet", "--", &name],
+        )?;
+        std::fs::read(temporary.file()).map_err(|error| Failure::new(CODE, error.to_string()))?
+    };
     let (heads, prerequisites) = header(&bytes)?;
-    if !heads.iter().any(|head| head.reference == reference) {
+    if !heads.iter().any(|head| {
+        head.reference == reference && expected_head.is_none_or(|expected| head.commit == expected)
+    }) {
         return Err(Failure::new(CODE, "the bundle does not carry the ref"));
+    }
+    if let Some(expected) = expected_head {
+        system.within_budget()?;
+        if resolve(system, CODE, &repository, reference)?.as_deref() != Some(expected) {
+            return Err(Failure::new(
+                "git.bundle_head_mismatch",
+                "the ref moved during export",
+            ));
+        }
     }
     let sha256 = digest(&bytes);
     let held = match std::fs::symlink_metadata(&target) {

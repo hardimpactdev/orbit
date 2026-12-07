@@ -38,10 +38,20 @@ struct CheckoutInput {
     clean: bool,
     /// Allows `reset` and `clean`, which discard tracked changes and untracked files inside this work tree.
     #[serde(default)]
-    destructive: bool,
+    destructive: LocalChanges,
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    #[serde(default, deserialize_with = "crate::given")]
+    account: Option<crate::HostAccount>,
+    #[serde(default)]
+    lock_worktree: bool,
+    /// The branch and clean checkout revision observed before the locked checkout.
+    #[serde(default, deserialize_with = "crate::given")]
+    from_checkout: Option<CheckoutRevision>,
+    /// The non-root account Git runs as on the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    user: Option<crate::HostUser>,
     /// With `start`: the branch is made at `start` even when it exists (`switch --force-create`), carrying local changes or
     /// refused by Git, never discarding them (feature `git.checkout.recreate`).
     #[serde(default)]
@@ -64,6 +74,13 @@ struct CheckoutInput {
     repository: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckoutRevision {
+    branch: String,
+    head: String,
+}
+
 /// Whether this order drops the linked work tree. The order still sends `remove` as a boolean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Removal {
@@ -83,19 +100,20 @@ impl<'de> Deserialize<'de> for Removal {
 }
 
 /// Whether local changes give way. The order still sends `destructive` as a boolean.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum LocalChanges {
+    #[default]
     Keep,
     Discard,
 }
 
-impl LocalChanges {
-    fn of(input: &CheckoutInput) -> Self {
-        if input.destructive {
+impl<'de> Deserialize<'de> for LocalChanges {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
             Self::Discard
         } else {
             Self::Keep
-        }
+        })
     }
 }
 
@@ -134,6 +152,18 @@ fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure>
         .transpose()
 }
 
+/// Hold the existing work tree directory's inode under the same advisory lock as other checkout writers.
+pub(crate) fn checkout_lock(tree: &Path) -> Result<crate::Flock<std::os::fd::OwnedFd>, Failure> {
+    crate::Flock::try_new(crate::open_directory(tree)?).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::WouldBlock {
+            "git.checkout_busy"
+        } else {
+            CODE
+        };
+        Failure::new(code, error.to_string())
+    })
+}
+
 /// What a checkout answers: the branch, its commit and the changes made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckedOut {
@@ -159,10 +189,62 @@ pub struct CheckedOut {
 ///
 /// `git.input_invalid`, `git.destructive_not_allowed`, `git.checkout_refused`, `git.ref_symbolic`,
 /// `git.repository_refused` or `git.checkout_failed`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The checkout modes share the same validation and worktree lock"
+)]
 pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failure> {
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     crate::trustable(input.at.as_ref(), &tree)?;
+    let system = &system.checkout_account(input.account.as_ref(), input.at.as_ref())?;
+    if let Some(revision) = &input.from_checkout {
+        branch(&revision.branch)?;
+        commit(&revision.head)?;
+        if !input.lock_worktree
+            || !input.recreate
+            || input.clean
+            || input.destructive == LocalChanges::Discard
+            || input.reset.is_some()
+            || input.detach.is_some()
+            || input.add.is_some()
+            || input.remove == Removal::Drop
+            || input
+                .start
+                .as_deref()
+                .is_none_or(|start| commit(start).is_err())
+        {
+            return Err(invalid(
+                "from_checkout needs a locked recreation at a full commit",
+            ));
+        }
+    }
+    if input.lock_worktree
+        && (input.account.is_none()
+            || input.at.is_some()
+            || input.add.is_some()
+            || input.remove == Removal::Drop)
+    {
+        return Err(invalid(
+            "worktree lock requires an existing host checkout account",
+        ));
+    }
+    let _hold = input
+        .lock_worktree
+        .then(|| checkout_lock(&tree))
+        .transpose()?;
+    let user;
+    let system = if let Some(host_user) = &input.user {
+        if input.add.is_some() || input.remove == Removal::Drop {
+            return Err(invalid(
+                "user goes only with checkout of an existing work tree",
+            ));
+        }
+        user = host_user.apply(system, input.at.as_ref())?;
+        &user
+    } else {
+        system
+    };
     if let Some(done) = special(system, &input, &tree)? {
         return Ok(done);
     }
@@ -186,7 +268,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     let rename_from = input.rename_from.as_deref().map(branch).transpose()?;
     let reset = input.reset.as_deref().map(commit).transpose()?;
     let excludes_file = row_two(&input)?;
-    if (reset.is_some() || input.clean) && !input.destructive {
+    if (reset.is_some() || input.clean) && input.destructive == LocalChanges::Keep {
         return Err(Failure::new(
             "git.destructive_not_allowed",
             "reset and clean need destructive",
@@ -213,6 +295,12 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     nested_repositories(system, &tree)?;
     // `recreate` reads its destination and its start before anything changes.
     let recreated = recreate_plan(system, &tree, &input, wanted, start, reset)?;
+    if let Some(revision) = &input.from_checkout {
+        let plan = recreated
+            .as_ref()
+            .ok_or_else(|| invalid("from_checkout needs recreate"))?;
+        check_checkout_revision(system, &tree, revision, wanted, plan)?;
+    }
     if reset.is_some() || input.clean {
         guard_index(system, &tree)?;
     }
@@ -225,6 +313,38 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
     after_switch(system, &tree, wanted, reset, &input, changes)
+}
+
+fn check_checkout_revision(
+    system: &NodeSystem,
+    tree: &Path,
+    revision: &CheckoutRevision,
+    wanted: &str,
+    plan: &Recreate,
+) -> Result<(), Failure> {
+    let branch = head_branch(system, CODE, tree)?;
+    let head = system.text(CODE, tree, &["rev-parse", "--verify", "HEAD"])?;
+    let matches_previous =
+        branch.as_deref() == Some(revision.branch.as_str()) && head.trim_end() == revision.head;
+    let matches_desired = branch.as_deref() == Some(wanted) && head.trim_end() == plan.commit;
+    if !(matches_previous || matches_desired) {
+        return Err(Failure::new(
+            "git.checkout_changed",
+            "the work tree revision changed after inspection",
+        ));
+    }
+    let changes = system.git(LOCAL_SECONDS, tree, &["diff", "--quiet", "HEAD", "--"])?;
+    match changes.code {
+        Some(0) => Ok(()),
+        Some(1) => Err(Failure::new(
+            "git.checkout_changed",
+            "the work tree has tracked changes",
+        )),
+        _ => Err(Failure::new(
+            CODE,
+            "the work tree changes could not be verified",
+        )),
+    }
 }
 
 /// Resets and cleans after the switch, then reads the branch back.
@@ -691,20 +811,13 @@ fn special(
     }
     let system = &system.targeted(input.at.as_ref(), None)?;
     if let Some(revision) = input.detach.as_deref() {
-        return detach(system, tree, revision, LocalChanges::of(input)).map(Some);
+        return detach(system, tree, revision, input.destructive).map(Some);
     }
     if let Some(add) = &input.add {
         if input.repository.is_some() {
             return Err(invalid("add takes its repository inside add"));
         }
-        return worktree_add(
-            system,
-            tree,
-            add,
-            LocalChanges::of(input),
-            input.at.as_ref(),
-        )
-        .map(Some);
+        return worktree_add(system, tree, add, input.destructive, input.at.as_ref()).map(Some);
     }
     let repository = input
         .repository
@@ -714,7 +827,7 @@ fn special(
         system,
         tree,
         repository,
-        LocalChanges::of(input),
+        input.destructive,
         input.at.as_ref(),
     )
     .map(Some)
@@ -1730,5 +1843,22 @@ fn head(system: &NodeSystem, tree: &Path) -> Result<Option<String>, Failure> {
             CODE,
             format!("rev-parse: {}", ran.stderr.trim()),
         )),
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    #[test]
+    fn checkout_lock_releases_even_if_a_child_inherited_the_descriptor() {
+        let tree = tempfile::tempdir().expect("scratch");
+        let held = super::checkout_lock(tree.path()).expect("free lock");
+        // A process forked by another thread shares this open file description until it execs.
+        let _inherited = held.try_clone().expect("duplicate descriptor");
+        assert_eq!(
+            super::checkout_lock(tree.path()).expect_err("held").code,
+            "git.checkout_busy"
+        );
+        drop(held);
+        assert!(super::checkout_lock(tree.path()).is_ok());
     }
 }
