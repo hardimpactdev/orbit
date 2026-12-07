@@ -20,6 +20,7 @@ Rules for every slice orchestrator and every agent it starts. AGENTS.md applies 
 
 Use every machine well, and overload none. Check load before you start an agent, and move work to the machine with room.
 
+- **Hard cap on Beast: 8 running agents in total**, split as slices 1–3: 3, slice 5: 2, slice 4: 1, slice 6: 1, extensions: 1. Count your running agents in the Beast environment before starting one; never go over your share. Gateway-only work runs on Nick's Mac instead (no cap there beyond its load).
 - **Beast** (14 cores) is overloaded. Start no new build agent there while its 1-minute load is above 14. At most 6 build agents on Beast across all orchestrators; queue the rest or send them to Shark. Never use sudo on Beast.
 - **Shark** (12 cores, `192.168.6.40` from Beast, LAN only) takes builds. Install the Rust toolchain for the user with rustup (no sudo), copy the clone to `~/omega-builds/<task>` with rsync over the LAN, and run cargo there. Keep its load under 12.
 - **Every cargo run on Beast and Shark goes through `dev/cargo.sh`** (for example `dev/cargo.sh test --workspace`). It queues on the host's 2 shared cargo slots and gives each run half the cores, so builds wait instead of overloading the host. Never call `cargo` directly there. Put this in every brief.
