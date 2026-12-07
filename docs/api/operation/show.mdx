@@ -12,6 +12,10 @@ description: "Show one Operation by UUID with its input, status, result, and err
 - **Polling**: While `status` is `running`, `poll_after_seconds` is `2` and `finished_at` is `null`. Once `status` is `succeeded` or `failed`, `finished_at` is set and `poll_after_seconds` is `null`.
 - **Interruption**: If `orbit-gateway` stops while an Operation is `running`, `node.add` resumes waiting against its original deadline when the Gateway starts again; other running Operations are marked `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="operation/show"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

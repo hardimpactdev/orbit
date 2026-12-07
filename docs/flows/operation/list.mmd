@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% command: operation:list
+  %% kind: operation.list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: List Operations<br/>GET /api/v1/operations
+  %%> Request:
+  %%> - `GET /api/v1/operations` with optional `node`, `kind`, `status`, `limit`, and `cursor`
+  Note over G: Check token and query<br/>status · limit · cursor
+  %%> Validation:
+  %%> - checks the bearer token in `Authorization`
+  %%> - validates `limit` (1 to 200, default 50), optional `status` (`running`, `succeeded`, or `failed`), and optional `cursor`
+  alt token missing or invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+  else invalid query
+    G--xC: 422 validation_failed
+    %%> Result:
+    %%> - returns `422` (`validation_failed`) when `status`, `limit`, or `cursor` is invalid
+  else valid request
+    G->>D: Read Operations<br/>newest first · limit + 1
+    %%> What it does:
+    %%> - reads matching Operations from SQLite newest first, fetching one extra row to detect another page
+    %%> Errors:
+    %%> - returns `500` (`internal`) on a database error
+    %%> Not included:
+    %%> - no node contact, no NATS action, and no Operation started
+    D-->>G: Operation rows
+    %%> Returns:
+    %%> - up to `limit` rows plus whether a next page exists
+    G-->>C: 200 Operations<br/>data[] · meta.next_cursor
+    %%> Returns:
+    %%> - HTTP `200 OK` with `data[]` (each `running` row includes `poll_after_seconds: 2`, finished rows use `null`) and `meta.next_cursor` (`null` on the last page)
+  end

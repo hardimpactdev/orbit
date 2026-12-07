@@ -1,0 +1,46 @@
+sequenceDiagram
+  %% command: operation:show
+  %% kind: operation.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Show an Operation<br/>GET /api/v1/operations/{id}
+  %%> Request:
+  %%> - `GET /api/v1/operations/{id}` with a bearer token in `Authorization`
+  Note over G: Check token and parse UUID<br/>id
+  %%> Validation:
+  %%> - checks the bearer token in `Authorization` and parses `{id}` as a UUID
+  alt token missing or invalid
+    G--xC: 401 unauthorized
+    %%> Result:
+    %%> - returns `401` (`unauthorized`) when the bearer token is missing or invalid
+  else invalid UUID
+    G--xC: 404 not_found
+    %%> Result:
+    %%> - returns `404` (`not_found`) when `{id}` is not a valid UUID
+  else valid UUID
+    G->>D: Read Operation<br/>by UUID
+    %%> What it does:
+    %%> - reads the Operation record from SQLite
+    %%> Errors:
+    %%> - returns `500` (`internal`) on a database error
+    %%> Not included:
+    %%> - no node contact, no NATS action, and no Operation started
+    alt Operation found
+      D-->>G: Operation row
+      %%> Returns:
+      %%> - returns `id`, `node`, `kind`, `input`, `status`, `result`, `error`, `created_at`, and `finished_at`
+      G-->>C: 200 Operation<br/>data · poll_after_seconds
+      %%> Returns:
+      %%> - HTTP `200 OK` with the Operation record; `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+    else not found
+      D-->>G: No row
+      G--xC: 404 not_found
+      %%> Result:
+      %%> - returns `404` (`not_found`) when no Operation has this UUID
+    end
+  end

@@ -12,6 +12,10 @@ description: "List Operations newest first with optional filters and cursor pagi
 - **Filtering**: Supports optional query parameters `node`, `kind` (such as `node.add`, `node.remove`, `node.role_add`, `node.role_remove`), and `status` (`running`, `succeeded`, or `failed`).
 - **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
+## Flow
+
+<div className="flow-at" data-chart="operation/list"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |
