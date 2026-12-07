@@ -1761,7 +1761,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.destroy` Operation that withdraws Routes, removes the Incus container, snapshots, mirror, and sleep traces on the node, and deletes the Instance record along with its Processes, `.env`, and attachments.",
+        "description": "Starts an `instance.destroy` Operation that withdraws Routes first, then removes the Instance on the node and deletes the Gateway record (cascading Processes, Schedules, `.env`, and attachments). On a development Instance it runs Project teardown steps before removing the Incus container, snapshots, ACL, mirror, and sleep traces. On a production Instance it runs no teardown steps and removes every release container (preparation, live, and old), the custom shared volume and its data, the mirror, and the node's release files.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -1804,7 +1804,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation that moves a Project's `default` development Instance to a new commit of its branch: start, fetch, and probe; when already deployed, nothing more. Otherwise check out, run setup steps whose inputs changed, install and start FrankenPHP and Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Copies of the default are refused while it runs. On a production Instance it checks the node's capacity, builds the commit in the preparation container, clones and checks a candidate (three exact 200 answers), switches the Route to it, checks the public site, then drains and stops the previous live, which stays for rollback.",
+        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running Project setup steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches `upstream.caddy` under the routing lock, checks the public site, drains and stops the previous live as `old`, and reads back the serving release.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -8246,10 +8246,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Records a production Instance of the candidate's Project on an app-prod node, with its own rendered `.env` and its Route, and starts an `instance.clone` Operation. The Operation reads the candidate's workspace (branch, commit, clean tree), makes the Instance's shared volume and its upstream file on the node, and publishes the Route, which answers 503 until the first deploy. It makes no container: the first `instance:deploy` builds the first release at the commit the clone took.",
+        "description": "Records a production Instance of the candidate's Project on an `app-prod` node, with its own encrypted `.env` and its Route, and starts an `instance.clone` Operation. The Operation reads the candidate's workspace (branch, commit, clean tree), creates the custom shared volume and `upstream.caddy` (answering 503 until the first release) on the node, and publishes the Route. It makes no container: the first `instance:deploy` builds the first release at the commit the clone took.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           }
         ],
         "requestBody": {
@@ -8267,15 +8267,23 @@
                 "properties": {
                   "node": {
                     "type": "string",
-                    "description": "An active app-prod node."
+                    "description": "Target node name with an active `app-prod` role.",
+                    "example": "web-1"
                   },
                   "name": {
                     "type": "string",
-                    "description": "The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`."
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`.",
+                    "example": "production"
                   },
                   "domain": {
                     "type": "string",
-                    "description": "The Route's domain. A domain under the Gateway's suffix is private, any other is public."
+                    "minLength": 1,
+                    "maxLength": 253,
+                    "description": "Lowercase DNS domain for the Route. A domain under the Gateway's suffix is private, any other is public.",
+                    "example": "shop.example.com"
                   }
                 }
               }
@@ -8322,10 +8330,10 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.rollback` Operation: the stopped `old` release starts again with the current `.env` and Processes, passes the readiness checks, takes the Route through the same switch as a deploy, and the rolled-away live drains, stops and becomes `old`. It runs no build steps and never restores database data.",
+        "description": "Starts an `instance.rollback` Operation: starts the stopped `old` release with the current `.env` and production Project processes, regenerates Laravel cached configuration when present, passes the private readiness checks (three exact 200 replies), switches the Route under the routing lock, verifies the public site, and drains and stops the rolled-away live as the new `old`. Runs no build steps, no capacity check, and never restores database data.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           }
         ],
         "responses": {
@@ -8992,7 +9000,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "type": "object",
@@ -9710,6 +9718,9 @@
           "starting_commit",
           "source_instance_id",
           "seed",
+          "kind",
+          "candidate_instance_id",
+          "release",
           "created_at",
           "updated_at"
         ],
@@ -9788,14 +9799,14 @@
               "string",
               "null"
             ],
-            "description": "Incus container name (`instance-<id>`), or null until created."
+            "description": "Incus container name (`instance-<id>` for development, or the live release container `instance-<id>-<sha12>` for production), or null until created or deployed."
           },
           "address": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Container IPv4 address on the node's Instance bridge, or null until started."
+            "description": "Serving container IPv4 address on the node's bridge, or null until started or deployed."
           },
           "web_port": {
             "type": [
@@ -9814,7 +9825,7 @@
               "string",
               "null"
             ],
-            "description": "Git commit checked out during creation, or null until checked out."
+            "description": "Git commit checked out during creation or recorded during clone, or null until resolved."
           },
           "source_instance_id": {
             "type": [
@@ -9844,6 +9855,56 @@
                   "null"
                 ],
                 "description": "Git commit captured in the seed snapshot."
+              }
+            }
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "development",
+              "production"
+            ],
+            "description": "Instance kind: `development` container or `production` release containers."
+          },
+          "candidate_instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Numeric ID of the development candidate Instance a production Instance was cloned from, or null."
+          },
+          "release": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Production release state read back from the node, or null for development Instances.",
+            "required": [
+              "live",
+              "old",
+              "artifact"
+            ],
+            "properties": {
+              "live": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Commit ID currently serving traffic, or null before the first deploy."
+              },
+              "old": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Retained previous live commit ID available for rollback, or null."
+              },
+              "artifact": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "SHA-256 content digest of the live release, or null."
               }
             }
           },

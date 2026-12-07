@@ -19,7 +19,7 @@ sequenceDiagram
   Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid `commit` if given (`422 validation_failed`, unknown fields refused)
-  %%> - Instance exists (`404 not_found`), is a Project's `default` (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
+  %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
     %%> What it does:
@@ -31,7 +31,7 @@ sequenceDiagram
     G->>D: Prepare Instance Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes one whole-action `instance.deploy` order (30 min timeout; NATS auth is being built)
+    %%> - confirms the node is online and publishes one whole-action `instance.deploy` order (90 min timeout; NATS auth is being built)
     N->>A: Deliver order<br/>journal check first
     Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
     %%> What it does:

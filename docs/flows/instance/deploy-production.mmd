@@ -1,0 +1,96 @@
+sequenceDiagram
+  %% command: instance:deploy
+  %% kind: instance.deploy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts · progress
+  participant A as app-prod agent<br/>orbit-agent · Incus
+  C->>G: Deploy a production Instance<br/>POST /api/v1/instances/{instance}/deploy
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional full lowercase hex `commit` (40 or 64 chars)
+  %%> - first deploy defaults to the clone's recorded commit; later deploys require `commit` (`deployment.commit_required`)
+  Note over G: Authenticate, hold Instance, check commit<br/>bearer token · active · busy
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid `commit` if given (`422 validation_failed`, unknown fields refused)
+  %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
+  alt allowed
+    G->>D: Record Operation<br/>instance.deploy
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation
+    Note over G: Resolve commit and refuse live or old<br/>deployment.commit_required · deployment.selection_invalid
+    %%> What it does:
+    %%> - confirms the target node is online
+    %%> - refuses a commit already retained as `live` or `old` (`deployment.selection_invalid`)
+    G->>N: Read node capacity figures<br/>instance.capacity_read · orbit.agent.{node}.orders
+    N->>A: Read memory, pool, and container cgroups
+    A-->>N: Publish receipt<br/>mem_available · pool · preparation · live
+    N-->>G: Deliver receipt
+    Note over G: Compute RAM and pool headroom<br/>deployment.node_capacity
+    %%> What it does:
+    %%> - checks RAM for live plus preparation and candidate plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool)
+    %%> - swap checks for frozen preparation and capacity reservations across parallel deploys are being built
+    G->>D: Prepare production Processes<br/>removed Project processes marked removing
+    G->>N: Publish instance.deploy order<br/>flavor: production · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - sends one whole-action `instance.deploy` order (90 min timeout; deterministic order IDs; NATS authentication and sealed credentials are being built)
+    N->>A: Deliver order<br/>journal check · .release/lock
+    Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · setup steps · digest
+    %%> What it does:
+    %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
+    %%> - `build`: creates or starts `prepare-instance-{id}` with `/srv/shared`, fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP and production Process units disabled, runs Project setup steps (honoring `required: false` best-effort steps), and computes the SHA-256 content digest and build size
+    Note over A: Seal, clone candidate, stop preparation<br/>built-{op} · instance-{id}-{sha12} · digest check
+    %%> What it does:
+    %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, deletes `built-{op}`, and confirms its content digest matches the build (`deployment.selection_invalid`)
+    %%> - `park`: stops `prepare-instance-{id}` (freezing into swap is being built)
+    Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
+    %%> What it does:
+    %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every Route `Host` within 60 s (`deployment.not_ready`)
+    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
+    %%> What it does:
+    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart` and stops the previous live's units, then enables and starts the candidate's FrankenPHP, production Process units, and `boot.autostart=true` (Schedule handover on switch is being built)
+    %%> - any failure during switch reverts `upstream.caddy`, `live`, and the previous live's units (`deployment.switch_failed`)
+    Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
+    %%> What it does:
+    %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json` and `inventory.json` (`live` and `old`)
+    alt public check passes
+      Note over A: Drain, stop previous live, remove earlier old<br/>stop web · TCP Send-Q (600 s) · stop old · discard prior old
+      %%> What it does:
+      %%> - `retire`: stops the previous live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, stops the previous live as `old`, and deletes the earlier `old` release
+      A-->>N: Publish receipt<br/>commit · artifact · address · drain · phases
+    else any phase fails before verification
+      Note over A: Switch back and release unused<br/>restore previous live · discard candidate and seal · stop preparation
+      %%> What it does:
+      %%> - `release_unused`: switches back to the previous live if switch started, drains and deletes the failed candidate and `built-{op}`, and stops preparation
+      A--xN: Publish failure receipt<br/>deployment error code
+    end
+    A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    N--)G: Record Operation progress
+    N-->>G: Deliver receipt
+    G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - runs after every deploy, success and failure alike, so the Gateway records what truly serves on the node
+    N->>A: Verify inventory, live link, upstream, and artifact
+    A-->>N: Publish receipt<br/>live · old · address · artifact
+    N-->>G: Deliver receipt
+    G->>D: Record release state and finish Operation<br/>release_live · release_old · Processes
+    %%> Result:
+    %%> - updates `container`, `address`, `release_live`, `release_old`, and `release_artifact` from the readback (a failed readback reports `deployment.selection_unconfirmed`)
+    %%> - updates Process records and marks `instance.deploy` `succeeded` or `failed`
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes, `422 validation_failed`, or `500 internal`
+  end

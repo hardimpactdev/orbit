@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/clone"
 description: "Make a production Instance from a development candidate."
 ---
 
-Makes a production Instance of the candidate's Project on an `app-prod` node. The candidate is a development Instance whose workspace holds the code to release. The clone records the production Instance with its own `.env` and its [Route](/concepts/routes), and prepares the node. It starts no container: the first [`instance:deploy`](/api/instance/deploy) builds the first release at the commit the clone took.
+Makes a production Instance of the candidate's Project on an `app-prod` node. The candidate is an active development Instance whose workspace holds the code to release. The clone records the production Instance with its own `.env` and its [Route](/concepts/routes), creates the shared custom volume and initial upstream file on the node, and publishes the Route. It starts no container: the first [`instance:deploy`](/api/instance/deploy) builds the first release at the commit the clone took. See [Production instances](/concepts/production-instances).
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -16,34 +16,50 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Request body**:
+- **Path parameter**: Numeric candidate Instance ID (`{instance}`).
+- **Request body** (unknown fields are rejected with `422`):
 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `node` | Yes | An active `app-prod` node. |
 | `name` | Yes | The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`. |
-| `domain` | Yes | The Route's domain. A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. |
+| `domain` | Yes | The Route's lowercase DNS domain (at most 253 characters, at least two labels). A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. |
 
-- **`.env`**: the production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values never show in the API.
+- **`.env`**: The production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values are stored encrypted and never show in the API.
 - **Execution**:
-  1. Checks that the candidate is an `active` development Instance of a Project that serves web pages, that the node has an active `app-prod` role, that the Project has no production Instance on that node, and that the name and domain are free.
-  2. Records the Instance as `creating` with its Route reserved, starts an `instance.clone` Operation and returns HTTP `202 Accepted`.
-  3. Reads the candidate's workspace: its branch, its commit and whether it is clean. A workspace with uncommitted changes is refused.
-  4. On the `app-prod` node, `orbit-agent` makes the Instance's shared volume and its upstream file, which answers `503 Orbit Route unavailable` until the first release.
-  5. The Route goes live. The Instance is `active` with no release yet.
-- **Retry**: a failed clone leaves the Instance `failed` with its domain reserved; destroy it and clone again.
+  1. Checks in one transaction that the numeric candidate is an `active` development Instance of a Project that serves web pages, that the target node exists and has an active `app-prod` role, that the Project has no production Instance on that node, and that `name` and `domain` are free.
+  2. Records the Instance as `creating` (`kind: "production"`, linked to `candidate_instance_id`) with its Route reserved (`pending`), starts an `instance.clone` Operation, and returns HTTP `202 Accepted`.
+  3. Sends `instance.source_read` on NATS JetStream (`orbit.agent.{candidate_node}.orders`) to read the candidate's workspace: its branch, its `HEAD` commit, and whether the working tree is clean. Uncommitted changes, a detached `HEAD`, or an empty repository fail the clone. NATS authentication and sealed credentials for agent orders are being built.
+  4. Sends `instance.create` (`flavor: "production"`) on NATS JetStream (`orbit.agent.{node}.orders`) to the `app-prod` node. `orbit-agent` creates the empty custom filesystem volume `instance-<id>-shared` and writes `/var/lib/orbit/production/<id>/upstream.caddy` with `respond "Orbit Route unavailable" 503`.
+  5. Publishes the Route via `route.caddy_converge` so the Caddy site imports `upstream.caddy`, and marks the Route and Instance `active` with no release yet.
+  6. `instance.clone` resumes across Gateway stops using deterministic order IDs.
+- **Retry**: A failed clone leaves the Instance `failed` and withdraws its Route (marking it `failed` while keeping the domain reserved); destroy the Instance and clone again.
+- **Being built**: Copying a SQLite database during clone, copying Project schedules to production Instances, and standalone [`process:*`](/concepts/processes) operations on production Instances are being built.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. The result reports `instance_id`, `candidate_instance_id`, `branch`, `commit`, `volume`, `route`, `phases` (`candidate`, `volume`, `route`), and `seconds`.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/create-production"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
+- Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Omitted `--branch`, `--sqlite-source-path`, and Schedule copies on clone, which are being built.
+- On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Instance matches the candidate. |
+| `404` | `not_found` | No Instance matches this numeric candidate ID. |
 | `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, or its Project serves no web pages. |
 | `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
 | `409` | `instance.exists` | The Project already has an Instance with this name. |
-| `409` | `route.target_conflict` | Another Route serves the domain. |
-| `422` | `validation_failed` | A field is missing or malformed. |
+| `409` | `route.target_conflict` | Another Route already serves the domain. |
+| `422` | `validation_failed` | A field is missing, unknown, or malformed, or the target node does not exist. |
+| `500` | `internal` | Internal database error. |
 
-A clone that fails on a node reports `instance.clone_source_dirty`, `instance.clone_source_detached` or `instance.clone_source_empty` (the candidate's workspace) in the Operation's `error`.
+A clone that fails on a node reports `instance.clone_source_dirty`, `instance.clone_source_detached`, or `instance.clone_source_empty` (the candidate's workspace) in the Operation's `error`.

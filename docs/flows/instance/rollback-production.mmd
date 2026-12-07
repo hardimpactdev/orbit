@@ -1,0 +1,76 @@
+sequenceDiagram
+  %% command: instance:rollback
+  %% kind: instance.rollback
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts · progress
+  participant A as app-prod agent<br/>orbit-agent · Incus
+  C->>G: Roll back a production Instance<br/>POST /api/v1/instances/{instance}/rollback
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/rollback` with a bearer token and numeric Instance ID (no request body)
+  Note over G: Authenticate, hold Instance, confirm old<br/>bearer token · production · active · retained
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.rollback_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and has a retained `old` release (`409 rollback.release_not_retained`)
+  alt allowed
+    G->>D: Record Operation<br/>instance.rollback
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running `instance.rollback` Operation
+    G->>D: Prepare production Processes<br/>removed Project processes marked removing
+    G->>N: Publish instance.rollback order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - confirms the node is online and publishes one whole-action `instance.rollback` order with no build steps (30 min timeout; no capacity check; never restores database data; NATS authentication is being built)
+    N->>A: Deliver order<br/>journal check · .release/lock
+    Note over A: Confirm live and old, then wake old<br/>record check · start old · .env · config:cache · units
+    %%> What it does:
+    %%> - recovers any abandoned prior journal first (`recover`), then verifies `live` link and `inventory.json` match the admitted live and retained `old` (`rollback.release_not_retained`, `deployment.selection_invalid`)
+    %%> - `wake`: verifies `old`'s artifact matches `<container>.json`, starts `old`, writes the current `.env`, runs `php artisan config:cache` if `bootstrap/cache/config.php` exists, and installs current production Process units disabled
+    Note over A: Check readiness<br/>HEAD · FrankenPHP · PHP extensions · 3x exact 200
+    %%> What it does:
+    %%> - `ready`: verifies `HEAD` equals the retained commit, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, confirms the pinned bridge IPv4, and probes three consecutive exact `200` replies on `/up` or `/` per Route within 60 s (`deployment.not_ready`; skips `public/storage` link check)
+    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
+    %%> What it does:
+    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and `live` link, validates and reloads Caddy, stops the current live's units and disables its autostart, and enables the rollback container's FrankenPHP, production Process units, and `boot.autostart=true` (Schedule handover on switch is being built)
+    Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
+    %%> What it does:
+    %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then saves `inventory.json` (swapping `live` and `old`)
+    alt public check passes
+      Note over A: Drain and stop rolled-away live<br/>becomes the new old · second rollback goes forward
+      %%> What it does:
+      %%> - `retire`: stops the rolled-away live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, and stops it as the new `old`
+      A-->>N: Publish receipt<br/>commit · artifact · address · drain · phases
+    else any phase fails before verification
+      Note over A: Switch back and stop old again<br/>live keeps serving · old stays retained
+      %%> What it does:
+      %%> - `release_unused`: restores the previous live if switch started, then drains and stops the woken `old` container so it remains retained
+      A--xN: Publish failure receipt<br/>error code
+    end
+    A--)N: Progress per phase<br/>orbit.agent.{node}.progress
+    N--)G: Record Operation progress
+    N-->>G: Deliver receipt
+    G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
+    N->>A: Verify inventory, live link, upstream, and artifact
+    A-->>N: Publish receipt<br/>live · old · address · artifact
+    N-->>G: Deliver receipt
+    G->>D: Record release state and finish Operation<br/>release_live · release_old · Processes
+    %%> Result:
+    %%> - records the verified `live`, `old`, `container`, `address`, and `artifact` from readback (`deployment.selection_unconfirmed` if readback fails), updates Process records, and finishes `instance.rollback`
+    %%> - automatic-deploy pause and commit blocking on rollback are being built
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409 instance.rollback_unsupported`, `409 operation.target_busy`, `409 rollback.release_not_retained`, or `500 internal`
+  end

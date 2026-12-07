@@ -45,7 +45,7 @@ A Project also owns shared [Project processes](/concepts/processes#project-proce
 An **Instance** is one running copy of a repository Project in an isolated container on an `app-dev` or `app-prod` node. Each Instance has its own container, workspace (`/srv/workspace`), `.env` configuration, [Route](/concepts/routes), [Processes](/concepts/processes), and attached services.
 
 <Note>
-  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, Routes, container Processes, and database/websocket attachments are built. Production Instances (`instance:clone`, release deploys and `instance:rollback`) are built. Automatic per-minute deploys, and Gateway HTTP endpoints for sleep, wake, power on/off, transfer, and application logs are being built.
+  **What is built vs. being built:** Development Instance creation, listing, inspection, manual `default` deploys (`instance:deploy`), destruction, setup steps, dev deploy steps, teardown steps, Routes, development container Processes, and database/websocket attachments are built. Production Instances ([`instance:clone`](/api/instance/clone), release [`instance:deploy`](/api/instance/deploy), [`instance:rollback`](/api/instance/rollback), and [`instance:destroy`](/api/instance/destroy)) are built. Standalone Processes on production Instances, `after_activation` steps, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, automatic per-minute deploys, production sleep and wake, and Gateway HTTP endpoints for development sleep, wake, power on/off, transfer, and application logs are being built.
 </Note>
 
 ### Runtime inside each container
@@ -77,8 +77,10 @@ A production Instance comes from a development candidate through [`instance:clon
 | --- | --- |
 | Preparation | Builds each release off traffic, then stops until the next deploy. |
 | Candidate | A clone of the finished build, checked privately before it takes traffic. |
-| Live | Serves the Route, starts at boot and runs the Processes. |
+| Live | Serves the Route, starts at boot, and runs the production Project processes. |
 | Old | The previous live, stopped and kept for [`instance:rollback`](/api/instance/rollback). |
+
+See [Production instances](/concepts/production-instances) for the full release lifecycle, capacity rules, shared storage, and rollback behavior.
 
 ### Instance endpoints
 
@@ -86,10 +88,11 @@ A production Instance comes from a development candidate through [`instance:clon
 | --- | --- |
 | [`instance:create`](/api/instance/create) | Create a development Instance on an `app-dev` node (`instance.create` Operation). |
 | [`instance:clone`](/api/instance/clone) | Make a production Instance from a development candidate (`instance.clone` Operation). |
+| [`instance:deploy`](/api/instance/deploy) | Deploy a Project's `default` development Instance or release a new commit to a production Instance (`instance.deploy` Operation). |
 | [`instance:rollback`](/api/instance/rollback) | Serve a production Instance's retained release again (`instance.rollback` Operation). |
 | [`instance:list`](/api/instance/list) | List Instances across the fleet or filtered by Project or node. |
-| [`instance:show`](/api/instance/show) | Inspect one Instance by ID, including its node, branch, container, address, Route URL, seed, and status. |
-| [`instance:destroy`](/api/instance/destroy) | Withdraw the Instance's Routes and remove its container, Processes, and service attachments (`instance.destroy` Operation). |
+| [`instance:show`](/api/instance/show) | Inspect one Instance by ID, including its node, branch, container, address, Route URL, seed, release state, and status. |
+| [`instance:destroy`](/api/instance/destroy) | Withdraw the Instance's Routes and remove its container (or release containers and shared volume), Processes, and service attachments (`instance.destroy` Operation). |
 
 ## Instance setup steps
 
@@ -106,7 +109,7 @@ Storing setup steps as named records on the Project keeps every Instance of that
 
 ## Dev deploy steps
 
-A Project's **dev deploy steps** run in its development `default` each time [`instance:deploy`](/api/instance/deploy) moves it to a new commit, after the checkout and before the Processes start and the seed is taken again. They install changed dependencies and run migrations. A step with `inputs`, such as `composer.lock`, runs only when those files or its command changed since its last passed run. A step marked `required: false` may fail: the deploy goes on and records its exit code in `best_effort_steps`. A list holds at most 32 steps of up to 900 seconds each, 3,600 seconds together.
+A Project's **dev deploy steps** run in its development `default` each time [`instance:deploy`](/api/instance/deploy) moves it to a new commit, after the checkout and before the Processes start and the seed is taken again. They install changed dependencies and run database schema changes. A step with `inputs`, such as `composer.lock`, runs only when those files or its command changed since its last passed run. A step marked `required: false` may fail: the deploy goes on and records its exit code in `best_effort_steps`. A list holds at most 32 steps of up to 900 seconds each, 3,600 seconds together.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -140,7 +143,7 @@ See [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for how these 
 ## Deploys
 
 - **Development default deploys (`instance:deploy`, built):** Manual [`instance:deploy`](/api/instance/deploy) updates a Project's `default` container in place on its `app-dev` node as one whole `instance.deploy` action: starts the container if stopped, fetches and checks out the target commit (refusing a dirty or diverged tree), runs the [dev deploy steps](#dev-deploy-steps) whose `inputs` or command changed, converges Processes, checks health, and retakes `seed-<commit>` (atomically via `next-<commit>`). Clones from the default are refused while its deploy is in flight (`instance.default_seed_in_flight`). Automatic per-minute deploys are being built.
-- **Production deploys (built):** On `app-prod` nodes, [`instance:deploy`](/api/instance/deploy) builds each release in the preparation container, clones a candidate and checks it privately (three exact `200`s), switches traffic through the Instance's `upstream.caddy` file, hands over the Processes, checks the public site, and only then drains and stops the previous live, which stays for [`instance:rollback`](/api/instance/rollback). A failure before the public check passed leaves the previous live serving. Freezing the preparation container into swap and Schedules' handover are being built.
+- **Production deploys (built):** On `app-prod` nodes, [`instance:deploy`](/api/instance/deploy) checks capacity, builds each release in the preparation container (honoring best-effort build steps), clones a candidate and checks it privately (three exact `200`s), switches traffic through the Instance's `upstream.caddy` file under the routing lock, hands over production Project processes, checks the public site, and only then drains and stops the previous live, which stays for [`instance:rollback`](/api/instance/rollback). A failure before the public check passed leaves the previous live serving. Standalone Processes on production Instances, `after_activation` steps, Schedule handover on switch, SQL listeners, capacity reservations across parallel deploys, and production sleep and wake are being built. See [Production instances](/concepts/production-instances).
 
 ## Routes and service attachments
 
@@ -152,6 +155,7 @@ Because the Gateway owns these attachments, Orbit refuses to destroy a database 
 
 ## Next steps
 
+- Read [Production instances](/concepts/production-instances) for release containers, capacity checks, shared storage, and rollback.
 - See how background and web services run inside containers in [Processes](/concepts/processes).
 - Learn how `.orbit` domains reach your Instances in [Routes](/concepts/routes).
 - Read [Sleep, transfer and logs](/concepts/sleep-transfer-and-logs) for Instance lifecycle and log streaming.

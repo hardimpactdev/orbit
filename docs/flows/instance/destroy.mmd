@@ -11,7 +11,7 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
-  participant A as app-dev agent<br/>orbit-agent · Incus
+  participant A as Node agent<br/>orbit-agent · Incus
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and numeric Instance `id` (no request body)
@@ -41,19 +41,28 @@ sequenceDiagram
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - confirms the node is online and publishes `instance.destroy` on NATS JetStream (30 min timeout; NATS auth is being built)
+    %%> - sends teardown steps for a development Instance, or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
-    Note over A: Remove container, mirror, and traces<br/>Incus · mirror · sleep state
-    %%> What it does:
-    %%> - force-deletes the Incus container `instance-{id}` along with its snapshots (an already-absent container counts as removed) and deletes its container network ACL
-    %%> - removes the node's bare Git mirror directory and clears any sleep state, asleep marker, and access logs
+    alt development Instance
+      Note over A: Run teardown steps, then remove container<br/>teardown · Incus · ACL · mirror · sleep state
+      %%> What it does:
+      %%> - runs Project teardown steps as `agent` in `/srv/workspace` when a workspace was checked out (`instance.teardown_step_failed`, `instance.teardown_step_unavailable`, `command.deadline_exceeded`)
+      %%> - force-deletes `instance-{id}` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears sleep state, asleep marker, and access logs
+    else production Instance
+      Note over A: Remove release containers, volume, and files<br/>prepare · live · old · shared volume · release dir
+      %%> What it does:
+      %%> - runs no teardown steps
+      %%> - force-deletes `prepare-instance-{id}` and every `instance-{id}-{sha12}` release container in `orbit-releases`
+      %%> - deletes the custom volume `instance-{id}-shared` (and its data), the bare mirror, and `/var/lib/orbit/production/{id}/`
+    end
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     %%> What it does:
-    %%> - records the result in the agent's results journal, publishes the receipt (`container`, `removed`), then acknowledges the order
+    %%> - records the result in the agent's results journal, publishes the receipt, then acknowledges the order
     N-->>G: Deliver receipt
     alt destroy succeeds
-      G->>D: Delete Instance and finish<br/>cascades Processes · .env · attachments
+      G->>D: Delete Instance and finish<br/>cascades Processes · Schedules · .env · attachments
       %%> Result:
-      %%> - deletes the Instance record (cascading its Processes, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
+      %%> - deletes the Instance record (cascading its Processes, Schedules, stored `.env`, and attachments) and marks `instance.destroy` as `succeeded`
     else node offline, Route withdraw fails, or destroy fails
       G->>D: Mark Instance failed<br/>status: failed · Operation failed
       %%> Result:

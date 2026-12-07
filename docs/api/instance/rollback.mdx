@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/rollback"
 description: "Serve a production Instance's retained release again."
 ---
 
-Rolls a production Instance back to its `old` release, the previous live that the last deploy kept stopped. The rollback starts that container again and switches the Route to it in the same way a deploy switches to a new release. The release it replaces becomes the new `old`, so a second rollback goes forward again.
+Rolls a production Instance back to its `old` release, the previous live container that the last deploy kept stopped. The rollback starts that container again and switches the Route to it using the same readiness, switch, public check, and retire steps as [`instance:deploy`](/api/instance/deploy). The release it replaces becomes the new `old`, so a second rollback goes forward again. See [Production instances](/concepts/production-instances).
 
 ```sh
 curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/14/rollback
@@ -14,22 +14,39 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Path parameter**: Numeric Instance ID (`{instance}`). No request body.
 - **Execution**:
-  1. Checks that the Instance is an `active` production Instance with a retained release and that no other Operation holds it, starts an `instance.rollback` Operation and returns HTTP `202 Accepted`.
-  2. **Wake**: starts the retained container, writes the current `.env`, refreshes Laravel's cached configuration when the release has one, and installs the current Processes.
-  3. **Ready**, **switch**, **public** and **retire** run as in [`instance:deploy`](/api/instance/deploy). The rolled-away live drains, stops and becomes `old`.
-- **Limits**: a rollback runs no build steps, does no capacity check and never restores database data. Keep migrations expand-only across one release, so both releases run against the current database.
-- **On failure**: the live keeps serving, and the retained release drains and stops again.
-- **Tracking**: Poll [`operation:show`](/api/operation/show). The phases are `wake`, `ready`, `switch`, `public` and `retire`; the result names the new `live` and `old` commits.
+  1. Checks in one transaction that the numeric Instance ID exists, is an `active` production Instance with a retained `old` release, and has no other running Operation; starts an `instance.rollback` Operation and returns HTTP `202 Accepted`.
+  2. Prepares production Project processes and publishes one whole-action `instance.rollback` order (with no build steps) on NATS JetStream (`orbit.agent.{node}.orders`, 30 min timeout; NATS authentication and sealed credentials are being built). If an earlier Operation left an unfinished journal on the node, the agent recovers it first (`recover`).
+  3. **Wake**: confirms the `live` link, `inventory.json`, and retained release's saved artifact record; starts the retained `old` container; writes the current `.env`; regenerates Laravel's cached configuration (`php artisan config:cache`) when `bootstrap/cache/config.php` exists; and installs current production Project process units disabled.
+  4. **Ready**, **switch**, **public**, and **retire** run as in [`instance:deploy`](/api/instance/deploy) (skipping the `public/storage` link check during readiness). The rolled-away live stops its web server, drains up to 600 seconds, and stops as the new `old`.
+  5. **Readback**: after every rollback—success and failure alike—the Gateway sends `instance.release_read` and records `live`, `old`, `container`, `address`, and `artifact` on the Instance. Every phase records its state in `.release/operation.json` and resumes after an agent or Gateway stop inside the whole action.
+- **Limits**: A rollback runs no build steps, runs no capacity check, and never restores database data. Keep database schema changes expand-only across one release so both `live` and `old` run safely against the current database.
+- **On failure**: The current live keeps serving, and the woken `old` container drains and stops again so it stays retained.
+- **Being built**: [Schedule](/concepts/schedules) handover on switch, standalone [`process:*`](/concepts/processes) operations on production Instances, SQL listeners, and automatic-deploy pause and commit blocking on rollback are being built.
+- **Tracking**: Poll [`operation:show`](/api/operation/show). The phases are `wake`, `ready`, `switch`, `public`, and `retire` (`release_unused` after a failure, plus `recover` when cleaning up an abandoned run), and the result names `action`, `commit`, `live`, `old`, `address`, `artifact`, `drain`, `processes_removed`, `phases`, and `seconds`.
+
+## Flow
+
+<div className="flow-at" data-chart="instance/rollback-production"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Replaced Swamp workflow steps over ssh with NATS JetStream whole-action orders (`instance.rollback` and `instance.release_read`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Added Laravel `config:cache` regeneration on wake when cached config is present, PHP extension verification (`pcov`/`php_data_bridge`), and exact HTTP `200` readiness probes.
+- Omitted Schedule handover on switch, SQL listeners, and automatic-deploy pause/commit blocking on rollback, which are being built.
+- Expanded pre-verification failure handling (`release_unused` restores live and stops `old` again) and unconditional post-rollback readback directly in the chart.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No Instance matches this identifier. |
+| `404` | `not_found` | No Instance matches this numeric ID. |
 | `409` | `instance.rollback_unsupported` | The Instance is not a production Instance. |
 | `409` | `operation.target_busy` | The Instance is not `active`, or another Operation holds it. |
 | `409` | `rollback.release_not_retained` | The Instance has no retained release. |
+| `500` | `internal` | Internal database error. |
 
-A rollback that fails on the node reports `rollback.release_not_retained`, `deployment.not_ready`, `deployment.switch_failed` or `deployment.selection_invalid` in the Operation's `error`.
+A rollback that fails on the node reports `rollback.release_not_retained`, `deployment.not_ready`, `deployment.step_failed`, `deployment.switch_failed`, `deployment.response_wait`, `deployment.resource_busy`, `deployment.selection_invalid`, `deployment.selection_unconfirmed`, `release.container_address_changed`, or `release.container_not_stopped` in the Operation's `error`.

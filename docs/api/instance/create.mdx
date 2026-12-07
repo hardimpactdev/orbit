@@ -25,9 +25,12 @@ description: "Create and start a development Instance in an Incus container on a
   4. On the node, `orbit-agent` creates and starts the Incus container (`instance-<id>`), checks out the branch in `/srv/workspace` through the node's mirror, merges `.env` into the application folder, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps) as `agent`, installs systemd Process units, starts **FrankenPHP** on port `8080` (for web-serving Projects; the container CLI uses static PHP) and the desired Processes, and for `default` takes `seed-<commit>` through `next-<commit>`.
   5. When the agent's journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway saves the container, address, branch, `starting_commit`, Processes, and seed. It records one [Schedule](/concepts/schedules#project-schedules) per Project schedule that names `development`, with its timer `disabled`, and sends `schedule.install_instance_definitions` with all of them (also none), which removes any other Schedule in the container, such as a copy's from its seed. A failed install fails the create. Then it publishes any reserved Route via `route.caddy_converge`, and marks the Instance `active`. On failure the Instance is marked `failed` and any reserved Route is withdrawn from the node's web server (marked `failed` while keeping the domain reserved until destroy).
   6. If the node or Gateway stops and starts again mid-create, `instance.create` resumes with deterministic order IDs; completed container phases are skipped on redelivery.
+- **Production Instances**: This endpoint creates development Instances on `app-dev` nodes only. To create a production Instance on an `app-prod` node, call [`instance:clone`](/api/instance/clone) on an active development candidate (which sends `instance.create` with `flavor: "production"` to make the shared volume and `upstream.caddy`, then publishes the Route). See [Production instances](/concepts/production-instances).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Its `progress` lists each phase reported by the node (`container`, `checkout`, `environment`, `steps`, `processes`, `start`, and `seed` for `default`), and the result holds each phase's seconds, `schedules` among them, and the installed Schedule ids.
 
 ## Flow
+
+### Development Instance
 
 <div className="flow-at" data-chart="instance/create"></div>
 
@@ -37,6 +40,17 @@ description: "Create and start a development Instance in an Incus container on a
 - Covered both `default` (image + seed) and copied Instances (seed clone) in one chart and aligned Route publication and withdrawal with `route.caddy_converge`.
 - Omitted `database_server`, per-container NIC ACLs, hostname files, Phpactor indexing, development mail units, and Conn Server setup, which are not part of the built `instance:create` handler.
 - Aligned admission error statuses and codes with `orbit-gateway` (`422` for unknown Project or node; `409` eligibility codes).
+</Accordion>
+
+### Production Instance (via `instance:clone`)
+
+<div className="flow-at" data-chart="instance/create-production"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
+- Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Omitted `--branch`, `--sqlite-source-path`, and Schedule copies on clone, which are being built.
+- On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
 
 ## Error codes

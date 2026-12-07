@@ -1,0 +1,93 @@
+sequenceDiagram
+  %% command: instance:clone
+  %% kind: instance.clone
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane N icon=workflow pill=bus tone=green
+  %% lane S icon=server pill=candidate tone=teal
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant N as NATS JetStream<br/>orders · receipts
+  participant S as app-dev agent<br/>candidate node
+  participant A as app-prod agent<br/>orbit-agent · Incus
+  C->>G: Clone a production Instance<br/>POST /api/v1/instances/{instance}/clone
+  %%> Request:
+  %%> - `POST /api/v1/instances/{instance}/clone` with a bearer token and numeric candidate Instance ID
+  %%> - body: `node` (active `app-prod` node), `name` (1 to 63 lowercase letters, digits or inner hyphens, not `default`), and `domain` (private under the Gateway suffix, else public)
+  Note over G: Validate, reserve Instance<br/>render .env · Route
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
+  %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`)
+  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), and `name` (`409 instance.exists`) and `domain` (`409 route.target_conflict`) are free
+  %%> Records:
+  %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps)
+  alt valid request
+    G->>D: Save Instance, Route, and Operation<br/>kind: production · status: creating · instance.clone
+    %%> What it does:
+    %%> - inserts the production Instance (`creating`) linked to `candidate_instance_id`, reserves its `pending` Route in the same transaction, and records `instance.clone` as `running`
+    D-->>G: Instance ID · Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the running `instance.clone` Operation
+    G->>N: Check candidate source<br/>instance.source_read · orbit.agent.{candidate_node}.orders
+    %%> What it does:
+    %%> - confirms both candidate and target nodes are online and sends `instance.source_read` to the candidate's node (NATS authentication and sealed credentials are being built)
+    N->>S: Deliver order
+    Note over S: Read candidate workspace<br/>branch · commit · clean tree
+    %%> What it does:
+    %%> - reads the candidate container's `/srv/workspace` read-only: branch, `HEAD` commit, and working tree status
+    S-->>N: Publish receipt<br/>branch · commit · dirty
+    N-->>G: Deliver receipt
+    %%> Checks in Gateway:
+    %%> - refuses uncommitted changes (`instance.clone_source_dirty`), detached HEAD (`instance.clone_source_detached`), or no commit (`instance.clone_source_empty`)
+    G->>D: Record candidate branch and commit<br/>starting_commit
+    G->>N: Create storage volume and upstream file<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - publishes `instance.create` with `flavor: "production"` on NATS JetStream (30 min timeout)
+    N->>A: Deliver order<br/>journal check first
+    Note over A: Prepare release storage<br/>custom volume · upstream.caddy (503)
+    %%> What it does:
+    %%> - ensures the empty Incus filesystem custom volume `instance-{id}-shared` on the releases pool
+    %%> - creates `/var/lib/orbit/production/{id}/` and writes `upstream.caddy` with `respond "Orbit Route unavailable" 503` so the Route site can import it before the first release
+    A-->>N: Publish receipt<br/>volume · upstream
+    %%> What it does:
+    %%> - journals the result, publishes the receipt on `orbit.agent.{node}.receipts`, then acknowledges the order
+    N-->>G: Deliver receipt
+    G->>N: Publish the Route<br/>route.caddy_converge · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - renders the node's Caddy sites so the production Route imports `/var/lib/orbit/production/{id}/upstream.caddy` with TLS per the Route rules
+    N->>A: Converge web server sites
+    A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
+    N-->>G: Deliver receipt
+    alt all orders pass
+      G->>D: Mark Route and Instance active<br/>status: active · no release yet
+      %%> Result:
+      %%> - marks the Route and Instance `active` with no release container yet, and finishes `instance.clone` as `succeeded`
+      %%> Next:
+      %%> - call `instance:deploy` to build the first release at the commit the clone recorded
+    else an order fails
+      G->>D: Mark Instance failed<br/>status: failed
+      opt Route was reserved
+        G->>N: Withdraw Route<br/>route.caddy_converge
+        N->>A: Remove site from web server
+        A-->>N: Receipt
+        N-->>G: Deliver receipt
+        G->>D: Mark Route failed<br/>domain stays reserved for destroy
+      end
+      G->>D: Mark Operation failed<br/>status: failed
+      %%> Result:
+      %%> - leaves the Instance `failed` with its domain reserved; destroy it and clone again
+    end
+    loop every 2 s until terminal
+      C->>G: operation:show<br/>GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>running · succeeded · failed
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    %%> Errors:
+    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes, `422 validation_failed`, or `500 internal`
+  end

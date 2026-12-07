@@ -2,7 +2,7 @@
 title: "instance:destroy"
 sidebarTitle: "instance:destroy"
 openapi: "/openapi.json DELETE /api/v1/instances/{instance}"
-description: "Remove an Instance along with its Incus container, Route, Processes, mirror, and attachments."
+description: "Remove a development or production Instance along with its containers, shared volume, Route, Processes, mirror, and attachments."
 ---
 
 ## Behavior
@@ -12,10 +12,12 @@ description: "Remove an Instance along with its Incus container, Route, Processe
 - **Execution**:
   1. Checks that the numeric Instance ID exists, that the Instance is not `creating`, `destroying`, or held by a running lifecycle or attachment Operation, and that a `default` Instance has no remaining copied Instances (`409` `instance.default_has_copies`).
   2. Marks the Instance `destroying`, starts an `instance.destroy` Operation, and returns HTTP `202 Accepted`.
-  3. If the Instance has Routes, withdraws them from the node's web server via `route.caddy_converge` on NATS JetStream (`orbit.agent.{node}.orders`) and deletes the Route records before touching the container.
-  4. Publishes an `instance.destroy` order on NATS JetStream (`orbit.agent.{node}.orders`) with the Project's [teardown steps](/concepts/projects-and-instances#teardown-steps). NATS authentication is being built. On the node, `orbit-agent` first runs the teardown steps in order as `agent` in `/srv/workspace` (starting a stopped container; an Instance whose workspace was never checked out runs none). A failed step stops the removal with `instance.teardown_step_failed`, `instance.teardown_step_unavailable` (exit 127) or `command.deadline_exceeded` (exit 124). Then it force-deletes the Incus container (`instance-<id>`) and its snapshots, removes its container network ACL, removes the node's bare Git mirror, and clears any sleep state, asleep marker, and access logs, then publishes a journaled receipt on `orbit.agent.{node}.receipts`.
-     A production Instance runs no teardown steps: the node removes every release container (preparation, live and old), its shared volume with the data, and the node's release files.
-  5. On success, deletes the Instance record from the Gateway database (cascading its Processes, Schedules, stored `.env`, and database/WebSocket attachments); the result's `teardown` lists each step's seconds and marks `instance.destroy` `succeeded`. On failure, marks the Instance `failed` so the destroy can be called again.
+  3. If the Instance has Routes, withdraws them from the node's web server via `route.caddy_converge` on NATS JetStream (`orbit.agent.{node}.orders`) and deletes the Route records before touching any container.
+  4. Publishes an `instance.destroy` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication is being built.
+     - **Development Instance**: sends the Project's [teardown steps](/concepts/projects-and-instances#teardown-steps). On the node, `orbit-agent` runs the teardown steps in order as `agent` in `/srv/workspace` (starting a stopped container; an Instance whose workspace was never checked out runs none). A failed step stops the removal with `instance.teardown_step_failed`, `instance.teardown_step_unavailable` (exit 127), or `command.deadline_exceeded` (exit 124). Then it force-deletes `instance-<id>` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears sleep state, asleep marker, and access logs.
+     - **Production Instance**: sends `flavor: "production"` and runs no teardown steps. On the `app-prod` node, `orbit-agent` force-deletes `prepare-instance-<id>` and every `instance-<id>-<sha12>` release container in `orbit-releases`, deletes the custom volume `instance-<id>-shared` with its data, removes the bare mirror, and deletes `/var/lib/orbit/production/<id>/`.
+     - Publishes a journaled receipt on `orbit.agent.{node}.receipts`.
+  5. On success, deletes the Instance record from the Gateway database (cascading its Processes, Schedules, stored `.env`, and database/WebSocket attachments) and marks `instance.destroy` `succeeded`. On failure, marks the Instance `failed` so the destroy can be called again.
   6. `instance.destroy` resumes across Gateway stops using deterministic order IDs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
@@ -26,6 +28,7 @@ description: "Remove an Instance along with its Incus container, Route, Processe
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, and ssh removal steps with JetStream orders (`route.caddy_converge` and `instance.destroy` on `orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication is being built.
+- Added the production branch (`flavor: "production"`) removing preparation, live, and old release containers, the `instance-<id>-shared` custom volume, and `/var/lib/orbit/production/<id>/`, alongside development teardown steps.
 - Removed the `force` option, owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds, which are not part of the built `instance:destroy` handler.
 - Aligned admission guards (`instance.default_has_copies`, `operation.target_busy`) and failure state (`failed` for retry) with `orbit-gateway`.
 </Accordion>
