@@ -75,7 +75,7 @@ Every Operation exposes the same structure:
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
 | `input` | object | Public request parameters for this Operation, with internal execution fields removed and secret text redacted. [`operation:show`](/api/operation/show) returns a compact view keeping only scalar values (`null`, booleans, numbers) and strings up to 512 bytes. Omitted on [`operation:list`](/api/operation/list), which returns compact summary rows. |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
-| `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`, redacted before storage or return (see [Redaction](#redaction-of-results-and-errors)). Omitted on [`operation:list`](/api/operation/list). |
+| `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. Data results are returned as stored; error fields inside a result are redacted (see [Redaction](#redaction-of-results-and-errors)). Omitted on [`operation:list`](/api/operation/list). |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`, redacted before storage or return (see [Redaction](#redaction-of-results-and-errors)). |
 | `progress` | array | Included by [`operation:show`](/api/operation/show) (omitted on [`operation:list`](/api/operation/list)): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`. |
 | `created_at` | timestamp | ISO 8601 UTC timestamp when the Operation was admitted. |
@@ -135,10 +135,11 @@ For every resumable kind whose recorded `input` holds the fields its job needs, 
 
 ### Redaction of results and errors
 
-Secrets never reach an Operation's `result` or `error`:
+Credentials are redacted wherever command output can carry them. Normal data results come back as stored.
 
-- **Every string is redacted.** Every string in an action's result, whether the action succeeded or failed, is redacted on the node before the agent writes it to its results journal or sends the receipt, and again by the Gateway before it stores the result. Only exact SHA-256 digests, and the public certificate requests and certificates that some actions return, are kept as they are.
+- **Errors and command output are redacted.** A failed Operation's `error`, the failed-step error fields in a [`node:converge`](/api/node/converge) or Tool converge result, and every command output tail are redacted on the node before the agent journals them or sends the receipt, and again by the Gateway before it stores or logs them.
 - **Command output is cleaned before it is cut.** When a command fails, its whole output is redacted first: colour codes are stripped and private keys are removed, even without their `BEGIN` line. Only then is it cut to the short tail that goes into `error`.
+- **Data results are kept as they are.** Results that are data, such as [`database:query`](/api/database/query) rows or the site text of an adopted Caddy, come back exactly as stored, so a value that only looks like a token is not changed. `database:query` still removes the connection password and secret patterns from its rows.
 - **What is redacted.** Tokens, `Authorization` and `Bearer` values, GitHub tokens, credentials in URLs, `KEY=value` secrets, JWTs and PEM private keys become `[REDACTED]`.
 
 `Operation.input` never stores passwords, keys, or tokens, and both `operation:show` and `202 Accepted` strip internal execution fields and redact secret patterns from text values before returning `input`. One shared key sanitizer also protects recorded Activity properties and action inputs: it redacts values whose key names a secret word (such as password, secret, token, key, credential, cookie, or session), redacts every value inside `environment` maps, flags invalid property names, and keeps explicit public keys (such as `public_key` and `host_key_fingerprint`) and numeric metrics intact. When a resumed job builds its order parameters:
