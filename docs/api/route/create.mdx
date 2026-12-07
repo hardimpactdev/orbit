@@ -25,6 +25,10 @@ description: "Create a Route and publish it through the node's web proxy."
   3. Sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` on the serving node. The agent renders the full proxy configuration from Gateway state, validates it, swaps it into place, and reloads the web proxy before marking the Route `active`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="route/create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

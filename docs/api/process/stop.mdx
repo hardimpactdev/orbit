@@ -18,6 +18,10 @@ description: "Stop a Process and set its desired state to stopped."
   3. Sends a signed stop action over NATS to `orbit-agent`, stops the unit or container on the target Instance or node, and records `desired_state` as `stopped`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="process/stop"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

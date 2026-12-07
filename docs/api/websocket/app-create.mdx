@@ -20,6 +20,10 @@ description: "Create a WebSocket app, generate its credentials, and publish it t
   3. Publishes the updated app list to `websocket` nodes so Reverb serves the new app without dropping existing apps' connections. Secrets are never returned by any endpoint.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="websocket/app-create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

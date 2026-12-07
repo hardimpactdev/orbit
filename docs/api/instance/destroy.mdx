@@ -20,6 +20,10 @@ description: "Remove an Instance and its container, Route, Processes, and attach
   3. Withdraws the Instance's Routes, stops and removes its Processes, removes the container and attachments via `orbit-agent`, and deletes the Instance record.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="instance/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

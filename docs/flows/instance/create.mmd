@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% kind: instance.create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Target node<br/>app-dev · app-prod
+  Caller->>Gateway: POST /api/v1/instances<br/>project · node · name
+  %%> Request:
+  %%> - checks bearer authentication and validates `project`, `node`, `name`, and optional `branch`, `root`, `domain`, and `database_server`
+  %%> Guards:
+  %%> - confirms the Project and node exist (`404`), the Project is a repository Project (`409 project.repository_required`), the Instance name is free (`409 instance.exists`), and the target is not busy (`409 operation.target_busy`)
+  Note over Gateway: Record Operation<br/>instance.create · status: running
+  %%> What it does:
+  %%> - records an `instance.create` Operation as `running` in SQLite
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Send Instance create actions<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - dispatches the creation steps over NATS to `orbit-agent` on the target node
+  NATS->>Agent: Deliver create actions
+  %%> What it does:
+  %%> - delivers the actions to `orbit-agent` on the target node
+  Agent->>Node: Create container and checkout<br/>stock image or seed clone · branch
+  %%> What it does:
+  %%> - creates the container from the stock image for the Project's first seed Instance, or clones the seed container for further development Instances
+  %%> - checks out the requested branch (or the Project's `default_branch`)
+  opt database_server or domain supplied
+    Agent->>Node: Provision database and Route<br/>before setup steps
+    %%> What it does:
+    %%> - provisions a database on `database_server` when requested before setup steps run, and sets up the requested Route domain
+  end
+  Agent->>Node: Run setup steps<br/>instance.run_steps
+  %%> What it does:
+  %%> - executes the Project's ordered setup steps inside the Instance
+  Agent->>Node: Install Project processes and start<br/>instance.start
+  %%> What it does:
+  %%> - runs installing an Instance's Project processes (`process.install_instance_definitions`) for matching environments
+  %%> - starts the Instance (`instance.start`)
+  Node-->>Agent: Instance running
+  %%> Returns:
+  %%> - reports that setup steps, Project processes, and startup completed
+  alt create succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Save state and finish<br/>status: succeeded
+    %%> Result:
+    %%> - saves the active Instance state and marks `instance.create` as `succeeded`
+  else a step fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `instance.create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

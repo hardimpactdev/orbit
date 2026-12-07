@@ -24,6 +24,10 @@ description: "Create a managed database on a database server or register an exte
     - `redis` requires `host` (`node_id`, `port`, `database`, `username`, and `password` optional).
 - **Tracking**: For HTTP `202` responses, poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. Passwords are never returned.
 
+## Flow
+
+<div className="flow-at" data-chart="database/create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

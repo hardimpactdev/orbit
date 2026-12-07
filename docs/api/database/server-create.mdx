@@ -25,6 +25,10 @@ description: "Provision a managed database server on a database node."
   4. Sends actions over NATS to `orbit-agent` on the target node to launch the isolated database container on private addresses and verify the admin login.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="database/server-create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

@@ -1,0 +1,53 @@
+sequenceDiagram
+  %% kind: process.start
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Target host<br/>Instance · node
+  Caller->>Gateway: POST /api/v1/processes/{process}/start
+  %%> Request:
+  %%> - checks bearer authentication, confirms the Process exists (`404 not_found`), and checks no other Operation holds it (`409 operation.target_busy`)
+  Note over Gateway: Record Operation<br/>process.start · status: running
+  %%> What it does:
+  %%> - records a `process.start` Operation as `running` in SQLite
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Send signed start action<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends a signed start action over NATS to `orbit-agent`
+  NATS->>Agent: Deliver start action
+  %%> What it does:
+  %%> - delivers the start action to `orbit-agent` on the owning node
+  Agent->>Node: Start unit or container<br/>systemd · docker
+  %%> What it does:
+  %%> - starts the Process's systemd unit or Docker container on the target Instance or node
+  Node-->>Agent: Process running
+  %%> Returns:
+  %%> - confirms the unit or container started
+  alt start succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Set desired_state running<br/>status: succeeded
+    %%> Result:
+    %%> - records `desired_state` as `running` in SQLite and marks `process.start` as `succeeded`
+  else start fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `process.start` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

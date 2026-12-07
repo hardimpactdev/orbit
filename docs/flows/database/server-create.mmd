@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% kind: database_server.create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=database pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Database node<br/>target host
+  Caller->>Gateway: POST /api/v1/database-servers<br/>slug · node_id · driver · tag · port
+  %%> Request:
+  %%> - checks bearer authentication and validates `slug`, `node_id` (an active node with the `database` role), `driver` (`mysql`, `pgsql`, or `redis`), `tag`, and `port`
+  %%> Guards:
+  %%> - confirms the target node exists (`404`), the slug is free or retries a failed creation (`409 database.server_slug_conflict`), no removal is in progress (`409 database.server_removing`), and the target is not busy (`409 operation.target_busy`)
+  Note over Gateway: Store admin password and start<br/>database_server.create · status: running
+  %%> What it does:
+  %%> - generates an admin password and stores it encrypted in SQLite; admin passwords never appear in API responses or Operation logs
+  %%> - records a `database_server.create` Operation as `running`
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Send server create actions<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - dispatches database server provisioning actions over NATS to `orbit-agent` on the database node
+  NATS->>Agent: Deliver server create actions
+  %%> What it does:
+  %%> - delivers the provisioning actions to `orbit-agent`
+  Agent->>Node: Launch database container<br/>private addresses · verify admin login
+  %%> What it does:
+  %%> - launches the isolated database container on private fleet addresses and verifies the admin login
+  Node-->>Agent: Server ready
+  %%> Returns:
+  %%> - confirms the database container is running and the admin login succeeded
+  alt provisioning succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Mark server active and finish<br/>status: succeeded
+    %%> Result:
+    %%> - marks the database server active in SQLite and marks `database_server.create` as `succeeded`
+  else provisioning fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `database_server.create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

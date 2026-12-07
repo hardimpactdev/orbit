@@ -1,0 +1,60 @@
+sequenceDiagram
+  %% kind: database.destroy
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=database pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Database node<br/>managed server
+  Caller->>Gateway: DELETE /api/v1/database-connections/{slug}
+  %%> Request:
+  %%> - checks bearer authentication, confirms the connection exists (`404 not_found`), checks no Instance still attaches it (`409 database.connection_attached`), and checks no other Operation holds the database or server (`409 operation.target_busy`)
+  alt external connection
+    Note over Gateway: Delete connection record<br/>external database untouched
+    %%> What it does:
+    %%> - deletes the Gateway record synchronously without contacting the external database
+    Gateway-->>Caller: 200 OK<br/>deleted record
+    %%> Returns:
+    %%> - HTTP `200 OK` with the deleted connection record
+  else managed database
+    Note over Gateway: Record Operation<br/>database.destroy · status: running
+    %%> What it does:
+    %%> - records a `database.destroy` Operation as `running` in SQLite
+    Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+    Gateway->>NATS: Send database destroy actions<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - dispatches database drop actions over NATS to `orbit-agent` on the database server's node
+    NATS->>Agent: Deliver database destroy actions
+    %%> What it does:
+    %%> - delivers the actions to `orbit-agent`
+    Agent->>Node: Check sessions and drop database<br/>test databases · scoped owner
+    %%> What it does:
+    %%> - verifies no active sessions or blocking dependencies exist (`database.in_use`) before dropping the database, its test databases, and its scoped owner user
+    Node-->>Agent: Database dropped
+    alt destroy succeeds
+      Agent-->>NATS: ActionResult reply<br/>status: ok
+      NATS-->>Gateway: Deliver ActionResult
+      Note over Gateway: Delete record and finish<br/>status: succeeded
+      %%> Result:
+      %%> - deletes the database connection record from SQLite and marks `database.destroy` as `succeeded`
+    else in use, fails, or times out
+      Agent--xNATS: ActionResult error or timeout
+      NATS--xGateway: Deliver failure
+      Note over Gateway: Record failure<br/>status: failed
+      %%> Result:
+      %%> - marks `database.destroy` as `failed` with the error message
+    end
+    loop until finished
+      Caller->>Gateway: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    end
+  end

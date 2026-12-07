@@ -20,6 +20,10 @@ description: "Point an existing Route at another Instance of the same Project."
   3. Runs a web proxy converge (`route.caddy_converge`) on the serving node via `orbit-agent` to cut traffic over cleanly without removing the domain. If the Route already points at `instance_id`, the Operation succeeds immediately without node changes.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="route/target-set"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

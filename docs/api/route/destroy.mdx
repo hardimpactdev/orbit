@@ -20,6 +20,10 @@ description: "Withdraw a Route from the web proxy and delete it."
   3. Sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` to withdraw the domain and reload the web proxy, then deletes the Route record.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="route/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

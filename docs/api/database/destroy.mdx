@@ -18,6 +18,10 @@ description: "Drop a managed database or unregister an external database connect
   - **External connection**: Deletes the Gateway record synchronously and returns HTTP `200 OK` with the deleted record. The external database itself is left untouched.
 - **Tracking**: For HTTP `202` responses, poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="database/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

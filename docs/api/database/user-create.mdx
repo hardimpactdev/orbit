@@ -23,6 +23,10 @@ description: "Create or update a scoped user login on a managed database."
   3. Sends actions over NATS to `orbit-agent` to create or update the login and its scoped grants on the database server. Calling again with an existing user recorded on this connection updates its password and privileges.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="database/user-create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

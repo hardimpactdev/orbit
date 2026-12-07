@@ -34,6 +34,10 @@ description: "Create an individual Process on an Instance or node."
   3. Sends signed actions over NATS to `orbit-agent` to install the service unit or container on the target and start it when requested. For Project-wide templates copied onto every new Instance, define [Project processes](/api/project-process/create) instead; Orbit runs installing an Instance's Project processes (`process.install_instance_definitions`) automatically on Instance creation.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="process/create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

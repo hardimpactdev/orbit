@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% kind: database_user.create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=database pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Database node<br/>managed server
+  Caller->>Gateway: POST /api/v1/database-connections/{slug}/users<br/>username · password · read_only · replication
+  %%> Request:
+  %%> - checks bearer authentication and validates `username`, `password`, `read_only`, and optional PostgreSQL `replication`
+  %%> Guards:
+  %%> - confirms the connection exists (`404`), belongs to a managed `mysql` or `pgsql` server (`422 database.server_required`, `database.driver_unsupported`), `username` is not reserved (`422 database.user_reserved`) or owned elsewhere (`409 database.name_conflict`), and no removal or user Operation holds the server (`409`)
+  Note over Gateway: Store password encrypted and start<br/>database_user.create · status: running
+  %%> What it does:
+  %%> - stores the password encrypted in SQLite (never returned by any endpoint) and records a `database_user.create` Operation as `running`
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Send user create actions<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - dispatches login and grant actions over NATS to `orbit-agent` on the database server's node
+  NATS->>Agent: Deliver user create actions
+  %%> What it does:
+  %%> - delivers the actions to `orbit-agent`
+  Agent->>Node: Create or update login and grants<br/>scoped privileges
+  %%> What it does:
+  %%> - creates or updates the database login, password, and scoped grants (read-write, `read_only`, or PostgreSQL `replication`) without superuser rights
+  Node-->>Agent: User updated
+  %%> Returns:
+  %%> - confirms the login and privileges were applied on the database server
+  alt user create succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Save user and finish<br/>status: succeeded
+    %%> Result:
+    %%> - saves the user record in SQLite and marks `database_user.create` as `succeeded`
+  else user create fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `database_user.create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

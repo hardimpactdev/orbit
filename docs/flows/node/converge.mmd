@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% kind: node.converge
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Node<br/>target host
+  Caller->>Gateway: POST /api/v1/nodes/{node}/converge<br/>base · roles · full
+  %%> Request:
+  %%> - checks bearer authentication, confirms the node exists (`404 not_found`), and confirms no other Operation holds the node (`409 node.busy`)
+  %%> - validates optional `base`, `roles`, and `full`; refuses combining `base` and `roles` or naming an unassigned role (`422`)
+  Note over Gateway: Record Operation<br/>node.converge · status: running
+  %%> What it does:
+  %%> - records a `node.converge` Operation as `running` in SQLite
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Request converge actions<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends base convergence and role convergence (`node.role_converge`) actions over NATS to the node
+  NATS->>Agent: Deliver converge actions
+  %%> What it does:
+  %%> - delivers the convergence actions to `orbit-agent`
+  Agent->>Node: Reconcile base and roles<br/>skip unchanged unless full
+  %%> What it does:
+  %%> - converges Orbit-owned files, systemd units, and `orbit-agent`
+  %%> - unless `base` is `true`, reconciles each requested or assigned role (such as Incus and Caddy for `app-dev` and `app-prod`, Docker for `database`, and Reverb for `websocket`)
+  %%> - skips phases whose input did not change unless `full` is `true`
+  Node-->>Agent: Convergence finished
+  %%> Returns:
+  %%> - returns the outcome of each phase to the agent
+  alt convergence succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Finish Operation<br/>status: succeeded
+    %%> Result:
+    %%> - marks `node.converge` as `succeeded`
+  else convergence fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `node.converge` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

@@ -20,6 +20,10 @@ description: "Deploy a commit to an Instance."
   3. On the target node, `orbit-agent` builds the release in a release container, runs the configured steps (`instance.run_steps`), starts the Instance's processes (`instance.start`), and switches the Route to the new release.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="instance/deploy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

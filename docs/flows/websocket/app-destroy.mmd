@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% kind: websocket.app_destroy
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as WebSocket node<br/>Reverb
+  Caller->>Gateway: DELETE /api/v1/websocket-apps/{app}
+  %%> Request:
+  %%> - checks bearer authentication and confirms the app exists (`404 not_found`)
+  %%> Guards:
+  %%> - refuses the reserved `gateway` app (`409 websocket.app_reserved`), refuses apps still attached to an Instance (`409 websocket.app_in_use`), and checks an active websocket runtime is available (`409 websocket.runtime_unavailable`)
+  Note over Gateway: Record Operation<br/>websocket.app_destroy · status: running
+  %%> What it does:
+  %%> - records a `websocket.app_destroy` Operation as `running` in SQLite
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Publish app removal<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - dispatches the updated app list without the removed app over NATS to `orbit-agent` on `websocket` nodes
+  NATS->>Agent: Deliver app removal
+  %%> What it does:
+  %%> - delivers the removal update to `orbit-agent` on each `websocket` node
+  Agent->>Node: Remove app from Reverb<br/>close only its connections
+  %%> What it does:
+  %%> - updates Reverb so only the removed app's connections are closed while other apps keep running
+  Node-->>Agent: App removed
+  %%> Returns:
+  %%> - confirms the app was removed from Reverb
+  alt removal succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Delete app and finish<br/>status: succeeded
+    %%> Result:
+    %%> - removes the WebSocket app from SQLite and marks `websocket.app_destroy` as `succeeded`
+  else removal fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `websocket.app_destroy` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

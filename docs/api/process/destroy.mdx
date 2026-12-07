@@ -20,6 +20,10 @@ description: "Stop and remove a Process from its Instance or node."
   3. Sends signed actions over NATS to `orbit-agent` to stop and remove the unit or container, then deletes the Process record.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="process/destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

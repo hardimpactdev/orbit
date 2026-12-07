@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% kind: route.create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Serving node<br/>web proxy
+  Caller->>Gateway: POST /api/v1/routes<br/>domain · publication · target
+  %%> Request:
+  %%> - checks bearer authentication and validates `domain`, `publication` (`private` or `public`), and target shape (Instance app Route, private custom proxy, or public custom proxy)
+  %%> Guards:
+  %%> - confirms referenced targets exist (`404`), the domain and target do not conflict (`409 route.target_conflict`), the serving node is not held (`409 route.publication_held`), and the node agent is available (`409 route.executor_unavailable`)
+  Note over Gateway: Save Route pending and start<br/>route.create · status: running
+  %%> What it does:
+  %%> - records the Route as `pending` in SQLite and starts a `route.create` Operation
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Request web proxy converge<br/>route.caddy_converge
+  %%> What it does:
+  %%> - sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` on the serving node
+  NATS->>Agent: Deliver web proxy converge
+  %%> What it does:
+  %%> - delivers the action to `orbit-agent` on the serving node
+  Agent->>Node: Render, validate, and reload proxy<br/>full Gateway state
+  %%> What it does:
+  %%> - renders the full web proxy configuration from Gateway state, validates it, swaps it into place, and reloads the web proxy
+  Node-->>Agent: Proxy reloaded
+  %%> Returns:
+  %%> - confirms the web proxy accepted the updated configuration
+  alt web proxy converge succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Mark Route active and finish<br/>status: succeeded
+    %%> Result:
+    %%> - marks the Route `active` in SQLite and marks `route.create` as `succeeded`
+  else converge fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `route.create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

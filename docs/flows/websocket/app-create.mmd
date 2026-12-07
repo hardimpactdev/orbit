@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% kind: websocket.app_create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as WebSocket node<br/>Reverb
+  Caller->>Gateway: POST /api/v1/websocket-apps<br/>name
+  %%> Request:
+  %%> - checks bearer authentication and validates unique `name` (1–63 lowercase letters, digits, or inner hyphens; `gateway` is reserved, `422`)
+  %%> Guards:
+  %%> - checks the app limit is not reached (`409 websocket.app_limit`) and an active websocket runtime is available (`409 websocket.runtime_unavailable`)
+  Note over Gateway: Generate credentials and start<br/>websocket.app_create · status: running
+  %%> What it does:
+  %%> - generates `app_id`, public `key`, and private `secret`, stores the encrypted secret in SQLite (never returned by any endpoint), and starts a `websocket.app_create` Operation
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Publish app list update<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - dispatches the updated WebSocket app list over NATS to `orbit-agent` on `websocket` nodes
+  NATS->>Agent: Deliver app list update
+  %%> What it does:
+  %%> - delivers the update action to `orbit-agent` on each `websocket` node
+  Agent->>Node: Apply updated app list<br/>keep existing connections
+  %%> What it does:
+  %%> - updates Reverb to serve the new app without dropping existing apps' connections
+  Node-->>Agent: App list active
+  %%> Returns:
+  %%> - confirms Reverb serves the updated app list
+  alt update succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Finish Operation<br/>status: succeeded
+    %%> Result:
+    %%> - marks `websocket.app_create` as `succeeded`
+  else update fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `websocket.app_create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

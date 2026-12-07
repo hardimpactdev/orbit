@@ -1,0 +1,55 @@
+sequenceDiagram
+  %% kind: process.create
+  autonumber
+  %% lane Caller icon=terminal pill=caller tone=gray
+  %% lane Gateway icon=gateway pill=control tone=blue
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane Agent icon=server pill=executes tone=amber
+  %% lane Node icon=server pill=host tone=purple
+  participant Caller as Caller<br/>HTTP API · MCP
+  participant Gateway as Gateway<br/>orbit-gateway
+  participant NATS as NATS<br/>message bus
+  participant Agent as Node agent<br/>orbit-agent
+  participant Node as Target host<br/>Instance · node
+  Caller->>Gateway: POST /api/v1/processes<br/>target · name · runtime · command
+  %%> Request:
+  %%> - checks bearer authentication and validates `target_type`, `target_id`, `name`, `runtime` (`systemd` or `docker`), `command`, and optional settings such as `environment` and `start`
+  %%> Guards:
+  %%> - confirms the target exists (`404`), supports the requested runtime (`422 process.target_unsupported`), has no Process with that name (`409 process.name_taken`), and is not busy (`409 operation.target_busy`)
+  Note over Gateway: Save Process and start Operation<br/>process.create · status: running
+  %%> What it does:
+  %%> - stores any `environment` values as encrypted secrets in the Gateway and records a `process.create` Operation as `running`
+  Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll_after_seconds
+  %%> Returns:
+  %%> - HTTP `202 Accepted` with the Operation ID and poll hint
+  Gateway->>NATS: Send signed create action<br/>orbit.agent.{node}.action
+  %%> What it does:
+  %%> - sends signed actions over NATS to `orbit-agent` for the target Instance or node
+  NATS->>Agent: Deliver create action
+  %%> What it does:
+  %%> - delivers the signed Process create action to `orbit-agent`
+  Agent->>Node: Install unit or container<br/>systemd · docker
+  %%> What it does:
+  %%> - installs the service unit or container on the target Instance or node and starts it when `start` is `true`
+  Node-->>Agent: Process ready
+  %%> Returns:
+  %%> - reports the installed Process state back to the agent
+  alt create succeeds
+    Agent-->>NATS: ActionResult reply<br/>status: ok
+    NATS-->>Gateway: Deliver ActionResult
+    Note over Gateway: Save state and finish<br/>status: succeeded
+    %%> Result:
+    %%> - saves the Process state in SQLite and marks `process.create` as `succeeded`
+  else create fails or times out
+    Agent--xNATS: ActionResult error or timeout
+    NATS--xGateway: Deliver failure
+    Note over Gateway: Record failure<br/>status: failed
+    %%> Result:
+    %%> - marks `process.create` as `failed` with the error message
+  end
+  loop until finished
+    Caller->>Gateway: GET /api/v1/operations/{id}
+    %%> What it does:
+    %%> - polls `operation:show` after `poll_after_seconds` while `running`
+    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+  end

@@ -21,6 +21,10 @@ description: "Remove an unused WebSocket app from the Gateway and websocket node
   3. Removes the app from the Gateway and updates `websocket` nodes so only that app's connections are closed while other apps keep running.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="websocket/app-destroy"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |

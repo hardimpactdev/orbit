@@ -26,6 +26,10 @@ description: "Create and start an Instance on a node."
   3. On the target node, `orbit-agent` creates the Instance container (from the stock image for the Project's first seed Instance, or cloned from the seed container for further development Instances), checks out the branch, provisions any requested database and Route, runs the Project's setup steps (`instance.run_steps`), installs matching Project processes, and starts the Instance (`instance.start`).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
+## Flow
+
+<div className="flow-at" data-chart="instance/create"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |
