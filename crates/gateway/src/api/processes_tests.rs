@@ -431,7 +431,24 @@ async fn recorded_named(name: &str, runtime: &str, spec: Value) -> i64 {
     .id
 }
 
-#[laravel::test(app = crate::app::testing)]
+fn with_online_agent() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"state": "active"})));
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+async fn mark_online(s: &TestState, node: &str) {
+    let seal = s.bus.agent().expect("fake agent").seal_key(node);
+    db::record_seal_key(node, &seal).await.unwrap();
+    db::record_heartbeat(node, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = with_online_agent)]
 async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: Application) {
     let s = with_node(&app).await;
     let id = recorded(
@@ -464,6 +481,7 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(code(&res), "process.target_unsupported");
 
+    // While the node is offline, the update fails and keeps the previous spec intact.
     let (status, res) = call(
         &s,
         Method::PATCH,
@@ -478,6 +496,25 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
         op["input"]["fields"],
         json!(["environment", "restart_policy"])
     );
+    let done = wait(&s, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    let p = db::processes::get_process(id).await.unwrap().unwrap();
+    assert_eq!(p.spec["environment"]["API_KEY"], "hunter2hunter2");
+    assert!(!p.spec.contains_key("restart_policy"));
+    crate::api::tests::assert_operations_hold_none_of(&["hunter2", "s3cr3t"]).await;
+
+    // Once the node is online, the agent confirms the update and the merged spec is recorded.
+    mark_online(&s, "n1").await;
+    let (status, res) = call(
+        &s,
+        Method::PATCH,
+        &uri,
+        Some(json!({"environment": {"API_KEY": "s3cr3t-rotated"}, "restart_policy": "always"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     let p = db::processes::get_process(id).await.unwrap().unwrap();
     // Omitted fields stay; the new ones replace theirs; what create placed stays too.
     assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "infinity"]));
@@ -495,13 +532,10 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
     .await;
     assert!(!list.to_string().contains("hunter2"), "{list}");
     assert!(!list.to_string().contains("retired"), "{list}");
-    // The node is offline: the converge fails.
-    let done = wait(&s, op["id"].as_str().unwrap()).await;
-    assert_eq!(done["status"], "failed");
     crate::api::tests::assert_operations_hold_none_of(&["hunter2", "s3cr3t"]).await;
 
-    // null clears an optional member.
-    let (status, _) = call(
+    // null clears an optional member once the agent confirms.
+    let (status, res) = call(
         &s,
         Method::PATCH,
         &uri,
@@ -509,13 +543,16 @@ async fn update_keeps_the_identity_and_converges_the_whole_systemd_spec(app: App
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     let p = db::processes::get_process(id).await.unwrap().unwrap();
     assert!(!p.spec.contains_key("restart_policy"));
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = with_online_agent)]
 async fn a_docker_update_needs_a_pinned_image(app: Application) {
     let s = with_node(&app).await;
+    mark_online(&s, "n1").await;
     let digest = "a".repeat(64);
     let id = recorded(
         "docker",
@@ -545,6 +582,8 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(res["data"]["input"]["runtime"], "docker");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     let p = db::processes::get_process(id).await.unwrap().unwrap();
     let params = crate::operations::processes::docker_params(&p);
     assert_eq!(params["image"], image);
@@ -562,7 +601,6 @@ async fn a_docker_update_needs_a_pinned_image(app: Application) {
         target,
         json!({"process_id": id, "name": "svc", "runtime": "docker"})
     );
-    wait(&s, res["data"]["id"].as_str().unwrap()).await;
     crate::api::tests::assert_operations_hold_none_of(&["hunter2"]).await;
 }
 
@@ -667,7 +705,7 @@ async fn create_records_a_docker_process_with_orbits_fields(app: Application) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = with_online_agent)]
 async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     let s = with_node(&app).await;
     let id = recorded(
@@ -680,9 +718,12 @@ async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert_eq!(res["error"]["code"], "validation.failed", "{res}");
     assert!(res["error"]["details"]["tool"].is_array(), "{res}");
-    // null clears it.
+    // null clears it once the agent confirms.
+    mark_online(&s, "n1").await;
     let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"tool": null}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let done = wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(db::tools::process_tool(id).await.unwrap(), None);
     // A docker Process upgrades through its image, never a Tool.
     let docker = recorded_named(

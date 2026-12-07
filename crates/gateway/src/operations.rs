@@ -435,6 +435,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             int("process")?,
             op.input["start"].as_bool()?,
         )),
+        kind::PROCESS_UPDATE => Box::pin(processes::update(s, op.id, int("process")?)),
         kind::PROCESS_START => Box::pin(processes::control(
             s,
             int("process")?,
@@ -1421,7 +1422,10 @@ mod resume_tests {
             (production::CLONE, json!({"instance_id": 4})),
             (production::ROLLBACK, json!({"instance_id": 4})),
             (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
+            (kind::PROCESS_UPDATE, json!({"process": 2})),
+            (kind::PROCESS_START, json!({"process": 2})),
             (kind::PROCESS_STOP, json!({"process": 2})),
+            (kind::PROCESS_RESTART, json!({"process": 2})),
             (kind::PROCESS_DESTROY, json!({"process": 2})),
             (firewall::ALLOW, json!({"rule_id": 3})),
             (firewall::DENY, json!({"rule_id": 3})),

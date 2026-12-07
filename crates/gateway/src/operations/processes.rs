@@ -7,6 +7,7 @@
 use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::{JobResult, db_err, require_online, send_action};
 use crate::{
@@ -133,33 +134,88 @@ pub fn docker_params(p: &Process) -> Value {
     Value::Object(params)
 }
 
-/// process.update: the record already holds the new spec. A systemd Process's unit converges to it through
-/// `process.create`; a docker Process's container is replaced through `process.update`. When the agent switched back to
-/// the previous container (`process.upgrade_rolled_back`), the record goes back to `previous` and stays active.
-pub async fn update(state: AppState, id: i64, previous: Map<String, Value>) -> JobResult {
+/// process.update: sends the candidate spec stored encrypted in `operation_secrets` to the agent
+/// and writes it (and any Tool change) to the Process record only when the agent reports success.
+/// A systemd Process's unit converges through `process.create`; a docker Process's container is
+/// replaced through `process.update`. When the agent switched back to the previous container
+/// (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec; on any
+/// other agent failure it becomes `failed` while keeping its previous spec.
+pub async fn update(state: AppState, operation: Uuid, id: i64) -> JobResult {
     let p = load(id).await?;
-    if p.runtime != "docker" {
-        return install(&state, &p, p.desired_state == RUNNING).await;
-    }
+    let payload = super::secret(operation).await?;
+    let spec = payload["spec"]
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("operation {operation} holds no process spec"))?;
+    let tool = payload
+        .as_object()
+        .and_then(|o| o.get("tool"))
+        .map(Value::as_i64);
+    let candidate = Process {
+        spec: spec.clone(),
+        ..p.clone()
+    };
     require_online(&state, &p.node).await?;
-    let res = send_action(&state, &p.node, action::PROCESS_UPDATE, docker_params(&p)).await;
-    let (status, restore) = docker_outcome(&res);
-    if restore {
-        pdb::set_spec(id, &previous, Utc::now())
-            .await
-            .map_err(db_err)?;
+    if p.runtime != "docker" {
+        let res = send_action(
+            &state,
+            &p.node,
+            action::PROCESS_CREATE,
+            create_params(&candidate, p.desired_state == RUNNING),
+        )
+        .await;
+        match &res {
+            Ok(out) => apply_update(id, &spec, tool, out["state"].as_str()).await?,
+            Err(_) => set_state(id, "failed", None, None).await?,
+        }
+        return res.map_err(|e| format!("process {}: {e}", p.name));
     }
-    let observed = res.as_ref().ok().and_then(|out| out["state"].as_str());
-    set_state(id, status, None, observed).await?;
+    let res = send_action(
+        &state,
+        &p.node,
+        action::PROCESS_UPDATE,
+        docker_params(&candidate),
+    )
+    .await;
+    let (status, apply) = docker_outcome(&res);
+    if apply {
+        let observed = res.as_ref().ok().and_then(|out| out["state"].as_str());
+        apply_update(id, &spec, tool, observed).await?;
+    } else {
+        set_state(id, status, None, None).await?;
+    }
     res.map_err(|e| format!("process {}: {e}", p.name))
 }
 
-/// The record after a docker `process.update`: its status, and whether its spec goes back to the previous one because
-/// the agent switched back to the previous container.
+async fn apply_update(
+    id: i64,
+    spec: &Map<String, Value>,
+    tool: Option<Option<i64>>,
+    observed: Option<&str>,
+) -> Result<(), String> {
+    let now = Utc::now();
+    laravel::db::transaction(async |_| {
+        pdb::set_spec(id, spec, now).await?;
+        if let Some(tool) = tool {
+            let tool = match tool {
+                Some(tid) if db::tools::get(tid).await?.is_none() => None,
+                other => other,
+            };
+            db::tools::set_process_tool(id, tool).await?;
+        }
+        pdb::set_state(id, "active", None, observed, now).await
+    })
+    .await
+    .map_err(db_err)
+}
+
+/// The record after a docker `process.update`: its status, and whether the candidate spec is
+/// committed (only when the agent applied it). When the agent switched back to the previous
+/// container (`process.upgrade_rolled_back`), the Process stays `active` with its previous spec.
 pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
     match res {
-        Ok(_) => ("active", false),
-        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active", true),
+        Ok(_) => ("active", true),
+        Err(e) if e.starts_with("process.upgrade_rolled_back") => ("active", false),
         Err(_) => ("failed", false),
     }
 }
@@ -439,11 +495,11 @@ mod tests {
     fn a_rolled_back_docker_update_keeps_the_previous_image_running() {
         assert_eq!(
             docker_outcome(&Ok(json!({"outcome": "applied"}))),
-            ("active", false)
+            ("active", true)
         );
         assert_eq!(
             docker_outcome(&Err("process.upgrade_rolled_back: svc exited".into())),
-            ("active", true)
+            ("active", false)
         );
         assert_eq!(
             docker_outcome(&Err("process.rollback_failed: gone".into())),

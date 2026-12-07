@@ -3571,3 +3571,477 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Finding A: `instance.destroy` resumed after a Gateway restart while its Routes are already
+/// `removing` (mid-withdraw) must still send `route.caddy_converge` before deleting the Routes
+/// and destroying the container.
+#[test]
+fn instance_destroy_resumed_mid_withdraw_converges_before_deleting_routes() {
+    restart(
+        false,
+        Some(action::ROUTE_CADDY_CONVERGE),
+        async |agent, _| {
+            let i = fleet(agent).await;
+            let route = rdb::insert(
+                &rdb::NewRoute {
+                    domain: "shop.orbit".into(),
+                    publication: "private".into(),
+                    node: "n".into(),
+                    instance_id: Some(i),
+                    web_root: None,
+                    upstream: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            rdb::set_status(route, "active", Utc::now()).await.unwrap();
+            (Method::DELETE, format!("/api/v1/instances/{i}"), None)
+        },
+        async |_| {},
+        async |done, runs| {
+            let i = done["input"]["instance_id"].as_i64().unwrap();
+            let converges = of(&runs, action::ROUTE_CADDY_CONVERGE);
+            assert_eq!(converges.len(), 1, "{runs:?}");
+            assert_eq!(converges[0]["sites"], json!([]));
+            let destroyed = of(&runs, action::INSTANCE_DESTROY);
+            assert_eq!(destroyed.len(), 1, "{runs:?}");
+            assert_eq!(destroyed[0]["instance_id"], i);
+            assert!(rdb::for_instance(i).await.unwrap().is_empty());
+            assert!(idb::get(i).await.unwrap().is_none());
+        },
+    );
+}
+
+/// Finding A (crash right after marking `removing`, before the agent ever received
+/// `route.caddy_converge`): on resume, `instance.destroy` still converges Caddy before deleting
+/// the Route rows, and when Caddy converge fails it restores each Route's recorded previous status
+/// (never `removing`).
+#[test]
+fn instance_destroy_resumed_after_removing_status_converges_and_restores_previous_on_error() {
+    for converge_fails in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-destroy-mid-withdraw-{converge_fails}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let agent = Agent::new(if converge_fails {
+            |kind, params| {
+                if kind == action::ROUTE_CADDY_CONVERGE {
+                    return Err("caddy reload failed".into());
+                }
+                answer(kind, params)
+            }
+        } else {
+            answer
+        });
+
+        let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app).await;
+            let inst_id = fleet(&agent).await;
+            let now = Utc::now();
+            idb::set_status(inst_id, idb::status::DESTROYING, now)
+                .await
+                .unwrap();
+            let active_route = rdb::insert(
+                &rdb::NewRoute {
+                    domain: "live.orbit".into(),
+                    publication: "private".into(),
+                    node: "n".into(),
+                    instance_id: Some(inst_id),
+                    web_root: None,
+                    upstream: None,
+                },
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let pending_route = rdb::insert(
+                &rdb::NewRoute {
+                    domain: "pending.orbit".into(),
+                    publication: "private".into(),
+                    node: "n".into(),
+                    instance_id: Some(inst_id),
+                    web_root: None,
+                    upstream: None,
+                },
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            // Crash window: withdraw_routes recorded its plan and marked both Routes `removing`
+            // before sending `route.caddy_converge` to the agent.
+            rdb::set_status(active_route, "removing", now)
+                .await
+                .unwrap();
+            rdb::set_status(pending_route, "removing", now)
+                .await
+                .unwrap();
+            let op = operations::record(
+                "n",
+                operations::instances::DESTROY,
+                json!({"instance_id": inst_id}),
+            )
+            .await
+            .unwrap();
+            db::put_operation_step(
+                op.id,
+                "destroy-withdraw.plan",
+                &json!({
+                    "contact": true,
+                    "previous": [
+                        {"id": active_route, "status": "active"},
+                        {"id": pending_route, "status": "pending"}
+                    ]
+                }),
+                now,
+            )
+            .await
+            .unwrap();
+
+            crate::operations::resume(&state).await.unwrap();
+            let op_id = op.id.to_string();
+            let done = finished(&state, &op_id).await;
+            let runs = agent.runs();
+            let converges = of(&runs, action::ROUTE_CADDY_CONVERGE);
+            assert_eq!(
+                converges.len(),
+                1,
+                "must converge Caddy on resume: {runs:?}"
+            );
+            assert_eq!(converges[0]["sites"], json!([]));
+
+            if converge_fails {
+                assert_eq!(done["status"], "failed", "{done}");
+                assert!(
+                    of(&runs, action::INSTANCE_DESTROY).is_empty(),
+                    "must not destroy container when route withdraw fails: {runs:?}"
+                );
+                assert_eq!(
+                    idb::get(inst_id).await.unwrap().unwrap().status,
+                    idb::status::FAILED
+                );
+                assert_eq!(
+                    rdb::get(active_route).await.unwrap().unwrap().status,
+                    "active"
+                );
+                assert_eq!(
+                    rdb::get(pending_route).await.unwrap().unwrap().status,
+                    "pending"
+                );
+            } else {
+                assert_eq!(done["status"], "succeeded", "{done}");
+                let kinds: Vec<_> = runs.iter().map(|r| r.kind.as_str()).collect();
+                assert_eq!(
+                    kinds,
+                    vec![action::ROUTE_CADDY_CONVERGE, action::INSTANCE_DESTROY]
+                );
+                assert!(rdb::for_instance(inst_id).await.unwrap().is_empty());
+                assert!(idb::get(inst_id).await.unwrap().is_none());
+            }
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Finding B: docker `process:update` does not write the candidate spec to `processes` before the
+/// agent confirms it, resumes across a Gateway restart with a stable order id, and commits the new
+/// spec (with secrets retired) only on success.
+#[test]
+fn docker_process_update_resumes_after_restart_and_commits_spec_on_success() {
+    let good = format!("redis@sha256:{}", "a".repeat(64));
+    let next = format!("redis@sha256:{}", "b".repeat(64));
+    let good_for_setup = good.clone();
+    let next_for_setup = next.clone();
+    let next_for_check = next.clone();
+    let process_id_cell = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let pid_setup = Arc::clone(&process_id_cell);
+    let pid_between = Arc::clone(&process_id_cell);
+    let pid_check = Arc::clone(&process_id_cell);
+
+    restart(
+        false,
+        Some(action::PROCESS_UPDATE),
+        async move |agent, _| {
+            fleet(agent).await;
+            let now = Utc::now();
+            let p = db::processes::insert_process(
+                &db::processes::NewProcess {
+                    node: "n".into(),
+                    instance_id: None,
+                    project_process_id: None,
+                    name: "cache".into(),
+                    runtime: "docker".into(),
+                    spec: json!({
+                        "image": good_for_setup,
+                        "environment": {"REDIS_PASSWORD": "old-redis-secret"},
+                        "restart_policy": "unless-stopped"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    desired_state: "running".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            db::processes::set_state(p.id, "active", None, Some("active"), now)
+                .await
+                .unwrap();
+            pid_setup.store(p.id, std::sync::atomic::Ordering::SeqCst);
+            (
+                Method::PATCH,
+                format!("/api/v1/processes/{}", p.id),
+                Some(json!({
+                    "image": next_for_setup,
+                    "environment": {"REDIS_PASSWORD": "new-redis-secret"}
+                })),
+            )
+        },
+        async move |_| {
+            // Before resume finishes, the Process record still holds the previous spec — never the
+            // unconfirmed candidate spec — and Operations hold no plaintext secrets.
+            let id = pid_between.load(std::sync::atomic::Ordering::SeqCst);
+            let p = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(p.spec["image"], good);
+            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "old-redis-secret");
+            assert_operations_hold_none_of(&["old-redis-secret", "new-redis-secret"]).await;
+        },
+        async move |_done, runs| {
+            let id = pid_check.load(std::sync::atomic::Ordering::SeqCst);
+            let updates = of(&runs, action::PROCESS_UPDATE);
+            assert_eq!(updates.len(), 1, "{runs:?}");
+            assert_eq!(updates[0]["image"], next_for_check);
+            assert_eq!(
+                updates[0]["environment"]["REDIS_PASSWORD"],
+                "new-redis-secret"
+            );
+            let p = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(p.status, "active");
+            assert_eq!(p.spec["image"], next_for_check);
+            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "new-redis-secret");
+            assert_eq!(p.spec["retired_secrets"], json!(["old-redis-secret"]));
+            assert_operations_hold_none_of(&["old-redis-secret", "new-redis-secret"]).await;
+        },
+    );
+    assert!(process_id_cell.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+/// Finding B: a docker `process:update` resumed after a Gateway restart keeps the old spec when the
+/// agent rolled back (`process.upgrade_rolled_back` → status `active`, old spec) or failed rollback
+/// (`process.rollback_failed` → status `failed`, old spec).
+#[test]
+fn docker_process_update_resumed_after_restart_keeps_old_spec_on_rollback_and_failure() {
+    type Handler = fn(&str, &Value) -> Result<Value, String>;
+    let cases: [(Handler, &str, &str); 2] = [
+        (
+            |kind, params| {
+                if kind == action::PROCESS_UPDATE {
+                    return Err(
+                        "process.upgrade_rolled_back: container exited; runs good again".into(),
+                    );
+                }
+                answer(kind, params)
+            },
+            "process.upgrade_rolled_back: container exited; runs good again",
+            "active",
+        ),
+        (
+            |kind, params| {
+                if kind == action::PROCESS_UPDATE {
+                    return Err("process.rollback_failed: container gone".into());
+                }
+                answer(kind, params)
+            },
+            "process.rollback_failed: container gone",
+            "failed",
+        ),
+    ];
+    for (handler, agent_err, expected_status) in cases {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-process-update-rollback-{expected_status}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+        let good = format!("redis@sha256:{}", "a".repeat(64));
+        let bad = format!("redis@sha256:{}", "f".repeat(64));
+        let agent = Agent::new(handler);
+
+        let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        let (op_id, proc_id) = laravel::testing::__run(first.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&first).await;
+            fleet(&agent).await;
+            let now = Utc::now();
+            let p = db::processes::insert_process(
+                &db::processes::NewProcess {
+                    node: "n".into(),
+                    instance_id: None,
+                    project_process_id: None,
+                    name: "cache".into(),
+                    runtime: "docker".into(),
+                    spec: json!({
+                        "image": good,
+                        "environment": {"REDIS_PASSWORD": "good-secret-1111"},
+                        "restart_policy": "unless-stopped"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    desired_state: "running".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            db::processes::set_state(p.id, "active", None, Some("active"), now)
+                .await
+                .unwrap();
+
+            agent.hold_kind(action::PROCESS_UPDATE);
+            let (status, res) = call(
+                &state,
+                Method::PATCH,
+                &format!("/api/v1/processes/{}", p.id),
+                Some(json!({
+                    "image": bad,
+                    "environment": {"REDIS_PASSWORD": "bad-secret-9999"}
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+            let id = res["data"]["id"].as_str().unwrap().to_owned();
+            for _ in 0..200 {
+                if agent.runs().iter().any(|r| r.order.starts_with(&id)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                agent.runs().iter().any(|r| r.order.starts_with(&id)),
+                "agent got no process.update order"
+            );
+            (id, p.id)
+        }));
+        agent.hold(false);
+
+        let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+        laravel::testing::__run(second.scope(async || {
+            let state = state(&second).await;
+            crate::operations::resume(&state).await.unwrap();
+            let done = finished(&state, &op_id).await;
+            assert_eq!(done["status"], "failed", "{done}");
+            assert!(
+                done["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(agent_err),
+                "{done}"
+            );
+            assert!(
+                !agent.resent().is_empty(),
+                "resumed process.update did not resend its order id"
+            );
+            assert_eq!(
+                of(&agent.runs(), action::PROCESS_UPDATE).len(),
+                1,
+                "process.update ran twice: {:?}",
+                agent.runs()
+            );
+            let p = db::processes::get_process(proc_id).await.unwrap().unwrap();
+            assert_eq!(p.status, expected_status);
+            assert_eq!(p.spec["image"], good);
+            assert_eq!(p.spec["environment"]["REDIS_PASSWORD"], "good-secret-1111");
+            assert!(
+                db::operation_secret(op_id.parse().unwrap())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "finished process.update kept its secret"
+            );
+            assert_operations_hold_none_of(&["good-secret-1111", "bad-secret-9999"]).await;
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Finding B: systemd `process:update` resumes across a Gateway restart with a stable order id and
+/// commits the new spec only once the agent confirms `process.create`.
+#[test]
+fn systemd_process_update_resumes_after_restart_and_commits_spec_on_success() {
+    let pid_cell = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let pid_setup = Arc::clone(&pid_cell);
+    let pid_between = Arc::clone(&pid_cell);
+    let pid_check = Arc::clone(&pid_cell);
+
+    restart(
+        false,
+        Some(action::PROCESS_CREATE),
+        async move |agent, _| {
+            fleet(agent).await;
+            let now = Utc::now();
+            let p = db::processes::insert_process(
+                &db::processes::NewProcess {
+                    node: "n".into(),
+                    instance_id: None,
+                    project_process_id: None,
+                    name: "worker".into(),
+                    runtime: "systemd".into(),
+                    spec: json!({
+                        "command": ["/usr/bin/sleep", "10"],
+                        "environment": {"TOKEN": "old-token-1111"}
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    desired_state: "running".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            db::processes::set_state(p.id, "active", None, Some("active"), now)
+                .await
+                .unwrap();
+            pid_setup.store(p.id, std::sync::atomic::Ordering::SeqCst);
+            (
+                Method::PATCH,
+                format!("/api/v1/processes/{}", p.id),
+                Some(json!({
+                    "command": ["/usr/bin/sleep", "infinity"],
+                    "environment": {"TOKEN": "new-token-2222"}
+                })),
+            )
+        },
+        async move |_| {
+            let id = pid_between.load(std::sync::atomic::Ordering::SeqCst);
+            let p = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "10"]));
+            assert_eq!(p.spec["environment"]["TOKEN"], "old-token-1111");
+            assert_operations_hold_none_of(&["old-token-1111", "new-token-2222"]).await;
+        },
+        async move |_done, runs| {
+            let id = pid_check.load(std::sync::atomic::Ordering::SeqCst);
+            let creates = of(&runs, action::PROCESS_CREATE);
+            assert_eq!(creates.len(), 1, "{runs:?}");
+            assert_eq!(creates[0]["command"], json!(["/usr/bin/sleep", "infinity"]));
+            assert_eq!(creates[0]["environment"]["TOKEN"], "new-token-2222");
+            let p = db::processes::get_process(id).await.unwrap().unwrap();
+            assert_eq!(p.status, "active");
+            assert_eq!(p.spec["command"], json!(["/usr/bin/sleep", "infinity"]));
+            assert_eq!(p.spec["environment"]["TOKEN"], "new-token-2222");
+            assert_eq!(p.spec["retired_secrets"], json!(["old-token-1111"]));
+            assert_operations_hold_none_of(&["old-token-1111", "new-token-2222"]).await;
+        },
+    );
+}

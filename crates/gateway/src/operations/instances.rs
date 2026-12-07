@@ -266,10 +266,67 @@ pub(super) async fn publish_routes(
     Ok(i.domain.clone())
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct WithdrawPlan {
+    contact: bool,
+    previous: Vec<PreviousRouteStatus>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PreviousRouteStatus {
+    id: i64,
+    status: String,
+}
+
+fn withdraw_plan_step(step: &str) -> String {
+    format!("{step}.plan")
+}
+
+/// The recorded previous status of Route `id` in `plan`, never `removing`.
+fn recorded_previous_status<'a>(plan: &'a WithdrawPlan, id: i64, fallback: &'a str) -> &'a str {
+    plan.previous
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| p.status.as_str())
+        .filter(|s| *s != "removing")
+        .unwrap_or_else(|| {
+            if fallback == "removing" {
+                "active"
+            } else {
+                fallback
+            }
+        })
+}
+
+/// If a resumed `instance.destroy` fails before re-entering [`withdraw_routes`] (for example because
+/// its node went offline after a restart mid-withdraw), put every Route that was marked `removing`
+/// back to the status recorded before the withdraw started.
+async fn restore_withdrawing_routes(id: i64, step: &str) -> Result<(), String> {
+    let Some(done) = load_step(&withdraw_plan_step(step)).await? else {
+        return Ok(());
+    };
+    let plan: WithdrawPlan =
+        serde_json::from_value(done).map_err(|e| format!("route: invalid withdraw plan: {e}"))?;
+    if !plan.contact {
+        return Ok(());
+    }
+    for r in rdb::for_instance(id).await.map_err(db_err)? {
+        if r.status == "removing" {
+            let previous = recorded_previous_status(&plan, r.id, &r.status);
+            rdb::set_status(r.id, previous, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    Ok(())
+}
+
 /// Takes the Instance's Routes off its node's Caddy: `failed` after a failed create, so the domain stays reserved for the
 /// destroy, and deleted when the Instance goes. Only an active Route is on Caddy; when none is, or when a failed create's
-/// node is offline, the records change without the node, whose next converge drops any site left. A failed converge
-/// leaves each Route as it was.
+/// node is offline, the records change without the node, whose next converge drops any site left. Before mutating any
+/// Route status, the withdraw plan (`contact` and each Route's previous status) is recorded in `operation_steps` so a
+/// resumed Operation after a Gateway restart still converges when `contact` was true and restores the recorded previous
+/// statuses (never `removing`) on failure.
 pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
@@ -280,24 +337,50 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     if routes.is_empty() {
         return Ok(());
     }
-    let contact = if !routes.iter().any(|r| r.status == "active") {
-        false
-    } else if delete {
-        require_online(state, &node).await?;
-        true
-    } else {
-        super::online(state, &node).await? == Some(true)
-    };
     let step = if delete {
         "destroy-withdraw"
     } else {
         "rollback-withdraw"
     };
-    let res = if contact {
+    let plan_step = withdraw_plan_step(step);
+    let plan = match load_step(&plan_step).await? {
+        Some(done) => serde_json::from_value::<WithdrawPlan>(done)
+            .map_err(|e| format!("route: invalid withdraw plan: {e}"))?,
+        None => {
+            let contact = if !routes.iter().any(|r| r.status == "active") {
+                false
+            } else if delete {
+                require_online(state, &node).await?;
+                true
+            } else {
+                super::online(state, &node).await? == Some(true)
+            };
+            let plan = WithdrawPlan {
+                contact,
+                previous: routes
+                    .iter()
+                    .map(|r| PreviousRouteStatus {
+                        id: r.id,
+                        status: r.status.clone(),
+                    })
+                    .collect(),
+            };
+            record_step(
+                &plan_step,
+                &serde_json::to_value(&plan)
+                    .map_err(|e| format!("route: encode withdraw plan: {e}"))?,
+            )
+            .await?;
+            plan
+        }
+    };
+    let res = if plan.contact {
         for r in &routes {
-            rdb::set_status(r.id, "removing", Utc::now())
-                .await
-                .map_err(db_err)?;
+            if r.status != "removing" {
+                rdb::set_status(r.id, "removing", Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
         }
         crate::api::routes::converge_step(state, &node, &[], None, step).await
     } else {
@@ -307,7 +390,10 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
         match (&res, delete) {
             (Ok(_), true) => rdb::delete(r.id).await,
             (Ok(_), false) => rdb::set_status(r.id, "failed", Utc::now()).await,
-            (Err(_), _) => rdb::set_status(r.id, &r.status, Utc::now()).await,
+            (Err(_), _) => {
+                let previous = recorded_previous_status(&plan, r.id, &r.status);
+                rdb::set_status(r.id, previous, Utc::now()).await
+            }
         }
         .map_err(db_err)?;
     }
@@ -650,7 +736,10 @@ async fn deploy_default(
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let res = async {
         let (i, p) = load(id).await?;
-        require_online(&state, &i.node).await?;
+        if let Err(e) = require_online(&state, &i.node).await {
+            restore_withdrawing_routes(id, "destroy-withdraw").await?;
+            return Err(e);
+        }
         // The Routes go first, so Caddy never proxies to a container that is gone and nothing writes to the application
         // while the teardown steps run (Orbit's order). The attachments go with the record: the container and its `.env`
         // go too.

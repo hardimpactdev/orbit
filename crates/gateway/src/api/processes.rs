@@ -694,7 +694,7 @@ async fn update(
     if let Some(i) = held.instance_id {
         wait_for_instance(&state, i).await?;
     }
-    let (p, previous, op) = crate::api::transaction(async move || {
+    let (id, op) = crate::api::transaction(async move || {
         let id = process_id(&raw)?;
         let p = find(id).await?;
         if let Some(i) = p.instance_id {
@@ -709,11 +709,13 @@ async fn update(
                 "a Process keeps its runtime; destroy it and create one with the other runtime",
             ));
         }
-        // As process:create: the Tool a systemd Process runs; null clears it.
-        if body.contains_key("tool") {
-            let tool = super::tools::process_tool(&p.node, &p.runtime, body.get("tool")).await?;
-            crate::db::tools::set_process_tool(p.id, tool).await?;
-        }
+        // As process:create: the Tool a systemd Process runs; null clears it. Applied only when the
+        // agent confirms the update.
+        let tool = if body.contains_key("tool") {
+            Some(super::tools::process_tool(&p.node, &p.runtime, body.get("tool")).await?)
+        } else {
+            None
+        };
         let spec = retire_secrets(
             &p.spec,
             match p.runtime.as_str() {
@@ -724,8 +726,6 @@ async fn update(
         if pdb::process_busy(id).await? {
             return Err(busy());
         }
-        let previous = p.spec.clone();
-        pdb::set_spec(id, &spec, Utc::now()).await?;
         let mut fields: Vec<&String> = body.keys().collect();
         fields.sort();
         let op = operations::record(
@@ -735,11 +735,19 @@ async fn update(
                    "runtime": p.runtime, "fields": fields}),
         )
         .await?;
-        let p = pdb::get_process(id).await?.expect("the Process exists");
-        Ok((p, previous, op))
+        // Keep the candidate spec (which holds environment secrets) and any Tool change encrypted
+        // in operation_secrets until the agent confirms the update, so a Gateway restart resumes it
+        // and a rollback or failure never leaves the Process record with an unapplied spec.
+        let mut payload = json!({"spec": spec});
+        if let Some(tool) = tool {
+            payload["tool"] = json!(tool);
+        }
+        db::put_operation_secret(op.id, &payload).await?;
+        Ok((p.id, op))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| jobs::update(s, p.id, previous));
+    let op_id = op.id;
+    operations::run(&state, op.clone(), move |s| jobs::update(s, op_id, id));
     Ok(accepted(op))
 }
 
