@@ -28,7 +28,7 @@ pub use runner::{Run, run};
 pub struct Settings {
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
     pub prefix: String,
-    /// Caddy's HTTP and HTTPS ports (`ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT`).
+    /// Caddy's HTTP and HTTPS ports (owned by Gateway `RoleSettings`, default 80 / 443).
     pub http_port: u16,
     pub https_port: u16,
     /// The local port Reverb listens on (`ORBIT_WEBSOCKET_PORT`).
@@ -36,7 +36,7 @@ pub struct Settings {
     /// The loopback port the PostgreSQL server publishes (`ORBIT_POSTGRES_PORT`).
     pub postgres_port: u16,
     /// Mailpit's SMTP port on the Instance bridge's address and its web UI port on the node's loopback
-    /// (`ORBIT_MAILPIT_SMTP_PORT`, `ORBIT_MAILPIT_UI_PORT`).
+    /// (owned by Gateway `RoleSettings`, default 1025 / 8025).
     pub mailpit_smtp_port: u16,
     pub mailpit_ui_port: u16,
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
@@ -45,17 +45,17 @@ pub struct Settings {
     /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy. On a nested
     /// fleet node this serves as the parent proxy of the node's own Squid egress proxy.
     pub instance_proxy: Option<String>,
-    /// Per-node Incus project for development Instances (`ORBIT_INSTANCE_PROJECT` or Gateway
-    /// `instance_project`), overriding `<prefix>-instances`.
+    /// Per-node Incus project for development Instances (owned by Gateway `RoleSettings`),
+    /// overriding `<prefix>-instances`.
     pub instance_project: Option<String>,
-    /// Per-node Incus storage pool for development Instances (`ORBIT_INSTANCE_POOL` or Gateway
-    /// `instance_pool`), overriding `instance_project` / `<prefix>-instances`.
+    /// Per-node Incus storage pool for development Instances (owned by Gateway `RoleSettings`),
+    /// overriding `instance_project` / `<prefix>-instances`.
     pub instance_pool: Option<String>,
-    /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` (`ORBIT_ZFS_PARENT_DATASET`
-    /// or Gateway `zfs_parent_dataset`).
+    /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` (owned by Gateway
+    /// `RoleSettings`).
     pub zfs_parent_dataset: Option<String>,
-    /// Explicit ZFS ARC maximum in bytes (`ORBIT_ZFS_ARC_MAX` or Gateway `zfs_arc_max`). When
-    /// `None`, Orbit's default applies on ZFS pools.
+    /// Explicit ZFS ARC maximum in bytes (owned by Gateway `RoleSettings`). When `None`, Orbit's
+    /// default applies on ZFS pools.
     pub zfs_arc_max: Option<u64>,
     /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
     pub role_settings: Option<orbit_proto::RoleSettings>,
@@ -116,41 +116,30 @@ impl Settings {
         format!("{}/role-settings.json", self.state)
     }
 
-    /// Applies `rs` onto a clone of these settings. Fields set in `rs` override the environment
-    /// defaults; omitted fields keep the base values.
+    /// Replaces every field owned by [`orbit_proto::RoleSettings`] from `rs` (using Orbit's
+    /// defaults for omitted fields) and records `rs` as the active role settings. Never falls
+    /// back to startup environment values for `RoleSettings`-owned fields.
     pub fn with_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Self {
+        use orbit_proto::role_settings::{
+            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
+            DEFAULT_MAILPIT_UI_PORT,
+        };
         let mut out = self.clone();
-        if let Some(p) = rs.caddy_http_port {
-            out.http_port = p;
-        }
-        if let Some(p) = rs.caddy_https_port {
-            out.https_port = p;
-        }
-        if let Some(p) = &rs.instance_project {
-            out.instance_project = Some(p.clone());
-        }
-        if let Some(p) = &rs.instance_pool {
-            out.instance_pool = Some(p.clone());
-        }
-        if let Some(ds) = &rs.zfs_parent_dataset {
-            out.zfs_parent_dataset = Some(ds.clone());
-        }
-        if let Some(cap) = rs.zfs_arc_max {
-            out.zfs_arc_max = Some(cap);
-        }
-        if let Some(p) = rs.mailpit_smtp_port {
-            out.mailpit_smtp_port = p;
-        }
-        if let Some(p) = rs.mailpit_ui_port {
-            out.mailpit_ui_port = p;
-        }
+        out.http_port = rs.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
+        out.https_port = rs.caddy_https_port.unwrap_or(DEFAULT_CADDY_HTTPS_PORT);
+        out.instance_project = rs.instance_project.clone();
+        out.instance_pool = rs.instance_pool.clone();
+        out.zfs_parent_dataset = rs.zfs_parent_dataset.clone();
+        out.zfs_arc_max = rs.zfs_arc_max;
+        out.mailpit_smtp_port = rs.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
+        out.mailpit_ui_port = rs.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
         out.role_settings = Some(rs.clone());
         out
     }
 
-    /// Loads `<state>/role-settings.json` if present and overlays it onto these settings. If
-    /// `self.role_settings` is already populated (for example from [`Self::with_role_settings`]),
-    /// returns `self.clone()` directly.
+    /// Loads `<state>/role-settings.json` if present and replaces every `RoleSettings`-owned field
+    /// from it. If `self.role_settings` is already populated (for example from
+    /// [`Self::with_role_settings`]), returns `self.clone()` directly.
     pub fn effective(&self) -> Self {
         if self.role_settings.is_some() {
             return self.clone();
@@ -183,11 +172,13 @@ impl Settings {
         res.map_err(|e| format!("record {path}: {e}"))
     }
 
-    /// Canonical SHA-256 digest of the effective [`orbit_proto::RoleSettings`] active on this node.
-    pub fn role_settings_digest(&self) -> Option<String> {
-        self.role_settings
-            .as_ref()
-            .map(orbit_proto::RoleSettings::digest)
+    /// Canonical SHA-256 digest of the effective [`orbit_proto::RoleSettings`] active on this node
+    /// (including the empty default set when no `role-settings.json` has been persisted yet).
+    pub fn role_settings_digest(&self) -> String {
+        self.role_settings.as_ref().map_or_else(
+            || orbit_proto::RoleSettings::default().digest(),
+            orbit_proto::RoleSettings::digest,
+        )
     }
 }
 

@@ -293,7 +293,7 @@ async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepar
             .iter()
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
-        role_settings: (!node.settings.is_empty()).then(|| node.settings.digest()),
+        role_settings: node.settings.digest(),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     Ok(Prepared {
@@ -357,12 +357,12 @@ async fn apply(
     }
     let mut role_outcomes = None;
     if !work.roles.is_empty() {
-        let mut params = json!({"roles": work.roles, "full": full});
-        if let Some(node) = db::get_node(&target.node).await.map_err(db_err)?
-            && !node.settings.is_empty()
-        {
-            params["settings"] = json!(node.settings);
-        }
+        let settings = db::get_node(&target.node)
+            .await
+            .map_err(db_err)?
+            .map(|node| node.settings)
+            .unwrap_or_default();
+        let mut params = json!({"roles": work.roles, "full": full, "settings": settings});
         let db_servers = db::databases::list_servers_on_node(&target.node)
             .await
             .map_err(db_err)?;

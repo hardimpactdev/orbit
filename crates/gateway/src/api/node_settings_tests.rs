@@ -551,7 +551,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
     let desired = crate::converge::Desired {
         roles: vec!["app-dev".into()],
         tools: vec![],
-        role_settings: Some(rs.digest()),
+        role_settings: rs.digest(),
     };
     let mut observed = orbit_proto::state::NodeState {
         node: "beast".into(),
@@ -577,4 +577,242 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
     let p = crate::converge::plan(&desired, Some(&observed), false);
     assert!(p.roles.is_empty());
     assert_eq!(p.unchanged, vec!["role:app-dev"]);
+}
+
+#[test]
+fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and_role_add() {
+    use crate::api::tests::{call, finished, state};
+    use laravel::crypt::{Cipher, Encrypter};
+    use orbit_proto::action;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("orbit-settings-clear-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        Ok(match kind {
+            action::ROLE_ADD => json!({"role": params["role"], "installed": true}),
+            action::NODE_CONVERGE => {
+                let mut roles = serde_json::Map::new();
+                for role in params["roles"].as_array().into_iter().flatten() {
+                    if let Some(name) = role.as_str() {
+                        roles.insert(name.into(), json!({"status": "converged"}));
+                    }
+                }
+                let reported_digest =
+                    serde_json::from_value::<orbit_proto::RoleSettings>(params["settings"].clone())
+                        .map(|rs| rs.digest())
+                        .unwrap_or_else(|_| orbit_proto::RoleSettings::default().digest());
+                json!({
+                    "roles": roles,
+                    "state": {
+                        "node": "beast-clear",
+                        "observed_at": Utc::now(),
+                        "roles": {
+                            "app-dev": {"planned": "p2", "applied": "p2", "drift": []}
+                        },
+                        "tools": {},
+                        "settings": "s2",
+                        "reserved": {},
+                        "role_settings": reported_digest,
+                    }
+                })
+            }
+            _ => json!({}),
+        })
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        let initial = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        db::insert_node_with_settings(
+            "beast-clear",
+            "10.0.0.10",
+            &["app-dev".into()],
+            &initial,
+            now,
+        )
+        .await
+        .unwrap();
+        db::set_role("beast-clear", "app-dev", "active", now)
+            .await
+            .unwrap();
+        db::record_seal_key("beast-clear", &agent.seal_key("beast-clear"))
+            .await
+            .unwrap();
+        db::record_heartbeat("beast-clear", "0.1.0", now)
+            .await
+            .unwrap();
+
+        // Clear the only override with null.
+        let (status, res) = patch(
+            &state,
+            "beast-clear",
+            json!({"settings": {"caddy_http_port": null}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["settings"], json!({}));
+
+        // Even if the node's last state report still claims the old 8480 digest and in-sync role,
+        // drift detection and converge planning must see a mismatch against the empty digest.
+        let old_state = orbit_proto::state::NodeState {
+            node: "beast-clear".into(),
+            observed_at: Utc::now(),
+            roles: std::collections::BTreeMap::from([(
+                "app-dev".into(),
+                orbit_proto::state::RoleState {
+                    planned: "p1".into(),
+                    applied: Some("p1".into()),
+                    drift: vec![],
+                },
+            )]),
+            tools: std::collections::BTreeMap::new(),
+            settings: "s1".into(),
+            reserved: std::collections::BTreeMap::new(),
+            role_settings: Some(initial.digest()),
+        };
+        state.node_states.record(old_state.clone(), Utc::now());
+
+        let loaded = db::get_node("beast-clear").await.unwrap().unwrap();
+        let desired = crate::converge::desired(&loaded, &[]);
+        let items = crate::converge::items(&desired, Some(&old_state));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].observed.as_deref(), Some("changed"));
+        assert!(!items[0].matches);
+        let plan = crate::converge::plan(&desired, Some(&old_state), false);
+        assert_eq!(plan.roles, vec!["app-dev"]);
+
+        // Running node:converge must send `"settings": {}` explicitly to the agent.
+        let (status, body) = call(
+            &state,
+            axum::http::Method::POST,
+            "/api/v1/nodes/beast-clear/converge",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let converge_run = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::NODE_CONVERGE)
+            .expect("node.converge order must be sent");
+        assert_eq!(converge_run.params["settings"], json!({}));
+
+        // After the agent reports the empty digest, a second converge sees the node unchanged.
+        let (status, body) = call(
+            &state,
+            axum::http::Method::POST,
+            "/api/v1/nodes/beast-clear/converge",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["result"]["nodes"]["beast-clear"]["status"],
+            "unchanged"
+        );
+
+        // Adding another role on a node with empty settings also sends `"settings": {}`.
+        let (status, body) = call(
+            &state,
+            axum::http::Method::POST,
+            "/api/v1/nodes/beast-clear/roles",
+            Some(json!({"role": "database"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let role_add_run = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::ROLE_ADD)
+            .expect("role.add order must be sent");
+        assert_eq!(role_add_run.params["settings"], json!({}));
+
+        // Scenario (b): clearing one of several overrides detects drift and sends only the
+        // remaining overrides.
+        let (status, _) = patch(
+            &state,
+            "beast-clear",
+            json!({"settings": {"caddy_http_port": 8480, "mailpit_smtp_port": 1125}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let both = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            mailpit_smtp_port: Some(1125),
+            ..Default::default()
+        };
+        let (status, res) = patch(
+            &state,
+            "beast-clear",
+            json!({"settings": {"mailpit_smtp_port": null}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        assert_eq!(res["data"]["settings"], json!({"caddy_http_port": 8480}));
+
+        let prev_both_state = orbit_proto::state::NodeState {
+            node: "beast-clear".into(),
+            observed_at: Utc::now(),
+            roles: std::collections::BTreeMap::from([
+                (
+                    "app-dev".into(),
+                    orbit_proto::state::RoleState {
+                        planned: "p2".into(),
+                        applied: Some("p2".into()),
+                        drift: vec![],
+                    },
+                ),
+                (
+                    "database".into(),
+                    orbit_proto::state::RoleState {
+                        planned: "p2".into(),
+                        applied: Some("p2".into()),
+                        drift: vec![],
+                    },
+                ),
+            ]),
+            tools: std::collections::BTreeMap::new(),
+            settings: "s2".into(),
+            reserved: std::collections::BTreeMap::new(),
+            role_settings: Some(both.digest()),
+        };
+        state
+            .node_states
+            .record(prev_both_state.clone(), Utc::now());
+
+        let (status, body) = call(
+            &state,
+            axum::http::Method::POST,
+            "/api/v1/nodes/beast-clear/converge",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let last_converge = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::NODE_CONVERGE)
+            .expect("second node.converge order must be sent");
+        assert_eq!(
+            last_converge.params["settings"],
+            json!({"caddy_http_port": 8480})
+        );
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
 }

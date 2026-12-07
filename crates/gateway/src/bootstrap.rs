@@ -60,7 +60,7 @@ pub struct Target {
     /// `http://10.253.0.1:3128`. Orbit's containers have no DNS and use the node's egress proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_proxy: Option<String>,
-    /// Per-node role settings persisted on the node and written into `agent.env`.
+    /// Per-node role settings persisted on the node in `/var/lib/<prefix>/agent/role-settings.json`.
     #[serde(default, skip_serializing_if = "orbit_proto::RoleSettings::is_empty")]
     pub settings: orbit_proto::RoleSettings,
     #[serde(default)]
@@ -336,34 +336,13 @@ append_key() {
 pub fn script(s: &Script) -> String {
     let p = &s.settings.prefix;
     let mut env = format!(
-        "ORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service\nORBIT_HTTP_PORT={}\nORBIT_HTTPS_PORT={}",
-        s.settings.agent_nats_url,
-        s.target.name,
-        s.settings.subject_prefix,
-        s.target.http_port,
-        s.target.https_port,
+        "ORBIT_NATS_URL={}\nORBIT_NODE={}\nORBIT_SUBJECT_PREFIX={}\nORBIT_NATS_CREDENTIALS=/etc/{p}/nats.nkey\nORBIT_NAME_PREFIX={p}\nORBIT_AGENT_UNIT={p}-agent.service",
+        s.settings.agent_nats_url, s.target.name, s.settings.subject_prefix,
     );
     if let Some(proxy) = &s.target.instance_proxy {
         env.push_str(&format!("\nORBIT_INSTANCE_PROXY={proxy}"));
     }
-    if let Some(project) = &s.target.settings.instance_project {
-        env.push_str(&format!("\nORBIT_INSTANCE_PROJECT={project}"));
-    }
-    if let Some(pool) = &s.target.settings.instance_pool {
-        env.push_str(&format!("\nORBIT_INSTANCE_POOL={pool}"));
-    }
-    if let Some(parent) = &s.target.settings.zfs_parent_dataset {
-        env.push_str(&format!("\nORBIT_ZFS_PARENT_DATASET={parent}"));
-    }
-    if let Some(cap) = s.target.settings.zfs_arc_max {
-        env.push_str(&format!("\nORBIT_ZFS_ARC_MAX={cap}"));
-    }
-    if let Some(port) = s.target.settings.mailpit_smtp_port {
-        env.push_str(&format!("\nORBIT_MAILPIT_SMTP_PORT={port}"));
-    }
-    if let Some(port) = s.target.settings.mailpit_ui_port {
-        env.push_str(&format!("\nORBIT_MAILPIT_UI_PORT={port}"));
-    }
+    let role_settings = serde_json::to_string(&s.target.settings).expect("RoleSettings serializes");
     let unit = format!(
         "# Managed by Orbit (node:add).
 [Unit]
@@ -468,7 +447,11 @@ if ! [ -x "$ag/current/bin/orbit-agent" ]; then
   changed=1
 fi
 
-# Its config and unit, then start it. A change restarts it.
+# Its role settings, config and unit, then start it. A change restarts it.
+opt_real_dir "/var/lib/$p"
+opt_real_dir "/var/lib/$p/agent"
+install -d -m 0755 "/var/lib/$p/agent"
+if put "/var/lib/$p/agent/role-settings.json" 0600 {role_settings}; then changed=1; fi
 if put "/etc/$p/agent.env" 0600 {env}; then changed=1; fi
 if put "/etc/systemd/system/$p-agent.service" 0644 {unit}; then changed=1; systemctl daemon-reload; fi
 systemctl enable -q "$p-agent.service"
@@ -485,6 +468,7 @@ echo {done}
         seed_len = s.seed_len,
         size = s.agent.size,
         sha = quote(&s.agent.sha256),
+        role_settings = quote(&role_settings),
         env = quote(&env),
         unit = quote(&unit),
         done = DONE,
@@ -568,7 +552,11 @@ mod tests {
             harden_ssh: true,
             instance_proxy: None,
             roles: vec![],
-            settings: Default::default(),
+            settings: orbit_proto::RoleSettings {
+                caddy_http_port: Some(8080),
+                caddy_https_port: Some(8443),
+                ..Default::default()
+            },
         }
     }
 
@@ -618,8 +606,23 @@ mod tests {
         assert!(!s.contains("-runtime"));
         assert!(s.contains("EnvironmentFile=/etc/orbit-omega/agent.env"));
         assert!(s.contains(
-            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_HTTP_PORT=8080\nORBIT_HTTPS_PORT=8443'"
+            "ORBIT_NATS_URL=nats://10.232.2.11:4222\nORBIT_NODE=app-dev\nORBIT_SUBJECT_PREFIX=omega\nORBIT_NATS_CREDENTIALS=/etc/orbit-omega/nats.nkey\nORBIT_NAME_PREFIX=orbit-omega\nORBIT_AGENT_UNIT=orbit-omega-agent.service'"
         ));
+        assert!(s.contains(
+            r#"put "/var/lib/$p/agent/role-settings.json" 0600 '{"caddy_http_port":8080,"caddy_https_port":8443}'"#
+        ));
+        for env_key in [
+            "ORBIT_HTTP_PORT",
+            "ORBIT_HTTPS_PORT",
+            "ORBIT_INSTANCE_PROJECT",
+            "ORBIT_INSTANCE_POOL",
+            "ORBIT_ZFS_PARENT_DATASET",
+            "ORBIT_ZFS_ARC_MAX",
+            "ORBIT_MAILPIT_SMTP_PORT",
+            "ORBIT_MAILPIT_UI_PORT",
+        ] {
+            assert!(!s.contains(env_key), "agent.env must not carry {env_key}");
+        }
         assert!(!s.contains("ORBIT_INSTANCE_PROXY"));
         assert!(s.contains("head -c 42 | dd of=\"$tmp\" oflag=nofollow status=none"));
         // The seed arrives on stdin, owned by root and mode 0600, and replaces the old one only when it differs.
@@ -910,8 +913,9 @@ mod tests {
         let mut t = target();
         t.instance_proxy = Some("http://10.253.0.1:3128".into());
         assert!(
-            render_for(&t)
-                .contains("ORBIT_HTTPS_PORT=8443\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'")
+            render_for(&t).contains(
+                "ORBIT_AGENT_UNIT=orbit-omega-agent.service\nORBIT_INSTANCE_PROXY=http://10.253.0.1:3128'"
+            )
         );
     }
 

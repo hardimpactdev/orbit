@@ -1139,7 +1139,7 @@ fn report(state: &TestState, installed: &[&str]) {
             )]
             .into(),
             settings: "s".into(),
-            role_settings: None,
+            role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             reserved: Default::default(),
         },
         Utc::now(),

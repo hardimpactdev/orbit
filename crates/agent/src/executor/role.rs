@@ -35,19 +35,16 @@ pub(crate) fn parse_settings(params: &Value) -> Result<Option<orbit_proto::RoleS
     }
 }
 
-/// Applies optional Gateway `settings` onto `base` and persists them under `<state>/role-settings.json`
-/// while the caller holds the role lock. When `settings` is absent, loads the persisted overlay.
+/// Replaces `<state>/role-settings.json` as a whole with `settings` (or empty defaults when
+/// omitted) while the caller holds the role lock, and returns the resulting effective settings
+/// with no fallback to startup values for `RoleSettings`-owned fields.
 pub(crate) fn resolve_settings(
     base: &Settings,
     settings: Option<orbit_proto::RoleSettings>,
 ) -> Result<Settings, String> {
-    match settings {
-        Some(rs) => {
-            base.save_role_settings(&rs)?;
-            Ok(base.with_role_settings(&rs))
-        }
-        None => Ok(base.effective()),
-    }
+    let rs = settings.unwrap_or_default();
+    base.save_role_settings(&rs)?;
+    Ok(base.with_role_settings(&rs))
 }
 
 /// Params `{"role": ..., "settings"?: {...}}`. Installs and starts what the role needs.
@@ -278,7 +275,146 @@ mod tests {
         assert_eq!(reloaded.http_port, 8480);
         assert_eq!(reloaded.zfs_parent_dataset.as_deref(), Some("fast"));
         assert_eq!(reloaded.zfs_arc_max, Some(4 * 1024 * 1024 * 1024));
-        assert_eq!(reloaded.role_settings_digest(), Some(rs.digest()));
+        assert_eq!(reloaded.role_settings_digest(), rs.digest());
         fs::remove_dir_all(&base.state).unwrap();
+    }
+
+    #[test]
+    fn resolve_settings_clears_only_override_and_single_override_without_startup_fallback() {
+        let mut base = roles::tests::settings("orbit-omega");
+        base.state = std::env::temp_dir()
+            .join(format!("orbit-role-clear-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        // Simulate startup settings seeded from node:add before any clear.
+        base.http_port = 8480;
+        base.https_port = 8444;
+        base.mailpit_smtp_port = 1125;
+        base.mailpit_ui_port = 8125;
+        base.instance_project = Some("omega-instances".into());
+        base.instance_pool = Some("omega-instances".into());
+        base.zfs_parent_dataset = Some("fast".into());
+        base.zfs_arc_max = Some(4 * 1024 * 1024 * 1024);
+
+        let initial = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8444),
+            mailpit_smtp_port: Some(1125),
+            mailpit_ui_port: Some(8125),
+            instance_project: Some("omega-instances".into()),
+            instance_pool: Some("omega-instances".into()),
+            zfs_parent_dataset: Some("fast".into()),
+            zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
+        };
+        resolve_settings(&base, Some(initial)).unwrap();
+
+        // Scenario (b): clearing one field (mailpit_smtp_port) while others remain must reset it
+        // to Orbit's default (1025), never fall back to the node:add startup value (1125).
+        let partial = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8444),
+            mailpit_smtp_port: None,
+            mailpit_ui_port: Some(8125),
+            instance_project: Some("omega-instances".into()),
+            instance_pool: Some("omega-instances".into()),
+            zfs_parent_dataset: Some("fast".into()),
+            zfs_arc_max: None,
+        };
+        let eff = resolve_settings(&base, Some(partial.clone())).unwrap();
+        assert_eq!(eff.http_port, 8480);
+        assert_eq!(eff.mailpit_smtp_port, 1025);
+        assert_eq!(eff.mailpit_ui_port, 8125);
+        assert_eq!(eff.zfs_arc_max, None);
+        let reloaded = base.effective();
+        assert_eq!(reloaded.http_port, 8480);
+        assert_eq!(reloaded.mailpit_smtp_port, 1025);
+        assert_eq!(reloaded.zfs_arc_max, None);
+
+        // Scenario (a): clearing the remaining overrides (empty RoleSettings) replaces
+        // role-settings.json as a whole and resets every RoleSettings-owned field to its default.
+        let empty = orbit_proto::RoleSettings::default();
+        let eff = resolve_settings(&base, Some(empty.clone())).unwrap();
+        assert_eq!(eff.http_port, 80);
+        assert_eq!(eff.https_port, 443);
+        assert_eq!(eff.mailpit_smtp_port, 1025);
+        assert_eq!(eff.mailpit_ui_port, 8025);
+        assert_eq!(eff.instance_project, None);
+        assert_eq!(eff.instance_pool, None);
+        assert_eq!(eff.zfs_parent_dataset, None);
+        assert_eq!(eff.zfs_arc_max, None);
+        let reloaded = base.effective();
+        assert_eq!(reloaded.http_port, 80);
+        assert_eq!(reloaded.https_port, 443);
+        assert_eq!(reloaded.mailpit_smtp_port, 1025);
+        assert_eq!(reloaded.instance_project, None);
+
+        // Omitting settings (None) also replaces role-settings.json with defaults instead of
+        // keeping the previous file.
+        resolve_settings(
+            &base,
+            Some(orbit_proto::RoleSettings {
+                caddy_http_port: Some(8480),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(base.effective().http_port, 8480);
+        let eff = resolve_settings(&base, None).unwrap();
+        assert_eq!(eff.http_port, 80);
+        assert_eq!(base.effective().http_port, 80);
+        assert_eq!(
+            base.effective().role_settings_digest(),
+            orbit_proto::RoleSettings::default().digest()
+        );
+
+        fs::remove_dir_all(&base.state).unwrap();
+    }
+
+    #[test]
+    fn persisted_beast_role_settings_survive_agent_restart_and_converge() {
+        let mut beast = roles::tests::settings("orbit-omega");
+        beast.state = std::env::temp_dir()
+            .join(format!("orbit-beast-settings-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        let beast_rs = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8444),
+            instance_project: Some("omega-instances".into()),
+            instance_pool: Some("omega-instances".into()),
+            zfs_parent_dataset: Some("fast".into()),
+            zfs_arc_max: None,
+            mailpit_smtp_port: Some(1125),
+            mailpit_ui_port: Some(8125),
+        };
+        beast.save_role_settings(&beast_rs).unwrap();
+
+        // A freshly started agent builds Settings with Orbit defaults (no RoleSettings env vars)
+        // and reads Beast's persisted role-settings.json through effective().
+        let eff = beast.effective();
+        assert_eq!(eff.http_port, 8480);
+        assert_eq!(eff.https_port, 8444);
+        assert_eq!(eff.instance_project.as_deref(), Some("omega-instances"));
+        assert_eq!(eff.instance_pool.as_deref(), Some("omega-instances"));
+        assert_eq!(eff.zfs_parent_dataset.as_deref(), Some("fast"));
+        assert_eq!(eff.zfs_arc_max, None);
+        assert_eq!(eff.mailpit_smtp_port, 1125);
+        assert_eq!(eff.mailpit_ui_port, 8125);
+        assert_eq!(eff.role_settings_digest(), beast_rs.digest());
+
+        // Converging with Gateway's stored Beast settings keeps every value unchanged.
+        let converged = resolve_settings(&beast, Some(beast_rs.clone())).unwrap();
+        assert_eq!(converged.http_port, 8480);
+        assert_eq!(converged.https_port, 8444);
+        assert_eq!(converged.mailpit_smtp_port, 1125);
+        assert_eq!(converged.mailpit_ui_port, 8125);
+        assert_eq!(
+            converged.instance_project.as_deref(),
+            Some("omega-instances")
+        );
+        assert_eq!(converged.instance_pool.as_deref(), Some("omega-instances"));
+        assert_eq!(converged.zfs_parent_dataset.as_deref(), Some("fast"));
+
+        fs::remove_dir_all(&beast.state).unwrap();
     }
 }

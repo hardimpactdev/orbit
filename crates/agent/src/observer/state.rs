@@ -89,7 +89,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .into_iter()
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
-        role_settings: s.role_settings_digest(),
+        role_settings: Some(s.role_settings_digest()),
     }
 }
 
@@ -136,8 +136,14 @@ impl Sender {
 
 /// A digest of everything but the observation time.
 fn content(state: &NodeState) -> String {
-    let body = serde_json::to_vec(&(&state.roles, &state.tools, &state.settings, &state.reserved))
-        .expect("state serializes");
+    let body = serde_json::to_vec(&(
+        &state.roles,
+        &state.tools,
+        &state.settings,
+        &state.reserved,
+        &state.role_settings,
+    ))
+    .expect("state serializes");
     check::hex(&Sha256::digest(body))
 }
 

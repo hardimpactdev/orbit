@@ -35,7 +35,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             roles: BTreeMap::new(),
             tools: map,
             settings: "s".into(),
-            role_settings: None,
+            role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             reserved: [
                 ("caddy", "tool.package_role_owned"),
                 ("openssh-server", "tool.package_protected"),

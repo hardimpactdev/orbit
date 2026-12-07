@@ -258,7 +258,7 @@ mod tests {
                 roles,
                 tools: BTreeMap::new(),
                 settings: "s".into(),
-                role_settings: None,
+                role_settings: Some(orbit_proto::RoleSettings::default().digest()),
                 reserved: BTreeMap::new(),
             },
             Utc::now(),

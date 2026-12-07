@@ -135,6 +135,30 @@ mod tests {
     }
 
     #[test]
+    fn converge_with_empty_settings_clears_previous_role_settings_and_reports_empty_digest() {
+        let ctx = ctx();
+        let initial = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            ..Default::default()
+        };
+        let out = converge(
+            &ctx,
+            &json!({"roles": ["gateway"], "settings": {"caddy_http_port": 8480}}),
+        )
+        .unwrap();
+        assert_eq!(out["state"]["role_settings"], initial.digest());
+        assert_eq!(ctx.roles.effective().http_port, 8480);
+
+        let out = converge(&ctx, &json!({"roles": ["gateway"], "settings": {}})).unwrap();
+        assert_eq!(
+            out["state"]["role_settings"],
+            orbit_proto::RoleSettings::default().digest()
+        );
+        assert_eq!(ctx.roles.effective().http_port, 80);
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    #[test]
     fn refuses_unknown_roles_and_fields() {
         let ctx = ctx();
         assert_eq!(

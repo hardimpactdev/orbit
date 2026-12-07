@@ -38,28 +38,21 @@ impl Config {
             }
         };
         let opt_str = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let zfs_arc_max = match opt_str("ORBIT_ZFS_ARC_MAX") {
-            Some(v) => Some(
-                v.parse::<u64>()
-                    .with_context(|| "ORBIT_ZFS_ARC_MAX must be a byte count")?,
-            ),
-            None => None,
-        };
         let prefix = var("ORBIT_NAME_PREFIX", DEFAULT_NAME_PREFIX);
         Ok(Self {
             roles: executor::roles::Settings {
-                http_port: port("ORBIT_HTTP_PORT", 80)?,
-                https_port: port("ORBIT_HTTPS_PORT", 443)?,
+                http_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT,
+                https_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT,
                 websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
                 postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
-                mailpit_smtp_port: port("ORBIT_MAILPIT_SMTP_PORT", 1025)?,
-                mailpit_ui_port: port("ORBIT_MAILPIT_UI_PORT", 8025)?,
+                mailpit_smtp_port: orbit_proto::role_settings::DEFAULT_MAILPIT_SMTP_PORT,
+                mailpit_ui_port: orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT,
                 state: format!("/var/lib/{prefix}/agent"),
                 instance_proxy: opt_str("ORBIT_INSTANCE_PROXY"),
-                instance_project: opt_str("ORBIT_INSTANCE_PROJECT"),
-                instance_pool: opt_str("ORBIT_INSTANCE_POOL"),
-                zfs_parent_dataset: opt_str("ORBIT_ZFS_PARENT_DATASET"),
-                zfs_arc_max,
+                instance_project: None,
+                instance_pool: None,
+                zfs_parent_dataset: None,
+                zfs_arc_max: None,
                 role_settings: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
