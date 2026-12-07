@@ -8371,7 +8371,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `gateway` or `websocket` from its node to `{node}` with one active holder throughout.",
+        "description": "Moves `gateway`, `websocket` or `ingress` from its node to `{node}` with one active holder throughout. For `ingress`, the old node keeps serving until public DNS sends every public name to `{node}`, plus one TTL.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -8384,7 +8384,8 @@
               "type": "string",
               "enum": [
                 "gateway",
-                "websocket"
+                "websocket",
+                "ingress"
               ]
             }
           }
@@ -8752,6 +8753,241 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/caddy": {
+      "get": {
+        "operationId": "node-caddy-show",
+        "summary": "Show a node's adopted Caddy",
+        "tags": [
+          "Adopted Caddy"
+        ],
+        "description": "The adoption of the node's own Caddy (its sites, upstreams and certificates as recorded) and the node's backups, newest first.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{\"adoption\": object|null, \"backups\": [...]}`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/caddy/adopt": {
+      "post": {
+        "operationId": "node-caddy-adopt",
+        "summary": "Adopt a node's own Caddy",
+        "tags": [
+          "Adopted Caddy"
+        ],
+        "description": "Inspects the node's Caddy, backs up its configuration and certificate storage, moves each site into Orbit's sites folder with the same configuration (checked with `caddy adapt`), and reloads once. Served certificates keep their fingerprints; nothing is issued again and no upstream moves.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "unit": {
+                    "type": "string",
+                    "default": "caddy.service",
+                    "description": "The node's Caddy unit."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `caddy.adopt` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is offline (`caddy.executor_unavailable`), its Caddy is adopted already (`caddy.already_adopted`), or another Caddy Operation runs on it (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/caddy/restore": {
+      "post": {
+        "operationId": "node-caddy-restore",
+        "summary": "Restore a node's Caddy backup",
+        "tags": [
+          "Adopted Caddy"
+        ],
+        "description": "Puts the backed-up Caddyfile back in one validated reload and ends the adoption. Without `backup`, the adoption's own backup.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "backup": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `caddy.restore` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is offline or another Caddy Operation runs on it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/caddy/sites/{site}": {
+      "put": {
+        "operationId": "node-caddy-site-update",
+        "summary": "Point an adopted site at other upstreams",
+        "tags": [
+          "Adopted Caddy"
+        ],
+        "description": "One adopted site forwards to `upstreams` in one validated reload; every other site stays as it is.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          },
+          {
+            "name": "site",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "upstreams"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "upstreams": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "`http://` or `https://` upstreams."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `caddy.site_update` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Invalid upstreams (`route.upstream_invalid`), the node's Caddy is not adopted (`caddy.not_adopted`), or another Caddy Operation runs on it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
           }
         }
       }
