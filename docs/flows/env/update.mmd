@@ -1,0 +1,73 @@
+sequenceDiagram
+  %% command: env:update
+  %% kind: instance.sync_environment
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=amber
+  %% lane NATS icon=workflow pill=bus tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane I icon=server pill=target tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant NATS as NATS<br/>message bus
+  participant A as Node agent<br/>orbit-agent
+  participant I as Instance<br/>.env file
+  C->>G: Update env key<br/>PUT /api/v1/instances/{instance}/environment/{key}
+  %%> Request:
+  %%> - `PUT /api/v1/instances/{instance}/environment/{key}` with JSON body `{"value": "..."}`
+  %%> - MCP: `tools/call` with name `env-update`
+  Note over G: Validate token, key, and guards<br/>Authorization · key · value · state
+  %%> Validation:
+  %%> - checks bearer token (`401 unauthorized`), Instance lookup (`404 not_found`), key format and value length (`422 validation_failed`), and placeholders/rules (`422 env.configuration_invalid`)
+  %%> - refuses when another sync or lifecycle Operation holds the Instance (`409 instance.lifecycle_busy`), the container is stopped (`409 process.target_inactive`), or the node is offline (`409 node.offline`)
+  alt allowed
+    G->>D: Store encrypted value and start Operation<br/>instance.sync_environment · running
+    %%> What it does:
+    %%> - stores the key encrypted in SQLite without recording the plain value in Operation input or Activity
+    %%> - records an `instance.sync_environment` Operation as `running`
+    D-->>G: Operation ID
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %%> Returns:
+    %%> - HTTP `202 Accepted` with the Operation ID and poll hint; never echoes `value`
+    G->>NATS: Request instance.sync_environment<br/>orbit.agent.{node}.action
+    %%> What it does:
+    %%> - expands `{{instance.domain}}` and `{{instance.environment}}` if present and sends a signed sync action over NATS to `orbit-agent`
+    NATS->>A: Deliver sync action
+    %%> What it does:
+    %%> - delivers the single-key update action to `orbit-agent` on the Instance's node
+    A->>I: Update key in .env<br/>single line in place
+    %%> What it does:
+    %%> - replaces the matching key line in the Instance's `.env` or appends it if absent
+    %%> - leaves every other line, file permission, and owner untouched
+    alt write succeeds
+      I-->>A: File updated
+      A-->>NATS: ActionResult reply<br/>changed · key_count
+      %%> Returns:
+      %%> - reports `changed`, `key_count`, and key name status (`written`, `added`, or `unchanged`); never the value
+      NATS-->>G: Deliver ActionResult
+      G->>D: Finish Operation<br/>status: succeeded
+      %%> Result:
+      %%> - marks `instance.sync_environment` as `succeeded` with non-secret result metadata
+    else write fails or times out
+      I--xA: File error or timeout
+      A--xNATS: ActionResult error
+      NATS--xG: Deliver failure
+      G->>D: Record failure<br/>status: failed
+      %%> Result:
+      %%> - marks `instance.sync_environment` as `failed` while keeping the stored encrypted value in SQLite so retrying is safe
+    end
+    loop until finished
+      C->>G: GET /api/v1/operations/{id}
+      %%> What it does:
+      %%> - polls `operation:show` after `poll_after_seconds` while `running`
+      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> Returns:
+      %%> - returns status and non-secret `result` (`changed`, `key_count`) once finished
+    end
+  else refused
+    G--xC: Error reply<br/>401 · 404 · 409 · 422
+    %%> Result:
+    %%> - returns the standard error envelope without changing stored values or starting an Operation
+  end

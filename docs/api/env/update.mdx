@@ -1,0 +1,44 @@
+---
+title: "env:update"
+sidebarTitle: "env:update"
+openapi: "/openapi.json PUT /api/v1/instances/{instance}/environment/{key}"
+description: "Store one encrypted environment variable for an Instance and write that line to its .env file."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Validation**:
+  - `instance`: Instance ID or name.
+  - `key`: uppercase environment variable name matching `^[A-Z][A-Z0-9_]*$`, 1 to 255 characters.
+  - `value`: required JSON string, at most 65,535 bytes. Empty strings, multiline strings, and placeholders are stored verbatim.
+  - **Placeholders**: `{{instance.domain}}` resolves to the Instance's Route domain and `{{instance.environment}}` resolves to `development` or `production` when written. Unknown placeholders or broken rules (such as a Laravel `APP_URL` other than `https://{{instance.domain}}`) fail with `422` (`env.configuration_invalid`).
+- **Execution (`instance.sync_environment`)**:
+  1. Verifies the Instance exists, its container is running, no other lifecycle or environment sync Operation holds it, and its serving node is online.
+  2. Stores the key encrypted in the Gateway database, starts an `instance.sync_environment` Operation, and returns HTTP `202 Accepted`.
+  3. Renders the updated key and sends a signed action over NATS (`orbit.agent.<node>.action`) to `orbit-agent` on the serving node.
+  4. `orbit-agent` updates only that key in place inside the Instance's `.env` (replacing the existing line or appending it if absent), leaving every other line, file permission, and owner unchanged.
+  5. On success, marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, and the updated key name in `result`. If writing fails, the Operation is marked `failed` while the stored encrypted value stays in SQLite so retrying is safe.
+- **Secrets**: Environment values never appear in HTTP responses, Operation inputs or results, logs, or Activity records.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="env/update"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Instance matches `{instance}`. |
+| `409` | `instance.lifecycle_busy` | Another lifecycle or environment sync Operation is running for this Instance. |
+| `409` | `process.target_inactive` | The Instance container is stopped. |
+| `409` | `node.offline` | The node hosting this Instance is offline. |
+| `422` | `validation_failed` | `{key}` or `value` is missing or invalid. |
+| `422` | `env.configuration_invalid` | `value` uses an unknown placeholder or breaks an environment rule. |
+| `500` | `internal` | Internal database error. |
