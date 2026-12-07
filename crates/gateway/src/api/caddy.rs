@@ -70,14 +70,6 @@ async fn admit(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// An optional JSON object body: empty (with or without a JSON content type) is the default.
-fn optional<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> ApiResult<T> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(body).map_err(|e| ApiError::validation(format!("body: {e}")))
-}
-
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct AdoptBody {
@@ -101,7 +93,7 @@ async fn adopt(
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let body: AdoptBody = optional(&body)?;
+    let body: AdoptBody = super::optional_json(&body)?;
     let unit = body.unit.unwrap_or_else(|| "caddy.service".into());
     if !unit_name(&unit) {
         return Err(ApiError::validation("unit must be a systemd service name"));
@@ -173,10 +165,16 @@ struct SiteBody {
     upstreams: Vec<String>,
 }
 
-/// An upstream a Router hop names: `http://` or `https://`, a host and an optional port.
-fn valid_upstreams(upstreams: &[String]) -> bool {
-    (1..=16).contains(&upstreams.len())
-        && upstreams.iter().all(|u| super::routes::valid_upstream(u))
+/// The upstreams a Router hop names, each in the form Caddy takes ([`super::routes::normalize_upstream`]); `None`
+/// unless there are 1 to 16 and all are valid.
+fn normalize_upstreams(upstreams: &[String]) -> Option<Vec<String>> {
+    if !(1..=16).contains(&upstreams.len()) {
+        return None;
+    }
+    upstreams
+        .iter()
+        .map(|u| super::routes::normalize_upstream(u))
+        .collect()
 }
 
 /// The adopted sites with `name` pointed at `upstreams`, in the shape the Gateway records.
@@ -221,12 +219,12 @@ async fn site_update(
     body: Result<Json<SiteBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    if !valid_upstreams(&body.upstreams) {
-        return Err(ApiError::conflict(
+    let upstreams = normalize_upstreams(&body.upstreams).ok_or_else(|| {
+        ApiError::conflict(
             "route.upstream_invalid",
-            "upstreams must list 1 to 16 http:// or https:// upstreams",
-        ));
-    }
+            "upstreams must list 1 to 16 http:// or https:// upstreams with no path",
+        )
+    })?;
     admit(&node).await?;
     let adoption = cdb::get(&node)
         .await?
@@ -237,7 +235,7 @@ async fn site_update(
                 format!("Orbit does not publish node {node}'s sites"),
             )
         })?;
-    retarget(&adoption.sites, &site, &body.upstreams).map_err(|e| {
+    retarget(&adoption.sites, &site, &upstreams).map_err(|e| {
         if e.starts_with("no adopted site") {
             ApiError::not_found(e)
         } else {
@@ -245,12 +243,11 @@ async fn site_update(
         }
     })?;
     let n = node.clone();
-    let upstreams = body.upstreams.clone();
     let op = operations::start(
         &state,
         &node,
         kind::SITE_UPDATE,
-        json!({"site": site, "upstreams": body.upstreams}),
+        json!({"site": site, "upstreams": upstreams}),
         move |s| site_update_job(s, n, site, upstreams),
     )
     .await?;
@@ -297,7 +294,7 @@ async fn restore(
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let body: RestoreBody = optional(&body)?;
+    let body: RestoreBody = super::optional_json(&body)?;
     admit(&node).await?;
     let backups = cdb::backups(&node).await?;
     let backup = match body.backup {
@@ -363,16 +360,22 @@ mod tests {
 
     #[test]
     fn an_empty_body_is_the_default_even_with_a_json_content_type() {
-        assert_eq!(optional::<AdoptBody>(b"").unwrap().unit, None);
-        assert_eq!(optional::<AdoptBody>(b" \n").unwrap().unit, None);
         assert_eq!(
-            optional::<AdoptBody>(br#"{"unit":"caddy.service"}"#)
+            crate::api::optional_json::<AdoptBody>(b"").unwrap().unit,
+            None
+        );
+        assert_eq!(
+            crate::api::optional_json::<AdoptBody>(b" \n").unwrap().unit,
+            None
+        );
+        assert_eq!(
+            crate::api::optional_json::<AdoptBody>(br#"{"unit":"caddy.service"}"#)
                 .unwrap()
                 .unit
                 .as_deref(),
             Some("caddy.service")
         );
-        assert!(optional::<RestoreBody>(br#"{"x":1}"#).is_err());
+        assert!(crate::api::optional_json::<RestoreBody>(br#"{"x":1}"#).is_err());
     }
 
     #[test]

@@ -47,7 +47,7 @@ Send at least one field.
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.rename_inactive` | The Instance is not `active`. |
 | `409` | `instance.rename_unsupported` | The Instance has no Route domain to replace. |
-| `409` | `route.target_conflict` | Another Route serves the new domain. |
+| `409` | `route.domain_conflict` | Another Route serves the new domain. |
 | `409` | `route.executor_unavailable` | The Route's node is offline or runs no Caddy. |
 | `409` | `route.publication_held` | Another Route change runs on the node. |
 | `422` | `validation_failed` | The body is empty, holds another field, or a value is invalid. |

@@ -21,7 +21,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), valid `instance_id` with no unknown fields (`422 validation_failed`), and Route, Instance, and serving node exist (`404 not_found`)
   %%> - Route is `active` (`409 route.target_conflict`; remove a `failed` Route with `route:destroy`)
-  %%> - Route serves an Instance (not a custom proxy), target Instance belongs to the same Project (`409 route.target_app_conflict`), is `active` (`409 route.target_inactive`), serves web pages and runs on the Route's node (`409 route.target_conflict`)
+  %%> - Route serves an Instance (not a custom proxy), target Instance belongs to the same Project (`409 route.target_app_conflict`), is `active` (`409 route.target_inactive`), serves web pages, runs on the Route's node and has no other Route (`409 route.target_conflict`)
   %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`) and is not held by another Route change (`409 route.publication_held`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422

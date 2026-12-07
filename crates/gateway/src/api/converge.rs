@@ -9,7 +9,7 @@ use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, ApiResult, accepted, nodes::check_role};
+use super::{ApiError, ApiResult, accepted, nodes::check_role, optional_json};
 use crate::{
     AppState, db,
     operations::{self, converge::Target, kind},
@@ -40,14 +40,6 @@ struct ManyBody {
     nodes: Option<Vec<String>>,
     #[serde(default)]
     full: bool,
-}
-
-/// An optional JSON body: empty means every default.
-fn body<T: for<'de> Deserialize<'de> + Default>(bytes: &Bytes) -> ApiResult<T> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(T::default());
-    }
-    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
 }
 
 /// What converging `node` would converge: its assigned roles and its Tools, or only the roles in
@@ -101,7 +93,7 @@ async fn node_converge(
     Path(node): Path<String>,
     bytes: Bytes,
 ) -> ApiResult<Response> {
-    let b: NodeBody = body(&bytes)?;
+    let b: NodeBody = optional_json(&bytes)?;
     let n = db::get_node(&node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
@@ -119,7 +111,7 @@ async fn node_converge(
 }
 
 async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
-    let b: ManyBody = body(&bytes)?;
+    let b: ManyBody = optional_json(&bytes)?;
     let all = db::list_nodes(None, i64::MAX as usize).await?;
     let chosen: Vec<&db::Node> = match &b.nodes {
         None => all.iter().collect(),

@@ -9,6 +9,7 @@
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
@@ -19,7 +20,10 @@ use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, optional_json, page,
+    page_limit,
+};
 use crate::{
     AppState,
     db::{
@@ -84,51 +88,83 @@ pub fn normalize_domain(domain: &str) -> Option<String> {
     ok.then_some(d)
 }
 
-/// An upstream is `http://` or `https://`, a host (name, IPv4 or bracketed IPv6) and an
-/// optional port; nothing Caddy would read as more configuration.
-pub fn valid_upstream(upstream: &str) -> bool {
-    let Some(rest) = upstream
-        .strip_prefix("http://")
-        .or_else(|| upstream.strip_prefix("https://"))
-    else {
-        return false;
+/// An upstream in the one form Caddy's `reverse_proxy` takes: `http://` or `https://`, a lowercase host (name, IPv4 or
+/// bracketed IPv6) and an optional port, with no path. A single trailing `/` is dropped, as Orbit does before storing.
+/// `None` for anything else, also for `http://` on port 443 and `https://` on port 80, which Caddy refuses as a
+/// conflicting scheme and port.
+pub fn normalize_upstream(upstream: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(rest) = upstream.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        ("https", upstream.strip_prefix("https://")?)
     };
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
-        let Some((addr, after)) = v6.split_once(']') else {
-            return false;
-        };
+    let (host, port, v6) = if let Some(v6) = rest.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']')?;
         if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return false;
+            return None;
         }
-        match after {
-            "" => (addr, None),
-            a => match a.strip_prefix(':') {
-                Some(p) => (addr, Some(p)),
-                None => return false,
-            },
-        }
+        let port = match after {
+            "" => None,
+            a => Some(a.strip_prefix(':')?),
+        };
+        (addr, port, true)
     } else {
         match rest.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (rest, None),
+            Some((h, p)) => (h, Some(p), false),
+            None => (rest, None, false),
         }
     };
     let host_ok = !host.is_empty()
         && host.len() <= 253
-        && (host.contains(':')
+        && (v6
             || host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
-    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
-    host_ok && port_ok && upstream.len() <= 253
+    if !host_ok {
+        return None;
+    }
+    let port = match port {
+        Some(p) => Some(p.parse::<u16>().ok().filter(|p| *p > 0)?),
+        None => None,
+    };
+    if matches!((scheme, port), ("http", Some(443)) | ("https", Some(80))) {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    let host = if v6 { format!("[{host}]") } else { host };
+    let url = match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    (url.len() <= 253).then_some(url)
 }
 
-fn domain_conflict(domain: &str) -> ApiError {
+/// Another Route holds the domain (Orbit's `route.domain_conflict`), for every path that records a Route.
+pub(crate) fn domain_conflict(domain: &str) -> ApiError {
     ApiError::conflict(
-        "route.target_conflict",
+        "route.domain_conflict",
         format!("another Route already serves {domain}"),
     )
+}
+
+/// One Route per Instance (Orbit's `RouteAssociationGuard::assertTargetAssignable`): an Instance another Route
+/// already serves cannot take this one. `route` is the Route that would serve it, if it exists yet.
+async fn assert_assignable(instance_id: i64, route: Option<i64>) -> ApiResult<()> {
+    if let Some(other) = rdb::for_instance(instance_id)
+        .await?
+        .into_iter()
+        .find(|r| Some(r.id) != route)
+    {
+        return Err(ApiError::conflict(
+            "route.target_conflict",
+            format!(
+                "instance {instance_id} is already associated with route {}",
+                other.id
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The node must hold a Caddy role and be online, and no other Route change may be running on it.
@@ -248,14 +284,15 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
             if b.web_root.is_some() {
                 return Err(ApiError::validation("web_root requires instance_id"));
             }
-            if !valid_upstream(upstream) {
-                return Err(ApiError::new(
+            let upstream = normalize_upstream(upstream).ok_or_else(|| {
+                ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "route.upstream_invalid",
-                    "upstream must be an http:// or https:// URL with a host and an optional port",
-                ));
-            }
-            Ok(route(node.clone(), None, None, Some(upstream.clone())))
+                    "upstream must be an http:// or https:// URL with a host and an optional port, no path, and \
+                     not http:// on port 443 or https:// on port 80",
+                )
+            })?;
+            Ok(route(node.clone(), None, None, Some(upstream)))
         }
         (None, Some(_), None) => Err(ApiError::validation("a custom proxy needs upstream")),
         (None, None, Some(_)) => Err(ApiError::validation("upstream requires node")),
@@ -279,9 +316,15 @@ async fn create(
         new.node = target.node;
     }
     serving_node(&state, &new.node).await?;
-    let id = rdb::insert(&new, Utc::now())
-        .await?
-        .ok_or_else(|| domain_conflict(&new.domain))?;
+    let id = super::transaction(async || {
+        if let Some(instance) = new.instance_id {
+            assert_assignable(instance, None).await?;
+        }
+        rdb::insert(&new, Utc::now())
+            .await?
+            .ok_or_else(|| domain_conflict(&new.domain))
+    })
+    .await?;
     let input = json!({"route_id": id, "domain": new.domain, "publication": new.publication,
         "instance_id": new.instance_id, "web_root": new.web_root, "upstream": new.upstream});
     let node = new.node.clone();
@@ -409,9 +452,9 @@ struct DestroyBody {
 async fn destroy(
     state: Inject<AppState>,
     Path(id): Path<String>,
-    body: Option<Json<DestroyBody>>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    let force = body.is_some_and(|Json(b)| b.force);
+    let DestroyBody { force } = optional_json(&body)?;
     let route = find(&id).await?;
     if route.status == "removing" {
         return Err(ApiError::conflict(
@@ -419,6 +462,7 @@ async fn destroy(
             format!("route {} is already being removed", route.id),
         ));
     }
+    assert_detachable(&route).await?;
     // Forced on an unavailable node: the record goes now; the node's next converge drops the site.
     let contact = match serving_node(&state, &route.node).await {
         Ok(_) => true,
@@ -426,7 +470,13 @@ async fn destroy(
         Err(e) => return Err(e),
     };
     let previous = route.status.clone();
-    rdb::set_status(route.id, "removing", Utc::now()).await?;
+    // Checked again with the write, so an Instance that became active meanwhile still keeps its Route.
+    super::transaction(async || {
+        assert_detachable(&route).await?;
+        rdb::set_status(route.id, "removing", Utc::now()).await?;
+        Ok(())
+    })
+    .await?;
     let input = json!({"route_id": route.id, "domain": route.domain, "force": force,
         "previous": previous, "contact": contact});
     let node = route.node.clone();
@@ -435,6 +485,24 @@ async fn destroy(
     })
     .await?;
     Ok(accepted(op))
+}
+
+/// Orbit's `RouteAssociationGuard::assertTargetsDetachable`: an active Instance keeps its Route, even when forced. Its
+/// domain, `APP_URL` and every later release need it; destroy the Instance first.
+async fn assert_detachable(route: &Route) -> ApiResult<()> {
+    let Some(id) = route.instance_id else {
+        return Ok(());
+    };
+    if rdb::instance_target(id).await?.is_some_and(|t| t.active) {
+        return Err(ApiError::conflict(
+            "route.target_conflict",
+            format!(
+                "active instance {id} must remain associated with route {}",
+                route.id
+            ),
+        ));
+    }
+    Ok(())
 }
 
 async fn destroy_job(
@@ -545,7 +613,9 @@ pub(crate) async fn start_update(
 }
 
 /// Records the new domain and publication (and an Instance's own domain with it), then renders the node's Caddy. A
-/// failed render puts the records back; the agent swaps Caddy's configuration only when the whole of it is valid.
+/// new domain also becomes the target Instance's `APP_URL` (Orbit's route.update step "Write the new APP_URL"), stored
+/// and written to the Instance's `.env`. A failed render or write puts the records back; the agent swaps Caddy's
+/// configuration only when the whole of it is valid.
 async fn update_job(
     state: AppState,
     route: Route,
@@ -565,13 +635,14 @@ async fn update_job(
             .map(|i| i.id),
         None => None,
     };
+    let app_url = route.instance_id.filter(|_| domain != route.domain);
     let record = async |domain: &str, publication: &str| -> Result<(), String> {
         if !rdb::update(route.id, domain, publication, None, Utc::now())
             .await
             .map_err(db_err)?
         {
             return Err(format!(
-                "route.target_conflict: another Route already serves {domain}"
+                "route.domain_conflict: another Route already serves {domain}"
             ));
         }
         if let Some(i) = own {
@@ -579,19 +650,63 @@ async fn update_job(
                 .await
                 .map_err(db_err)?;
         }
+        if let Some(i) = app_url {
+            crate::db::instances::put_environment(
+                i,
+                "APP_URL",
+                &json!(format!("https://{domain}")),
+            )
+            .await
+            .map_err(db_err)?;
+        }
         Ok(())
     };
     record(&domain, &publication).await?;
-    match converge(&state, &route.node, &[], None).await {
-        Ok(caddy) => {
-            let route = rdb::get(route.id).await.map_err(db_err)?.map(view);
-            Ok(json!({"route": route, "caddy": caddy}))
-        }
+    let caddy = match converge(&state, &route.node, &[], None).await {
+        Ok(caddy) => caddy,
         Err(e) => {
             record(&route.domain, &route.publication).await?;
-            Err(e)
+            return Err(e);
         }
+    };
+    let written = match app_url {
+        Some(i) => match write_app_url(&state, i).await {
+            Ok(written) => Some(written),
+            Err(e) => {
+                record(&route.domain, &route.publication).await?;
+                if let Err(again) = converge(&state, &route.node, &[], None).await {
+                    tracing::warn!(route = route.id, error = %again, "putting the previous Route back failed");
+                }
+                return Err(format!("route.app_url_failed: {e}"));
+            }
+        },
+        None => None,
+    };
+    let route = rdb::get(route.id).await.map_err(db_err)?.map(view);
+    Ok(json!({"route": route, "caddy": caddy, "app_url_written": written}))
+}
+
+/// Writes the stored `APP_URL` to Instance `id`'s `.env`: the line itself on an active development Instance, the whole
+/// `.env` of a production Instance's live release. `false` when the Instance has nothing to write to now (not active,
+/// asleep, or no live release); its next deploy or `env:sync` writes the stored value.
+async fn write_app_url(state: &AppState, id: i64) -> Result<bool, String> {
+    use crate::db::instances as idb;
+    let Some(i) = idb::get(id).await.map_err(db_err)? else {
+        return Ok(false);
+    };
+    if i.status != idb::status::ACTIVE || (!i.is_production() && i.power != idb::power::AWAKE) {
+        return Ok(false);
     }
+    if i.is_production() {
+        if i.release_live.is_none() {
+            return Ok(false);
+        }
+        operations::production::sync_environment(state.clone(), id).await?;
+    } else {
+        let keys = vec!["APP_URL".to_owned()];
+        operations::environment::job(state.clone(), id, "update".into(), keys, false).await?;
+    }
+    Ok(true)
 }
 
 // ---- target ----
@@ -673,6 +788,7 @@ async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<
         ));
     }
     servable(target)?;
+    assert_assignable(target.id, Some(route.id)).await?;
     if target.node != route.node {
         return Err(ApiError::conflict(
             "route.target_conflict",
@@ -868,28 +984,40 @@ mod tests {
     }
 
     #[test]
-    fn upstreams_are_plain_http_urls() {
-        for ok in [
-            "http://127.0.0.1:8081",
-            "https://example.com",
-            "http://[::1]:9000",
-            "http://app.internal:80/",
+    fn upstreams_are_stored_in_the_form_caddy_takes() {
+        for (raw, stored) in [
+            ("http://127.0.0.1:8081", "http://127.0.0.1:8081"),
+            ("https://example.com", "https://example.com"),
+            ("https://example.com:443", "https://example.com:443"),
+            ("http://[::1]:9000", "http://[::1]:9000"),
+            ("http://[::1]:9000/", "http://[::1]:9000"),
+            // Caddy refuses a path, even `/`: the slash goes before the Route is stored.
+            ("http://app.internal:80/", "http://app.internal:80"),
+            ("http://App.Internal:09000/", "http://app.internal:9000"),
+            ("https://example.com/", "https://example.com"),
         ] {
-            assert!(valid_upstream(ok), "{ok}");
+            assert_eq!(normalize_upstream(raw).as_deref(), Some(stored), "{raw}");
         }
         for bad in [
             "127.0.0.1:80",
             "ftp://a",
+            "HTTP://a",
             "http://",
+            "http:///",
             "http://a:0",
             "http://a:99999",
             "http://a b",
             "http://a}\nrespond 200",
             "http://a/path",
+            "http://a//",
             "http://[zz]:1",
             "http://[::1]x",
+            // Caddy: conflicting scheme and port.
+            "http://a:443",
+            "https://a:80",
+            "https://a:80/",
         ] {
-            assert!(!valid_upstream(bad), "{bad:?}");
+            assert_eq!(normalize_upstream(bad), None, "{bad:?}");
         }
     }
 
@@ -1073,7 +1201,7 @@ mod tests {
         .unwrap();
         let (status, res) = post_route(&s, proxy("a.orbit")).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(res["error"]["code"], "route.target_conflict");
+        assert_eq!(res["error"]["code"], "route.domain_conflict");
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -1171,6 +1299,86 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn create_stores_the_upstream_without_a_trailing_slash(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        let body =
+            json!({"domain": "a.orbit", "node": "web", "upstream": "http://App.Internal:9000/"});
+        let (status, res) = post_route(&s, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["upstream"], "http://app.internal:9000");
+        let (_, r) = call(&s, Method::GET, "/api/v1/routes/1", None).await;
+        assert_eq!(r["data"]["upstream"], "http://app.internal:9000");
+        for upstream in ["http://a:443", "https://a:80"] {
+            let body = json!({"domain": "b.orbit", "node": "web", "upstream": upstream});
+            let (status, res) = post_route(&s, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{upstream}");
+            assert_eq!(res["error"]["code"], "route.upstream_invalid", "{upstream}");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn create_refuses_a_second_route_for_an_instance(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        let id =
+            crate::api::instances::tests::instance_on("web", "app", "laravel-app", "active").await;
+        let (status, res) = post_route(&s, json!({"domain": "a.orbit", "instance_id": id})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        // Not held by the first create: a Route that is already there, whatever its state.
+        rdb::set_status(1, "active", Utc::now()).await.unwrap();
+        db::sql("UPDATE operations SET status = 'succeeded'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        let (status, res) = post_route(&s, json!({"domain": "b.orbit", "instance_id": id})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+        assert!(!rdb::domain_taken("b.orbit", None).await.unwrap());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn destroy_refuses_the_route_of_an_active_instance(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", false).await;
+        let active =
+            crate::api::instances::tests::instance_on("web", "app", "laravel-app", "active").await;
+        let failed =
+            crate::api::instances::tests::instance_on("web", "old", "laravel-app", "failed").await;
+        let mut ids = Vec::new();
+        for (domain, instance) in [("a.orbit", active), ("b.orbit", failed)] {
+            let id = rdb::insert(
+                &NewRoute {
+                    domain: domain.into(),
+                    publication: "private".into(),
+                    node: "web".into(),
+                    instance_id: Some(instance),
+                    web_root: None,
+                    upstream: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            ids.push(id);
+        }
+        // Forced or not, an active Instance keeps its Route, and the Route keeps its status.
+        for body in [None, Some(json!({"force": true}))] {
+            let uri = format!("/api/v1/routes/{}", ids[0]);
+            let (status, res) = call(&s, Method::DELETE, &uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "route.target_conflict");
+            assert_eq!(rdb::get(ids[0]).await.unwrap().unwrap().status, "pending");
+        }
+        // The Route of an Instance that is not active can go.
+        let uri = format!("/api/v1/routes/{}", ids[1]);
+        let (status, res) = call(&s, Method::DELETE, &uri, Some(json!({"force": true}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn target_set_needs_an_instance(app: Application) {
         let s = state(&app).await;
         let (status, _) = call(
@@ -1214,7 +1422,7 @@ mod tests {
         }
         let (status, res) = call(&s, Method::PATCH, &uri, Some(json!({"domain": "b.orbit"}))).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(res["error"]["code"], "route.target_conflict");
+        assert_eq!(res["error"]["code"], "route.domain_conflict");
 
         // A public Route may take any domain; web_root null is accepted.
         let (status, res) = call(

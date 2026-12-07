@@ -131,6 +131,17 @@ pub fn valid_domain_suffix(suffix: &str) -> bool {
     !suffix.starts_with("*.") && routes::normalize_domain(suffix).as_deref() == Some(suffix)
 }
 
+/// An optional JSON body: empty (or only whitespace) means every default, whatever the `Content-Type`; anything
+/// else must parse into `T`, or the reply is the API's `422 validation_failed`.
+pub(crate) fn optional_json<T: serde::de::DeserializeOwned + Default>(
+    bytes: &[u8],
+) -> ApiResult<T> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
+}
+
 /// Runs `work` in one database transaction, so a check and the writes it allows cannot interleave
 /// with another request. Any error, an [`ApiError`] included, rolls the writes back.
 pub async fn transaction<T>(work: impl AsyncFnOnce() -> ApiResult<T>) -> ApiResult<T> {

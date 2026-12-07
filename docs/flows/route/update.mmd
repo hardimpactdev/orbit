@@ -22,7 +22,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`), non-empty JSON object with valid `domain`, `publication`, and optional `web_root: null` (`422 validation_failed`)
   %%> - private domain ends in Gateway domain suffix; Route exists (`404 not_found`) and is not `removing` (`409 route.publication_held`)
-  %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`), has no other Route change running (`409 route.publication_held`), and new domain is free (`409 route.target_conflict`)
+  %%> - serving node holds an active web proxy role and is online (`409 route.executor_unavailable`), has no other Route change running (`409 route.publication_held`), and new domain is free (`409 route.domain_conflict`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:
@@ -46,13 +46,22 @@ sequenceDiagram
     A->>N: Stage, validate, swap, prune old site, reload<br/>atomic web proxy converge
     %%> What it does:
     %%> - renders the updated site file, validates the full staged configuration as the web proxy user, atomically swaps changed files, removes the old domain's stale managed site file, and reloads the web proxy
-    opt APP_URL, TLS probe, edge firewall, and private DNS (not built yet)
-      %% not built yet: writing new APP_URL to Laravel .env on domain change, TLS SNI probe before cutover, opening/closing edge ufw 80/443 on publication change, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Gateway suffix
-      A->>N: Update APP_URL · probe TLS · update edge · move DNS (31 s)<br/>not built yet
+    opt TLS probe, edge firewall, and private DNS (not built yet)
+      %% not built yet: TLS SNI probe before cutover, opening/closing edge ufw 80/443 on publication change, and moving private DNS on VPN node with 31 s DNS grace wait for domains outside the Gateway suffix
+      A->>N: Probe TLS · update edge · move DNS (31 s)<br/>not built yet
     end
     alt converge succeeds
       N-->>A: Web proxy reloaded
       A-->>GW: Receipt on orbit.agent.{node}.receipts<br/>journaled · route · caddy
+      opt a new domain on a Route that serves an Instance
+        Note over GW: Store APP_URL=https://{domain}
+        GW->>A: Write APP_URL<br/>instance.sync_environment (development) · instance.release_environment (production live release)
+        A->>N: Write APP_URL to the Instance's .env
+        %%> What it does:
+        %%> - stores `APP_URL=https://{domain}` with the new domain, then writes it: the line on an active, awake development Instance, or the whole `.env` of a production Instance's live release
+        %%> - skipped when the Instance is asleep, not active, or has no live release (`app_url_written: false`); its next deploy or `env:sync` writes the stored value
+        %%> - a failed write restores the Route, the Instance's `domain` and `APP_URL`, renders the old domain again, and fails the Operation (`route.app_url_failed`)
+      end
       Note over GW: Mark Operation succeeded<br/>Route keeps new values
     else converge fails or times out
       N--xA: Validation or reload failed

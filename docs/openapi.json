@@ -1839,7 +1839,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, or `route.target_conflict`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, or `route.domain_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3588,7 +3588,7 @@
                     "type": "string",
                     "maxLength": 253,
                     "pattern": "^https?://",
-                    "description": "HTTP or HTTPS upstream URL (host and optional port, no path) for a custom proxy Route. Requires `node`.",
+                    "description": "HTTP or HTTPS upstream URL (host and optional port, no path; not `http://` on port 443 or `https://` on port 80) for a custom proxy Route. A trailing `/` is dropped and the host lowercased before it is stored. Requires `node`.",
                     "example": "http://127.0.0.1:8081"
                   }
                 }
@@ -3614,7 +3614,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3745,7 +3745,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.destroy` Operation that runs a web proxy converge (`route.caddy_converge`) to withdraw the Route and deletes the record.",
+        "description": "Starts a `route.destroy` Operation that runs a web proxy converge (`route.caddy_converge`) to withdraw the Route and deletes the record. Refuses the Route of an `active` Instance (`409 route.target_conflict`), also with `force`; destroying the Instance withdraws its Routes. An empty body means the defaults.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -3787,7 +3787,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.publication_held` or `route.executor_unavailable`).",
+            "description": "Conflict (`route.target_conflict`, `route.publication_held` or `route.executor_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3807,7 +3807,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.update` Operation: records the new domain or publication (and the Instance's own domain with it), then renders the node's Caddy again. A failed render puts the record back.",
+        "description": "Starts a `route.update` Operation: records the new domain or publication (and the Instance's own domain with it), then renders the node's Caddy again. A new domain on a Route that serves an Instance becomes its `APP_URL`, stored and written to the Instance's `.env`. A failed render or `APP_URL` write (`route.app_url_failed`) puts the records back.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -3860,7 +3860,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain (`route.target_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), or another Route change runs on it (`route.publication_held`).",
+            "description": "Another Route serves the domain (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), or another Route change runs on it (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9443,7 +9443,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), or another Route serves the domain (`route.target_conflict`).",
+            "description": "The candidate is not an active development Instance of a Project that serves web pages (`instance.candidate_unavailable`), the node has no active app-prod role (`instance.host_unavailable`), the Project already has a production Instance on the node (`instance.production_exists`), the name is taken (`instance.exists`), or another Route serves the domain (`route.domain_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9912,7 +9912,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "`http://` or `https://` upstreams."
+                    "description": "1 to 16 `http://` or `https://` upstreams with a host and optional port and no path; a trailing `/` is dropped and the host lowercased. `http://` on port 443 and `https://` on port 80 are refused."
                   }
                 }
               }
@@ -11211,7 +11211,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The Instance is busy (`instance.lifecycle_busy`) or not active (`instance.rename_inactive`), has no Route domain to replace (`instance.rename_unsupported`), another Route serves the domain (`route.target_conflict`), or the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`).",
+            "description": "The Instance is busy (`instance.lifecycle_busy`) or not active (`instance.rename_inactive`), has no Route domain to replace (`instance.rename_unsupported`), another Route serves the domain (`route.domain_conflict`), or the Route's node cannot change now (`route.executor_unavailable`, `route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {

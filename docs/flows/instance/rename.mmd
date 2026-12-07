@@ -28,7 +28,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - at least one of `branch` and `domain` (`422 validation_failed`)
   %%> - `active` Instance (`409 instance.rename_inactive`) with no lifecycle Operation (`409 instance.lifecycle_busy`)
-  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`) and a free domain (`409 route.target_conflict`)
+  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`) and a free domain (`409 route.domain_conflict`)
   %%> Not built yet:
   %%> - checking symbolic `HEAD`, checkout identity, and report recency from the agent (`instance.branch_not_checked_out`)
   alt refused

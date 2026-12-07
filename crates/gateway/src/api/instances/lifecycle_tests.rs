@@ -325,7 +325,7 @@ async fn rename_moves_the_own_route_to_the_new_domain(app: Application) {
     let uri = format!("/api/v1/instances/{id}/rename");
     let (status, res) = post(&s, &uri, Some(json!({"domain": "taken.orbit"}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(code(&res), "route.target_conflict");
+    assert_eq!(code(&res), "route.domain_conflict");
     let (status, res) = post(&s, &uri, Some(json!({"domain": "Shop2.Orbit"}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(res["data"]["kind"], "route.update");

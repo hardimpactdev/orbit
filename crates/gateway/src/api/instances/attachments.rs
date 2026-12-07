@@ -8,7 +8,6 @@
 //! addresses), `shared` (copies take no attachment along) and `public` (no public Reverb paths).
 
 use axum::{
-    Json,
     extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -209,9 +208,9 @@ async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, st
 async fn database_add(
     state: Inject<AppState>,
     Path((id, slug)): Path<(String, String)>,
-    body: Option<Json<DatabaseAddBody>>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Response> {
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let body: DatabaseAddBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
     let (d, server, host) = attachable(&i, &slug).await?;
@@ -316,9 +315,9 @@ async fn database_add_run(
 async fn database_remove(
     state: Inject<AppState>,
     Path((id, slug)): Path<(String, String)>,
-    body: Option<Json<DatabaseRemoveBody>>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Response> {
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let body: DatabaseRemoveBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
     let d = database(&slug).await?;

@@ -30,7 +30,7 @@ sequenceDiagram
   %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`), and name is free (`409 instance.exists`)
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
-  %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`) and an unused Route domain (`409 route.target_conflict`)
+  %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`) and an unused Route domain (`409 route.domain_conflict`)
   alt valid request
     G->>D: Save Instance, optional Route, and Operation<br/>status: creating · instance.create
     %%> What it does:

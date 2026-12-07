@@ -333,10 +333,7 @@ async fn clone(
             upstream: None,
         };
         if rdb::insert(&route, Utc::now()).await?.is_none() {
-            return Err(ApiError::conflict(
-                "route.target_conflict",
-                format!("another Route already serves {domain}"),
-            ));
+            return Err(crate::api::routes::domain_conflict(&domain));
         }
         Ok(i)
     })

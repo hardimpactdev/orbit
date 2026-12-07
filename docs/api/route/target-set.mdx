@@ -34,7 +34,7 @@ description: "Point an existing Instance Route at another active Instance of the
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Route, target Instance, or serving node does not exist. |
-| `409` | `route.target_conflict` | The Route is not `active` (remove a `failed` Route with [`route:destroy`](/api/route/destroy)), the Route is a custom proxy, the target Instance serves no web pages, or the target Instance runs on another node. |
+| `409` | `route.target_conflict` | The Route is not `active` (remove a `failed` Route with [`route:destroy`](/api/route/destroy)), the Route is a custom proxy, the target Instance serves no web pages, the target Instance runs on another node, or another Route already serves the target Instance. |
 | `409` | `route.target_app_conflict` | The target Instance belongs to another Project. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |

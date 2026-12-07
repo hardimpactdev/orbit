@@ -502,7 +502,7 @@ async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(code(&body), "route.target_conflict");
+    assert_eq!(code(&body), "route.domain_conflict");
     let blog = crate::db::projects::get_project("blog")
         .await
         .unwrap()

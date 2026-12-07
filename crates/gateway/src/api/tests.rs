@@ -81,6 +81,77 @@ pub(crate) async fn call(
     )
 }
 
+/// Sends `body` as it is, with `Content-Type: application/json`.
+pub(crate) async fn call_raw(
+    state: &TestState,
+    method: Method,
+    uri: &str,
+    body: &'static str,
+) -> (StatusCode, Value) {
+    let res = state
+        .app
+        .request(method, uri)
+        .token("t")
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// Every handler with an optional JSON body reads an empty one as the defaults and refuses a bad one with the API's
+/// `422 validation_failed`, never with a plain-text `400`.
+#[laravel::test(app = crate::app::testing)]
+async fn optional_json_bodies_answer_in_the_envelope(app: Application) {
+    let state = state(&app).await;
+    for (method, uri) in [
+        (Method::DELETE, "/api/v1/routes/1"),
+        (Method::POST, "/api/v1/nodes/edge/caddy/adopt"),
+        (Method::POST, "/api/v1/nodes/edge/caddy/restore"),
+        (Method::PUT, "/api/v1/instances/1/database-connections/shop"),
+        (
+            Method::DELETE,
+            "/api/v1/instances/1/database-connections/shop",
+        ),
+        (Method::POST, "/api/v1/instances/1/deploy"),
+        (Method::POST, "/api/v1/instances/1/environment/sync"),
+        (Method::POST, "/api/v1/nodes/edge/converge"),
+    ] {
+        for empty in ["", " \n"] {
+            let (status, body) = call_raw(&state, method.clone(), uri, empty).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {uri} {empty:?}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "not_found", "{method} {uri}");
+        }
+        for bad in ["{\"bogus\":1}", "{", "1"] {
+            let (status, body) = call_raw(&state, method.clone(), uri, bad).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {uri} {bad}: {body}"
+            );
+            assert_eq!(
+                body["error"]["code"], "validation_failed",
+                "{method} {uri} {bad}"
+            );
+        }
+    }
+    let (status, body) = call_raw(
+        &state,
+        Method::DELETE,
+        "/api/v1/routes/1",
+        "{\"force\":\"yes\"}",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_failed");
+}
+
 async fn heartbeat(node: &str) {
     db::test_heartbeat(node, Utc::now()).await.unwrap();
 }

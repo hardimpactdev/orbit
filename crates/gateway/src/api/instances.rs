@@ -501,10 +501,7 @@ async fn create(
                 )));
             }
             if rdb::insert(&route, Utc::now()).await?.is_none() {
-                return Err(ApiError::conflict(
-                    "route.target_conflict",
-                    format!("another Route already serves {domain}"),
-                ));
+                return Err(crate::api::routes::domain_conflict(domain));
             }
         }
         Ok(instance)
@@ -644,12 +641,7 @@ async fn deploy(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
-    let b: DeployBody = if body.iter().all(u8::is_ascii_whitespace) {
-        DeployBody::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| ApiError::validation(format!("invalid JSON body: {e}")))?
-    };
+    let b: DeployBody = crate::api::optional_json(&body)?;
     let commit = match &b.commit {
         None | Some(Value::Null) => None,
         Some(Value::String(c)) if valid_commit(c) => Some(c.clone()),

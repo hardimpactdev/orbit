@@ -147,9 +147,9 @@ struct SyncBody {
 async fn sync(
     state: Inject<AppState>,
     Path(id): Path<String>,
-    body: Option<Json<SyncBody>>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Response> {
-    let force = body.is_some_and(|Json(b)| b.force);
+    let SyncBody { force } = crate::api::optional_json(&body)?;
     let found = find(&id).await?;
     if found.is_production() {
         let i = crate::api::transaction(async || {

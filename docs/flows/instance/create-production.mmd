@@ -28,7 +28,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`)
-  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), and `name` (`409 instance.exists`) and `domain` (`409 route.target_conflict`) are free
+  %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), and `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
   %%> Records:
   %%> - encrypted production `.env` (`APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL`, and a new `APP_KEY` for Laravel apps)
   alt valid request

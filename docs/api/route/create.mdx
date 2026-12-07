@@ -13,7 +13,7 @@ description: "Create a Route and publish it through the node's web proxy."
   - `publication`: optional, `private` (default) or `public`.
   - Choose one target shape:
     - **Instance app Route**: `instance_id` (required positive integer). The Instance must exist, be `active`, and belong to a Project that serves web pages. The serving node comes from the Instance, and the Route forwards to the Instance's FrankenPHP on port `8080` at its container address. `web_root` is refused because that FrankenPHP serves the Instance's own root.
-    - **Custom proxy**: `node` (required serving node name) and `upstream` (required `http://` or `https://` URL with a host and optional port, at most 253 characters, with no path).
+    - **Custom proxy**: `node` (required serving node name) and `upstream` (required `http://` or `https://` URL with a host and optional port, at most 253 characters, with no path). A trailing `/` is dropped and the host is lowercased before the Route is stored, so `http://App.Internal:9000/` is stored as `http://app.internal:9000`. `http://` on port `443` and `https://` on port `80` are refused.
   - `process_id` and `ingress_node_id` are not supported yet (`422 validation_failed`). Unknown fields are rejected.
 - **Execution**:
   1. Validates the domain, target shape, Instance state (for app Routes), and serving node guards: the node must exist, hold an active `app-dev`, `app-prod`, or `websocket` role, be online (heartbeat within 15 seconds), and have no other running Route Operation.
@@ -44,9 +44,10 @@ description: "Create a Route and publish it through the node's web proxy."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The named Instance or serving node does not exist. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
-| `409` | `route.target_conflict` | Another Route already serves this domain, or the target Instance serves no web pages. |
+| `409` | `route.domain_conflict` | Another Route already serves this domain. |
+| `409` | `route.target_conflict` | The target Instance serves no web pages, or another Route already serves it. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, or `websocket` role. |
 | `422` | `validation_failed` | One or more fields are missing, invalid, unsupported, unknown, or combined incompatibly. |
-| `422` | `route.upstream_invalid` | `upstream` is not a valid `http://` or `https://` URL with a host and optional port. |
+| `422` | `route.upstream_invalid` | `upstream` is not a valid `http://` or `https://` URL with a host and optional port and no path, or pairs `http://` with port `443` or `https://` with port `80`. |
 | `500` | `internal` | Internal database error. |

@@ -58,7 +58,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
 | `409` | `instance.exists` | The Project already has an Instance with this name. |
-| `409` | `route.target_conflict` | Another Route already serves the domain. |
+| `409` | `route.domain_conflict` | Another Route already serves the domain. |
 | `422` | `validation_failed` | A field is missing, unknown, or malformed, or the target node does not exist. |
 | `500` | `internal` | Internal database error. |
 

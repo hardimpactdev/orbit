@@ -22,7 +22,7 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`); valid domain, suffix, and target shape with no unknown or unsupported fields (`422 validation_failed`, `422 route.upstream_invalid`)
   %%> - target Instance or serving node exists (`404 not_found`); Instance is `active` (`409 route.target_inactive`) and serves web pages (`409 route.target_conflict`)
-  %%> - serving node holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), and domain is free (`409 route.target_conflict`)
+  %%> - serving node holds an active `app-dev`, `app-prod`, or `websocket` role and is online (`409 route.executor_unavailable`), no other Route Operation runs on that node (`409 route.publication_held`), domain is free (`409 route.domain_conflict`), and an app Route's Instance has no other Route (`409 route.target_conflict`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Failure:

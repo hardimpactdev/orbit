@@ -152,7 +152,7 @@ impl Config {
             "ORBIT_SSH_KEY_DIR must be an absolute path"
         );
         anyhow::ensure!(
-            api::routes::valid_upstream(&self.gateway_url),
+            api::routes::normalize_upstream(&self.gateway_url).is_some(),
             "ORBIT_GATEWAY_URL must be an http:// or https:// origin such as http://10.6.0.1:8080"
         );
         Ok(())
