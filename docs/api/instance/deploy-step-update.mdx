@@ -20,9 +20,9 @@ Send at least one change. Unknown fields (including `name`) are rejected with `4
 | Field | Type | Description |
 | --- | --- | --- |
 | `command` | string | Replacement shell command, 1 to 16 KiB (16,384 bytes), non-blank, no NUL bytes. Stored encrypted. |
-| `phase` | string | `before_activation` or `after_activation`. Moving a step to the other phase without `before`/`after` appends it to the end of the new phase. |
+| `phase` | string | `before_activation` or `after_activation` (`after_activation` steps run after the public check; a failed required step keeps the new live serving, and an interrupted step never runs twice). Moving a step to the other phase without `before`/`after` appends it to the end of the new phase. |
 | `timeout_seconds` | integer | Integer from `1` to `900`. All step timeouts combined cannot exceed 3,600 seconds. |
-| `required` | boolean | Whether a failure in this step fails the deploy. |
+| `required` | boolean | Whether a failure in this step fails the deploy (`false` marks a best-effort step recorded in `best_effort_steps`). |
 | `before` / `after` | string | Name of another step in the target `phase` to move this step before or after (mutually exclusive). |
 
 ## Behavior

@@ -16,7 +16,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Eligibility**: The numeric Instance ID must name a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`).
-- **Lifecycle**: During [`instance:deploy`](/api/instance/deploy), `before_activation` steps run as `agent` in the application folder inside the preparation container before traffic switches; `after_activation` steps run in the new live release after the switch. Commands may hold secrets, are stored encrypted, and are returned only to authenticated callers.
+- **Lifecycle**: During [`instance:deploy`](/api/instance/deploy), `before_activation` steps run as `agent` in the application folder inside the preparation container before traffic switches; `after_activation` steps run in the new live release after the public check passes. A failed required `after_activation` step fails the Operation while keeping the new live release serving, and an `after_activation` step interrupted by a crash never runs twice (it fails as interrupted rather than re-running on traffic). Best-effort steps (`required: false`) record their name in `best_effort_steps` without failing the deploy. [`instance:rollback`](/api/instance/rollback) runs no deploy steps. Commands may hold secrets, are stored encrypted, and are returned only to authenticated callers.
 
 ## Flow
 

@@ -7,6 +7,7 @@ sequenceDiagram
   %% deviation: wake runs Laravel config:cache when cached config exists, checks PHP extensions (pcov/php_data_bridge), and probes exact HTTP 200
   %% deviation: pre-verification failure runs release_unused to restore live and stop old again; unconditional readback records verified state
   %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
+  %% not built yet: rollback superseding a queued deploy
   %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -26,6 +27,10 @@ sequenceDiagram
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`)
   %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.rollback_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and has a retained `old` release (`409 rollback.release_not_retained`)
+  opt Not built yet (queued deploy)
+    %% not built yet: rollback superseding a queued deploy
+    Note over G: Supersede unclaimed queued deploy<br/>not built yet
+  end
   alt allowed
     G->>D: Record Operation<br/>instance.rollback
     D-->>G: Operation ID

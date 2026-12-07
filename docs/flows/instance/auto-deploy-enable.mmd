@@ -6,6 +6,8 @@ sequenceDiagram
   %% deviation: Gateway's own per-minute tick replaces Swamp native schedule publication and vault token sync — enabling updates the Gateway record and resumes after the newest history row
   %% deviation: returns an optional warning in data when no merge_check is set
   %% not built yet: Activity entries (auto_deploy.<result>) and release alerts on auto-deploy failure, stalled commit, or pause
+  %% not built yet: 5-minute recheck cooldown for a failed merge_check gate
+  %% not built yet: rollback superseding a queued deploy
   %% not built yet: NATS authentication and sealed credentials for agent orders started by the tick
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -36,18 +38,21 @@ sequenceDiagram
     %%> Result:
     %%> - returns the Instance with `auto_deploy.enabled: true` and `resumed_after` set
     %%> - includes `warning` when no `merge_check` is configured
-    loop every minute (Gateway tick)
+    loop every minute at second 30 (Gateway tick)
       Note over G: Evaluate enabled production Instances<br/>history · head · commits · merge_check
       %%> What it does:
-      %%> - reads deployment history after `resumed_after` (a manual deploy or rollback pauses until re-enabled; rollbacks block the rolled-away commit; `deployment.node_capacity` backs off 10 min)
-      %%> - reads the deployment branch head and, when `merge_check` is set, walks first-parent commits to find the newest passing, unblocked commit descending from `live`
+      %%> - reads deployment history after `resumed_after`: manual deploy or rollback pauses until re-enabled; rollbacks permanently block the rolled-away commit; early failures back off 10 then 20 min and the 3rd blocks; step/later failures block at once; `deployment.node_capacity` waits 10 min and never counts
+      %%> - reads the deployment branch head from GitHub's API and, when `merge_check` is set, walks first-parent commits to find the newest passing, unblocked commit descending from `live` (`missing` counts as `pending`)
+      %%> - re-checks under the Instance transaction before admission (`deployment.paused`, `deployment.commit_blocked`, `operation.target_busy`)
       alt newer eligible commit
         G->>A: Start instance.deploy (origin: automatic)<br/>orbit.agent.{node}.orders
         A-->>G: Journaled receipt<br/>orbit.agent.{node}.receipts
         G->>D: Record Deployment row and tick state<br/>auto_deploy.last · blocked commits
-        opt Not built yet (Orbit notifications)
+        opt Not built yet (Orbit notifications & gate cooldown)
           %% not built yet: Activity entries (auto_deploy.<result>) and release alerts on auto-deploy failure, stalled commit, or pause
-          Note over G: Activity entry and release alert<br/>not built yet
+          %% not built yet: 5-minute recheck cooldown for a failed merge_check gate
+          %% not built yet: rollback superseding a queued deploy
+          Note over G: Activity · release alerts · 5-min failed-gate cooldown · rollback supersedes queued deploy<br/>not built yet
         end
       else up to date, paused, gated, busy, or backing off
         G->>D: Store latest tick state<br/>auto_deploy.last

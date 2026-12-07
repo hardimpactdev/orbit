@@ -19,23 +19,23 @@ sequenceDiagram
     %%> Request:
     %%> - started by `PUT /api/v1/instances/{instance}/environment/{key}` or `POST /api/v1/instances/{instance}/environment/sync`
     %%> - requires bearer token (`401 unauthorized`), active Instance with a live release (`409 process.target_inactive`), and no busy lifecycle Operation (`409 instance.lifecycle_busy`)
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
-    GW->>B: Publish sealed order<br/>instance.release_environment · orbit.agent.{node}.orders
+    GW-->>C: 202 Accepted<br/>env.sync Operation ID · poll_after_seconds: 2
+    GW->>B: Publish order<br/>instance.release_environment · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - seals the rendered `.env` and list of running `restart_on_deploy` Processes to the node's public seal key
+    %%> - sends the rendered `.env` and list of running `restart_on_deploy` Processes (NATS authentication and sealed credentials are being built)
     %%> - values never appear in Operation inputs, results, logs, or Activity
     B->>N: Pull order<br/>durable consumer node-{node}
     %% not built yet: production pre-write check for foreign .env keys (env.keys_not_observed / env.sync_would_drop_keys), untracked .env.testing, and database endpoint drift (deployment.database_endpoint_changed)
     Note over N: Check live release & container<br/>live link · running container · .env safety
     %%> What it checks:
-    %%> - verifies the live release serves and the container is running; foreign-key observation, `.env.testing` tracking, and database endpoint drift checks are being built
-    Note over N: Write .env in live release<br/>orbit 0600 · optional .env.testing
+    %%> - verifies the live release serves and the container is running (`process.target_inactive` if stopped); foreign-key observation, `.env.testing` tracking, and database endpoint drift checks are being built
+    Note over N: Write .env in live release<br/>agent:app 0640 · optional .env.testing
     %%> What it does:
-    %%> - writes `.env` in the live release's application folder; `.env.testing` rendering for owned MySQL/PostgreSQL databases is being built
+    %%> - writes `.env` (`0640`) in the live release's application folder; `.env.testing` rendering for owned MySQL/PostgreSQL databases is being built
     %% not built yet: .env.testing rendering for owned MySQL/PostgreSQL databases
-    Note over N: Reload the runtime<br/>config cache · web reload · Processes
+    Note over N: Reload the runtime<br/>config:cache · web reload · Processes
     %%> What it does:
-    %%> - runs `laravel.config.cache` when cached, reloads the web server, and cycles each running Process with `restart_on_deploy`
+    %%> - runs `php artisan config:cache --no-interaction` when `bootstrap/cache/config.php` is present, reloads the web server, and cycles each active Process with `restart_on_deploy`
     Note over N: Check the release again<br/>same live release still serves
     %%> On failure:
     %%> - nothing is rolled back; a rerun converges
@@ -50,7 +50,7 @@ sequenceDiagram
     %% deviation: bearer token check replaces WireGuard node-access check — bearer auth only
     Note over GW: Validate & prepare stored keys<br/>instance.sync_environment · lock Instance
     %%> Requirements:
-    %%> - Instance is active and settled (`409 instance.lifecycle_busy`), container is running (`409 process.target_inactive`), and serving node is online (`409 node.offline`)
+    %%> - Instance is active on an online node (`409 env.owner_unavailable`), settled (`409 instance.lifecycle_busy`), and for `env:sync` stores at least one key (`409 env.configuration_missing`)
     %%> - Operation input stores key names and `force` only; the job reads encrypted values from SQLite when it runs (including after recovery)
     %%> - placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`) and `.env.testing` rendering are being built
     %% not built yet: foreign-key observation check at admission (env.keys_not_observed / env.sync_would_drop_keys via orbit-env 0640 group)

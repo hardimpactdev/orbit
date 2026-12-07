@@ -2020,7 +2020,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running Project setup steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches `upstream.caddy` under the routing lock, checks the public site, drains and stops the previous live as `old`, and reads back the serving release.",
+        "description": "Starts an `instance.deploy` Operation. On a Project's `default` development Instance: starts the container, fetches and probes the branch, checks out the commit, runs dev deploy steps whose inputs changed (honoring best-effort steps), converges Processes, checks health, and retakes the seed through `next-<commit>` (a failed deploy keeps the previous seed; copies of the default are refused while it runs). On a production Instance: checks RAM and pool capacity, builds in the preparation container (running `before_activation` deploy steps, honoring best-effort steps), seals and clones a candidate, checks readiness (three exact 200 answers per Route), switches `upstream.caddy` under the routing lock, checks the public site, runs `after_activation` deploy steps in the new live release, drains and stops the previous live as `old`, and reads back the serving release.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -2040,7 +2040,7 @@
                       "null"
                     ],
                     "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
-                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted or null deploys the branch head on a default, and the commit the clone took on a production Instance's first deploy; a production Instance that already serves needs it."
+                    "description": "Full lowercase hex commit on the branch's first-parent chain. When omitted or null, deploys the branch head on a default, the commit the clone took on a production Instance's first deploy, or the deployment branch's remote head (read from GitHub's API) on later production deploys."
                   }
                 }
               }
@@ -5511,10 +5511,10 @@
         "tags": [
           "Environment"
         ],
-        "description": "Stores one environment variable encrypted in SQLite and starts `instance.sync_environment` to write that line into the Instance's `.env`.",
+        "description": "Stores one environment variable encrypted in SQLite and starts `env.sync` (production Instances) or `instance.sync_environment` (development Instances) to write it into the Instance's `.env`.",
         "parameters": [
           {
-            "$ref": "#/components/parameters/InstanceRef"
+            "$ref": "#/components/parameters/InstanceId"
           },
           {
             "$ref": "#/components/parameters/EnvironmentKey"
@@ -5532,18 +5532,19 @@
                 "properties": {
                   "value": {
                     "type": "string",
-                    "maxLength": 65535,
+                    "maxLength": 65536,
                     "writeOnly": true,
-                    "description": "Exact string value to store encrypted and write to `.env`. Supports `{{instance.domain}}` and `{{instance.environment}}` placeholders."
+                    "description": "Exact single-line string value (no NUL, CR, or LF) to store encrypted and write to `.env`."
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the running `instance.sync_environment` Operation.",
+            "description": "Accepted. Returns the running `env.sync` (production) or `instance.sync_environment` (development) Operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5559,7 +5560,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`instance.lifecycle_busy`, `process.target_inactive`, or `node.offline`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, or `process.target_inactive`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -10927,11 +10928,11 @@
     "/api/v1/instances/{instance}/environment/sync": {
       "post": {
         "operationId": "env-sync",
-        "summary": "Write a production Instance's .env into its live release",
+        "summary": "Sync an Instance's stored environment variables to its .env file",
         "tags": [
-          "Instances"
+          "Environment"
         ],
-        "description": "Starts an `env.sync` Operation: the live release gets the rendered `.env`, `config:cache` when cached, a web server reload and a restart of its running Processes that restart on deploy.",
+        "description": "Writes an Instance's stored encrypted environment variables into `.env`. On a production Instance, starts an `env.sync` Operation that writes `.env` into the live release, runs `php artisan config:cache` when cached, reloads the web server, and cycles running Processes with `restart_on_deploy`. On a development Instance, starts an `instance.sync_environment` Operation that writes every stored key in place (or replaces the file with only the stored keys when `force` is `true`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -10949,7 +10950,7 @@
             }
           },
           "409": {
-            "description": "`env.sync_unsupported`, `instance.lifecycle_busy` or `process.target_inactive`.",
+            "description": "`env.owner_unavailable`, `env.configuration_missing`, `instance.lifecycle_busy`, or `process.target_inactive`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10963,6 +10964,27 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Development Instances only. When true, writes only the stored keys and drops unlisted lines."
+                  }
+                }
+              }
+            }
           }
         }
       }

@@ -21,9 +21,9 @@ Unknown fields are rejected with `422`.
 | --- | --- | --- |
 | `name` | Yes | 1 to 63 lowercase ASCII letters, digits, or inner hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`), unique across the Instance's deploy steps. |
 | `command` | Yes | Shell command, 1 to 16 KiB (16,384 bytes), non-blank, no NUL bytes. Stored encrypted as a secret. |
-| `phase` | No | `before_activation` (default) or `after_activation`. Empty string is treated as omitted. |
+| `phase` | No | `before_activation` (default, runs in preparation before the switch) or `after_activation` (runs in the new live release after the public check passes; a failed required step fails the Operation while the new live keeps serving, and an interrupted step never runs twice). Empty string is treated as omitted. |
 | `timeout_seconds` | No | Integer from `1` to `900` (default `300`). An Instance holds at most 32 deploy steps whose timeouts total at most 3,600 seconds. |
-| `required` | No | Boolean (default `true`). When `false`, a failing step is recorded in `best_effort_steps` without failing the deploy. |
+| `required` | No | Boolean (default `true`). When `false` (best-effort), a failing step is recorded in `best_effort_steps` without failing the deploy. |
 | `before` / `after` | No | Name of an existing step in the same `phase` to place this step before or after (mutually exclusive). Appended to the end of its phase when both are omitted. |
 
 ## Behavior

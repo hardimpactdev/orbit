@@ -69,9 +69,9 @@ sequenceDiagram
     Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel) or `/` for every Route `Host` within 60 s (`deployment.not_ready`)
-    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload · after_activation steps
+    Note over A: Switch Routes and hand over work<br/>routing lock · upstream.caddy · live link · Caddy reload
     %%> What it does:
-    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart` and stops the previous live's units, enables and starts the candidate's FrankenPHP, production Process units, and `boot.autostart=true`, and runs `after_activation` deploy steps
+    %%> - `switch`: under the node routing lock, writes `upstream.caddy` and updates the `live` link, validates and reloads Caddy, clears `boot.autostart` and stops the previous live's units, and enables and starts the candidate's FrankenPHP, production Process units, and `boot.autostart=true`
     %%> - any failure during switch reverts `upstream.caddy`, `live`, and the previous live's units (`deployment.switch_failed`)
     opt Not built yet (production switch)
       %% not built yet: Schedule handover on release switch and guest-loopback SQL listeners
@@ -81,6 +81,11 @@ sequenceDiagram
     %%> What it does:
     %%> - `public`: probes every Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json` and `inventory.json` (`live` and `old`)
     alt public check passes
+      Note over A: Run after_activation steps in new live<br/>after phase · best-effort · never run twice
+      %%> What it does:
+      %%> - `after`: runs `after_activation` deploy steps in the new live container
+      %%> - a failed required step fails the Operation while the new live keeps serving (still retiring the previous live)
+      %%> - a best-effort step (`required: false`) is recorded in `best_effort_failed` and continues; a step interrupted by a crash never runs twice
       Note over A: Drain, stop previous live, remove earlier old<br/>stop web · TCP Send-Q (600 s) · stop old · discard prior old
       %%> What it does:
       %%> - `retire`: stops the previous live's web server, waits up to 600 s for queued response bytes on port `8080` to clear, stops the previous live as `old`, and deletes the earlier `old` release
