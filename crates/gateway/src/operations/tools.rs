@@ -428,6 +428,7 @@ mod tests {
             runtime_version: runtime.map(Into::into),
             sha256: None,
             install,
+            seal_key: String::new(),
         }
     }
 

@@ -166,9 +166,10 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
     let (nats_key, nats_seed) = nats_auth::issue_node_key();
     db::set_nats_key(&node, &nats_key).await?;
     let node = find_node(&node).await?;
+    let tools = db::tools::list(&node.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
-        view(&state, node, false),
+        view(&state, node, &tools, false),
         &nats_seed,
     ))
 }
