@@ -3897,3 +3897,507 @@ fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Round-5 Finding (scenario a): `POST /api/v1/nodes/{node}/credentials` refuses a never-joined
+/// node (including a `hub-1` whose key was revoked on heartbeat timeout and superseded by `hub-2`
+/// as `vpn` holder), an unkeyed node, and non-Linux operator devices with `409
+/// node.agent_rekey_ineligible`, while still allowing re-keying an active checked-in managed Linux
+/// node (including a repeat re-key before the next heartbeat if the one-time seed was lost).
+#[test]
+fn credentials_refuses_superseded_never_joined_and_ineligible_nodes() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-r5-a-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+
+    let bootstrap1 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
+    let env1 = laravel::config::Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", key.clone()),
+    ]);
+    let app1 = crate::app::configure(
+        "127.0.0.1:8080",
+        env1,
+        crate::app::sqlite(path.to_str().unwrap()),
+    )
+    .with_services({
+        let agent = Arc::clone(&agent);
+        let bootstrap = Arc::clone(&bootstrap1);
+        move |services| {
+            services.singleton(move |_| {
+                let agent = Arc::clone(&agent);
+                let bootstrap = Arc::clone(&bootstrap);
+                async move {
+                    let mut state = crate::AppState::offline().await;
+                    state.node_add_timeout = TimeDelta::zero();
+                    state.bus = Arc::new(
+                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                            .with_agent(agent),
+                    );
+                    state.bootstrap = bootstrap;
+                    Ok(state)
+                }
+            });
+        }
+    })
+    .create();
+
+    // 1. hub-1 fails node:add on heartbeat timeout: key revoked, vpn role failed.
+    laravel::testing::__run(app1.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app1).await;
+        let (status, op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-1",
+                "host": "10.0.0.10",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+    }));
+
+    // 2. hub-2 enrolls and supersedes hub-1 as vpn holder; hub-1 credentials must be refused.
+    let bootstrap2 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let app2 =
+        crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap2));
+    laravel::testing::__run(app2.scope(async || {
+        let state = state(&app2).await;
+        let (status, op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-2",
+                "host": "10.0.0.11",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        for _ in 0..500 {
+            if db::get_node("hub-2")
+                .await
+                .unwrap()
+                .is_some_and(|n| n.nats_key.is_some())
+            {
+                let now = Utc::now();
+                let hb = orbit_proto::Heartbeat {
+                    node: "hub-2".into(),
+                    version: "0.1.0".into(),
+                    started_at: now,
+                    sent_at: now,
+                    runtime_version: None,
+                    sha256: None,
+                    install: None,
+                    seal_key: agent.seal_key("hub-2"),
+                };
+                let msg = async_nats::Message {
+                    subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
+                    reply: None,
+                    payload: serde_json::to_vec(&hb).unwrap().into(),
+                    headers: None,
+                    status: None,
+                    description: None,
+                    length: 0,
+                };
+                crate::heartbeats::handle_message(&state, msg, now).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Scenario (a): superseded never-joined hub-1 is refused with 409 node.agent_rekey_ineligible.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/hub-1/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
+        assert!(res.get("credentials").is_none(), "{res}");
+        let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
+        assert_eq!(hub1.nats_key, None);
+        assert!(!hub1.has_checked_in());
+
+        // Never-joined Linux node even with a nats_key set is refused.
+        db::insert_node("unjoined", "10.0.0.20", &[], Utc::now())
+            .await
+            .unwrap();
+        let unjoined_key = nkeys::KeyPair::new_user().public_key();
+        db::set_nats_key("unjoined", &unjoined_key).await.unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/unjoined/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
+        assert_eq!(
+            db::get_node("unjoined")
+                .await
+                .unwrap()
+                .unwrap()
+                .nats_key
+                .as_deref(),
+            Some(unjoined_key.as_str())
+        );
+
+        // Checked-in Linux node without a recorded nats_key verifier is refused.
+        db::insert_node("no-verifier", "10.0.0.21", &[], Utc::now())
+            .await
+            .unwrap();
+        db::test_heartbeat("no-verifier", Utc::now()).await.unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/no-verifier/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
+        assert_eq!(
+            db::get_node("no-verifier").await.unwrap().unwrap().nats_key,
+            None
+        );
+
+        // Non-Linux operator devices (macos, ipados) are refused even if keyed and checked in.
+        for platform in ["macos", "ipados"] {
+            let name = format!("dev-{platform}");
+            db::insert_node(&name, "10.0.0.22", &[], Utc::now())
+                .await
+                .unwrap();
+            db::node_settings::set_platform(&name, platform)
+                .await
+                .unwrap();
+            let k = nkeys::KeyPair::new_user().public_key();
+            db::set_nats_key(&name, &k).await.unwrap();
+            db::test_heartbeat(&name, Utc::now()).await.unwrap();
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                &format!("/api/v1/nodes/{name}/credentials"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{platform}: {res}");
+            assert_eq!(res["error"]["code"], "node.agent_rekey_ineligible", "{res}");
+            assert_eq!(
+                db::get_node(&name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .nats_key
+                    .as_deref(),
+                Some(k.as_str())
+            );
+        }
+
+        // Normal re-key of checked-in managed Linux node hub-2 still succeeds, and a second
+        // re-key before the next heartbeat (operator lost the one-time seed) also succeeds.
+        let orig_key = db::get_node("hub-2")
+            .await
+            .unwrap()
+            .unwrap()
+            .nats_key
+            .unwrap();
+        let (status, res1) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/hub-2/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res1}");
+        let seed1 = res1["credentials"]["nats_seed"].as_str().unwrap();
+        let pub1 = nkeys::KeyPair::from_seed(seed1).unwrap().public_key();
+        assert_ne!(pub1, orig_key);
+        assert_eq!(res1["data"]["nats_key"], pub1);
+        assert_eq!(res1["data"]["seal_key"], Value::Null);
+
+        let (status, res2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/hub-2/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res2}");
+        let seed2 = res2["credentials"]["nats_seed"].as_str().unwrap();
+        let pub2 = nkeys::KeyPair::from_seed(seed2).unwrap().public_key();
+        assert_ne!(pub2, pub1);
+        assert_eq!(res2["data"]["nats_key"], pub2);
+        assert_eq!(res2["data"]["seal_key"], Value::Null);
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Round-5 Finding (scenario b): `POST /api/v1/nodes/{node}/credentials` refuses with `409
+/// operation.target_busy` while `node.add` (or any other node Operation, live, resumed, or
+/// durably running in SQLite) holds the node, preserving `nats_key` and `seal_key` so the running
+/// `node.add` finishes cleanly; once it finishes, re-keying succeeds.
+#[test]
+fn credentials_refuses_while_node_add_or_node_operation_runs() {
+    use orbit_proto::action;
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-r5-b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let make_app =
+        || crate::app::testing_on_with(&path, &key, Arc::clone(&agent), Arc::clone(&bootstrap));
+
+    let send_heartbeat = async |state: &TestState, agent: &Arc<crate::bus::fake::Agent>| {
+        let now = Utc::now();
+        let hb = orbit_proto::Heartbeat {
+            node: "app-1".into(),
+            version: "0.1.0".into(),
+            started_at: now,
+            sent_at: now,
+            runtime_version: None,
+            sha256: None,
+            install: None,
+            seal_key: agent.seal_key("app-1"),
+        };
+        let msg = async_nats::Message {
+            subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "app-1").into(),
+            reply: None,
+            payload: serde_json::to_vec(&hb).unwrap().into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: 0,
+        };
+        crate::heartbeats::handle_message(state, msg, now).await;
+    };
+
+    // 1. Start node.add with node.setup held; call credentials both before check-in and after
+    //    check-in while node.setup is in flight.
+    let app1 = make_app();
+    let (add_id, boot_nats_key, expected_seal_key) =
+        laravel::testing::__run(app1.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let state = state(&app1).await;
+            agent.hold_kind(action::NODE_SETUP);
+
+            let (status, op) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes",
+                Some(json!({
+                    "name": "app-1",
+                    "host": "10.0.0.30",
+                    "ssh_host_fingerprint": FP,
+                    "roles": ["database"],
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+            let op_id = op["data"]["id"].as_str().unwrap().to_owned();
+
+            // Wait until SSH bootstrap wrote nats_key.
+            let mut nats_key = None;
+            for _ in 0..500 {
+                if let Some(k) = db::get_node("app-1")
+                    .await
+                    .unwrap()
+                    .and_then(|n| n.nats_key)
+                {
+                    nats_key = Some(k);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let nats_key = nats_key.expect("bootstrap stores nats_key");
+
+            // Refused with 409 operation.target_busy before check-in while node.add runs.
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/app-1/credentials",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
+            assert_eq!(
+                db::get_node("app-1")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .nats_key
+                    .as_deref(),
+                Some(nats_key.as_str())
+            );
+
+            // Deliver first heartbeat so app-1 checks in and node.setup runs (held by agent).
+            send_heartbeat(&state, &agent).await;
+            for _ in 0..500 {
+                if agent.runs().iter().any(|r| r.kind == action::NODE_SETUP) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(agent.runs().iter().any(|r| r.kind == action::NODE_SETUP));
+            let seal_key = db::node_seal_key("app-1").await.unwrap().unwrap().unwrap();
+
+            // Refused with 409 operation.target_busy mid-run after check-in; seal_key stays intact.
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/app-1/credentials",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
+            let mid = db::get_node("app-1").await.unwrap().unwrap();
+            assert_eq!(mid.nats_key.as_deref(), Some(nats_key.as_str()));
+            assert_eq!(mid.seal_key.as_deref(), Some(seal_key.as_str()));
+
+            (op_id, nats_key, seal_key)
+        }));
+
+    // 2. Gateway restarts before resume (durable SQLite running node.add, empty node_locks) and
+    //    after resume while node.setup is still held: credentials still refuses with 409
+    //    operation.target_busy and keeps seal_key intact.
+    let app2 = make_app();
+    laravel::testing::__run(app2.scope(async || {
+        let state = state(&app2).await;
+
+        // Before resume (in-memory node_locks is empty, only durable SQLite row exists).
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/app-1/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
+
+        // After resume while node.setup is still held.
+        crate::operations::resume(&state).await.unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/app-1/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy", "{res}");
+        let mid = db::get_node("app-1").await.unwrap().unwrap();
+        assert_eq!(mid.nats_key.as_deref(), Some(boot_nats_key.as_str()));
+        assert_eq!(mid.seal_key.as_deref(), Some(expected_seal_key.as_str()));
+    }));
+
+    // 3. Release node.setup and finish the resumed node.add: it succeeds without losing seal_key.
+    agent.hold(false);
+    let app3 = make_app();
+    laravel::testing::__run(app3.scope(async || {
+        let state = state(&app3).await;
+        send_heartbeat(&state, &agent).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &add_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            db::get_role("app-1", "database")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        // Durable running Operations across all holding node kinds refuse credentials with 409.
+        for (op_node, op_kind, op_input) in [
+            ("app-1", crate::operations::kind::NODE_ADD, json!({})),
+            ("app-1", crate::operations::kind::NODE_REMOVE, json!({})),
+            (
+                "app-1",
+                crate::operations::kind::ROLE_ADD,
+                json!({"role": "app-dev"}),
+            ),
+            (
+                "app-1",
+                crate::operations::kind::ROLE_REMOVE,
+                json!({"role": "database"}),
+            ),
+            (
+                "app-1",
+                crate::operations::relocate::KIND,
+                json!({"role": "gateway", "from": "other"}),
+            ),
+            (
+                "other",
+                crate::operations::relocate::KIND,
+                json!({"role": "gateway", "from": "app-1"}),
+            ),
+            ("app-1", crate::operations::kind::NODE_CONVERGE, json!({})),
+            (
+                "*",
+                crate::operations::kind::NODE_CONVERGE,
+                json!({"nodes": ["app-1"]}),
+            ),
+        ] {
+            let running = crate::operations::record(op_node, op_kind, op_input)
+                .await
+                .unwrap();
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/app-1/credentials",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{op_kind}: {res}");
+            assert_eq!(res["error"]["code"], "operation.target_busy", "{op_kind}");
+            let unchanged = db::get_node("app-1").await.unwrap().unwrap();
+            assert_eq!(unchanged.nats_key.as_deref(), Some(boot_nats_key.as_str()));
+            assert_eq!(
+                unchanged.seal_key.as_deref(),
+                Some(expected_seal_key.as_str())
+            );
+            let mut ended = running;
+            ended.status = db::Status::Succeeded;
+            ended.finished_at = Some(Utc::now());
+            db::finish_operation(&ended).await.unwrap();
+        }
+
+        // Once no node Operation runs, normal re-key succeeds.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/app-1/credentials",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        let seed = res["credentials"]["nats_seed"].as_str().unwrap();
+        let new_pub = nkeys::KeyPair::from_seed(seed).unwrap().public_key();
+        assert_ne!(new_pub, boot_nats_key);
+        assert_eq!(res["data"]["nats_key"], new_pub);
+        assert_eq!(res["data"]["seal_key"], Value::Null);
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

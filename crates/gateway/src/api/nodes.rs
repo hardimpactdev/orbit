@@ -422,18 +422,45 @@ async fn add(
     Ok(accepted(op))
 }
 
+/// Refuses re-keying credentials on a node that is not an active, managed Linux node with a
+/// recorded agent verifier (has checked in and holds a NATS key), matching Orbit's
+/// `RustNodeAgentRekey::admit` (`ManagedNodeEligibility::allows` + recorded agent verifier,
+/// HTTP 409 `node.agent_rekey_ineligible`).
+fn check_agent_rekey_eligible(node: &db::Node) -> ApiResult<()> {
+    if node.platform == "linux" && node.has_checked_in() && node.nats_key.is_some() {
+        Ok(())
+    } else {
+        Err(ApiError::conflict(
+            "node.agent_rekey_ineligible",
+            "A rekey requires an active, managed Linux Node with a recorded agent verifier.",
+        ))
+    }
+}
+
 /// Issues the node a new nkey; its previous key stops working at its next authorization (within
 /// an hour). Also forgets the node's seal key, so its next heartbeat records the key its agent
-/// holds now: the way to give an existing node credentials or to recover a lost key.
+/// holds now: the way to rotate credentials or recover a lost key on an active managed Linux node.
+///
+/// Ported from Orbit's `RustNodeAgentRekey::admit`: takes the per-node Operation lock (`409
+/// operation.target_busy`) and re-checks running node Operations and managed Linux / checked-in /
+/// verifier eligibility (`409 node.agent_rekey_ineligible`) inside the admission transaction.
 async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&node).await?;
-    let (nats_key, nats_seed) = nats_auth::issue_node_key();
-    db::set_nats_key(&node, &nats_key).await?;
-    let node = find_node(&node).await?;
-    let tools = db::tools::list(&node.name).await?;
+    let _claim = claim_node_operation(&state, std::slice::from_ref(&node))?;
+    let (updated, nats_seed) = super::transaction(async || {
+        ensure_no_running_node_operation(&node).await?;
+        let current = find_node(&node).await?;
+        check_agent_rekey_eligible(&current)?;
+        let (nats_key, nats_seed) = nats_auth::issue_node_key();
+        db::set_nats_key(&node, &nats_key).await?;
+        let updated = find_node(&node).await?;
+        Ok((updated, nats_seed))
+    })
+    .await?;
+    let tools = db::tools::list(&updated.name).await?;
     Ok(with_credentials(
         StatusCode::OK,
-        view(&state, node, &tools, false),
+        view(&state, updated, &tools, false),
         &nats_seed,
     ))
 }
@@ -729,9 +756,10 @@ pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::
     })
 }
 
-/// Holds every node in `nodes` for a node lifecycle, role, or converge Operation (`node.add`,
-/// `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`),
-/// matching Orbit's per-node `OperationStore::lockKey('node', id)` (`409 operation.target_busy`).
+/// Holds every node in `nodes` for a node lifecycle, role, converge, or credential re-key
+/// Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`,
+/// `node.converge`, and `node:credentials`), matching Orbit's per-node
+/// `OperationStore::lockKey('node', id)` (`409 operation.target_busy`).
 pub(super) fn claim_node_operation(
     state: &AppState,
     nodes: &[String],
