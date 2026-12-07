@@ -38,16 +38,19 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     | `ssh_user` | `root` | SSH user for connecting. Use `root` on a new machine, and `orbit` on later runs. |
     | `ssh_port` | `22` | SSH port on the machine. |
     | `login_user` | `orbit` | Login user Orbit creates on the machine (cannot be `root`). |
-    | `name_prefix` | `orbit` | Prefix for Orbit paths and the agent service name. |
+    | `name_prefix` | `orbit` | Prefix for Orbit paths, the agent service name and every name the agent makes (`ORBIT_NAME_PREFIX`). |
     | `subject_prefix` | `orbit` | NATS subject prefix matching the Gateway. |
+    | `http_port` | `80` | Port the node's Caddy serves HTTP on (`ORBIT_HTTP_PORT`). |
+    | `https_port` | `443` | Port the node's Caddy serves HTTPS on (`ORBIT_HTTPS_PORT`). |
+    | `harden_ssh` | `true` | Lock root SSH login as the last step. Pass `false` on a machine another system still reaches as `root`. |
 
     What Orbit does on the machine:
 
     1. Connects over SSH as `root` on a new machine (or as `ssh_user` on later runs).
     2. Creates the `orbit` login user, adds `public_key`, grants passwordless sudo, and proves both key login and sudo work over a new SSH connection.
     3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` is present in the runtime folder.
-    4. Writes `/etc/orbit/agent.env`, sets up and starts `orbit-agent.service`, and checks that the agent stays active.
-    5. Locks root SSH login as the last step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops.
+    4. Writes `/etc/orbit/agent.env` (with `ORBIT_NAME_PREFIX`), sets up and starts `orbit-agent.service`, and checks that the agent stays active.
+    5. Locks root SSH login as the last step, only after the `orbit` login check and agent check pass. If a check shows `orbit` could not log in by key, Orbit restores the previous SSH state and stops. With `harden_ssh` set to `false`, Orbit skips this step and root login stays as it was.
 
     Every step is idempotent. Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step.
   </Step>

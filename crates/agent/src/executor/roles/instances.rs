@@ -187,6 +187,110 @@ mod tests {
         assert!(p.contains("/etc/sudoers.d/orbit-omega-agent"));
     }
 
+    /// Runs `body` with stub `incus`, `ufw` and `systemd-detect-virt` first on `PATH`. The stubs log every call to
+    /// `<dir>/log`; `ufw` keeps its rules in `<dir>/rules`, one `ufw <rule> comment '<c>'` line each, as `ufw show added`
+    /// prints them.
+    fn with_stubs(dir: &std::path::Path, body: &str, args: &[&str]) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = |name: &str, script: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{script}", dir.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "incus",
+            r#"echo "incus $*" >> "$d/log"
+case "$1 $2" in
+"storage list") echo 'omega-instances,zfs' ;;
+"network get") echo 10.253.9.1/24 ;;
+"network show") [ -e "$d/bridge-gone" ] && exit 1; echo 'used_by: []' ;;
+"project show") exit 1 ;;
+"list "*) ;;
+esac
+exit 0
+"#,
+        );
+        stub(
+            "ufw",
+            r#"echo "ufw $*" >> "$d/log"
+touch "$d/rules"
+case "$*" in
+status) echo 'Status: active' ;;
+"show added") cat "$d/rules" ;;
+"status numbered") n=0; while IFS= read -r l; do n=$((n+1)); c=${l##*comment \'}; echo "[ $n] x ALLOW IN y # ${c%\'}"; done < "$d/rules" ;;
+"--force delete "*) sed -i "${3}d" "$d/rules" ;;
+*) last=; for a in "$@"; do prev=$last; last=$a; done
+   rule=$(printf '%s ' "$@" | sed 's/ comment .*//'); echo "ufw $rule comment '$last'" >> "$d/rules" ;;
+esac
+"#,
+        );
+        stub("systemd-detect-virt", "exit 1\n");
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let out = std::process::Command::new("sh")
+            .args(["-c", body, "sh"])
+            .args(args)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        std::fs::remove_file(dir.join("log")).ok();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), log)
+    }
+
+    #[test]
+    fn an_active_ufw_admits_the_bridge_once_and_removal_takes_the_rules() {
+        let dir = std::env::temp_dir().join(format!("orbit-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = settings("omega");
+        let f = Flavor::Development;
+        let (project, bridge, pool) = (project(&s, f), bridge(&s), pool(&s, f));
+        let host_args = [
+            project.as_str(),
+            &bridge,
+            &pool,
+            "/unused",
+            "/opt/omega-runtime",
+            "/usr/bin",
+            "",
+        ];
+        let (out, log) = with_stubs(&dir, HOST, &host_args);
+        assert!(out.ends_with("changed\n"), "{out}");
+        let added: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("ufw ") && l.contains(" comment "))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                "ufw allow in on omegainst0 proto udp from any port 68 to any port 67 comment omegainst0-dhcp",
+                "ufw allow in on omegainst0 to 10.253.9.1 port 53 proto udp comment omegainst0-dns-udp",
+                "ufw allow in on omegainst0 to 10.253.9.1 port 53 proto tcp comment omegainst0-dns-tcp",
+                "ufw route allow in on omegainst0 comment omegainst0-forward",
+            ]
+        );
+        // A second run finds every rule by its comment and adds none.
+        let (_, log) = with_stubs(&dir, HOST, &host_args);
+        assert!(!log.contains(" comment "), "{log}");
+        // Another rule of the node's stays when the bridge goes.
+        let rules = dir.join("rules");
+        let mut kept = std::fs::read_to_string(&rules).unwrap();
+        kept.insert_str(0, "ufw allow 22/tcp comment 'orbit:ssh'\n");
+        std::fs::write(&rules, &kept).unwrap();
+        std::fs::write(dir.join("bridge-gone"), "").unwrap();
+        let (out, _) = with_stubs(&dir, REMOVE, &[project.as_str(), &bridge]);
+        assert_eq!(out, "changed\n");
+        assert_eq!(
+            std::fs::read_to_string(&rules).unwrap(),
+            "ufw allow 22/tcp comment 'orbit:ssh'\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn install_ends_with_the_host_then_the_image() {
         let s = settings("orbit");

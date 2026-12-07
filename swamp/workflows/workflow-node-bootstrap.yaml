@@ -45,6 +45,23 @@ inputs:
     public_key:
       type: string
       description: The public half of ssh_identity_file, one SSH public key line, for the login user.
+    http_port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+      default: 80
+      description: Port the node's Caddy serves HTTP on (ORBIT_HTTP_PORT).
+    https_port:
+      type: integer
+      minimum: 1
+      maximum: 65535
+      default: 443
+      description: Port the node's Caddy serves HTTPS on (ORBIT_HTTPS_PORT).
+    harden_ssh:
+      type: boolean
+      default: true
+      description: Disable root SSH login as the last step. false on a node shared with the running Orbit, which may still
+        reach the node as root.
   required:
   - host
   - ssh_identity_file
@@ -67,10 +84,14 @@ jobs:
         && inputs.name_prefix.matches("^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$") && inputs.subject_prefix.matches("^[A-Za-z0-9_-]+$")
         && inputs.nats_url.matches("^(nats|tls|ws|wss)://[^\\s\"'\\\\]+$")
         && inputs.public_key.matches("^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+( [^\\n\\r]*)?$")
+        && string(inputs.http_port).matches("^[0-9]{1,5}$") && inputs.http_port >= 1 && inputs.http_port <= 65535
+        && string(inputs.https_port).matches("^[0-9]{1,5}$") && inputs.https_port >= 1 && inputs.https_port <= 65535
+        && inputs.http_port != inputs.https_port && type(inputs.harden_ssh) == bool
       severity: high
       message: 'Invalid input. ssh_user and login_user: lowercase user names, login_user not root. node and subject_prefix:
         letters, digits, _ and -. name_prefix: up to 32 lowercase letters, digits and -, starting with a letter and not ending
-        with -. nats_url: nats, tls, ws or wss URL without spaces or quotes. public_key: one public key line.'
+        with -. nats_url: nats, tls, ws or wss URL without spaces or quotes. public_key: one public key line. http_port and
+        https_port: two different ports. harden_ssh: true or false.'
 
   # Orbit's node add: ansible.builtin.user with a bash shell and a home under /home. An existing user, such as the running
   # Orbit's orbit user on a shared node, is reused as it is.
@@ -215,7 +236,9 @@ jobs:
       globalArgs: {nodeHost: '${{ inputs.host }}', nodeUser: '${{ inputs.ssh_user }}', nodePort: '${{ inputs.ssh_port }}', nodeIdentityFile: '${{ inputs.ssh_identity_file }}', become: '${{ inputs.ssh_user != "root" }}',
         path: '/etc/${{ inputs.name_prefix }}/agent.env', ensure: present, owner: root, group: root, mode: '0600',
         content: '${{ "ORBIT_NATS_URL=" + inputs.nats_url + "\nORBIT_NODE=" + inputs.node + "\nORBIT_SUBJECT_PREFIX="
-          + inputs.subject_prefix + "\nORBIT_AGENT_UNIT=" + inputs.name_prefix + "-agent.service\n" }}'}
+          + inputs.subject_prefix + "\nORBIT_AGENT_UNIT=" + inputs.name_prefix + "-agent.service\nORBIT_NAME_PREFIX="
+          + inputs.name_prefix + "\nORBIT_HTTP_PORT="
+          + string(inputs.http_port) + "\nORBIT_HTTPS_PORT=" + string(inputs.https_port) + "\n" }}'}
       inputs: {}
 
   # Mirrors Orbit's orbit-agent.service (NodeAgentSshExecutor): root, Restart=always, RestartSec=2.
@@ -310,6 +333,8 @@ jobs:
     - {step: Stage the SSH hardening, condition: {type: succeeded}}
     - {step: Prove the login user, condition: {type: succeeded}}
     - {step: Check the agent runs, condition: {type: succeeded}}
+    # Skipped when harden_ssh is false: root login stays as the node has it.
+    guard: ${{ !inputs.harden_ssh }}
     task:
       type: behavior
       behaviorType: '@swamp/cfgmgmt/exec'

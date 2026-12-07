@@ -9,6 +9,10 @@
 # Every process a container session starts gets the runtime folder's PATH and, when the node names one, the HTTP proxy
 # containers reach the internet through.
 #
+# On a node whose ufw is active (it denies incoming and routed traffic by default, as on a node shared with the running
+# Orbit), the bridge's containers get DHCP and DNS from the bridge and their traffic is forwarded, with the ufw rules
+# Orbit's task-container-host-prepare.yml makes for its container bridges. The rules carry the comment `<bridge>-<what>`.
+#
 # Args: project bridge pool nested-pool-source runtime-folder path proxy-or-empty. Prints `changed` or `unchanged`.
 set -eu
 project=$1 bridge=$2 pool=$3 nested_source=$4 runtime=$5 path=$6 proxy=$7
@@ -59,6 +63,24 @@ if ! incus network show "$bridge" >/dev/null 2>&1; then
 	fi
 	incus network create "$bridge" --type=bridge "ipv4.address=$subnet.1/24" ipv4.nat=true ipv6.address=none >/dev/null
 	changed=changed
+fi
+
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -qx 'Status: active'; then
+	address=$(incus network get "$bridge" ipv4.address)
+	address=${address%/*}
+	added=$(ufw show added)
+	ufw_rule() {
+		comment="$bridge-$1"
+		shift
+		if ! printf '%s\n' "$added" | grep -qF "comment '$comment'"; then
+			ufw "$@" comment "$comment" >/dev/null
+			changed=changed
+		fi
+	}
+	ufw_rule dhcp allow in on "$bridge" proto udp from any port 68 to any port 67
+	ufw_rule dns-udp allow in on "$bridge" to "$address" port 53 proto udp
+	ufw_rule dns-tcp allow in on "$bridge" to "$address" port 53 proto tcp
+	ufw_rule forward route allow in on "$bridge"
 fi
 
 if ! incus project show "$project" >/dev/null 2>&1; then

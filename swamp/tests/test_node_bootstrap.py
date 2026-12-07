@@ -88,7 +88,12 @@ class DefaultPrefix(unittest.TestCase):
         self.assertEqual(env["path"], f"/etc/{self.prefix}/agent.env")
         self.assertEqual(env["mode"], "0600")
         self.assertEqual(env["content"], "ORBIT_NATS_URL=nats://10.0.0.1:4222\nORBIT_NODE=app-dev\n"
-                         f"ORBIT_SUBJECT_PREFIX={self.subject_prefix}\nORBIT_AGENT_UNIT={self.prefix}-agent.service\n")
+                         f"ORBIT_SUBJECT_PREFIX={self.subject_prefix}\nORBIT_AGENT_UNIT={self.prefix}-agent.service\n"
+                         f"ORBIT_NAME_PREFIX={self.prefix}\nORBIT_HTTP_PORT=80\nORBIT_HTTPS_PORT=443\n")
+
+    def test_env_file_carries_the_caddy_ports(self):
+        env = global_args(evaluate(**self.overrides, http_port=8480, https_port=8443), "Write the agent environment")
+        self.assertTrue(env["content"].endswith("ORBIT_HTTP_PORT=8480\nORBIT_HTTPS_PORT=8443\n"), env["content"])
 
     def test_first_run_connects_as_root_later_runs_as_orbit(self):
         for user, become, steps in (("root", False, self.steps), ("orbit", True, evaluate(**self.overrides, ssh_user="orbit"))):
@@ -150,7 +155,8 @@ class DefaultPrefix(unittest.TestCase):
         cases = ({"ssh_user": "ubuntu;id"}, {"login_user": "root"}, {"login_user": "orbit;id"}, {"node": "app.dev"},
                  {"nats_url": "nats://x\nORBIT_NODE=evil"}, {"public_key": INPUTS["public_key"] + "\nssh-ed25519 AAAAB evil"},
                  {"name_prefix": "../etc"}, {"name_prefix": "Orbit"}, {"name_prefix": "orbit-"},
-                 {"name_prefix": "orbit x"}, {"name_prefix": "o" * 33}, {"subject_prefix": "a.b"})
+                 {"name_prefix": "orbit x"}, {"name_prefix": "o" * 33}, {"subject_prefix": "a.b"},
+                 {"http_port": 0}, {"https_port": 65536}, {"http_port": 443})
         for bad in cases:
             with self.subTest(bad=bad):
                 code, steps = run_workflow({**INPUTS, **self.overrides, "host": "192.0.2.1", **bad}, timeout=120)
@@ -357,6 +363,15 @@ class FreshNode(unittest.TestCase):
         self.assertEqual(steps[HARDEN]["status"], "skipped")
         self.assertEqual(self.in_container("ls", "/etc/ssh/sshd_config.d"), "50-test.conf\n")
         self.assertEqual(self.ssh("root"), 0, "root login was lost")
+
+    def test_root_login_stays_without_harden_ssh(self):
+        code, steps = run_workflow(self.inputs(harden_ssh=False))
+        self.assertEqual(code, 0, {n: (s["status"], s.get("error")) for n, s in steps.items()})
+        self.assertEqual(steps["Check the agent runs"]["status"], "succeeded")
+        self.assertEqual(steps[HARDEN]["status"], "skipped")
+        self.assertEqual(self.in_container("ls", "/etc/ssh/sshd_config.d"), "50-test.conf\n")
+        self.assertEqual(self.ssh("root"), 0, "root login was lost")
+        self.assertEqual(self.ssh("orbit"), 0, "orbit cannot log in and sudo")
 
     def test_runtime_folder_without_the_agent_stops_the_run(self):
         (self.tmp / "runtime/v1/bin/orbit-agent").unlink()

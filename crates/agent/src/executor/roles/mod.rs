@@ -34,6 +34,29 @@ pub struct Settings {
     /// The HTTP proxy every process in an Instance container reaches the internet through
     /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy.
     pub instance_proxy: Option<String>,
+    /// The running agent binary. The development runtime folder is the agent's home too, so each version of it carries
+    /// this binary at `bin/orbit-agent`.
+    pub agent: AgentBinary,
+}
+
+/// The agent binary a runtime version carries: its path and the first 12 hex digits of its SHA-256.
+#[derive(Debug, Clone)]
+pub struct AgentBinary {
+    pub path: String,
+    pub digest: String,
+}
+
+impl AgentBinary {
+    /// The binary this process runs from.
+    pub fn current() -> std::io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let path = std::fs::canonicalize(std::env::current_exe()?)?;
+        let sum = Sha256::digest(std::fs::read(&path)?);
+        Ok(Self {
+            path: path.to_string_lossy().into_owned(),
+            digest: sum[..6].iter().map(|b| format!("{b:02x}")).collect(),
+        })
+    }
 }
 
 impl Settings {
@@ -267,6 +290,10 @@ pub(crate) mod tests {
             postgres_port: 5432,
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
+            agent: AgentBinary {
+                path: format!("/opt/{prefix}-runtime/0123456789ab/bin/orbit-agent"),
+                digest: "0123456789ab".into(),
+            },
         }
     }
 
@@ -321,7 +348,7 @@ pub(crate) mod tests {
         let steps = install("app-dev", &s);
         assert!(steps.contains(&Step::Link {
             path: "/opt/orbit-runtime/current".into(),
-            target: runtime::version(),
+            target: runtime::version(&s, runtime::Flavor::Development),
         }));
     }
 
@@ -332,7 +359,8 @@ pub(crate) mod tests {
         assert!(alone.contains(&Step::RemoveUnit {
             unit: "orbit-caddy.service".into()
         }));
-        assert!(alone.contains(&Step::Remove {
+        // The development runtime folder is the agent's home and stays.
+        assert!(!alone.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));
 
@@ -342,7 +370,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|st| matches!(st, Step::RemoveUnit { .. }))
         );
-        assert!(with_prod.contains(&Step::Remove {
+        assert!(!with_prod.contains(&Step::Remove {
             path: "/opt/orbit-runtime".into()
         }));
         assert!(!with_prod.contains(&Step::Remove {

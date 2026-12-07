@@ -29,7 +29,7 @@ A **node** is a Linux machine enrolled in your fleet. Each node record stores:
 
 Enrolling a new machine brings its node agent online over SSH and registers it in the Gateway:
 
-1. **Bootstrap the machine.** Give Orbit a new Linux machine with SSH root access and the runtime folder (`/opt/orbit-runtime/current/bin/orbit-agent`) in place. Orbit connects as `root`, creates the `orbit` login user with passwordless sudo, proves its key login and sudo work, starts `orbit-agent` from the runtime folder, and locks root SSH login as the final step. See [Add a node](/guides/add-a-node) for the exact command and inputs.
+1. **Bootstrap the machine.** Give Orbit a new Linux machine with SSH root access and the runtime folder (`/opt/orbit-runtime/current/bin/orbit-agent`) in place. Orbit connects as `root`, creates the `orbit` login user with passwordless sudo, proves its key login and sudo work, starts `orbit-agent` from the runtime folder, and locks root SSH login as the final step (unless `harden_ssh` is `false`). See [Add a node](/guides/add-a-node) for the exact command and inputs.
 2. **Register the node.** Call [`node:add`](/api/node/add) (`POST /api/v1/nodes`) with `name`, `host`, and optional initial `roles`. The Gateway records each requested role as `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`.
 3. **First check-in.** Once `orbit-agent` connects and sends its first heartbeat, the Gateway applies each pending role on the node and marks the Operation `succeeded`.
 

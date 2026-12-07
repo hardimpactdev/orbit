@@ -12,9 +12,9 @@ Every step is idempotent. Below, `<p>` is the `name_prefix` input (default `orbi
 4. Writes `/etc/sudoers.d/<p>-<u>` with `<u> ALL=(ALL) NOPASSWD: ALL`, mode 0440, after `visudo -cf` accepts it.
 5. Proves the login user: it opens a new SSH connection as `<u>` with `ssh_identity_file` and runs `sudo -n true`.
 6. Requires `/opt/<p>-runtime/current/bin/orbit-agent` (see below). It never downloads or copies the binary.
-7. Writes `/etc/<p>/agent.env` (mode 0600) with `ORBIT_NATS_URL`, `ORBIT_NODE`, `ORBIT_SUBJECT_PREFIX` and `ORBIT_AGENT_UNIT=<p>-agent.service`.
+7. Writes `/etc/<p>/agent.env` (mode 0600) with `ORBIT_NATS_URL`, `ORBIT_NODE`, `ORBIT_SUBJECT_PREFIX`, `ORBIT_AGENT_UNIT=<p>-agent.service`, `ORBIT_NAME_PREFIX=<p>` (the agent names its units, roles, folders and firewall table with it), `ORBIT_HTTP_PORT` and `ORBIT_HTTPS_PORT`.
 8. Installs, enables and starts `<p>-agent.service`: root, `ExecStart=/opt/<p>-runtime/current/bin/orbit-agent`, `Restart=always`. It restarts the unit when the env file or unit changed, then checks it stays active for 4 seconds.
-9. Disables root SSH login, as the last step and only after step 5 passed. It installs `/etc/ssh/sshd_config.d/01-<p>.conf` (`PermitRootLogin no`) only when `sshd -t` passes, `sshd -T` shows root login off, and `<u>` can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
+9. Disables root SSH login, as the last step and only after step 5 passed. Skipped when `harden_ssh` is `false`. It installs `/etc/ssh/sshd_config.d/01-<p>.conf` (`PermitRootLogin no`) only when `sshd -t` passes, `sshd -T` shows root login off, and `<u>` can still log in by key alone. Otherwise it restores the old state and fails. It reloads sshd only when the file changed.
 
 Later runs connect as `<u>` (`"ssh_user": "orbit"`). Every step uses the official `@swamp/cfgmgmt` extension, pinned in `extensions/models/upstream_extensions.json`.
 
@@ -28,7 +28,7 @@ The agent binary lives in the runtime folder, like every tool in Orbit's `/opt/o
   current -> <version>        the version in use
 ```
 
-On a host, Beast now and later Shark and Sabre, the host fills the folder. Each Instance container mounts it read-only at the same path, so the same unit runs in a container and on a real node. To update, put a new version next to the old one, flip `current` to it, and restart `<p>-agent.service` on the host and in each container. Every container sees the new binary at once, because they all read the host's folder. A real node runs the agent from its own runtime folder, filled the same way.
+On a host, Beast now and later Shark and Sabre, the host fills the folder. Before the first run, it holds one version with only `bin/orbit-agent`. Once the node has app-dev (or websocket), the agent builds each new version itself, with PHP, Composer and a copy of the running agent binary, and flips `current` to it, so `current/bin/orbit-agent` never goes away. Removing a role leaves the folder in place. Each Instance container mounts it read-only at the same path, so the same unit runs in a container and on a real node. To update, put a new version next to the old one, flip `current` to it, and restart `<p>-agent.service` on the host and in each container. Every container sees the new binary at once, because they all read the host's folder. A real node runs the agent from its own runtime folder, filled the same way.
 
 ## Orbit files followed
 
@@ -60,6 +60,9 @@ Where Orbit has no way of its own:
 | `nats_url` | yes | `nats://`, `tls://`, `ws://` or `wss://` URL. |
 | `name_prefix` | no | Default `orbit`. Names `/opt/<p>-runtime`, `/etc/<p>`, the unit, the sudo rule and the sshd drop-in. Up to 32 lowercase letters, digits and `-`; starts with a letter, does not end with `-`. |
 | `subject_prefix` | no | Default `orbit`. NATS subject prefix (`ORBIT_SUBJECT_PREFIX`). Must match the Gateway. |
+| `http_port` | no | Default 80. Port the node's Caddy serves HTTP on (`ORBIT_HTTP_PORT`). |
+| `https_port` | no | Default 443. Port the node's Caddy serves HTTPS on (`ORBIT_HTTPS_PORT`). Not the same as `http_port`. |
+| `harden_ssh` | no | Default `true`. `false` skips step 9, so root login stays as the node has it. |
 
 The first connection accepts the node's host key (`StrictHostKeyChecking=accept-new`).
 
@@ -67,7 +70,9 @@ The first connection accepts the node's host key (`StrictHostKeyChecking=accept-
 
 On a node shared with the running Orbit, pass `"name_prefix": "orbit-omega"` and `"subject_prefix": "omega"`. That gives `/opt/orbit-omega-runtime/current/bin/orbit-agent`, `/etc/orbit-omega/agent.env`, `orbit-omega-agent.service`, `/etc/sudoers.d/orbit-omega-orbit` and `01-orbit-omega.conf`.
 
-The login user stays `orbit`. The running Orbit already created that user, so the workflow reuses it and adds only `public_key` to its `authorized_keys`. It does not create a second login user.
+The login user stays `orbit`. The running Orbit already created that user, so the workflow reuses it and adds only `public_key` to its `authorized_keys`. It does not create a second login user. Where the running Orbit logs in as another user (such as `nckrtl` on Sabre and Shark), connect as that user and pass it as `login_user` too.
+
+Also pass `"harden_ssh": false`: the running Orbit's keys are still in root's `authorized_keys`, so this workflow leaves root login alone. Pass `http_port` and `https_port` that the running Orbit's Caddy does not use, so both can serve.
 
 ## Run
 

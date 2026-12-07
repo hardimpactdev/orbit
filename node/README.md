@@ -35,14 +35,14 @@ As Orbit's app-dev convergence prepares a Node:
 
 - **Incus** from Orbit's pinned 7.0.2 packages. A node that already runs Incus keeps it.
 - **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs the pool its operator made. A node inside a container makes a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`), which must be a btrfs mount.
-- **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`.
+- **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`. When ufw is active on the node, the containers get DHCP and DNS from the bridge and their traffic is forwarded, through ufw rules commented `<bridge>-dhcp`, `-dns-udp`, `-dns-tcp` and `-forward`, as Orbit does for its container bridges. Removing the bridge removes these rules.
 - **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers, no VMs.
 - **Default profile**: the root disk on the pool, `eth0` on the bridge, and the runtime folder mounted read-only at its own path (idmapped, or unshifted on a nested node). Every session gets the runtime folder's `PATH` and, with `ORBIT_INSTANCE_PROXY`, the HTTP proxy.
 - **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo).
 
 Each Instance is the container `instance-<id>`. A Project's default comes from the image and its `seed-<commit>` snapshot is the seed. Every other Instance copies the seed. The node keeps a bare mirror of each Instance's repository in `/var/lib/<prefix>/instance-repositories/<id>.git` and brings the branch into the container as a bundle.
 
-`role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
+`role.remove` stops and removes what the role installed. Caddy and the production runtime folder stay while another installed role uses them. The development runtime folder always stays, because the agent runs from it: each of its versions carries the running agent binary as `bin/orbit-agent`, and the version name ends with the first 12 hex digits of its SHA-256; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
 
 ## Agent settings
 

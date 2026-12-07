@@ -55,6 +55,8 @@ impl Config {
                 instance_proxy: std::env::var("ORBIT_INSTANCE_PROXY")
                     .ok()
                     .filter(|p| !p.is_empty()),
+                agent: executor::roles::AgentBinary::current()
+                    .context("read the running agent binary")?,
                 prefix,
             },
             nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),

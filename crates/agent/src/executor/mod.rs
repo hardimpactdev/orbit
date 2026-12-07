@@ -185,6 +185,10 @@ pub(crate) mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 instance_proxy: None,
+                agent: roles::AgentBinary {
+                    path: "/opt/orbit-runtime/0123456789ab/bin/orbit-agent".into(),
+                    digest: "0123456789ab".into(),
+                },
             },
             nats: None,
             subject_prefix: "orbit".into(),
