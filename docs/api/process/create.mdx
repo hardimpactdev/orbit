@@ -31,7 +31,7 @@ Duplicate JSON object keys and unsupported keys are refused (`422 validation.fai
 | `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, seals them to the node's X25519 key in the NATS order, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. |
 | `ports` | no | `docker` only: up to 100 `[host_ip:]host_port:container_port[/tcp]` TCP mappings (`host_ip` defaults to `127.0.0.1`; UDP is refused). |
 | `volumes` | no | `docker` only: up to 100 `{source, target, read_only}` mounts (absolute `source` for a bind mount, or a volume name; absolute `target`). |
-| `health_check` | no | `docker` only: `{command: string[] (1 to 64 args), timeout_seconds?: 1 to 300}`. |
+| `health_check` | no | `docker` only: `{command: string[] (1 to 64 args; first argument must be an absolute path or bare program name), timeout_seconds?: 1 to 120}`. |
 | `restart_policy` | no | `never`, `on-failure` (`systemd` only), `always` (default for `systemd`), or `unless-stopped`. |
 | `required_mount_paths` | no | `systemd` only: up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
 | `user` | no | `systemd` on a node only: existing non-root account the unit runs as (defaults to the agent's account). Refused for an Instance (runs as `www-data`) and for `docker`. |

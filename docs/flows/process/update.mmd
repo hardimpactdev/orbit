@@ -48,7 +48,8 @@ sequenceDiagram
       %% not built yet: explicit stat pre-check for required_mount_paths before cycling the unit
       GW->>A: Publish process.create order<br/>&lt;op&gt;.process.create.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance)
+      %%> - for a production Instance before its first release, records the merged spec without node contact (`release: "pending"`)
+      %%> - otherwise checks the node is online and sends the whole merged spec with the Process's current `desired_state` (and `instance_id` for an Instance, plus `"flavor": "production"` for a live production release)
       Note over A: Check account and render unit<br/>orbit-process-{id}-{name}.service
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600

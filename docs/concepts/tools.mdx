@@ -175,6 +175,6 @@ A Tool in params:
 
 For `release`, add `"release": {"url", "sha256", "source", "unit"}` and an exact `desired_version`. An apt result adds `manager_version`, `held`, and `source` (the repository name or `archive`). A release result adds `source_sha256`, `binary_sha256`, `path`, `unit`, and whether the unit was cycled.
 
-`processes` lists the Processes on the Node that run the Tool's program, each with `process_id` and `name`, plus `instance_id` for an Instance Process and an optional `health_check` ([Processes that use a Tool](#processes-that-use-a-tool)).
+`processes` lists the Processes on the Node that run the Tool's program, each with `process_id` and `name`, plus `instance_id` for an Instance Process, `flavor: "production"` for a live production Instance Process (pending production Instances without a live release are skipped), and an optional `health_check` ([Processes that use a Tool](#processes-that-use-a-tool)).
 
 A failed action answers `"<code>: <detail>"`, for example `tool.package_held: jq is held at 1.7`.

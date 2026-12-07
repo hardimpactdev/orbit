@@ -56,7 +56,7 @@ sequenceDiagram
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>desired_state: stopped · succeeded
       %%> Result:
-      %%> - keeps Process `status`, sets `desired_state` to `stopped` and `runtime_status` to the reported state
+      %%> - sets Process `status` to `active`, `desired_state` to `stopped`, and `runtime_status` to the reported state
       %%> - marks `process.stop` as `succeeded`
     else node offline, stop fails, or timeout
       N--xA: Step failed

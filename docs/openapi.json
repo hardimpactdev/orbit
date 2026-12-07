@@ -3204,10 +3204,10 @@
                       "timeout_seconds": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 300
+                        "maximum": 120
                       }
                     },
-                    "description": "Docker health check command and optional timeout (1 to 300 seconds). Allowed only for `docker`."
+                    "description": "Docker health check command (first argument must be an absolute path or bare program name) and optional timeout (1 to 120 seconds). Allowed only for `docker`."
                   }
                 },
                 "additionalProperties": false
@@ -3696,7 +3696,7 @@
                       "object",
                       "null"
                     ],
-                    "description": "docker only. `{command, timeout_seconds?}` run in the container."
+                    "description": "docker only. `{command, timeout_seconds?}` run in the container (`command[0]` absolute path or bare program name, `timeout_seconds` 1 to 120)."
                   }
                 }
               }

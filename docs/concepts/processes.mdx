@@ -30,7 +30,7 @@ A Process uses either `systemd` or `docker`:
 | `systemd` | `name`, `command` (1–64 arguments, max 4,096 bytes each; absolute path on a node, or absolute path / bare program name in an Instance) | `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, `user` (node only), `tool` (node only), `start` | Instance application directory, or selected node account home (`~`) |
 | `docker` | `name`, `image` (pinned as `repository@sha256:<64 lowercase hex>`) | `environment`, `ports`, `volumes`, `restart_policy`, `health_check`, `start` | The image's own `WORKDIR` and command |
 
-- **Names and ownership:** Systemd units are named `orbit-process-<id>-<name>.service` and carry `X-Orbit-Process-ID=<id>`. Docker containers are named `orbit-process-<id>-<name>` and carry `orbit.managed=true`, `orbit.container.kind=process`, and `orbit.process.id=<id>` labels. `orbit-agent` verifies these ownership markers before replacing, controlling, or removing any unit or container. A container with the same name that Orbit did not create is never replaced (`process.name_collision`).
+- **Names and ownership:** Systemd units are named `orbit-process-<id>-<name>.service` and carry `X-Orbit-Process-ID=<id>`. Docker containers are named `orbit-process-<id>-<name>` and carry `orbit.managed=true`, `orbit.container.kind=process`, `orbit.process.id=<id>`, and `orbit.process.spec=<sha256>` labels. `orbit-agent` verifies these ownership markers before replacing, controlling, or removing any unit or container. A container with the same name that Orbit did not create is never replaced (`process.name_collision`).
 - **`restart_policy`:** `systemd` accepts `never`, `on-failure`, `always` (default), or `unless-stopped`. `docker` accepts `never` (Docker `no`), `always`, or `unless-stopped` (default). On an `app-dev` node, a Docker Process's `always` becomes `unless-stopped`, so a Process you stopped stays down after a reboot.
 - **`required_mount_paths`:** Up to 64 unique canonical absolute paths on a `systemd` Process, rendered as `RequiresMountsFor=` in the unit file.
 - **`ports` and `volumes` (`docker`):** Up to 100 TCP port mappings in `[host_ip:]host_port:container_port[/tcp]` form (defaulting `host_ip` to `127.0.0.1` so ports are never exposed on all interfaces by accident) and up to 100 `{source, target, read_only}` volumes (an absolute `source` is a bind mount; a name is a named Docker volume).
@@ -133,7 +133,7 @@ A Process is upgraded where its version lives:
 
 Both Tool upgrades and Docker image updates end with the same verification step. `orbit-agent` cycles each affected Process and checks it: the Process must come up within 30 seconds, stay up 5 seconds later with the same start (no crash loop), and then pass its own health check when it has one. A `docker` Process whose image defines a Docker `HEALTHCHECK` must also report `healthy` within the health check's timeout (30 seconds when unset). When any check fails, `orbit-agent` switches back to the previous version and verifies every affected Process again.
 
-A `health_check` is a command without a shell that exits `0` when the Process serves, with an optional `timeout_seconds` (1 to 300, default 30). It runs in the container for a `docker` Process and must not contain a secret:
+A `health_check` is a command without a shell that exits `0` when the Process serves (the first argument must be an absolute path or a bare program name), with an optional `timeout_seconds` (1 to 120, default 30). It runs in the container for a `docker` Process and must not contain a secret:
 
 ```json
 {"command": ["redis-cli", "ping"], "timeout_seconds": 15}
@@ -141,7 +141,7 @@ A `health_check` is a command without a shell that exits `0` when the Process se
 
 #### How a Docker update replaces the container
 
-Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer, and the Gateway restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
+Updating a `docker` Process pulls the new pinned image, creates the replacement container beside the running one, parks the previous container, and moves the replacement onto `orbit-process-<id>-<name>`. Any change to the container's image, environment (including removing or clearing variables), mounts, ports, or restart policy changes its `orbit.process.spec` label and replaces the container. When verification passes, the parked container is removed. When verification fails, the replacement is removed, the parked container returns with its previous image, settings, and writable layer, and the Gateway restores the Process's previous spec while keeping the Process `active` (`process.upgrade_rolled_back`). Named volumes and older pulled images remain on the node.
 
 ### Desired state and live status
 
@@ -163,7 +163,7 @@ Keeping intent separate from observation makes it clear when a Process crashed v
 
 A change of an Instance's Process (`process:create`, `process:update`, `process:start`, `process:stop`, `process:restart`, `process:destroy`) waits up to 30 seconds while the Instance's create, deploy, destroy or another lifecycle change runs, or while a change of another of its Processes runs. If the other change outlasts the wait, the request answers `409 process.operation_busy` and changes nothing. A second change of the same Process answers `409 operation.target_busy` at once.
 
-[`instance:deploy`](/api/instance/deploy), [`instance:destroy`](/api/instance/destroy), a production rollback, and the database, websocket and environment changes of a development Instance wait the same way for a change of its Processes, then answer their own busy code. On the node, `orbit-agent` also runs the orders that change one Instance's Processes one after the other.
+[`instance:deploy`](/api/instance/deploy), [`instance:destroy`](/api/instance/destroy), a production rollback, and the database, websocket and environment changes of a development Instance wait the same way for a change of its Processes or Schedules, then answer their own busy code. On the node, `orbit-agent` also runs the orders that change one Instance's Processes one after the other.
 
 ## Next steps
 
