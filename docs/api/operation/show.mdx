@@ -8,9 +8,10 @@ description: "Show one Operation by UUID with its input, status, result, and err
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one Operation record from SQLite by UUID. A malformed UUID returns `404` (`not_found`). Makes no node contact and starts no Operation.
+- **Execution**: Reads one Operation record and its recorded `progress` phases from SQLite by UUID. A malformed UUID returns `404` (`not_found`). Makes no node contact and starts no Operation.
+- **Progress**: Includes `progress`, an array of `{phase, state, seconds}` entries reported by the agent on `orbit.agent.<node>.progress` in the order they started (empty when an Operation has no reported phases).
 - **Polling**: While `status` is `running`, `poll_after_seconds` is `2` and `finished_at` is `null`. Once `status` is `succeeded` or `failed`, `finished_at` is set and `poll_after_seconds` is `null`.
-- **Interruption**: Agent actions run as NATS JetStream orders with deterministic order IDs (`<operation-id>.<step>`). If `orbit-gateway` stops while an Operation is `running`, resumable kinds (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) resume when the Gateway starts again, answering completed steps from the agent's results journal without running them twice. Other running Operations are marked `failed` as interrupted.
+- **Interruption**: Agent actions run as NATS JetStream orders with deterministic order IDs (`<operation-id>.<step>`). If `orbit-gateway` stops while an Operation is `running`, resumable kinds (`node.add`, `node.remove`, `node.role_add`, `node.action`, `instance.create`, `instance.deploy`, `instance.destroy`, `process.create`, `process.start`, `process.stop`, `process.restart`, and `process.destroy`) resume when the Gateway starts again, answering completed steps from the agent's results journal without running them twice. Other running Operations are marked `failed` as interrupted.
 
 ## Flow
 
@@ -18,7 +19,7 @@ description: "Show one Operation by UUID with its input, status, result, and err
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Removed the PHP and Rust handler contrast and `operation_steps` read (Operations currently store a single record without separate step rows).
+- Replaced the PHP and Rust handler contrast and `operation_steps` rows with the Operation record plus `progress` phases reported over NATS (`orbit.agent.<node>.progress`).
 - Added malformed UUID handling (`404 not_found`), `500` (`internal`) database error note, and `poll_after_seconds` behavior.
 </Accordion>
 

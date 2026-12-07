@@ -17,17 +17,17 @@ sequenceDiagram
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`)
   %%> - parses `{id}` as a UUID; a malformed UUID returns `404` (`not_found`)
   alt allowed
-    G->>D: Read the record<br/>operations by UUID
+    G->>D: Read the record<br/>operations · operation_progress
     %%> What it does:
-    %%> - reads the Operation record from SQLite
+    %%> - reads the Operation record and its recorded `progress` phases from SQLite
     %%> Errors:
     %%> - returns `404` (`not_found`) if no Operation has this UUID, or `500` (`internal`) on a database error
     %%> Not included:
     %%> - no node contact, no Operation, no NATS action
     alt found
-      G-->>C: 200 Operation<br/>data · poll_after_seconds
+      G-->>C: 200 Operation<br/>data · progress · poll_after_seconds
       %%> Returns:
-      %%> - the Operation record; `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      %%> - the Operation record with `progress[]` (`phase`, `state`, `seconds`); `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
     else not found
       G--xC: Error reply<br/>404 not_found
       %%> Result:
