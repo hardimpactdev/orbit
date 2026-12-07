@@ -33,10 +33,9 @@ sequenceDiagram
     %%> - records `instance.database_remove` as `running`; keeps the attachment until the node answers
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %% not built yet: NATS authentication and sealed credentials for instance.connection_environment orders
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
+    %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
     N->>A: Deliver order<br/>journal check first
     %% deviation: production Instance branch targets the live release container under the release lock (or defers before the first release) — production releases run in orbit-releases
     alt development Instance

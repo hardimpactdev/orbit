@@ -13,7 +13,7 @@ description: "Detach a database connection from an Instance and remove its keys 
 - **Requirements**: The Instance attaches this database under `prefix`, the Instance is `active`, its node is online, and no other lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attachment Operation of the Instance is running.
 - **Execution**:
   1. Starts an `instance.database_remove` Operation and answers HTTP `202 Accepted`.
-  2. Publishes an `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`) carrying SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never plaintext values) and the remaining attachment access list, adding `flavor: "production"` for production Instances. NATS authentication and sealed credentials for agent orders are being built.
+  2. Publishes a sealed `instance.connection_environment` order on NATS JetStream (`orbit.agent.{node}.orders`) carrying SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never plaintext values) and the remaining attachment access list, adding `flavor: "production"` for production Instances.
   3. On the node, `orbit-agent` updates the container's network ACL to remove the `allow` rule for this server (unless another attachment of the Instance uses the same server; the container's own ACL is removed when no attachments remain).
   4. Removes each `<PREFIX>_*` line that matches its fingerprint. A line changed by hand or holding a `${...}` reference stays and is reported under `kept`. When `.env` changed, removes Laravel's cached configuration (`bootstrap/cache/config.php`) and reloads the Instance's active units.
   5. After the journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway deletes the attachment and stored keys. The database itself stays.
@@ -26,7 +26,7 @@ description: "Detach a database connection from an Instance and remove its keys 
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Changed the detach from a synchronous Gateway-only record write into an `instance.database_remove` Operation (`202 Accepted`) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that updates the container's network ACL and removes Orbit-written `.env` lines by SHA-256 fingerprint; NATS authentication and sealed credentials are being built.
+- Changed the detach from a synchronous Gateway-only record write into an `instance.database_remove` Operation (`202 Accepted`) over sealed NATS JetStream orders (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that updates the container's network ACL and removes Orbit-written `.env` lines by SHA-256 fingerprint.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while removing the stored keys), and waits for running `instance.clone` and `instance.rollback` Operations.
 - Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`) with `orbit-gateway`.
 - Being built: exact Route domain selector for `{instance}` and the `instance-database-remove` MCP tool.

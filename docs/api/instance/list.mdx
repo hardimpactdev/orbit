@@ -8,7 +8,7 @@ description: "List Instances with optional filters and cursor pagination."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads Instance records from the Gateway database ordered by `id` ascending. Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
+- **Execution**: Reads Instance records from the Gateway database ordered by `id` ascending, including each development Instance's `conn` (`environment_id` and `url`, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 - **Filtering**:
   - `project`: optional Project slug. Returns `404` if no Project has that slug.
   - `node`: optional node name.

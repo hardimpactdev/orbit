@@ -6,7 +6,6 @@ sequenceDiagram
   %% deviation: NATS JetStream orders (instance.source_read, instance.create with flavor=production, route.caddy_converge) and journaled receipts replace Swamp, Ansible, ssh, and CSR signing
   %% deviation: failed clone marks Instance failed and withdraws Route (keeping domain reserved until destroy) instead of reusing reserved record on retry (instance.clone_retry_conflict)
   %% not built yet: --branch override, --sqlite-source-path copy, and Project schedule copies on instance:clone
-  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -41,7 +40,7 @@ sequenceDiagram
     %%> - HTTP `202 Accepted` with the running `instance.clone` Operation
     G->>N: Check candidate source<br/>instance.source_read · orbit.agent.{candidate_node}.orders
     %%> What it does:
-    %%> - confirms both candidate and target nodes are online and sends `instance.source_read` to the candidate's node (NATS authentication and sealed credentials are being built)
+    %%> - confirms both candidate and target nodes are online and sends sealed `instance.source_read` to the candidate's node
     N->>S: Deliver order
     Note over S: Read candidate workspace<br/>branch · commit · clean tree
     %%> What it does:

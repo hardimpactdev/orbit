@@ -1839,7 +1839,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, or `route.domain_conflict`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, or `conn.port_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -13263,6 +13263,31 @@
               },
               "last": {}
             }
+          },
+          "conn": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "environment_id",
+                  "url"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "description": "Conn Server environment identifier."
+                  },
+                  "url": {
+                    "type": "string",
+                    "description": "URL of the Instance's Conn Server listener on its node."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Conn Server environment details for a development Instance, or null."
           }
         }
       },

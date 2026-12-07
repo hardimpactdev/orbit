@@ -8,8 +8,7 @@ sequenceDiagram
   %% deviation: admission returns 422 for unknown Project or node and 409 for eligibility conflicts
   %% not built yet: per-container NIC ACL and hostname files before first start
   %% not built yet: Phpactor index build before taking the default seed
-  %% not built yet: database_server provisioning, development mail units, nested-fleet image selection, and Conn Server setup
-  %% not built yet: NATS authentication and sealed credentials for agent orders
+  %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -42,7 +41,7 @@ sequenceDiagram
     G->>D: Record the Instance's Processes<br/>one per development Project process
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the target node is online and publishes one whole-action `instance.create` order (30 min timeout; NATS auth and sealed credentials are being built)
+    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · checkout · environment · steps · processes · start · seed
     %%> What it does:
@@ -56,8 +55,8 @@ sequenceDiagram
     opt Not built yet (Orbit container steps)
       %% not built yet: per-container NIC ACL and hostname files before first start
       %% not built yet: Phpactor index build before taking the default seed
-      %% not built yet: database_server provisioning, development mail units, nested-fleet image selection, and Conn Server setup
-      Note over A: NIC ACL · hostname · Phpactor index · mail · Conn<br/>not built yet
+      %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
+      Note over A: NIC ACL · hostname · Phpactor index · mail<br/>not built yet
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress

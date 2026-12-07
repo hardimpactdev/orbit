@@ -40,10 +40,9 @@ sequenceDiagram
     %%> - records `instance.database_add` as `running`; does not save the attachment or keys yet
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %% not built yet: NATS authentication and sealed credentials for instance.connection_environment orders
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys on NATS JetStream, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
+    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
     N->>A: Deliver order<br/>journal check first
     %% deviation: production Instance branch targets the live release container under the release lock (or defers before the first release) and carries attachment access into every release plan — production releases run in orbit-releases
     alt development Instance

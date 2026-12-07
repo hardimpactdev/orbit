@@ -7,8 +7,7 @@ sequenceDiagram
   %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
   %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy and instance.default_has_copies
   %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
-  %% not built yet: owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds on destroy
-  %% not built yet: NATS authentication and sealed credentials for agent orders
+  %% not built yet: owned database drops, inner volumes, and CI runner holds on destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -30,8 +29,8 @@ sequenceDiagram
     %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
     opt Not built yet (Orbit destroy admission and cleanup)
       %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
-      %% not built yet: owned database drops, inner volumes, T3/Conn cleanup, and CI runner holds on destroy
-      Note over G,A: --force · Conn unsaved-work · owned DB drops · T3/Conn cleanup · CI holds<br/>not built yet
+      %% not built yet: owned database drops, inner volumes, and CI runner holds on destroy
+      Note over G,A: --force · Conn unsaved-work · owned DB drops · CI holds<br/>not built yet
     end
   alt allowed
     G->>D: Mark destroying and record Operation<br/>status: destroying · instance.destroy
@@ -53,7 +52,7 @@ sequenceDiagram
     end
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes `instance.destroy` on NATS JetStream (30 min timeout; NATS auth is being built)
+    %%> - confirms the node is online and publishes a sealed `instance.destroy` order on NATS JetStream (30 min timeout)
     %%> - sends teardown steps for a development Instance, or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
     alt development Instance

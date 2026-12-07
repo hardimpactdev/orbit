@@ -8,7 +8,7 @@ description: "Show one Instance with its Project, node, branch, container, Route
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads one Instance record and its owning Project from the Gateway database by numeric `id`. Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
+- **Execution**: Reads one Instance record and its owning Project from the Gateway database by numeric `id`, including `conn` (`environment_id` and `url` for a development Instance's Conn Server, or `null`). Stored `.env` secret values are never returned. Makes no node contact and starts no Operation.
 - **Production Instances**: `kind` is `production` (else `development`), `candidate_instance_id` names the Instance it was cloned from, `deployment_branch`, `shared_paths`, and `auto_deploy` show its production deployment configuration and policy state, and `release` shows the `live` and `old` commits and the live `artifact` as the node read them back after the last deploy or rollback. `container` and `address` name the live release container.
 
 ## Flow

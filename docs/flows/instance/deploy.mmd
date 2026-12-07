@@ -7,7 +7,6 @@ sequenceDiagram
   %% deviation: early-exit branch (deployed: false) when workspace and seed already match commit, and check phase runs before retaking seed
   %% not built yet: automatic every-minute deploy policy for development default Instances (automatic deploys are built for production Instances only)
   %% not built yet: sleep/wake power helper, PHP version-link phase, Phpactor index phase, and nested-fleet sync during default deploy
-  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -38,7 +37,7 @@ sequenceDiagram
     G->>D: Prepare Instance Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes one whole-action `instance.deploy` order (90 min timeout; NATS auth is being built)
+    %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (90 min timeout)
     N->>A: Deliver order<br/>journal check first
     Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
     %%> What it does:

@@ -15,14 +15,15 @@ description: "Create and start a development Instance in an Incus container on a
   - `branch`: optional Git branch name. Defaults to the Project's `default_branch` (or the repository's `HEAD` branch when unset) for `default`, and to the Instance `name` for copies.
   - `root`: optional relative web-root override (validated against the Project type). Defaults to the Project's `root`.
   - `domain`: optional lowercase DNS domain (at most 253 characters, at least two labels, such as `app-dev.orbit`). Reserves a Route in the same transaction (`private` when it ends with the Gateway's domain suffix, else `public`). Package Projects serve no web pages and cannot set a `domain` (`422`). A domain already served by another Route is refused (`409` `route.domain_conflict`).
+  - `seed_archive`: optional `{name, sha256, bytes}` object returned by `POST /api/v1/seed-archives` (allowed only for a Project's `default` Instance; imports an uploaded Incus export in place of the Instance image and keeps its adopted `.env`).
 - **Default vs. copies**:
-  - A Project's first Instance must be its `default`. Its Incus container is built from the Instance image and becomes the Project's seed (`seed-<commit>`).
+  - A Project's first Instance must be its `default`. Its Incus container is built from the Instance image (or imported from `seed_archive`) and becomes the Project's seed (`seed-<commit>`).
   - Every other Instance is a copy of the `default`'s seed snapshot on the `default`'s node. Its initial `.env` inherits the `default`'s `APP_KEY` (for Laravel apps), drops the `default`'s database and WebSocket attachment keys, guards its credential values, and rewrites references to the `default`'s domain to the copy's domain.
 - **Execution**:
-  1. Validates the request and checks Project, node, `default`/seed eligibility, development Project process runtimes (`systemd`), and optional Route domain in one transaction.
-  2. Stores the Instance as `creating` (with encrypted initial `.env` values), reserves any `pending` Route, records an `instance.create` Operation, and returns HTTP `202 Accepted`.
-  3. Records one [Process](/concepts/processes) per `development` Project process and publishes one whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`). NATS authentication and sealed credentials for agent orders are being built.
-  4. On the node, `orbit-agent` creates and starts the Incus container (`instance-<id>`), checks out the branch in `/srv/workspace` through the node's mirror, merges `.env` into the application folder, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps) as `agent`, installs systemd Process units, starts **FrankenPHP** on port `8080` (for web-serving Projects; the container CLI uses static PHP) and the desired Processes, and for `default` takes `seed-<commit>` through `next-<commit>`.
+  1. Validates the request and checks Project, node (including its private IPv4 address), `default`/seed eligibility, development Project process runtimes (`systemd`), Conn Server port availability (`409 conn.port_unavailable`), and optional Route domain in one transaction.
+  2. Stores the Instance as `creating` (with encrypted initial `.env` values), reserves a Conn Server port on the node and any `pending` Route, records an `instance.create` Operation, and returns HTTP `202 Accepted`.
+  3. Records one [Process](/concepts/processes) per `development` Project process and publishes one sealed whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`).
+  4. On the node, `orbit-agent` creates and starts the Incus container (`instance-<id>`), checks out the branch in `/srv/workspace` through the node's mirror, merges `.env` into the application folder, runs the Project's [setup steps](/concepts/projects-and-instances#instance-setup-steps) as `agent` (the `steps` phase, replacing Orbit's standalone `instance.run_steps` Operation), installs systemd Process units, starts **FrankenPHP** on port `8080` (for web-serving Projects; the container CLI uses static PHP), the desired Processes, and Conn Server on loopback published through the Incus proxy device `conn` (the `start` phase, replacing Orbit's standalone `instance.start` Operation), and for `default` takes `seed-<commit>` through `next-<commit>`.
   5. When the agent's journaled receipt (`orbit.agent.{node}.receipts`) succeeds, the Gateway saves the container, address, branch, `starting_commit`, Processes, and seed. It records one [Schedule](/concepts/schedules#project-schedules) per Project schedule that names `development`, with its timer `disabled`, and sends `schedule.install_instance_definitions` with all of them (also none), which removes any other Schedule in the container, such as a copy's from its seed. A failed install fails the create. Then it publishes any reserved Route via `route.caddy_converge`, and marks the Instance `active`. On failure the Instance is marked `failed` and any reserved Route is withdrawn from the node's web server (marked `failed` while keeping the domain reserved until destroy).
   6. If the node or Gateway stops and starts again mid-create, `instance.create` resumes with deterministic order IDs; completed container phases are skipped on redelivery.
 - **Production Instances**: This endpoint creates development Instances on `app-dev` nodes only. To create a production Instance on an `app-prod` node, call [`instance:clone`](/api/instance/clone) on an active development candidate (which sends `instance.create` with `flavor: "production"` to make the shared volume and `upstream.caddy`, then publishes the Route). See [Production instances](/concepts/production-instances).
@@ -36,9 +37,9 @@ description: "Create and start a development Instance in an Incus container on a
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, and ssh steps with a single whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), `schedule.install_instance_definitions`, and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
-- Covered both `default` (image + seed) and copied Instances (seed clone) in one chart and aligned Route publication and withdrawal with `route.caddy_converge`.
-- Per-container NIC ACLs, hostname files, Phpactor indexing, `database_server` provisioning, development mail units, nested-fleet image selection, and Conn Server setup are kept in the flow as not built yet.
+- Replaced Swamp, Ansible, and ssh steps (including Orbit's standalone `instance.run_steps` and `instance.start` Operations, now the `steps` and `start` phases) with a single sealed whole-action `instance.create` order on NATS JetStream (`orbit.agent.{node}.orders`), phase progress events (`orbit.agent.{node}.progress`), `schedule.install_instance_definitions`, and journaled receipts (`orbit.agent.{node}.receipts`).
+- Covered both `default` (image or `seed_archive` + seed) and copied Instances (seed clone), Conn Server setup and port reservation, and aligned Route publication and withdrawal with `route.caddy_converge`.
+- Per-container NIC ACLs, hostname files, Phpactor indexing, `database_server` provisioning, development mail units, and nested-fleet image selection are kept in the flow as not built yet.
 - Aligned admission error statuses and codes with `orbit-gateway` (`422` for unknown Project or node; `409` eligibility codes).
 </Accordion>
 
@@ -48,7 +49,7 @@ description: "Create and start a development Instance in an Incus container on a
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
-- Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Replaced Swamp, Ansible, ssh, and CSR signing steps with sealed NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
@@ -66,5 +67,6 @@ description: "Create and start a development Instance in an Incus container on a
 | `409` | `instance.default_elsewhere` | A copy must run on the same node as the Project's `default` Instance. |
 | `409` | `process.target_unsupported` | A `development` Project process does not use the `systemd` runtime. |
 | `409` | `route.domain_conflict` | Another Route already serves the requested `domain`. |
-| `422` | `validation_failed` | One or more body fields are invalid or unknown, `project` or `node` does not exist, or `domain` was set on a package Project. |
+| `409` | `conn.port_unavailable` | The target node has no free Conn Server port in its configured port range. |
+| `422` | `validation_failed` | One or more body fields are invalid or unknown, `project` or `node` does not exist, `node` has no private IPv4 address, `seed_archive` was sent for a non-default Instance, or `domain` was set on a package Project. |
 | `500` | `internal` | Internal database error. |

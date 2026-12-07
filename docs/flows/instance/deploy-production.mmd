@@ -9,7 +9,6 @@ sequenceDiagram
   %% not built yet: swap checks for frozen preparation and capacity reservations across parallel deploys
   %% not built yet: freezing preparation container into swap (production sleep and wake)
   %% not built yet: Schedule handover on release switch and guest-loopback SQL listeners
-  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -52,7 +51,7 @@ sequenceDiagram
     G->>D: Prepare production Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.deploy order<br/>flavor: production · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends one whole-action `instance.deploy` order (90 min timeout; deterministic order IDs; NATS authentication and sealed credentials are being built)
+    %%> - sends one sealed whole-action `instance.deploy` order (90 min timeout; deterministic order IDs)
     N->>A: Deliver order<br/>journal check · .release/lock
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
