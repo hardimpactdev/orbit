@@ -33,7 +33,7 @@ sequenceDiagram
     %%> - poll `operation:show` after `poll_after_seconds` (2 seconds)
     GW->>B: Publish action order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes a JetStream `Order` (30-second timeout) with deterministic order ID `<operation-id>.0`
+    %%> - publishes a JetStream `Order` (30-second timeout) with deterministic order ID `<operation-id>.<kind>.0`
     B->>N: Pull order
     Note over N: Execute allow-listed action<br/>journal result
     %%> What it does:
