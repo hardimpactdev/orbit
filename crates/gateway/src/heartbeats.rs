@@ -1,4 +1,8 @@
-//! Records agent heartbeats for known nodes in the `nodes` table.
+//! Records agent heartbeats for known nodes: `last_seen` and `version` in the `nodes` table, and
+//! the newest heartbeat in memory ([`Agents`]) for what the agent Tool's swap reports.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -8,6 +12,24 @@ use crate::{
     AppState,
     db::{self, SealKeyRecord},
 };
+
+/// The newest heartbeat each known node sent: its runtime version, binary digest and last agent
+/// swap. After a Gateway restart it fills again within one heartbeat interval.
+#[derive(Clone, Default)]
+pub struct Agents(Arc<RwLock<HashMap<String, Heartbeat>>>);
+
+impl Agents {
+    pub fn record(&self, heartbeat: Heartbeat) {
+        self.0
+            .write()
+            .unwrap()
+            .insert(heartbeat.node.clone(), heartbeat);
+    }
+
+    pub fn newest(&self, node: &str) -> Option<Heartbeat> {
+        self.0.read().unwrap().get(node).cloned()
+    }
+}
 
 pub async fn run(state: AppState) -> anyhow::Result<()> {
     let mut sub = state
@@ -46,7 +68,7 @@ pub async fn run(state: AppState) -> anyhow::Result<()> {
         // Nodes join through node:add only; a heartbeat from an unknown name is ignored.
         let res = db::record_heartbeat(&hb.node, &hb.version, Utc::now()).await;
         match res {
-            Ok(true) => {}
+            Ok(true) => state.agents.record(hb),
             Ok(false) => tracing::debug!(node = %hb.node, "heartbeat from unknown node ignored"),
             Err(err) => tracing::error!(%err, node = %hb.node, "store heartbeat"),
         }

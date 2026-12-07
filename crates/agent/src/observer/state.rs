@@ -1,5 +1,6 @@
 //! The node state digest ([`NodeState`]) on `<prefix>.agent.<node>.state`: each installed role's
-//! plan digests and drift, the installed apt packages and a digest of the agent settings.
+//! plan digests and drift, the installed apt packages, release Tools and agent version, and a
+//! digest of the agent settings.
 //!
 //! The observer reads the node again when an action finished, when dpkg's status or the role
 //! marks changed (checked every heartbeat), and at least every [`STATE_INTERVAL_SECS`]. It
@@ -10,7 +11,9 @@
 //! the process. They compare equal only within one message stream, which is all the Gateway
 //! needs, and reveal nothing about what they cover (the Instance proxy may carry a login).
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +24,9 @@ use orbit_proto::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::executor::agent_install::runtime;
 use crate::executor::role;
-use crate::executor::roles::{self, Settings, check};
+use crate::executor::roles::{self, Settings, check, runtime::Flavor};
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 
@@ -77,9 +81,28 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         node: node.into(),
         observed_at: chrono::Utc::now(),
         roles,
-        tools: [("apt".to_string(), packages)].into(),
+        tools: tools(s, packages),
         settings: key.mark(&format!("{s:?}")),
     }
+}
+
+/// Installed packages per Tool Manager: dpkg's `apt` packages, the `release` Tools in place, and
+/// the `agent` Tool (`orbit-agent`) at the runtime version it runs from.
+fn tools(
+    s: &Settings,
+    apt: BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let release = super::packages::release_versions(&Path::new(&s.opt()).join("tools"));
+    let root = PathBuf::from(roles::runtime::root(s, Flavor::Development));
+    let agent = runtime::version_of(&root, Path::new(&s.agent.path))
+        .map(|v| ("orbit-agent".to_owned(), v))
+        .into_iter()
+        .collect();
+    BTreeMap::from([
+        ("apt".to_owned(), apt),
+        ("release".to_owned(), release),
+        ("agent".to_owned(), agent),
+    ])
 }
 
 /// Decides when to publish: a state whose content changed, or any state not sent for

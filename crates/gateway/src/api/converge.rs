@@ -1,7 +1,8 @@
-//! `node:converge` (`POST /nodes/{node}/converge`) and `fleet:converge` (`POST /fleet/converge`).
+//! `node:converge`: one node (`POST /nodes/{node}/converge`), or a list of nodes or every node
+//! (`POST /nodes/converge`).
 //!
 //! Both admit from recorded state only (no live preflight), hold the target nodes and start one
-//! Operation that converges every target at once ([`crate::operations::converge`]).
+//! `node.converge` Operation that converges every target at once ([`crate::operations::converge`]).
 
 use axum::{body::Bytes, extract::Path, response::Response};
 use laravel::{container::Inject, routing::Router};
@@ -14,12 +15,12 @@ use crate::{
     operations::{self, converge::Target, kind},
 };
 
-/// The `node` an Operation over the whole fleet records; no node can have this name.
-pub const FLEET: &str = "*";
+/// The `node` an Operation over several nodes records; no node can have this name.
+pub const MANY: &str = "*";
 
 pub fn routes(route: &mut Router) {
     route.post("/nodes/{node}/converge", node_converge);
-    route.post("/fleet/converge", fleet_converge);
+    route.post("/nodes/converge", many_converge);
 }
 
 #[derive(Deserialize, Default)]
@@ -34,7 +35,7 @@ struct NodeBody {
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct FleetBody {
+struct ManyBody {
     /// The nodes to converge; every node when absent.
     nodes: Option<Vec<String>>,
     #[serde(default)]
@@ -49,7 +50,8 @@ fn body<T: for<'de> Deserialize<'de> + Default>(bytes: &Bytes) -> ApiResult<T> {
     serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
 }
 
-/// What converging `node` would converge: its assigned roles (only `scope` when given).
+/// What converging `node` would converge: its assigned roles and its Tools, or only the roles in
+/// `scope` when given.
 fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
     if let Some(r) = node
         .roles
@@ -80,6 +82,7 @@ fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
             .filter(|r| scope.is_none_or(|s| s.contains(&r.role)))
             .map(|r| (r.role.clone(), r.status.clone()))
             .collect(),
+        tools: scope.is_none(),
     })
 }
 
@@ -124,8 +127,8 @@ async fn node_converge(
     .await
 }
 
-async fn fleet_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
-    let b: FleetBody = body(&bytes)?;
+async fn many_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
+    let b: ManyBody = body(&bytes)?;
     let all = db::list_nodes(None, i64::MAX as usize).await?;
     let chosen: Vec<&db::Node> = match &b.nodes {
         None => all.iter().collect(),
@@ -152,7 +155,7 @@ async fn fleet_converge(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Resp
         "nodes": targets.iter().map(|t| &t.node).collect::<Vec<_>>(),
         "full": b.full,
     });
-    start(&state, FLEET, kind::FLEET_CONVERGE, input, targets, b.full).await
+    start(&state, MANY, kind::NODE_CONVERGE, input, targets, b.full).await
 }
 
 #[cfg(test)]
@@ -306,7 +309,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "node.busy");
         let (status, body) = post(
             &state,
-            "/api/v1/fleet/converge",
+            "/api/v1/nodes/converge",
             Some(json!({"nodes": ["n1"]})),
         )
         .await;
@@ -354,7 +357,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn fleet_converge_skips_matching_nodes_and_reports_each(app: Application) {
+    async fn converging_many_nodes_skips_matching_nodes_and_reports_each(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active")]).await;
         node("n2", &[("websocket", "active"), ("database", "active")]).await;
@@ -364,20 +367,20 @@ mod tests {
 
         let (status, body) = post(
             &state,
-            "/api/v1/fleet/converge",
+            "/api/v1/nodes/converge",
             Some(json!({"nodes": ["n1", "n2"]})),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["data"]["node"], "*");
-        assert_eq!(body["data"]["kind"], "fleet.converge");
+        assert_eq!(body["data"]["kind"], "node.converge");
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(done["result"]["nodes"]["n1"]["status"], "unchanged");
         assert_eq!(done["result"]["nodes"]["n2"]["status"], "unchanged");
 
         // Every node by default; n3 reports no state, so it needs work, and it is offline.
-        let (_, body) = post(&state, "/api/v1/fleet/converge", None).await;
+        let (_, body) = post(&state, "/api/v1/nodes/converge", None).await;
         assert_eq!(body["data"]["input"]["nodes"], json!(["n1", "n2", "n3"]));
         let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "failed");
@@ -385,7 +388,7 @@ mod tests {
 
         let (status, _) = post(
             &state,
-            "/api/v1/fleet/converge",
+            "/api/v1/nodes/converge",
             Some(json!({"nodes": ["nope"]})),
         )
         .await;

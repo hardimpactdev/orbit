@@ -1,10 +1,11 @@
-//! `node.converge` and `fleet.converge`: every target node at once, one request per node.
+//! `node.converge`: one node, a list of nodes or every node, one request per node per action.
 //!
 //! For each node the Gateway compares the node's reported state with what it should have
 //! ([`crate::converge::plan`]) and sends work only for the items that differ: one `node.converge`
 //! action with the roles, then one `tool.converge` action with the Tools. A node whose items all
-//! match gets no request. All nodes run concurrently; each request has the role action timeout as
-//! its deadline, so the gather ends within it.
+//! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
+//! one node first: the rest follow only when that node runs the new agent and passed its checks.
+//! Each request has the role action timeout as its deadline, so the gather ends within it.
 
 use std::time::Instant;
 
@@ -13,29 +14,80 @@ use futures::future::join_all;
 use orbit_proto::{action, state::NodeState};
 use serde_json::{Map, Value, json};
 
-use super::{JobResult, db_err, is_online, send_action};
+use super::{JobResult, db_err, is_online, send_action, tools};
 use crate::{
     AppState,
-    converge::{Claim, Desired, plan},
+    converge::{Claim, Desired, Plan, desired_tool, plan},
     db,
 };
 
-/// One node to converge: its desired roles and the status each had at admission.
+/// One node to converge: its desired roles with the status each had at admission, and whether its
+/// Tools converge.
 #[derive(Debug, Clone)]
 pub struct Target {
     pub node: String,
     pub roles: Vec<(String, String)>,
+    /// Whether the node's Tools converge too (not when the caller named roles).
+    pub tools: bool,
 }
 
-/// Converges `targets` concurrently. `claim` holds the nodes until the job ends.
+/// Whether a node's work changes its agent Tool.
+fn changes_agent(work: &Plan) -> bool {
+    work.tools
+        .iter()
+        .any(|t| t["manager"] == db::tools::AGENT_MANAGER)
+}
+
+/// Converges `targets`. `claim` holds the nodes until the job ends.
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim) -> JobResult {
     let started = Instant::now();
-    let results = join_all(targets.iter().map(|t| converge_node(&state, t, full))).await;
+    let prepared = join_all(targets.iter().map(|t| prepare(&state, t, full))).await;
+    let mut results: Vec<Option<Result<Value, String>>> = vec![None; targets.len()];
+    let mut ready = Vec::new();
+    for (i, p) in prepared.into_iter().enumerate() {
+        match p {
+            Ok(p) => ready.push((i, p)),
+            Err(e) => results[i] = Some(Err(e)),
+        }
+    }
+    // An agent change goes to one node first; the rest wait for it.
+    let agent_nodes = ready.iter().filter(|(_, p)| changes_agent(&p.work)).count();
+    if agent_nodes > 1 {
+        let at = ready
+            .iter()
+            .position(|(_, p)| changes_agent(&p.work))
+            .expect("counted above");
+        let (i, first) = ready.remove(at);
+        let out = apply(&state, &targets[i], first, full).await;
+        let canary_failed = out.is_err();
+        results[i] = Some(out);
+        if canary_failed {
+            ready.retain(|(j, p)| {
+                let held = changes_agent(&p.work);
+                if held {
+                    results[*j] = Some(Err(format!(
+                        "not converged: the agent change failed on node {} first",
+                        targets[i].node
+                    )));
+                }
+                !held
+            });
+        }
+    }
+    let rest = join_all(ready.into_iter().map(|(i, p)| {
+        let target = &targets[i];
+        let state = &state;
+        async move { (i, apply(state, target, p, full).await) }
+    }))
+    .await;
+    for (i, out) in rest {
+        results[i] = Some(out);
+    }
     drop(claim);
     let mut nodes = Map::new();
     let mut failures = Vec::new();
     for (target, result) in targets.iter().zip(results) {
-        match result {
+        match result.expect("every target has a result") {
             Ok(out) => {
                 nodes.insert(target.node.clone(), out);
             }
@@ -51,20 +103,50 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool, claim: Claim
     }))
 }
 
-async fn converge_node(state: &AppState, target: &Target, full: bool) -> Result<Value, String> {
+/// A node's work, decided before anything is sent.
+struct Prepared {
+    started: Instant,
+    work: Plan,
+    observed_at: Option<chrono::DateTime<Utc>>,
+}
+
+async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepared, String> {
     let started = Instant::now();
+    let tools = if target.tools {
+        db::tools::list(&target.node).await.map_err(db_err)?
+    } else {
+        Vec::new()
+    };
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
-        // The Tool family records which Tools a node should have; until it does, a node has none
-        // (dev/converge-contract.md).
-        tools: Vec::new(),
+        tools: tools
+            .iter()
+            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
+            .collect(),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
-    let work = plan(&desired, observed.as_ref(), full);
+    Ok(Prepared {
+        started,
+        work: plan(&desired, observed.as_ref(), full),
+        observed_at: observed.as_ref().map(|s| s.observed_at),
+    })
+}
+
+async fn apply(
+    state: &AppState,
+    target: &Target,
+    p: Prepared,
+    full: bool,
+) -> Result<Value, String> {
+    let Prepared {
+        started,
+        work,
+        observed_at,
+    } = p;
     let mut out = json!({
         "status": "unchanged",
         "unchanged": work.unchanged,
-        "observed_at": observed.as_ref().map(|s| s.observed_at),
+        "observed_at": observed_at,
     });
     if work.is_empty() {
         record_roles(target, &work.unchanged, None).await?;
@@ -99,13 +181,9 @@ async fn converge_node(state: &AppState, target: &Target, full: bool) -> Result<
         }
     }
     if !work.tools.is_empty() {
-        out["tools"] = send_action(
-            state,
-            &target.node,
-            action::TOOL_CONVERGE,
-            json!({"tools": work.tools}),
-        )
-        .await?;
+        let ids: Vec<i64> = work.tools.iter().filter_map(|t| t["id"].as_i64()).collect();
+        let tools = tools::tools_by_id(&target.node, &ids).await?;
+        out["tools"] = tools::converge_tools(state, &target.node, &tools).await?;
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)

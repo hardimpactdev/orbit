@@ -86,10 +86,12 @@ pub struct AppState {
     pub domain_suffix: Arc<str>,
     /// The newest state each node reported.
     pub node_states: converge::NodeStates,
-    /// Nodes a converge or role change holds.
+    /// Nodes a converge, role change or Tool change holds.
     pub node_locks: converge::NodeLocks,
     /// The Gateway's NATS user and the auth callout's issuer.
     pub nats_keys: Arc<nats_auth::Keys>,
+    /// The newest heartbeat each node sent.
+    pub agents: heartbeats::Agents,
 }
 
 impl AppState {
@@ -112,6 +114,7 @@ impl AppState {
             domain_suffix: config.domain_suffix.as_str().into(),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            agents: heartbeats::Agents::default(),
         })
     }
 }
@@ -143,6 +146,7 @@ impl AppState {
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
                     .expect("a valid test seed"),
             ),
+            agents: heartbeats::Agents::default(),
         }
     }
 }

@@ -35,14 +35,14 @@ pub fn routes(route: &mut Router) {
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
 /// compared with the node's newest report ([`converge::items`]).
-fn view(state: &AppState, n: db::Node, detail: bool) -> Value {
+fn view(state: &AppState, n: db::Node, tools: &[db::tools::Tool], detail: bool) -> Value {
     let now = Utc::now();
     let online = is_online(n.last_seen, now);
     let newest = state.node_states.newest(&n.name);
     let fresh = newest
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, now));
-    let items = converge::items(&converge::desired(&n), fresh.map(|(s, _)| s));
+    let items = converge::items(&converge::desired(&n, tools), fresh.map(|(s, _)| s));
     let mut out = json!({
         "name": n.name,
         "host": n.host,
@@ -193,12 +193,18 @@ async fn list(
     } else {
         None
     };
-    let views: Vec<Value> = nodes.into_iter().map(|n| view(&state, n, false)).collect();
+    let mut views = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let tools = db::tools::list(&n.name).await?;
+        views.push(view(&state, n, &tools, false));
+    }
     Ok(page(views, next))
 }
 
 async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
-    Ok(data(view(&state, find_node(&node).await?, true)))
+    let n = find_node(&node).await?;
+    let tools = db::tools::list(&n.name).await?;
+    Ok(data(view(&state, n, &tools, true)))
 }
 
 async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {

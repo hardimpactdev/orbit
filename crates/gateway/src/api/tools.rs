@@ -1,0 +1,936 @@
+//! The Tool family: optional packages the Gateway manages per node, the signed apt repositories
+//! they come from, and the agent Tool every node has. Ported from Orbit's `routes/api/tool.php`,
+//! its requests (`StoreToolRequest`, `UpdateToolRequest`, `AdoptToolRequest`,
+//! `AptRepositoryRules`) and `StartToolOperationAction`'s admission; Tool versions live only in the
+//! database, so Orbit's `tool:mode` and `tool:mode:set` are gone.
+//!
+//! Writes answer 202 with an Operation and hold the node, as a converge does, so one change runs
+//! on a node at a time. `tool:scan` and `tool:manager:list` ask the agent directly. A repository
+//! login is a secret: it is stored encrypted, sent only to the agent, and never shown or put in an
+//! Operation.
+
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, rejection::QueryRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
+use orbit_proto::action;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+use super::{ApiError, ApiResult, accepted, data};
+use crate::{
+    AppState,
+    converge::Claim,
+    db::{
+        self,
+        tools::{self as tdb, AptRepository, NewTool, Release, Tool},
+    },
+    operations::{self, tools as jobs},
+};
+
+pub fn routes(route: &mut Router) {
+    route.get("/tools", list);
+    route.post("/tools", install);
+    route.post("/tools/adopt", adopt);
+    route.get("/tools/{tool}", show);
+    route.post("/tools/{tool}/update", update);
+    route.delete("/tools/{tool}", remove);
+    route.post("/nodes/{node}/tools/converge", converge);
+    route.get("/tool-inventory", scan);
+    route.get("/tool-managers", manager_list);
+    route.get("/apt-repositories", repository_list);
+    route.post("/apt-repositories", repository_add);
+    route.get("/apt-repositories/{repository}", repository_show);
+    route.delete("/apt-repositories/{repository}", repository_remove);
+}
+
+// ---- views ----
+
+fn view(t: &Tool) -> Value {
+    json!({
+        "id": t.id,
+        "node": t.node,
+        "manager": t.manager,
+        "package": t.package,
+        "status": t.status,
+        "installed_version": t.installed_version,
+        "failed_operation": t.failed_operation,
+        "error_code": t.error_code,
+        "repository": t.repository,
+        "desired_version": t.desired_version,
+        "release": t.release,
+        "owned": t.owned,
+        "core": t.is_core(),
+        "created_at": t.created_at,
+        "updated_at": t.updated_at,
+    })
+}
+
+fn repository_view(r: &AptRepository) -> Value {
+    json!({
+        "id": r.id,
+        "node": r.node,
+        "name": r.name,
+        "definition": r.definition,
+        "status": r.status,
+        "error_code": r.error_code,
+        "tool_count": r.tool_count,
+        "created_at": r.created_at,
+        "updated_at": r.updated_at,
+    })
+}
+
+// ---- rules ----
+
+fn refuse(code: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError::conflict(code, message)
+}
+
+fn invalid(code: &'static str, message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+}
+
+/// The managers a Tool can name. `composer`, `vp` and `brew` are only read by `tool:scan`.
+const WRITABLE: &[&str] = &["apt", "release"];
+
+/// A Debian package name, as the agent takes it.
+pub(crate) fn valid_package(name: &str) -> bool {
+    (2..=128).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+        && name.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// An apt version: printable, no spaces, at most 255 bytes.
+fn valid_apt_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 255 && !v.bytes().any(|b| b < 33 || b == 127)
+}
+
+/// A release or agent version: it names a folder on the node.
+fn valid_release_version(v: &str) -> bool {
+    (1..=64).contains(&v.len())
+        && v.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && v != "current"
+}
+
+/// An `https` URL without a login, spaces, query or fragment.
+fn valid_https(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    url.len() <= 2048
+        && !host.is_empty()
+        && !host.contains('@')
+        && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
+}
+
+fn check_release(release: &Release, core: bool) -> ApiResult<()> {
+    let bad = |what: &str| Err(invalid("tool.release_invalid", format!("release: {what}")));
+    if !valid_https(&release.url) {
+        return bad("url must be https, without a login, query or fragment");
+    }
+    if release.sha256.len() != 64
+        || !release
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return bad("sha256 must be 64 lowercase hex characters");
+    }
+    let source = std::path::Path::new(&release.source);
+    if release.source.is_empty()
+        || release.source.len() > 255
+        || release.source.contains(['\n', '\0', '\\'])
+        || !source
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return bad("source must be a relative path inside the tarball");
+    }
+    match &release.unit {
+        Some(_) if core => bad("unit must be left out: the agent restarts its own unit"),
+        Some(unit)
+            if !unit.ends_with(".service")
+                || unit.len() > 128
+                || unit.starts_with('-')
+                || !unit
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"@._-".contains(&b)) =>
+        {
+            bad("unit must be a systemd .service name")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks a Tool's version and pin for its manager.
+fn check_pin(
+    manager: &str,
+    desired_version: Option<&str>,
+    release: Option<&Release>,
+) -> ApiResult<()> {
+    match manager {
+        "apt" => {
+            if release.is_some() {
+                return Err(invalid(
+                    "tool.package_invalid",
+                    "release is for the release and agent managers",
+                ));
+            }
+            if desired_version.is_some_and(|v| !valid_apt_version(v)) {
+                return Err(invalid("tool.package_invalid", "desired_version"));
+            }
+            Ok(())
+        }
+        _ => {
+            let core = manager == tdb::AGENT_MANAGER;
+            match (desired_version, release) {
+                (Some(v), Some(r)) if valid_release_version(v) => check_release(r, core),
+                (Some(_), Some(_)) => Err(invalid(
+                    "tool.release_invalid",
+                    "desired_version must be 1 to 64 letters, digits, ., _, + or -, starting with a letter or digit",
+                )),
+                _ => Err(invalid(
+                    "tool.release_invalid",
+                    "a release Tool needs an exact desired_version and a release {url, sha256, source}",
+                )),
+            }
+        }
+    }
+}
+
+/// A repository name: lowercase words joined by `-`, at most 63, not `caddy` or `php`.
+fn valid_repository_name(name: &str) -> bool {
+    let words_ok = name.split('-').all(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    });
+    name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && words_ok
+        && !matches!(name, "caddy" | "php")
+}
+
+/// The node's ready repository named `name`, for an apt Tool.
+async fn usable_repository(node: &str, manager: &str, name: &str) -> ApiResult<AptRepository> {
+    if manager != "apt" {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "only apt Tools come from an apt repository",
+        ));
+    }
+    let repo = tdb::find_repository(node, name).await?.ok_or_else(|| {
+        invalid(
+            "tool.repository_missing",
+            format!(
+                "node {node} has no apt repository {name}; add it with tool:apt-repository-add"
+            ),
+        )
+    })?;
+    if repo.status != "ready" {
+        return Err(refuse(
+            "tool.repository_not_ready",
+            format!(
+                "apt repository {name} is {}; add it again to publish it",
+                repo.status
+            ),
+        ));
+    }
+    Ok(repo)
+}
+
+/// A JSON object body with only known fields.
+fn body<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> ApiResult<T> {
+    serde_json::from_slice(bytes).map_err(|e| ApiError::validation(format!("invalid body: {e}")))
+}
+
+/// A field that may be absent (`None`), `null` (`Some(None)`) or set.
+fn double<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+fn id(raw: &str, what: &str) -> ApiResult<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| ApiError::validation(format!("{what}: must be a positive integer")))
+}
+
+async fn find_tool(raw: &str) -> ApiResult<Tool> {
+    let id = id(raw, "tool")?;
+    tdb::get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("tool {id} not found")))
+}
+
+async fn require_node(name: &str) -> ApiResult<db::Node> {
+    db::get_node(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))
+}
+
+fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
+    state.node_locks.claim(&[node.to_owned()]).map_err(|busy| {
+        ApiError::conflict("node.busy", format!("another Operation holds node {busy}"))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeQuery {
+    node: String,
+}
+
+// ---- tools ----
+
+async fn list(query: Result<Query<NodeQuery>, QueryRejection>) -> ApiResult {
+    let Query(q) = query?;
+    require_node(&q.node).await?;
+    let tools: Vec<Value> = tdb::list(&q.node).await?.iter().map(view).collect();
+    Ok(data(tools))
+}
+
+async fn show(Path(raw): Path<String>) -> ApiResult {
+    let tool = find_tool(&raw).await?;
+    let mut out = view(&tool);
+    out["processes"] = json!(tdb::dependents(tool.id).await?);
+    Ok(data(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallBody {
+    node: String,
+    manager: String,
+    package: String,
+    #[serde(default)]
+    desired_version: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    release: Option<Release>,
+}
+
+/// Checks the manager and package of a new Tool.
+fn check_new(manager: &str, package: &str) -> ApiResult<()> {
+    if manager == tdb::AGENT_MANAGER {
+        return Err(refuse(
+            "tool.core",
+            "every node has the agent Tool; set its version with tool:update",
+        ));
+    }
+    if !WRITABLE.contains(&manager) {
+        return Err(invalid(
+            "tool.manager_unsupported",
+            format!("Orbit writes no {manager} packages; managers are apt and release"),
+        ));
+    }
+    if !valid_package(package) {
+        return Err(invalid("tool.package_invalid", "package"));
+    }
+    Ok(())
+}
+
+async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
+    let b: InstallBody = body(&bytes)?;
+    require_node(&b.node).await?;
+    check_new(&b.manager, &b.package)?;
+    check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
+    let repository = match &b.repository {
+        Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
+        None => None,
+    };
+    let claim = hold(&state, &b.node)?;
+    let now = Utc::now();
+    let tool = super::transaction(async || {
+        let id = match tdb::find(&b.node, &b.manager, &b.package).await? {
+            Some(t) if t.withdrawn() => {
+                return Err(refuse(
+                    "tool.state_invalid",
+                    "the Tool's removal failed; run tool:remove again",
+                ));
+            }
+            Some(t) => {
+                let status = if t.status == "installed" {
+                    "updating"
+                } else {
+                    "installing"
+                };
+                tdb::set_intent(
+                    t.id,
+                    b.desired_version.as_deref(),
+                    repository.as_ref().map(|r| r.id),
+                    b.release.as_ref(),
+                    status,
+                    now,
+                )
+                .await?;
+                t.id
+            }
+            None => {
+                tdb::insert(
+                    &NewTool {
+                        node: &b.node,
+                        manager: &b.manager,
+                        package: &b.package,
+                        desired_version: b.desired_version.as_deref(),
+                        apt_repository_id: repository.as_ref().map(|r| r.id),
+                        release: b.release.as_ref(),
+                        status: "installing",
+                        installed_version: None,
+                        owned: false,
+                    },
+                    now,
+                )
+                .await?
+                .id
+            }
+        };
+        Ok(id)
+    })
+    .await?;
+    let input = json!({"tool_id": tool, "manager": b.manager, "package": b.package,
+        "desired_version": b.desired_version, "repository": b.repository});
+    let op = operations::start(&state, &b.node, jobs::INSTALL, input, move |s| {
+        jobs::write(s, tool, "install", claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    #[serde(default, deserialize_with = "double")]
+    desired_version: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double")]
+    repository: Option<Option<String>>,
+    #[serde(default)]
+    release: Option<Release>,
+}
+
+async fn update(
+    state: Inject<AppState>,
+    Path(raw): Path<String>,
+    bytes: Bytes,
+) -> ApiResult<Response> {
+    let b: UpdateBody = if bytes.iter().all(u8::is_ascii_whitespace) {
+        UpdateBody::default()
+    } else {
+        body(&bytes)?
+    };
+    let tool = find_tool(&raw).await?;
+    let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
+    let release = b.release.or(tool.release.clone());
+    check_pin(&tool.manager, desired.as_deref(), release.as_ref())?;
+    let repository_name = b.repository.unwrap_or(tool.repository.clone());
+    let repository = match &repository_name {
+        Some(name) => Some(usable_repository(&tool.node, &tool.manager, name).await?),
+        None => None,
+    };
+    // An update moves an owned, installed package; a first install that never finished runs as an
+    // install again.
+    if tool.withdrawn()
+        || !tool.owned
+        || tool.status == "installing"
+        || tool.failed_operation.as_deref() == Some("install")
+    {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and Orbit does not own an installed package",
+                tool.id, tool.status
+            ),
+        ));
+    }
+    let claim = hold(&state, &tool.node)?;
+    tdb::set_intent(
+        tool.id,
+        desired.as_deref(),
+        repository.as_ref().map(|r| r.id),
+        release.as_ref(),
+        "updating",
+        Utc::now(),
+    )
+    .await?;
+    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
+        "desired_version": desired, "repository": repository_name});
+    let id = tool.id;
+    let op = operations::start(&state, &tool.node, jobs::UPDATE, input, move |s| {
+        jobs::write(s, id, "update", claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+    let tool = find_tool(&raw).await?;
+    if tool.is_core() {
+        return Err(refuse(
+            "tool.core",
+            "the agent Tool cannot be removed or turned off",
+        ));
+    }
+    let processes = tdb::dependents(tool.id).await?;
+    if !processes.is_empty() {
+        return Err(refuse(
+            "tool.in_use",
+            format!("Processes {processes:?} run this Tool; remove them first"),
+        ));
+    }
+    let claim = hold(&state, &tool.node)?;
+    tdb::set_status(tool.id, "removing", Utc::now()).await?;
+    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package});
+    let id = tool.id;
+    let op = operations::start(&state, &tool.node, jobs::REMOVE, input, move |s| {
+        jobs::remove(s, id, claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ConvergeBody {
+    #[serde(default)]
+    tool_ids: Option<Vec<i64>>,
+}
+
+/// tool:converge: sends every chosen Tool (all of the node's by default) to the agent, whatever the
+/// node reports. `node:converge` sends only the Tools that differ.
+async fn converge(
+    state: Inject<AppState>,
+    Path(node): Path<String>,
+    bytes: Bytes,
+) -> ApiResult<Response> {
+    let b: ConvergeBody = if bytes.iter().all(u8::is_ascii_whitespace) {
+        ConvergeBody::default()
+    } else {
+        body(&bytes)?
+    };
+    require_node(&node).await?;
+    let tools = tdb::list(&node).await?;
+    let chosen: Vec<&Tool> = match &b.tool_ids {
+        Some(ids) if ids.is_empty() => {
+            return Err(ApiError::validation(
+                "tool_ids: must name at least one Tool",
+            ));
+        }
+        Some(ids) => {
+            let mut chosen = Vec::new();
+            for id in ids {
+                let t = tools.iter().find(|t| t.id == *id).ok_or_else(|| {
+                    ApiError::validation(format!("tool_ids: tool {id} is not on node {node}"))
+                })?;
+                if t.is_core() && t.release.is_none() {
+                    return Err(invalid(
+                        "tool.release_invalid",
+                        "the agent Tool has no pinned version; set one with tool:update",
+                    ));
+                }
+                if !chosen.iter().any(|c: &&Tool| c.id == t.id) {
+                    chosen.push(t);
+                }
+            }
+            chosen
+        }
+        None => tools
+            .iter()
+            .filter(|t| crate::converge::desired_tool(t).is_some())
+            .collect(),
+    };
+    let ids: Vec<i64> = chosen.iter().map(|t| t.id).collect();
+    let claim = hold(&state, &node)?;
+    let input = json!({"tool_ids": ids});
+    let n = node.clone();
+    let op = operations::start(&state, &node, jobs::CONVERGE, input, move |s| {
+        jobs::converge(s, n, ids, claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptBody {
+    node: String,
+    manager: String,
+    package: String,
+    #[serde(default)]
+    desired_version: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+}
+
+/// tool:adopt: records ownership of a package the node's newest report shows installed. Nothing
+/// runs on the node.
+async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
+    let b: AdoptBody = body(&bytes)?;
+    let node = require_node(&b.node).await?;
+    check_new(&b.manager, &b.package)?;
+    if b.manager != "apt" {
+        return Err(refuse(
+            "tool.adoption_unsupported",
+            "only apt packages can be adopted; install a release Tool",
+        ));
+    }
+    check_pin(&b.manager, b.desired_version.as_deref(), None)?;
+    let repository = match &b.repository {
+        Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
+        None => None,
+    };
+    let observed = state
+        .node_states
+        .fresh(&b.node, Utc::now())
+        .and_then(|s| s.tools.get(&b.manager).cloned())
+        .ok_or_else(|| {
+            refuse(
+                "tool.not_observed",
+                format!(
+                    "the agent has not reported the {} packages on node {} yet",
+                    b.manager, b.node
+                ),
+            )
+        })?;
+    let version = observed.get(&b.package).cloned().ok_or_else(|| {
+        refuse(
+            "tool.package_absent",
+            format!("{} is not installed", b.package),
+        )
+    })?;
+    if b.desired_version.as_deref().is_some_and(|v| v != version) {
+        return Err(refuse(
+            "tool.installed_version_mismatch",
+            format!("{} is installed at {version}", b.package),
+        ));
+    }
+    let _claim = hold(&state, &b.node)?;
+    let now = Utc::now();
+    let (tool, outcome) = super::transaction(async || {
+        let repo = repository.as_ref().map(|r| r.id);
+        match tdb::find(&b.node, &b.manager, &b.package).await? {
+            Some(t) if t.withdrawn() => Err(refuse(
+                "tool.state_invalid",
+                "the Tool's removal failed; run tool:remove again",
+            )),
+            Some(t) => {
+                let outcome = if t.status == "installed" && t.owned {
+                    "unchanged"
+                } else {
+                    "applied"
+                };
+                tdb::adopt(t.id, b.desired_version.as_deref(), repo, &version, now).await?;
+                Ok((t.id, outcome))
+            }
+            None => {
+                let t = tdb::insert(
+                    &NewTool {
+                        node: &b.node,
+                        manager: &b.manager,
+                        package: &b.package,
+                        desired_version: b.desired_version.as_deref(),
+                        apt_repository_id: repo,
+                        release: None,
+                        status: "installed",
+                        installed_version: Some(&version),
+                        owned: true,
+                    },
+                    now,
+                )
+                .await?;
+                Ok((t.id, "applied"))
+            }
+        }
+    })
+    .await?;
+    let tool = tdb::get(tool).await?.expect("adopted tool");
+    let mut out = view(&tool);
+    out["outcome"] = json!(outcome);
+    let online = operations::is_online(node.last_seen, now);
+    Ok((
+        StatusCode::CREATED,
+        data(json!({"tool": out, "agent": {"online": online, "last_seen": node.last_seen}})),
+    )
+        .into_response())
+}
+
+/// Asks the node's agent `kind` and answers what it reports.
+async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> ApiResult {
+    require_node(node).await?;
+    operations::require_online(node)
+        .await
+        .map_err(|m| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m))?;
+    let out = operations::send_action(state, node, kind, json!({}))
+        .await
+        .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, failed, m))?;
+    let mut out = out;
+    out["node"] = json!(node);
+    Ok(data(out))
+}
+
+/// tool:scan: each Tool Manager's installed packages on the node. Registers nothing.
+async fn scan(
+    state: Inject<AppState>,
+    query: Result<Query<NodeQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    ask(&state, &q.node, action::TOOL_SCAN, "tool.scan_failed").await
+}
+
+/// tool:manager:list: each Tool Manager's state on the node and whether Orbit writes its packages.
+async fn manager_list(
+    state: Inject<AppState>,
+    query: Result<Query<NodeQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    ask(
+        &state,
+        &q.node,
+        action::TOOL_MANAGER_LIST,
+        "tool.manager_list_failed",
+    )
+    .await
+}
+
+// ---- apt repositories ----
+
+async fn find_repository(raw: &str) -> ApiResult<AptRepository> {
+    let id = id(raw, "repository")?;
+    tdb::get_repository(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("apt repository {id} not found")))
+}
+
+async fn repository_list(query: Result<Query<NodeQuery>, QueryRejection>) -> ApiResult {
+    let Query(q) = query?;
+    require_node(&q.node).await?;
+    let repos: Vec<Value> = tdb::list_repositories(&q.node)
+        .await?
+        .iter()
+        .map(repository_view)
+        .collect();
+    Ok(data(repos))
+}
+
+async fn repository_show(Path(raw): Path<String>) -> ApiResult {
+    Ok(data(repository_view(&find_repository(&raw).await?)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SigningKey {
+    url: String,
+    fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Auth {
+    login: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Definition {
+    uris: Vec<String>,
+    suites: Vec<String>,
+    components: Vec<String>,
+    #[serde(default)]
+    architectures: Option<Vec<String>>,
+    signing_key: SigningKey,
+    #[serde(default)]
+    auth: Option<Auth>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepositoryBody {
+    node: String,
+    name: String,
+    definition: Definition,
+}
+
+fn list_of(field: &str, items: &[String], ok: impl Fn(&str) -> bool) -> ApiResult<()> {
+    let bad = || invalid("tool.repository_invalid", format!("definition.{field}"));
+    if items.is_empty() || items.len() > 16 || !items.iter().all(|i| ok(i)) {
+        return Err(bad());
+    }
+    let mut seen = items.to_vec();
+    seen.sort();
+    seen.dedup();
+    if seen.len() != items.len() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// The definition as stored and shown, without its login. Checks Orbit's `AptRepositoryRules`.
+fn check_definition(d: &Definition) -> ApiResult<Value> {
+    let word = |s: &str| {
+        (1..=128).contains(&s.len())
+            && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    list_of("uris", &d.uris, valid_https)?;
+    list_of("suites", &d.suites, word)?;
+    list_of("components", &d.components, word)?;
+    if let Some(arch) = &d.architectures {
+        list_of("architectures", arch, |a| {
+            (1..=32).contains(&a.len())
+                && a.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && a.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })?;
+    }
+    if !valid_https(&d.signing_key.url) {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "definition.signing_key.url",
+        ));
+    }
+    let fp = &d.signing_key.fingerprint;
+    if !matches!(fp.len(), 40 | 64)
+        || !fp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "definition.signing_key.fingerprint must be 40 or 64 uppercase hex characters",
+        ));
+    }
+    if let Some(a) = &d.auth
+        && (a.login.is_empty()
+            || a.password.is_empty()
+            || a.login.len() > 255
+            || a.password.len() > 1024
+            || a.login.contains(char::is_whitespace)
+            || a.password.contains(['\n', '\r', '\0']))
+    {
+        return Err(invalid("tool.repository_invalid", "definition.auth"));
+    }
+    let mut out = json!({
+        "uris": d.uris,
+        "suites": d.suites,
+        "components": d.components,
+        "signing_key": {"url": d.signing_key.url, "fingerprint": fp},
+    });
+    if let Some(arch) = &d.architectures {
+        out["architectures"] = json!(arch);
+    }
+    Ok(out)
+}
+
+/// The `(uri, suite)` pairs a definition serves.
+fn entries(definition: &Value) -> Vec<(String, String)> {
+    let strings = |key: &str| -> Vec<String> {
+        definition[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let suites = strings("suites");
+    strings("uris")
+        .into_iter()
+        .flat_map(|u| {
+            suites
+                .iter()
+                .map(move |s| (u.trim_end_matches('/').to_owned(), s.clone()))
+        })
+        .collect()
+}
+
+async fn repository_add(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
+    let b: RepositoryBody = body(&bytes)?;
+    require_node(&b.node).await?;
+    if !valid_repository_name(&b.name) {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "name must be lowercase words joined by -, at most 63 characters, not caddy or php",
+        ));
+    }
+    let definition = check_definition(&b.definition)?;
+    let auth = b
+        .definition
+        .auth
+        .as_ref()
+        .map(|a| json!({"login": a.login, "password": a.password}));
+    let claim = hold(&state, &b.node)?;
+    let repo = super::transaction(async || {
+        let existing = tdb::list_repositories(&b.node).await?;
+        for other in existing.iter().filter(|r| r.name != b.name) {
+            let theirs = entries(&other.definition);
+            if entries(&definition).iter().any(|e| theirs.contains(e)) {
+                return Err(refuse(
+                    "tool.repository_conflict",
+                    format!("apt repository {} already uses the same URI and suite", other.name),
+                ));
+            }
+        }
+        if let Some(same) = existing.iter().find(|r| r.name == b.name)
+            && same.definition != definition
+        {
+            return Err(refuse(
+                "tool.repository_conflict",
+                "the node has this repository with another definition: remove it, then add it again",
+            ));
+        }
+        Ok(tdb::upsert_repository(&b.node, &b.name, &definition, auth.clone(), Utc::now()).await?)
+    })
+    .await?;
+    let input = json!({"repository_id": repo.id, "name": repo.name});
+    let id = repo.id;
+    let op = operations::start(&state, &b.node, jobs::APT_REPOSITORY_ADD, input, move |s| {
+        jobs::apt_repository_add(s, id, claim)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn repository_remove(
+    state: Inject<AppState>,
+    Path(raw): Path<String>,
+) -> ApiResult<Response> {
+    let repo = find_repository(&raw).await?;
+    if repo.tool_count > 0 {
+        return Err(refuse(
+            "tool.repository_in_use",
+            "Tools reference this apt repository: remove them first",
+        ));
+    }
+    let claim = hold(&state, &repo.node)?;
+    tdb::set_repository_status(repo.id, "removing", None, Utc::now()).await?;
+    let input = json!({"repository_id": repo.id, "name": repo.name});
+    let id = repo.id;
+    let op = operations::start(
+        &state,
+        &repo.node,
+        jobs::APT_REPOSITORY_REMOVE,
+        input,
+        move |s| jobs::apt_repository_remove(s, id, claim),
+    )
+    .await?;
+    Ok(accepted(op))
+}
+
+#[cfg(test)]
+#[path = "tools_tests.rs"]
+mod tests;

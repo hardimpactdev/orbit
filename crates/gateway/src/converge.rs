@@ -22,7 +22,7 @@ use orbit_proto::{
     subject,
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{AppState, db};
 
@@ -133,9 +133,10 @@ pub struct Desired {
     pub tools: Vec<(DesiredTool, Value)>,
 }
 
-/// What a node should have now: every assigned role that is not being removed. Tools come from
-/// the Tool family (dev/converge-contract.md); until then a node has none.
-pub fn desired(node: &db::Node) -> Desired {
+/// What a node should have now: every assigned role that is not being removed, and every Tool
+/// it records ([`desired_tool`]). Each Tool's input is `{"id", "manager"}`; the converge job
+/// replaces it with the whole `tool.converge` input of the Tools it sends.
+pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
     Desired {
         roles: node
             .roles
@@ -143,8 +144,24 @@ pub fn desired(node: &db::Node) -> Desired {
             .filter(|r| r.status != "removing")
             .map(|r| r.role.clone())
             .collect(),
-        tools: Vec::new(),
+        tools: tools
+            .iter()
+            .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
+            .collect(),
     }
+}
+
+/// What converge compares for a Tool: none for a Tool being removed, or for the agent Tool
+/// before its version is pinned (there is nothing to send it).
+pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
+    if tool.withdrawn() || tool.status == "removing" || (tool.is_core() && tool.release.is_none()) {
+        return None;
+    }
+    Some(DesiredTool {
+        manager: tool.manager.clone(),
+        package: tool.package.clone(),
+        desired_version: tool.desired_version.clone(),
+    })
 }
 
 /// One item of a node in its drift record.

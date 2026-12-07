@@ -6,6 +6,7 @@ pub mod converge;
 pub mod instances;
 pub mod progress;
 pub mod schedules;
+pub mod tools;
 
 use std::{
     future::Future,
@@ -56,9 +57,14 @@ pub const REGISTRY_ACTION_TIMEOUT: Duration = Duration::from_secs(90);
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
-        action::ROLE_ADD | action::ROLE_REMOVE | action::NODE_CONVERGE | action::TOOL_CONVERGE => {
-            ROLE_ACTION_TIMEOUT
-        }
+        action::ROLE_ADD
+        | action::ROLE_REMOVE
+        | action::NODE_CONVERGE
+        | action::TOOL_CONVERGE
+        | action::TOOL_INSTALL
+        | action::TOOL_UPDATE
+        | action::TOOL_REMOVE
+        | action::TOOL_APT_REPOSITORY_ADD => ROLE_ACTION_TIMEOUT,
         action::INSTANCE_DEPLOY => DEPLOY_ACTION_TIMEOUT,
         action::INSTANCE_CREATE
         | action::INSTANCE_DESTROY
@@ -96,7 +102,6 @@ pub mod kind {
     pub const ROLE_REMOVE: &str = "node.role_remove";
     pub const ACTION: &str = "node.action";
     pub const NODE_CONVERGE: &str = "node.converge";
-    pub const FLEET_CONVERGE: &str = "fleet.converge";
     pub const PROCESS_CREATE: &str = "process.create";
     pub const PROCESS_START: &str = "process.start";
     pub const PROCESS_STOP: &str = "process.stop";
@@ -438,6 +443,14 @@ mod tests {
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_CONVERGE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::TOOL_CONVERGE), ROLE_ACTION_TIMEOUT);
+        for kind in [
+            action::TOOL_INSTALL,
+            action::TOOL_UPDATE,
+            action::TOOL_REMOVE,
+            action::TOOL_APT_REPOSITORY_ADD,
+        ] {
+            assert_eq!(action_timeout(kind), ROLE_ACTION_TIMEOUT, "{kind}");
+        }
         assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
         assert_eq!(

@@ -282,6 +282,34 @@ fn named_versions(rows: &[Value], name: &str, version: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The release Tools in place under `tools` (`/opt/<prefix>/tools`): each link in `bin/` that points
+/// into `<package>/<version folder>` names the package, and that folder's `.orbit-version` its
+/// version. A link Orbit did not make is left out.
+pub fn release_versions(tools: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(links) = std::fs::read_dir(tools.join("bin")) else {
+        return out;
+    };
+    for link in links.flatten() {
+        let Ok(target) = std::fs::read_link(link.path()) else {
+            continue;
+        };
+        let Ok(rest) = target.strip_prefix(tools) else {
+            continue;
+        };
+        let mut parts = rest.components();
+        let (Some(package), Some(folder)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let folder = tools.join(package).join(folder);
+        if let Ok(version) = std::fs::read_to_string(folder.join(".orbit-version")) {
+            let package = package.as_os_str().to_string_lossy().into_owned();
+            out.insert(package, version.trim().to_owned());
+        }
+    }
+    out
+}
+
 /// The Tool Managers in scan order.
 pub const MANAGERS: &[&str] = &["apt", "composer", "vp", "brew"];
 
@@ -588,5 +616,27 @@ mod tests {
             "a Vite+ store counts only with its program"
         );
         std::fs::remove_dir_all(&opt).unwrap();
+    }
+
+    #[test]
+    fn release_tools_are_read_from_orbits_links() {
+        let tools = std::env::temp_dir().join(format!("orbit-release-{}", uuid::Uuid::new_v4()));
+        let folder = tools.join("conn-server/1.2.0-ab12");
+        std::fs::create_dir_all(folder.join("bin")).unwrap();
+        std::fs::create_dir_all(tools.join("bin")).unwrap();
+        std::fs::write(folder.join(".orbit-version"), "1.2.0\n").unwrap();
+        std::os::unix::fs::symlink(
+            folder.join("bin/conn-server"),
+            tools.join("bin/conn-server"),
+        )
+        .unwrap();
+        // A link Orbit did not make, into another folder, is left out.
+        std::os::unix::fs::symlink("/usr/bin/true", tools.join("bin/other")).unwrap();
+        assert_eq!(
+            release_versions(&tools),
+            BTreeMap::from([("conn-server".to_owned(), "1.2.0".to_owned())])
+        );
+        assert!(release_versions(&tools.join("missing")).is_empty());
+        std::fs::remove_dir_all(&tools).unwrap();
     }
 }

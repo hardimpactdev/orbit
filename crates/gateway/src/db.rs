@@ -16,6 +16,7 @@ pub mod routes;
 pub mod schedules;
 pub mod secrets;
 pub mod steps;
+pub mod tools;
 pub mod websockets;
 
 pub type Result<T> = laravel::Result<T>;
@@ -100,7 +101,7 @@ pub struct Role {
     pub created_at: DateTime<Utc>,
 }
 
-/// Records a new node with its roles as `pending`. Returns false when the name is taken.
+/// Records a new node with its roles as `pending` and its agent Tool. Returns false when the name is taken.
 pub async fn insert_node(
     name: &str,
     host: &str,
@@ -128,6 +129,13 @@ pub async fn insert_node(
                 .insert()
                 .await?;
         }
+        // Every node has the agent Tool.
+        sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)")?
+        .bind(name)
+        .bind(&now)
+        .insert()
+        .await?;
         Ok(true)
     })
     .await
