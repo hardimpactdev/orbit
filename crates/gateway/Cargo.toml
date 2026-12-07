@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
+orbit-extension = { path = "../extension" }
 anyhow.workspace = true
 laravel-rust.workspace = true
 laravel-database.workspace = true
@@ -27,6 +28,13 @@ nkeys = "0.4"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# Test-only extensions that prove the extension switch.
+orbit-ext-probe = { path = "../ext-probe" }
+orbit-ext-probe-dependent = { path = "../ext-probe-dependent" }
+# Reads the manifests in tests/extension_boundary.rs.
+toml = "0.8"
 
 # The stricter workspace lints are for the crates ported from the old Orbit agent.
 [lints]

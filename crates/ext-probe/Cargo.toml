@@ -1,0 +1,15 @@
+[package]
+name = "orbit-ext-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A test-only extension that proves the extension switch: one route and one MCP tool."
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+laravel-rust.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

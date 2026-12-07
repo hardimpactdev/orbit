@@ -1,0 +1,13 @@
+[package]
+name = "orbit-ext-probe-dependent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A test-only extension that depends on the probe extension."
+
+[dependencies]
+orbit-extension = { path = "../extension" }
+
+[lints]
+workspace = true

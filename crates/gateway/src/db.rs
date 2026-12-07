@@ -9,6 +9,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 pub mod databases;
+pub mod extensions;
 pub mod firewall;
 pub mod instances;
 pub mod node_settings;

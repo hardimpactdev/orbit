@@ -1,0 +1,224 @@
+//! `POST /mcp`: the Gateway's MCP endpoint, stateless JSON-RPC over HTTP behind the bearer token.
+//!
+//! - `initialize` answers the client's protocol version when the Gateway speaks it, else the newest one.
+//! - `tools/list` lists the core tools and the tools of every extension that is on. A disabled extension's tools leave
+//!   the list.
+//! - `tools/call` runs a tool. A disabled extension's tool is refused with 409 `extension.disabled` as an error result;
+//!   an unknown tool is JSON-RPC error -32602. A result carries the API's JSON; an error result carries
+//!   `{"status", "error": {...}}`, the API's error envelope with its HTTP status.
+//! - A notification (no `id`) answers 202 with no body.
+//!
+//! Every tool always registers, whatever the switches say; only the list and the call check them.
+
+use axum::{
+    Json,
+    body::Bytes,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use futures::future::BoxFuture;
+use laravel::routing::Router;
+use orbit_extension::ToolCall;
+use serde_json::{Value, json};
+
+use crate::{
+    api::{ApiError, ApiResult, extensions as ext},
+    db,
+    extensions::registry,
+};
+
+const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+
+pub fn routes(route: &mut Router) {
+    route.post("/mcp", handle);
+}
+
+type CoreCall = fn(Value) -> BoxFuture<'static, ApiResult<Value>>;
+
+enum Call {
+    Core(CoreCall),
+    Extension(ToolCall),
+}
+
+/// One tool in the catalogue, with the extension it belongs to (`None` for core).
+struct Entry {
+    name: &'static str,
+    description: &'static str,
+    input_schema: Value,
+    read_only: bool,
+    extension: Option<&'static str>,
+    call: Call,
+}
+
+fn slug_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"extension": {"type": "string", "description": "The extension's slug."}},
+        "required": ["extension"],
+    })
+}
+
+fn slug_argument(arguments: &Value) -> ApiResult<String> {
+    arguments["extension"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::validation("extension must be a string"))
+}
+
+/// The core tools and every extension's tools, in registration order.
+fn catalogue() -> Vec<Entry> {
+    let mut entries = vec![
+        Entry {
+            name: "extension-list",
+            description: "List every extension with its description, dependencies and switch.",
+            input_schema: json!({"type": "object", "properties": {}}),
+            read_only: true,
+            extension: None,
+            call: Call::Core(|_| Box::pin(ext::list())),
+        },
+        Entry {
+            name: "extension-enable",
+            description: "Turn one extension on. Refuses with extension.dependency_disabled while an extension it depends on is off.",
+            input_schema: slug_schema(),
+            read_only: false,
+            extension: None,
+            call: Call::Core(|arguments| {
+                Box::pin(async move { ext::enable(&slug_argument(&arguments)?).await })
+            }),
+        },
+        Entry {
+            name: "extension-disable",
+            description: "Turn one extension off; its data stays. Refuses with extension.required while an enabled extension depends on it.",
+            input_schema: slug_schema(),
+            read_only: false,
+            extension: None,
+            call: Call::Core(|arguments| {
+                Box::pin(async move { ext::disable(&slug_argument(&arguments)?).await })
+            }),
+        },
+    ];
+    for extension in registry().iter() {
+        entries.extend(extension.tools().into_iter().map(|tool| Entry {
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            read_only: tool.read_only,
+            extension: Some(extension.slug()),
+            call: Call::Extension(tool.call),
+        }));
+    }
+    entries
+}
+
+fn rpc_error(status: StatusCode, id: &Value, code: i64, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})),
+    )
+        .into_response()
+}
+
+fn rpc_result(id: &Value, result: Value) -> Response {
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+fn tool_result(text: String, is_error: bool) -> Value {
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+fn error_result(error: &ApiError) -> Value {
+    let mut body = error.body();
+    body["status"] = json!(error.status().as_u16());
+    tool_result(body.to_string(), true)
+}
+
+async fn handle(body: Bytes) -> Response {
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            &Value::Null,
+            -32700,
+            "Parse error: Invalid JSON was received by the server.",
+        );
+    };
+    let Some(id) = request.get("id").filter(|id| !id.is_null()) else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = &request["params"];
+    match request["method"].as_str().unwrap_or_default() {
+        "initialize" => {
+            let requested = params["protocolVersion"].as_str().unwrap_or_default();
+            let version = SUPPORTED_VERSIONS
+                .iter()
+                .find(|v| **v == requested)
+                .unwrap_or(&SUPPORTED_VERSIONS[0]);
+            rpc_result(
+                id,
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "Orbit Gateway", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            )
+        }
+        "tools/list" => match list().await {
+            Ok(tools) => rpc_result(id, json!({ "tools": tools })),
+            Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
+        },
+        "tools/call" => call(id, params).await,
+        _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
+    }
+}
+
+/// The tools of core and of every extension that is on.
+async fn list() -> ApiResult<Vec<Value>> {
+    let enabled = db::extensions::enabled().await?;
+    Ok(catalogue()
+        .into_iter()
+        .filter(|e| {
+            e.extension
+                .is_none_or(|slug| enabled.iter().any(|on| on == slug))
+        })
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "description": e.description,
+                "inputSchema": e.input_schema,
+                "annotations": {"readOnlyHint": e.read_only},
+            })
+        })
+        .collect())
+}
+
+async fn call(id: &Value, params: &Value) -> Response {
+    let name = params["name"].as_str().unwrap_or_default();
+    let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            id,
+            -32602,
+            &format!(
+                "Tool [{name}] not found. The Gateway's tool list may have changed since this client listed it: list the tools again, or reconnect the MCP server."
+            ),
+        );
+    };
+    if let Some(slug) = entry.extension {
+        match db::extensions::is_enabled(slug).await {
+            Ok(true) => {}
+            Ok(false) => return rpc_result(id, error_result(&ext::disabled(slug))),
+            Err(err) => return rpc_result(id, error_result(&ApiError::from(err))),
+        }
+    }
+    let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+    let outcome = match entry.call {
+        Call::Core(call) => call(arguments).await.map(|data| json!({ "data": data })),
+        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+    };
+    rpc_result(
+        id,
+        match outcome {
+            Ok(body) => tool_result(body.to_string(), false),
+            Err(err) => error_result(&err),
+        },
+    )
+}

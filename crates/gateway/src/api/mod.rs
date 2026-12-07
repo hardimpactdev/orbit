@@ -2,6 +2,7 @@
 
 mod converge;
 pub(crate) mod databases;
+pub(crate) mod extensions;
 mod firewall_rules;
 mod gateway;
 pub(crate) mod instances;
@@ -56,7 +57,9 @@ pub fn routes(route: &mut Router) {
             websockets::routes(route);
             schedules::routes(route);
             tools::routes(route);
+            extensions::routes(route);
         });
+    route.middleware(require_token).group(crate::mcp::routes);
 }
 
 #[middleware]
@@ -176,6 +179,8 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// Fields that say more about the refusal, such as the dependency that is off.
+    details: Option<serde_json::Value>,
 }
 
 impl ApiError {
@@ -184,7 +189,29 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    /// The error with `details` in its envelope.
+    #[must_use]
+    pub fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// The HTTP status the error answers with.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The error's envelope, `{"error": {"code", "message"}}`, with `details` when it has them.
+    pub fn body(&self) -> serde_json::Value {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(details) = &self.details {
+            error["details"] = details.clone();
+        }
+        json!({ "error": error })
     }
 
     /// The error for a status the framework answers with, such as a path no route matches.
@@ -247,13 +274,17 @@ impl From<laravel::Error> for ApiError {
     }
 }
 
+impl From<orbit_extension::Refusal> for ApiError {
+    fn from(refusal: orbit_extension::Refusal) -> Self {
+        let status =
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self::new(status, refusal.code, refusal.message)
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({"error": {"code": self.code, "message": self.message}})),
-        )
-            .into_response()
+        (self.status, Json(self.body())).into_response()
     }
 }
 
