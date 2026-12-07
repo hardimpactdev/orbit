@@ -744,7 +744,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Creates a Project record in SQLite. Returns 201 for a new Project or 200 on an exact retry.",
+        "description": "Creates a Project record in the Gateway. Returns 201 for a new Project or 200 on an exact retry.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1024,7 +1024,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Deletes a Project and its Project processes if the Project has no Instances.",
+        "description": "Deletes a Project, its Project processes, and its setup steps if the Project has no Instances.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"

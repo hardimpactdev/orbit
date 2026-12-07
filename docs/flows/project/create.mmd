@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: project:create
   %% kind: project.create
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,48 +7,44 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
+  participant D as Database<br/>Gateway records
   C->>G: Create a Project<br/>POST /api/v1/projects
   %%> Request:
   %%> - `POST /api/v1/projects` with a bearer token
-  %%> - body: `slug`, `type`, optional `name`, `code`, and either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
+  %%> - body: `slug`, `type`, optional `name` and `code`, plus either repository fields (`repository_url`, `root`, optional `source_access`, `default_branch`) or `node` for `generic`
   Note over G: Authenticate and validate<br/>bearer token · fields
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields and invalid or disallowed fields (`422 validation_failed`)
-  %%> - enforces repository rules for repository types and `node`-only rules for `generic` Projects
-  alt valid request
-    G->>D: Check slug and conflicts<br/>projects · nodes
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
+  %%> - rejects unknown JSON fields, missing required fields, or disallowed fields for the Project `type` (`422 validation_failed`)
+  alt allowed
+    G->>D: Check slug, node, and conflicts<br/>projects · nodes
     %%> What it does:
-    %%> - looks up an existing Project with the same `slug`
-    %%> - if the Project exists with matching creation fields (omitted `code` or `default_branch` matches stored values), treats the call as an idempotent retry
-    %%> - for new Projects: verifies `node` exists (`422 validation_failed`), and checks uniqueness of `node`, `repository_identity`, and `code`
-    %%> - when `code` is omitted, derives a unique three-letter code from `slug` or the first free code from `AAA` to `ZZZ`
+    %%> - checks whether `slug` already exists (an exact match is an idempotent retry; omitted `code` or `default_branch` matches stored values)
+    %%> - for a new Project: checks that `node` exists (`422 validation_failed`) and enforces unique `node`, normalized `repository_identity`, and `code`
+    %%> - derives a unique three-letter `code` from `slug` (or the first free code from `AAA` to `ZZZ`) when omitted
     D-->>G: Lookup result
     alt new Project
-      G->>D: Insert Project row<br/>projects
+      G->>D: Write the record<br/>projects
       %%> What it does:
-      %%> - inserts the new Project record into the Gateway database
+      %%> - inserts the new Project row in one transaction
       %%> Not included:
-      %%> - makes no node contact and starts no Operation
+      %%> - no Git remote read, no node contact, no Operation, no JetStream order
       D-->>G: Saved Project
       G-->>C: 201 Created<br/>data
-      %%> Returns:
-      %%> - HTTP `201 Created` with the created Project record in `data`
+      %%> Result:
+      %%> - the created Project record in `data`
     else idempotent retry
       G-->>C: 200 OK<br/>data
-      %%> Returns:
-      %%> - HTTP `200 OK` with the existing Project record in `data`
+      %%> Result:
+      %%> - the existing Project record in `data`
     else conflict or missing node
-      G--xC: Error reply<br/>409 · 422
+      G--xC: Error reply<br/>409 · 422 · 500
       %%> Errors:
-      %%> - `409 project.identity_conflict` when `slug` exists with different creation fields
-      %%> - `409 project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, or `project.codes_exhausted`
+      %%> - `409 project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, or `project.codes_exhausted`
       %%> - `422 validation_failed` when `node` does not exist
     end
-  else unauthorized or invalid input
-    G--xC: Error reply<br/>401 · 422
+  else refused
+    G--xC: Error reply<br/>401 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized` on missing or invalid bearer token
-    %%> - `422 validation_failed` on missing, invalid, or unknown fields
+    %%> - `401 unauthorized`, `422 validation_failed`, or `500 internal`
   end

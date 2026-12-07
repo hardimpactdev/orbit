@@ -8,18 +8,24 @@ description: "List Projects ordered by name with optional node filter and cursor
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads Projects from SQLite ordered by `name`, then `id`. Makes no node contact and starts no Operation.
+- **Execution**: Reads Projects from the Gateway database ordered by `name`, then `id`. Makes no node contact and starts no Operation.
 - **Filtering**: Pass `node` to return only the generic Project associated with that node name.
-- **Pagination**: Pass `limit` (1 to 200, default 50) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
+- **Pagination**: Pass `limit` (`1` to `200`, default `50`) and the opaque `cursor` from `meta.next_cursor`. `meta.next_cursor` is `null` on the last page.
 
 ## Flow
 
 <div className="flow-at" data-chart="project/list"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Replaced the `node_id` filter and derived `node_name`/`instance_count` fields with the `node` name filter, cursor pagination (`limit`, `cursor`, `meta.next_cursor`), and direct Project records in `orbit-gateway`.
+- Removed the PHP/Rust proxy contrast from the chart notes.
+</Accordion>
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `422` | `validation_failed` | `limit` is outside 1 to 200 or `cursor` is invalid. |
+| `422` | `validation_failed` | `limit` is outside `1` to `200` or `cursor` is invalid. |
 | `500` | `internal` | Internal database error. |

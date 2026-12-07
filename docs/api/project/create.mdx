@@ -8,7 +8,7 @@ description: "Create a Project record in the Gateway."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Stores a Project record in SQLite and returns HTTP `201 Created`. Makes no node contact and starts no Operation. Unknown JSON fields are rejected with `422`.
+- **Execution**: Stores a Project record in the Gateway database and returns HTTP `201 Created`. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`.
 - **Fields and validation**:
   - `slug`: required, 1 to 63 ASCII letters, digits, `-`, or `_`.
   - `type`: required, one of `monorepo`, `laravel-app`, `symfony-app`, `laravel-package`, `node-package`, or `generic`.
@@ -28,6 +28,12 @@ description: "Create a Project record in the Gateway."
 ## Flow
 
 <div className="flow-at" data-chart="project/create"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the remote repository fact read, task settings (`task_check`, `task_workspace_routed`), and `node_id` (replaced by `node` name) to match `orbit-gateway`.
+- Added the idempotent retry branch (`200 OK`) and built conflict error codes (`project.identity_conflict`, `project.node_conflict`, `project.repository_identity_conflict`, `project.code_conflict`, `project.codes_exhausted`).
+</Accordion>
 
 ## Error codes
 

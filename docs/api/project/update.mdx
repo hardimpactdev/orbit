@@ -8,7 +8,7 @@ description: "Update one or more fields on a Project."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Updates the Project record in SQLite and returns HTTP `200 OK` with the updated Project. Makes no node contact and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`.
+- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`.
 - **Rules**:
   - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`). An empty body returns `422` (`project.update_required`).
   - A Project cannot switch `type` between `generic` and a repository type.
@@ -21,6 +21,12 @@ description: "Update one or more fields on a Project."
 ## Flow
 
 <div className="flow-at" data-chart="project/update"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
+- Omitted `engine_composed` and task settings, the remote default-branch read, and Instance source reconciliation; `orbit-gateway` currently updates only the stored Project record by `slug`.
+- Added the built refusal branch (`401`, `404`, `409`, `422`, `500`) including `project.update_required` and `project.code_update_separate`.
+</Accordion>
 
 ## Error codes
 

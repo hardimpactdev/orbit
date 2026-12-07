@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% command: project:destroy
   %% kind: project.destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -6,32 +7,30 @@ sequenceDiagram
   %% lane D icon=database pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
-  participant D as Database<br/>Gateway database
-  C->>G: Destroy a Project<br/>DELETE /api/v1/projects/{project}
+  participant D as Database<br/>Gateway records
+  C->>G: Remove a Project<br/>DELETE /api/v1/projects/{project}
   %%> Request:
   %%> - `DELETE /api/v1/projects/{project}` with a bearer token and Project `slug`
   Note over G: Authenticate request<br/>bearer token
-  %%> Checks:
-  %%> - verifies the bearer token (`401 unauthorized`)
+  %%> Guards:
+  %%> - requires a valid bearer token (`401 unauthorized`)
   G->>D: Load Project and count Instances<br/>projects · instances
-  %%> What it does:
-  %%> - looks up the Project by `slug` (`404 not_found` if missing)
-  %%> - counts remaining Instances for the Project (`409 project.has_instances` if any exist)
+  %%> Checks:
+  %%> - looks up the Project by `slug` (`404 not_found` when absent)
+  %%> - refuses while any Instance remains (`409 project.has_instances`)
   D-->>G: Project row and Instance count
-  alt found and no Instances
-    G->>D: Delete Project row<br/>cascades Project processes
+  alt allowed
+    G->>D: Delete the record<br/>projects · processes · setup steps
     %%> What it does:
-    %%> - deletes the Project and its Project processes by cascade from the Gateway database
+    %%> - deletes the Project and, by cascade, its Project processes and setup steps in one transaction
     %%> Not included:
-    %%> - makes no node contact and starts no Operation
+    %%> - no node contact, no Operation, no JetStream order
     D-->>G: Deleted
-    G-->>C: 200 OK<br/>data
-    %%> Returns:
-    %%> - HTTP `200 OK` with the deleted Project record in `data`
+    G-->>C: 200 Project<br/>data
+    %%> Result:
+    %%> - the deleted Project record in `data`
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409
+    G--xC: Error reply<br/>401 · 404 · 409 · 500
     %%> Errors:
-    %%> - `401 unauthorized` on missing or invalid bearer token
-    %%> - `404 not_found` when no Project has this slug
-    %%> - `409 project.has_instances` when the Project still has one or more Instances
+    %%> - `401 unauthorized`, `404 not_found`, `409 project.has_instances`, or `500 internal`
   end

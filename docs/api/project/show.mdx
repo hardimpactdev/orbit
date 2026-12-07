@@ -8,11 +8,16 @@ description: "Show one Project by slug."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Reads the Project record from SQLite by `slug`. Makes no node contact and starts no Operation.
+- **Execution**: Reads the Project record from the Gateway database by `slug`. Makes no node contact and starts no Operation.
 
 ## Flow
 
 <div className="flow-at" data-chart="project/show"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
+- Removed the PHP/Rust proxy contrast and derived `task_check`/`merge_check` fields; looks up the Project by `slug` in `orbit-gateway`.
+</Accordion>
 
 ## Error codes
 
