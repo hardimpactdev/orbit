@@ -234,12 +234,26 @@ pub async fn node_add_input(node: &str) -> Result<serde_json::Value> {
         .unwrap_or(serde_json::Value::Null))
 }
 
-/// What the Gateway protects on `node`: the ports Orbit keeps open there.
-pub async fn protected(node: &crate::db::Node) -> Result<Vec<crate::firewall::Protected>> {
+/// What the Gateway protects on `node`: the ports Orbit keeps open there, derived from the
+/// Gateway's live configuration, `node.add`'s ports, any adopted Caddy, the node's roles, and
+/// its database servers.
+pub async fn protected(
+    node: &crate::db::Node,
+    gateway: crate::firewall::GatewayPorts,
+) -> Result<Vec<crate::firewall::Protected>> {
     let roles: Vec<String> = node.roles.iter().map(|r| r.role.clone()).collect();
-    let ports = crate::firewall::NodePorts::from_node_add(&node_add_input(&node.name).await?);
+    let mut ports = crate::firewall::NodePorts::from_node_add(&node_add_input(&node.name).await?);
+    ports.adopted_https = crate::db::caddy::get(&node.name)
+        .await?
+        .filter(|a| {
+            a.status == crate::db::caddy::status::ADOPTED
+                || a.status == crate::db::caddy::status::RELOCATED
+        })
+        .and_then(|a| u16::try_from(a.https_port).ok())
+        .filter(|p| *p > 0);
     Ok(crate::firewall::protected(
         &roles,
+        gateway,
         ports,
         &database_ports(&node.name).await?,
     ))

@@ -189,9 +189,10 @@ async fn create(
     let rule = input(&body)?;
     linux(&n)?;
     let kind = create_kind(rule.action);
+    let gateway_ports = state.firewall_ports;
     let admitted = super::transaction(async || {
         not_busy(&node).await?;
-        let protected = fdb::protected(&n).await?;
+        let protected = fdb::protected(&n, gateway_ports).await?;
         if rule.action == "deny"
             && let Some(p) = firewall::guard(&protected, &rule.port)
         {
@@ -364,7 +365,7 @@ async fn list(
         let rules = firewall::ordered(fdb::list(Some(&n.name)).await?);
         entry["rules"] = json!(rules);
         if managed {
-            entry["managed"] = json!(fdb::protected(&n).await?);
+            entry["managed"] = json!(fdb::protected(&n, state.firewall_ports).await?);
         }
         out.push(entry);
     }

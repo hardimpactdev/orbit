@@ -7,7 +7,8 @@ use laravel::Application;
 use serde_json::{Value, json};
 
 use crate::api::tests::{TestState, call, finished, state};
-use crate::db::{self, firewall as fdb};
+use crate::db::{self, caddy as cdb, firewall as fdb};
+use crate::firewall::GatewayPorts;
 use crate::operations;
 
 async fn node(name: &str, roles: &[&str]) {
@@ -102,6 +103,8 @@ async fn create_validates_every_field(app: Application) {
 async fn a_deny_never_covers_a_protected_port(app: Application) {
     let state = state(&app).await;
     node("gw", &["gateway"]).await;
+    node("edge", &["ingress"]).await;
+    node("ws", &["websocket"]).await;
     node("n1", &[]).await;
     for (node, port) in [
         ("gw", "22"),
@@ -109,13 +112,43 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         ("gw", "51820"),
         ("gw", "51819:51821"),
         ("gw", "4222"),
+        ("gw", "8080"),
+        ("gw", "443"),
+        ("edge", "80"),
+        ("edge", "443"),
+        ("edge", "400:500"),
+        ("ws", "80"),
+        ("ws", "443"),
+        ("ws", "8443"),
     ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{node} {port}: {res}"
+        );
         assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
     }
     assert!(fdb::list(None).await.unwrap().is_empty());
-    // The SSH and HTTPS ports node add recorded for the node.
+    // Managed list on ingress includes 80 and 443.
+    let (status, res) = list(&state, "?node=edge&managed=true").await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let managed: Vec<(&str, &str)> = res["data"][0]["managed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap(), m["port"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        managed,
+        [
+            ("ssh", "22"),
+            ("wireguard", "51820"),
+            ("http", "80"),
+            ("https", "443")
+        ]
+    );
+    // The SSH and HTTPS ports node add recorded for the node, plus adopted Caddy on ingress.
     node("web", &["app-dev"]).await;
     operations::record(
         "web",
@@ -129,9 +162,128 @@ async fn a_deny_never_covers_a_protected_port(app: Application) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{port}: {res}");
         assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
     }
-    // NATS is the gateway node's port only.
-    let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "4222"})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    node("adopted", &["ingress"]).await;
+    operations::record(
+        "adopted",
+        "node.add",
+        json!({"http_port": 8480, "https_port": 8443}),
+    )
+    .await
+    .unwrap();
+    cdb::record_adopted(
+        "adopted",
+        &json!({"unit": "caddy.service", "caddyfile": "", "sha256": "abc", "backup": "b1", "backup_path": "/tmp/b1", "sites": [], "certificates": []}),
+        &json!({"storage": "/var/lib/caddy", "https_port": 443, "preamble": "", "sha256": "abc"}),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for port in ["8480", "8443", "443"] {
+        let (status, res) =
+            create(&state, "adopted", json!({"action": "deny", "port": port})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "adopted {port}: {res}"
+        );
+        assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    }
+    // NATS and the Gateway API are the gateway node's ports only.
+    for port in ["4222", "8080"] {
+        let (status, res) = create(&state, "n1", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{port}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
+}
+
+fn standing_gateway_app() -> Application {
+    crate::app::testing_with(|s| {
+        s.firewall_ports = GatewayPorts::from_config(
+            "10.44.0.7:8452",
+            "nats://10.44.0.7:4252",
+            "nats://10.44.0.7:4252",
+            Some("wss://gateway.omega:4223"),
+            51821,
+        );
+    })
+}
+
+#[laravel::test(app = standing_gateway_app)]
+async fn protected_ports_follow_configured_nats_api_and_wireguard_ports(app: Application) {
+    let state = state(&app).await;
+    node("gw", &["gateway"]).await;
+    node("hub", &["vpn"]).await;
+    node("n1", &[]).await;
+
+    // On the gateway node, the configured NATS (4252), API (8452), realtime WS (4223),
+    // HTTPS (443), and WireGuard (51821) ports — and ranges covering them — are refused.
+    for port in [
+        "4252",
+        "4000:5000",
+        "8452",
+        "8400:8500",
+        "4223",
+        "443",
+        "51821",
+        "51800:51900",
+    ] {
+        let (status, res) = create(&state, "gw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "gw {port}: {res}");
+        assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    }
+    // The managed=true list exposes the exact same configured ports.
+    let (status, res) = list(&state, "?node=gw&managed=true").await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let managed: Vec<(&str, &str)> = res["data"][0]["managed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap(), m["port"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        managed,
+        [
+            ("ssh", "22"),
+            ("wireguard", "51821"),
+            ("gateway-https", "443"),
+            ("gateway-api", "8452"),
+            ("nats", "4252"),
+            ("nats-ws", "4223"),
+        ]
+    );
+    // The vpn hub uses the configured WireGuard port and DNS (53).
+    let (status, res) = list(&state, "?node=hub&managed=true").await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let hub_managed: Vec<(&str, &str)> = res["data"][0]["managed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap(), m["port"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        hub_managed,
+        [
+            ("ssh", "22"),
+            ("wireguard", "51821"),
+            ("wireguard-hub", "51821"),
+            ("private-dns", "53"),
+        ]
+    );
+    // The old hard-coded defaults (4222, 8080, 51820) are no longer protected on gw.
+    for port in ["4222", "8080", "51820"] {
+        let (status, res) = create(&state, "gw", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "gw {port}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
+    // On a plain node, WireGuard (51821) is still protected, while gateway ports (4252, 8452) are not.
+    let (status, res) = create(&state, "n1", json!({"action": "deny", "port": "51821"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "firewall_rule.protected_port");
+    for port in ["4252", "8452"] {
+        let (status, res) = create(&state, "n1", json!({"action": "deny", "port": port})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "n1 {port}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -365,7 +517,10 @@ async fn list_groups_rules_by_node_in_table_order_with_their_drift(app: Applicat
         .iter()
         .map(|m| m["name"].as_str().unwrap())
         .collect();
-    assert_eq!(managed, ["ssh", "wireguard", "nats"]);
+    assert_eq!(
+        managed,
+        ["ssh", "wireguard", "gateway-https", "gateway-api", "nats"]
+    );
     assert_eq!(res["data"][0]["agent"]["state"], "not_seen");
     assert_eq!(res["data"][0]["live"]["possibly_outdated"], true);
     assert_eq!(res["data"][0]["live"]["error_code"], "node.offline");

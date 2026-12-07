@@ -49,6 +49,8 @@ pub struct Config {
     pub gateway_url: String,
     /// `ORBIT_GITHUB_API_URL`: GitHub's REST API, `https://api.github.com` unless set.
     pub github_api: String,
+    /// `ORBIT_WIREGUARD_PORT`: the UDP port WireGuard tunnels and the VPN hub listen on (default 51820).
+    pub wireguard_port: u16,
 }
 
 /// `ORBIT_NATS_SEED`, required: the Gateway's NATS user and the auth callout's issuer.
@@ -104,6 +106,12 @@ impl Config {
                 .filter(|u| !u.is_empty()),
             gateway_url: var("ORBIT_GATEWAY_URL", &format!("http://{listen}")),
             github_api: var("ORBIT_GITHUB_API_URL", github::DEFAULT_API),
+            wireguard_port: var(
+                "ORBIT_WIREGUARD_PORT",
+                &firewall::DEFAULT_WIREGUARD_PORT.to_string(),
+            )
+            .parse()
+            .context("ORBIT_WIREGUARD_PORT must be a port number from 1 to 65535")?,
         })
     }
 
@@ -155,6 +163,24 @@ impl Config {
             api::routes::valid_upstream(&self.gateway_url),
             "ORBIT_GATEWAY_URL must be an http:// or https:// origin such as http://10.6.0.1:8080"
         );
+        anyhow::ensure!(
+            firewall::url_port(&self.nats_url).is_some(),
+            "ORBIT_NATS_URL must have a valid host and port"
+        );
+        anyhow::ensure!(
+            firewall::url_port(&self.bootstrap.agent_nats_url).is_some(),
+            "ORBIT_AGENT_NATS_URL must have a valid host and port"
+        );
+        if let Some(url) = &self.realtime_url {
+            anyhow::ensure!(
+                firewall::url_port(url).is_some(),
+                "ORBIT_REALTIME_URL must have a valid host and port"
+            );
+        }
+        anyhow::ensure!(
+            self.wireguard_port > 0,
+            "ORBIT_WIREGUARD_PORT must be a port number from 1 to 65535"
+        );
         Ok(())
     }
 }
@@ -193,6 +219,9 @@ pub struct AppState {
     pub log_streams: logs::Streams,
     /// GitHub's REST API (`ORBIT_GITHUB_API_URL`).
     pub github_api: Arc<str>,
+    /// The Gateway's own configured ports (API listen, NATS, NATS WebSocket, WireGuard),
+    /// used by both the firewall protected-port guard and the `managed=true` list.
+    pub firewall_ports: firewall::GatewayPorts,
 }
 
 impl AppState {
@@ -226,6 +255,13 @@ impl AppState {
             gateway_url: config.gateway_url.trim_end_matches('/').into(),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
+            firewall_ports: firewall::GatewayPorts::from_config(
+                &config.listen,
+                &config.nats_url,
+                &config.bootstrap.agent_nats_url,
+                config.realtime_url.as_deref(),
+                config.wireguard_port,
+            ),
         })
     }
 }
@@ -267,6 +303,7 @@ impl AppState {
             gateway_url: "http://10.0.0.1:8080".into(),
             log_streams: logs::Streams::default(),
             github_api: github::DEFAULT_API.into(),
+            firewall_ports: firewall::GatewayPorts::default(),
         }
     }
 }

@@ -8,9 +8,10 @@
 //! - [`error`]: the agent's `firewall.*` codes as the API's `firewall_rule.*` codes.
 //!
 //! Ported from the old Rust Gateway (`firewall.rs`: `validated`, `normalize_port`, `normalize_source`, `within`;
-//! `firewall_deny.rs`: `guard`, `overlaps`; `firewall_policy.rs`: `order`, `overlap`, `contains`) and Orbit's
-//! `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts` and `FirewallRuleOrder`, all on branch
-//! `feat/gateway-rust-migration` (`e3644ad`) of hardimpactdev/orbit.
+//! `firewall_deny.rs`: `guard`, `overlaps`; `firewall_policy.rs`: `order`, `overlap`, `contains`; `firewall_desired.rs`:
+//! `protected`) and Orbit's `FirewallPort`, `FirewallSource`, `FirewallProtectedPorts`, `FirewallRuleOrder` and
+//! `NodeFirewallRuleCatalog::ownedByRole`, on `main` and branch `feat/gateway-rust-migration` (`e3644ad`) of
+//! hardimpactdev/orbit.
 
 use std::net::IpAddr;
 
@@ -121,17 +122,127 @@ fn entry(name: &'static str, role: Option<&str>, port: u16, protocol: &'static s
     }
 }
 
-/// The NATS client port on the gateway node, which every agent connects to.
-pub const NATS_PORT: u16 = 4222;
-/// The WireGuard port: every node's tunnel and the vpn node's hub.
-pub const WIREGUARD_PORT: u16 = 51820;
+/// The default NATS client port when `ORBIT_NATS_URL` omits one.
+pub const DEFAULT_NATS_PORT: u16 = 4222;
+/// The default Gateway HTTP API listen port when `ORBIT_LISTEN` is not set.
+pub const DEFAULT_API_PORT: u16 = 8080;
+/// The default WireGuard port when `ORBIT_WIREGUARD_PORT` is not set.
+pub const DEFAULT_WIREGUARD_PORT: u16 = 51820;
 
-/// The ports node add recorded for a node: its SSH port and the ports Caddy serves HTTP and HTTPS on.
+fn parse_nonzero_port(text: &str) -> Option<u16> {
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse::<u16>().ok())
+        .flatten()
+        .filter(|p| *p > 0)
+}
+
+/// Extracts the TCP port from a URL such as `nats://10.44.0.7:4252`, `wss://gateway.omega:4223`,
+/// `nats://[::1]:4252`, or bare `10.44.0.7:4252`. When the URL omits a port, returns the scheme's
+/// default (`4222` for `nats`, `tls` or no scheme; `443` for `wss`/`https`; `80` for `ws`/`http`).
+/// Returns `None` for an empty host, unbracketed IPv6, or a port outside `1..=65535`.
+pub fn url_port(url: &str) -> Option<u16> {
+    let first = url.trim().split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match first.split_once("://") {
+        Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
+        None => (None, first),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return None;
+    }
+    let default_port = match scheme.as_deref() {
+        None | Some("nats" | "tls") => Some(DEFAULT_NATS_PORT),
+        Some("wss" | "https") => Some(443),
+        Some("ws" | "http") => Some(80),
+        Some(_) => None,
+    };
+    if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let (host, tail) = after_bracket.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return default_port;
+        }
+        return parse_nonzero_port(tail.strip_prefix(':')?);
+    }
+    match hostport.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => parse_nonzero_port(port),
+        Some(_) => None,
+        None => default_port,
+    }
+}
+
+/// The ports derived from the Gateway's live configuration:
+/// - `api`: the Gateway HTTP API listen port from `ORBIT_LISTEN` (`0` when ephemeral/unset),
+/// - `nats`: the NATS client port from `ORBIT_NATS_URL`,
+/// - `agent_nats`: the NATS port from `ORBIT_AGENT_NATS_URL` when it differs from `nats`,
+/// - `nats_ws`: the NATS WebSocket port from `ORBIT_REALTIME_URL` when configured,
+/// - `wireguard`: the WireGuard tunnel and hub port from `ORBIT_WIREGUARD_PORT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayPorts {
+    pub api: u16,
+    pub nats: u16,
+    pub agent_nats: Option<u16>,
+    pub nats_ws: Option<u16>,
+    pub wireguard: u16,
+}
+
+impl Default for GatewayPorts {
+    fn default() -> Self {
+        Self {
+            api: DEFAULT_API_PORT,
+            nats: DEFAULT_NATS_PORT,
+            agent_nats: None,
+            nats_ws: None,
+            wireguard: DEFAULT_WIREGUARD_PORT,
+        }
+    }
+}
+
+impl GatewayPorts {
+    /// Derives the Gateway's protected ports from `ORBIT_LISTEN`, `ORBIT_NATS_URL`,
+    /// `ORBIT_AGENT_NATS_URL`, `ORBIT_REALTIME_URL` and `ORBIT_WIREGUARD_PORT`.
+    pub fn from_config(
+        listen: &str,
+        nats_url: &str,
+        agent_nats_url: &str,
+        realtime_url: Option<&str>,
+        wireguard_port: u16,
+    ) -> Self {
+        let api = crate::app::listen_address(listen)
+            .map(|(_, port)| port)
+            .unwrap_or(DEFAULT_API_PORT);
+        let nats = url_port(nats_url).unwrap_or(DEFAULT_NATS_PORT);
+        let agent_nats = url_port(agent_nats_url).filter(|&p| p != nats);
+        let nats_ws = realtime_url.and_then(url_port);
+        let wireguard = if wireguard_port > 0 {
+            wireguard_port
+        } else {
+            DEFAULT_WIREGUARD_PORT
+        };
+        Self {
+            api,
+            nats,
+            agent_nats,
+            nats_ws,
+            wireguard,
+        }
+    }
+}
+
+/// The ports node add recorded for a node: its SSH port, the ports Caddy serves HTTP and HTTPS on,
+/// and the HTTPS port of any adopted Caddy on the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodePorts {
     pub ssh: u16,
     pub http: u16,
     pub https: u16,
+    pub adopted_https: Option<u16>,
 }
 
 impl Default for NodePorts {
@@ -140,6 +251,7 @@ impl Default for NodePorts {
             ssh: 22,
             http: 80,
             https: 443,
+            adopted_https: None,
         }
     }
 }
@@ -159,40 +271,110 @@ impl NodePorts {
             ssh: port("ssh_port", d.ssh),
             http: port("http_port", d.http),
             https: port("https_port", d.https),
+            adopted_https: None,
         }
     }
 }
 
-/// The ports Orbit keeps open on a node with these roles: SSH (22, and the node's own SSH port) and WireGuard
-/// everywhere, NATS on the gateway node, the hub and private DNS on the vpn node, Caddy's HTTP and HTTPS ports where a
-/// role serves sites, and each database server's published port.
-pub fn protected(roles: &[String], ports: NodePorts, database_ports: &[u16]) -> Vec<Protected> {
+/// The ports owned by one role on a node, ported from Orbit's `NodeFirewallRuleCatalog::ownedByRole`
+/// and Omega's Gateway and role configuration.
+fn owned_by_role(
+    role: &str,
+    gateway: GatewayPorts,
+    ports: NodePorts,
+    database_ports: &[u16],
+) -> Vec<Protected> {
+    let r = Some(role);
+    match role {
+        "gateway" => {
+            let mut out = vec![entry("gateway-https", r, 443, "tcp")];
+            if gateway.api > 0 && gateway.api != 443 {
+                out.push(entry("gateway-api", r, gateway.api, "tcp"));
+            }
+            out.push(entry("nats", r, gateway.nats, "tcp"));
+            if let Some(port) = gateway.agent_nats {
+                out.push(entry("nats-agent", r, port, "tcp"));
+            }
+            if let Some(port) = gateway.nats_ws
+                && port != gateway.nats
+                && Some(port) != gateway.agent_nats
+                && port != gateway.api
+                && port != 443
+            {
+                out.push(entry("nats-ws", r, port, "tcp"));
+            }
+            out
+        }
+        "vpn" => vec![
+            entry("wireguard-hub", r, gateway.wireguard, "udp"),
+            entry("private-dns", r, 53, "any"),
+        ],
+        // Orbit's `NodeFirewallRuleCatalog::ownedByRole` (`firewall_desired.rs::ingress_rules`):
+        // ingress always owns 80 and 443, plus any non-default Caddy ports from `node.add`.
+        "ingress" => {
+            let mut out = vec![entry("http", r, 80, "tcp"), entry("https", r, 443, "tcp")];
+            if ports.http != 80 {
+                out.push(entry("http", r, ports.http, "tcp"));
+            }
+            if ports.https != 443 {
+                out.push(entry("https", r, ports.https, "tcp"));
+            }
+            out
+        }
+        "app-dev" | "app-prod" => vec![
+            entry("http", r, ports.http, "tcp"),
+            entry("https", r, ports.https, "tcp"),
+        ],
+        "websocket" => {
+            let mut out = vec![
+                entry("http", r, ports.http, "tcp"),
+                entry("https", r, ports.https, "tcp"),
+            ];
+            let reverb = crate::operations::attach::REVERB_PORT;
+            if ports.https != reverb {
+                out.push(entry("reverb", r, reverb, "tcp"));
+            }
+            out
+        }
+        "database" => database_ports
+            .iter()
+            .map(|p| entry("database-server", r, *p, "tcp"))
+            .collect(),
+        // Orbit's `NodeFirewallRuleCatalog::forRole` (`RouterLanIngressPolicy::Families`).
+        "router" => vec![
+            entry("router-https", r, 443, "tcp"),
+            entry("router-dns", r, 53, "any"),
+        ],
+        // Orbit's `NodeFirewallRuleCatalog::forRole` (`orbit:analytics-https`).
+        "analytics" => vec![entry("analytics-https", r, 443, "tcp")],
+        _ => Vec::new(),
+    }
+}
+
+/// The ports Orbit keeps open on a node with these roles, used by both the deny guard and the
+/// `managed=true` list: SSH (22 and the node's own SSH port) and WireGuard everywhere, every role's
+/// owned ports (from the Gateway's live configuration and `NodeFirewallRuleCatalog::ownedByRole`),
+/// any adopted Caddy's HTTPS port, and each database server's published port.
+pub fn protected(
+    roles: &[String],
+    gateway: GatewayPorts,
+    ports: NodePorts,
+    database_ports: &[u16],
+) -> Vec<Protected> {
     let mut out = vec![entry("ssh", None, 22, "tcp")];
     if ports.ssh != 22 {
         out.push(entry("ssh", None, ports.ssh, "tcp"));
     }
-    out.push(entry("wireguard", None, WIREGUARD_PORT, "udp"));
+    out.push(entry("wireguard", None, gateway.wireguard, "udp"));
     for role in roles {
-        let r = Some(role.as_str());
-        match role.as_str() {
-            "gateway" => out.push(entry("nats", r, NATS_PORT, "tcp")),
-            "vpn" => {
-                out.push(entry("wireguard-hub", r, WIREGUARD_PORT, "udp"));
-                out.push(entry("private-dns", r, 53, "any"));
-            }
-            "app-dev" | "app-prod" | "websocket" => {
-                out.push(entry("http", r, ports.http, "tcp"));
-                out.push(entry("https", r, ports.https, "tcp"));
-            }
-            "database" => {
-                out.extend(
-                    database_ports
-                        .iter()
-                        .map(|p| entry("database-server", r, *p, "tcp")),
-                );
-            }
-            _ => {}
-        }
+        out.extend(owned_by_role(role, gateway, ports, database_ports));
+    }
+    if let Some(adopted) = ports.adopted_https
+        && !out
+            .iter()
+            .any(|e| e.port == adopted.to_string() && matches!(e.protocol, "tcp" | "any"))
+    {
+        out.push(entry("adopted-https", None, adopted, "tcp"));
     }
     out
 }
@@ -490,9 +672,75 @@ mod tests {
     }
 
     #[test]
+    fn url_port_extracts_explicit_and_default_ports() {
+        assert_eq!(url_port("nats://10.44.0.7:4252"), Some(4252));
+        assert_eq!(url_port("nats://127.0.0.1:4222"), Some(4222));
+        assert_eq!(url_port("nats://10.44.0.7"), Some(4222));
+        assert_eq!(url_port("tls://gateway.omega:4252"), Some(4252));
+        assert_eq!(url_port("tls://gateway.omega"), Some(4222));
+        assert_eq!(url_port("nats://[::1]:4252"), Some(4252));
+        assert_eq!(url_port("nats://[::1]"), Some(4222));
+        assert_eq!(url_port("nats://user:pw@10.44.0.7:4252/path"), Some(4252));
+        assert_eq!(url_port("wss://gateway.omega:4223"), Some(4223));
+        assert_eq!(url_port("wss://gateway.omega"), Some(443));
+        assert_eq!(url_port("ws://gateway.omega"), Some(80));
+        assert_eq!(url_port("10.44.0.7:4252"), Some(4252));
+        assert_eq!(
+            url_port("nats://10.44.0.7:4252,nats://10.44.0.8:4253"),
+            Some(4252)
+        );
+        for bad in [
+            "",
+            "nats://10.44.0.7:0",
+            "nats://10.44.0.7:99999",
+            "nats://10.44.0.7:abc",
+            "::1",
+            "nats://:4222",
+        ] {
+            assert_eq!(url_port(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn gateway_ports_follow_live_configuration() {
+        let standing = GatewayPorts::from_config(
+            "10.44.0.7:8452",
+            "nats://10.44.0.7:4252",
+            "nats://10.44.0.7:4252",
+            Some("wss://gateway.omega:4223"),
+            51821,
+        );
+        assert_eq!(
+            standing,
+            GatewayPorts {
+                api: 8452,
+                nats: 4252,
+                agent_nats: None,
+                nats_ws: Some(4223),
+                wireguard: 51821,
+            }
+        );
+        let p = protected(&["gateway".into()], standing, NodePorts::default(), &[]);
+        let hit = |port: &str| guard(&p, port).map(|e| (e.name, e.port.as_str()));
+        assert_eq!(hit("4252"), Some(("nats", "4252")));
+        assert_eq!(hit("4000:5000"), Some(("nats", "4252")));
+        assert_eq!(hit("8452"), Some(("gateway-api", "8452")));
+        assert_eq!(hit("8400:8500"), Some(("gateway-api", "8452")));
+        assert_eq!(hit("4223"), Some(("nats-ws", "4223")));
+        assert_eq!(hit("443"), Some(("gateway-https", "443")));
+        assert_eq!(hit("51821"), Some(("wireguard", "51821")));
+        // The old hard-coded defaults are not protected once configured elsewhere.
+        assert_eq!(hit("4222"), None);
+        assert_eq!(hit("8080"), None);
+        assert_eq!(hit("51820"), None);
+    }
+
+    #[test]
     fn a_deny_never_covers_ssh_wireguard_nats_or_a_role_port() {
+        let gw = GatewayPorts::default();
         let p = protected(
             &["gateway".into(), "app-dev".into(), "database".into()],
+            gw,
             NodePorts::default(),
             &[15432],
         );
@@ -500,32 +748,67 @@ mod tests {
         assert_eq!(hit("22"), Some("ssh"));
         assert_eq!(hit("20:30"), Some("ssh"));
         assert_eq!(hit("51820"), Some("wireguard"));
+        assert_eq!(hit("8080"), Some("gateway-api"));
         assert_eq!(hit("4222"), Some("nats"));
-        assert_eq!(hit("443"), Some("https"));
+        assert_eq!(hit("443"), Some("gateway-https"));
+        assert_eq!(hit("80"), Some("http"));
         assert_eq!(hit("15000:16000"), Some("database-server"));
         assert_eq!(hit("1:65535"), Some("ssh"));
         assert_eq!(hit("8443"), None);
-        // NATS is protected only where the gateway role is.
+        // NATS and the Gateway API are protected only where the gateway role is.
         assert_eq!(
-            guard(&protected(&[], NodePorts::default(), &[]), "4222"),
+            guard(&protected(&[], gw, NodePorts::default(), &[]), "4222"),
             None
         );
-        // The node's own SSH, HTTP and HTTPS ports, as node add recorded them.
-        let ports = NodePorts::from_node_add(
+        assert_eq!(
+            guard(&protected(&[], gw, NodePorts::default(), &[]), "8080"),
+            None
+        );
+        // Ingress owns HTTP (80) and HTTPS (443), and adopted Caddy HTTPS when distinct.
+        let p = protected(&["ingress".into()], gw, NodePorts::default(), &[]);
+        assert_eq!(guard(&p, "80").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&p, "443").map(|e| e.name), Some("https"));
+        assert_eq!(guard(&p, "400:500").map(|e| e.name), Some("https"));
+        // Websocket owns HTTP, HTTPS and Reverb's private listener (8443).
+        let p = protected(&["websocket".into()], gw, NodePorts::default(), &[]);
+        assert_eq!(guard(&p, "8443").map(|e| e.name), Some("reverb"));
+        // Router and analytics roles carry Orbit's owned ports.
+        let p = protected(&["router".into()], gw, NodePorts::default(), &[]);
+        assert_eq!(guard(&p, "443").map(|e| e.name), Some("router-https"));
+        assert_eq!(guard(&p, "53").map(|e| e.name), Some("router-dns"));
+        let p = protected(&["analytics".into()], gw, NodePorts::default(), &[]);
+        assert_eq!(guard(&p, "443").map(|e| e.name), Some("analytics-https"));
+        // The node's own SSH, HTTP and HTTPS ports, as node add recorded them, plus adopted Caddy.
+        let mut ports = NodePorts::from_node_add(
             &json!({"ssh_port": 2222, "http_port": 8480, "https_port": 8443}),
         );
-        let p = protected(&["app-dev".into()], ports, &[]);
+        let p = protected(&["app-dev".into()], gw, ports, &[]);
         assert_eq!(guard(&p, "2222").map(|e| e.name), Some("ssh"));
         assert_eq!(guard(&p, "8443").map(|e| e.name), Some("https"));
         assert_eq!(guard(&p, "8480").map(|e| e.name), Some("http"));
         assert_eq!(guard(&p, "443"), None);
+        // Ingress always owns 80 and 443 (firewall_desired.rs::ingress_rules), even with custom node.add ports.
+        let p = protected(&["ingress".into()], gw, ports, &[]);
+        assert_eq!(guard(&p, "80").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&p, "443").map(|e| e.name), Some("https"));
+        assert_eq!(guard(&p, "8480").map(|e| e.name), Some("http"));
+        assert_eq!(guard(&p, "8443").map(|e| e.name), Some("https"));
+        // An adopted Caddy on another HTTPS port is also protected on any node.
+        ports.adopted_https = Some(9443);
+        let p = protected(&["ingress".into()], gw, ports, &[]);
+        assert_eq!(guard(&p, "9443").map(|e| e.name), Some("adopted-https"));
         assert_eq!(NodePorts::from_node_add(&json!({})), NodePorts::default());
         assert!(overlaps("ssh", "8443"));
     }
 
     #[test]
     fn an_allow_inside_orbits_own_access_repeats_it() {
-        let p = protected(&["app-dev".into()], NodePorts::default(), &[]);
+        let p = protected(
+            &["app-dev".into()],
+            GatewayPorts::default(),
+            NodePorts::default(),
+            &[],
+        );
         assert!(repeats(&p, "443"));
         assert!(repeats(&p, "22"));
         assert!(!repeats(&p, "442:443"));
