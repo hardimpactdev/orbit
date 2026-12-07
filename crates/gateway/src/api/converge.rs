@@ -4,8 +4,11 @@
 //! Both admit from recorded state only (no live preflight), hold the target nodes and start one
 //! `node.converge` Operation that converges every target at once ([`crate::operations::converge`]).
 
-use axum::{body::Bytes, extract::Path, response::Response};
+use std::collections::HashMap;
+
+use axum::{body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::{container::Inject, routing::Router};
+use orbit_proto::is_singleton_role;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -63,8 +66,13 @@ fn validate_scope(node: &db::Node, scope: Option<&[String]>) -> ApiResult<()> {
 }
 
 /// What converging `node` would converge: its assigned roles and its Tools, or only the roles in
-/// `scope` when given.
-fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
+/// `scope` when given. Refuses converging any singleton role already held by another node
+/// (`422 node.role_conflict`, matching Orbit's `RoleAssignmentException`).
+async fn admit(
+    node: &db::Node,
+    scope: Option<&[String]>,
+    batch_singletons: &mut HashMap<String, String>,
+) -> ApiResult<Target> {
     if let Some(r) = node
         .roles
         .iter()
@@ -75,7 +83,28 @@ fn admit(node: &db::Node, scope: Option<&[String]>) -> ApiResult<Target> {
             format!("role {} on node {} is changing", r.role, node.name),
         ));
     }
-    Ok(Target::of(node, scope))
+    let target = Target::of(node, scope);
+    for (role, _) in &target.roles {
+        if !is_singleton_role(role) {
+            continue;
+        }
+        if let Some(holder) = db::other_role_holder(role, &node.name).await? {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.role_conflict",
+                format!("Role [{role}] is already assigned to node [{holder}]."),
+            ));
+        }
+        if let Some(holder) = batch_singletons.get(role) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.role_conflict",
+                format!("Role [{role}] is already assigned to node [{holder}]."),
+            ));
+        }
+        batch_singletons.insert(role.clone(), node.name.clone());
+    }
+    Ok(target)
 }
 
 async fn start(
@@ -90,13 +119,14 @@ async fn start(
     let claim = claim_node_operation(state, &names)?;
     let (op, targets) = super::transaction(async || {
         let mut targets = Vec::with_capacity(names.len());
+        let mut batch_singletons = HashMap::new();
         for name in &names {
             ensure_no_running_node_operation(name).await?;
             let n = db::get_node(name)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?;
             validate_scope(&n, scope.as_deref())?;
-            targets.push(admit(&n, scope.as_deref())?);
+            targets.push(admit(&n, scope.as_deref(), &mut batch_singletons).await?);
         }
         let op = operations::record(op_node, op_kind, input.clone()).await?;
         Ok((op, targets))
@@ -422,10 +452,10 @@ mod tests {
     async fn converging_many_nodes_skips_matching_nodes_and_reports_each(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active")]).await;
-        node("n2", &[("websocket", "active"), ("database", "active")]).await;
+        node("n2", &[("app-dev", "active"), ("database", "active")]).await;
         node("n3", &[("database", "active")]).await;
         report(&state, "n1", &[("websocket", true)]);
-        report(&state, "n2", &[("websocket", true), ("database", true)]);
+        report(&state, "n2", &[("app-dev", true), ("database", true)]);
 
         let (status, body) = post(
             &state,
@@ -455,5 +485,149 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
+    /// (`vpn`, `gateway`, `websocket`) while another node holds it (`db::other_role_holder`), with
+    /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
+    #[laravel::test(app = crate::app::testing)]
+    async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
+        let state = state(&app).await;
+        for singleton in ["vpn", "gateway", "websocket"] {
+            let first = format!("{singleton}-1");
+            let second = format!("{singleton}-2");
+            // `first` failed without checking in; `second` holds the active singleton.
+            node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
+            node(&second, &[(singleton, "active")]).await;
+            report(&state, &first, &[(singleton, true), ("app-dev", true)]);
+            report(&state, &second, &[(singleton, true)]);
+
+            // Single-node converge on `first` refuses with 422 node.role_conflict.
+            let (status, body) =
+                post(&state, &format!("/api/v1/nodes/{first}/converge"), None).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{singleton}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "node.role_conflict");
+            assert_eq!(
+                body["error"]["message"],
+                format!("Role [{singleton}] is already assigned to node [{second}].")
+            );
+            assert_eq!(
+                db::get_role(&first, singleton)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+
+            // Fleet converge including `first` also refuses with 422 node.role_conflict.
+            let (status, body) = post(
+                &state,
+                "/api/v1/nodes/converge",
+                Some(json!({"nodes": [&first, &second]})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{singleton}: {body}"
+            );
+            assert_eq!(body["error"]["code"], "node.role_conflict");
+            assert_eq!(
+                db::get_role(&first, singleton)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+
+            // Converging `second` (the active holder) still succeeds while `first` never checked in.
+            let (status, body) =
+                post(&state, &format!("/api/v1/nodes/{second}/converge"), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{singleton}: {body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{singleton}: {done}");
+
+            // Scoping `first` away from the conflicting singleton role still succeeds.
+            let (status, body) = post(
+                &state,
+                &format!("/api/v1/nodes/{first}/converge"),
+                Some(json!({"roles": ["app-dev"]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{singleton}: {body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{singleton}: {done}");
+            assert_eq!(
+                db::get_role(&first, singleton)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+
+            // Even if a converge job already started or resumed (bypassing admission) and `first`
+            // reports the singleton in sync, execution refuses with `node.role_conflict` and never
+            // promotes `first`'s failed role to active.
+            let target = crate::operations::converge::Target::of(
+                &db::get_node(&first).await.unwrap().unwrap(),
+                None,
+            );
+            let claim = state
+                .node_locks
+                .claim(std::slice::from_ref(&first))
+                .unwrap();
+            let err = crate::operations::converge::run(
+                (*state).clone(),
+                vec![target],
+                false,
+                false,
+                claim,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("node.role_conflict")
+                    && err.contains(&format!(
+                        "Role [{singleton}] is already assigned to node [{second}]."
+                    )),
+                "{singleton}: {err}"
+            );
+            assert_eq!(
+                db::get_role(&first, singleton)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn fleet_converge_refuses_duplicate_singleton_within_one_batch(app: Application) {
+        let state = state(&app).await;
+        // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
+        // converging both in one batch must refuse with `node.role_conflict`.
+        node("dup-a", &[("vpn", "failed")]).await;
+        node("dup-b", &[("vpn", "failed")]).await;
+        let (status, body) = post(
+            &state,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": ["dup-a", "dup-b"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "node.role_conflict");
+        assert_eq!(
+            body["error"]["message"],
+            "Role [vpn] is already assigned to node [dup-a]."
+        );
     }
 }

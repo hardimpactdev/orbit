@@ -149,7 +149,7 @@ struct Request {
 }
 
 /// The claims of a JWT, unverified: only `nats-server` publishes on the request subject.
-fn claims(jwt: &[u8]) -> Option<Value> {
+pub(crate) fn claims(jwt: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(jwt).ok()?;
     let mut parts = text.split('.');
     let (_, body, _) = (parts.next()?, parts.next()?, parts.next()?);
@@ -236,6 +236,41 @@ impl Keys {
         )
     }
 
+    /// Tests: simulates `nats-server` asking the Gateway's auth callout to authorize a node
+    /// connecting with `seed` against the live SQLite database (`db::node_by_nats_key`), returning
+    /// the decoded authorization response claims.
+    #[cfg(test)]
+    pub(crate) async fn test_authorize_seed(&self, prefix: &str, token: &str, seed: &str) -> Value {
+        let node = KeyPair::from_seed(seed).expect("valid node nkey seed");
+        let server = KeyPair::new_server();
+        let nonce = "test-nonce";
+        let sig = URL_SAFE_NO_PAD.encode(node.sign(nonce.as_bytes()).expect("sign nonce"));
+        let req = jwt(
+            &server,
+            json!({"nats": {
+                "server_id": {"name": "s", "host": "h", "id": "NSERVER"},
+                "user_nkey": "UCONNECTION",
+                "client_info": {"host": "10.0.0.2", "id": 7, "kind": "Client", "type": "nats", "nonce": nonce},
+                "connect_opts": {
+                    "protocol": 1,
+                    "nkey": node.public_key(),
+                    "sig": sig,
+                },
+            }}),
+        );
+        let response = authorize(
+            self,
+            prefix,
+            token,
+            req.as_bytes(),
+            chrono::Utc::now().timestamp(),
+            async |key: String| db::node_by_nats_key(&key).await.ok().flatten(),
+        )
+        .await
+        .expect("readable auth request is answered");
+        claims(response.as_bytes()).expect("response jwt claims")
+    }
+
     /// The signed answer to server `server` about `user_nkey`: a user JWT or a refusal.
     fn response(
         &self,
@@ -290,7 +325,7 @@ where
 
 /// The callout's answer to one authorization request, or None for a request it cannot read (the
 /// server then times out and refuses the connection).
-async fn authorize<F, Fut>(
+pub(crate) async fn authorize<F, Fut>(
     keys: &Keys,
     prefix: &str,
     token: &str,

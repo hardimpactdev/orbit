@@ -3354,3 +3354,546 @@ fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_blo
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Round-4 Finding 1a: when `node:add` times out waiting for the first heartbeat after SSH
+/// bootstrap stored `nats_key`, it revokes `nats_key` so the auth callout refuses that key and
+/// heartbeat intake refuses any late check-in (even from a lingering NATS session). By contrast,
+/// a `node:add` that fails after check-in (for example, during `role.add`) keeps `nats_key` valid.
+#[test]
+fn node_add_heartbeat_timeout_revokes_nats_key_and_refuses_late_checkin() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-r4-f1a-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+
+    // Phase 1: heartbeat timeout (node_add_timeout = 0s) after SSH bootstrap succeeds.
+    let bootstrap1 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let agent1 = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
+    let env1 = laravel::config::Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", key.clone()),
+    ]);
+    let app1 = crate::app::configure(
+        "127.0.0.1:8080",
+        env1,
+        crate::app::sqlite(path.to_str().unwrap()),
+    )
+    .with_services({
+        let agent = Arc::clone(&agent1);
+        let bootstrap = Arc::clone(&bootstrap1);
+        move |services| {
+            services.singleton(move |_| {
+                let agent = Arc::clone(&agent);
+                let bootstrap = Arc::clone(&bootstrap);
+                async move {
+                    let mut state = crate::AppState::offline().await;
+                    state.node_add_timeout = TimeDelta::zero();
+                    state.bus = Arc::new(
+                        crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                            .with_agent(agent),
+                    );
+                    state.bootstrap = bootstrap;
+                    Ok(state)
+                }
+            });
+        }
+    })
+    .create();
+
+    laravel::testing::__run(app1.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app1).await;
+
+        let (status, op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-1",
+                "host": "10.0.0.10",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no heartbeat from node hub-1"),
+            "{done}"
+        );
+
+        let issued_seed = bootstrap1.seeds.lock().unwrap()[0].clone();
+        let issued_pub = nkeys::KeyPair::from_seed(&issued_seed)
+            .unwrap()
+            .public_key();
+
+        let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
+        assert_eq!(
+            hub1.nats_key, None,
+            "nats_key must be cleared when node.add times out before check-in"
+        );
+        assert!(!hub1.has_checked_in());
+        assert_eq!(hub1.roles[0].status, "failed");
+        assert_eq!(db::node_by_nats_key(&issued_pub).await.unwrap(), None);
+
+        // NATS auth callout refuses the revoked key.
+        let auth = state
+            .nats_keys
+            .test_authorize_seed(&state.subject_prefix, &state.token, &issued_seed)
+            .await;
+        assert_eq!(auth["nats"]["error"], "nats.node_unknown", "{auth}");
+        assert!(auth["nats"].get("jwt").is_none(), "{auth}");
+
+        // Even if a late heartbeat arrives on NATS (e.g. from a lingering JWT), intake refuses it.
+        let now = Utc::now();
+        let late_hb = orbit_proto::Heartbeat {
+            node: "hub-1".into(),
+            version: "0.1.0".into(),
+            started_at: now,
+            sent_at: now,
+            runtime_version: None,
+            sha256: None,
+            install: None,
+            seal_key: orbit_proto::seal::SealKey::generate().public(),
+        };
+        let msg = async_nats::Message {
+            subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-1").into(),
+            reply: None,
+            payload: serde_json::to_vec(&late_hb).unwrap().into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: 0,
+        };
+        crate::heartbeats::handle_message(&state, msg, Utc::now()).await;
+
+        let hub1 = db::get_node("hub-1").await.unwrap().unwrap();
+        assert!(
+            !hub1.has_checked_in(),
+            "late heartbeat must not check in a node whose NATS key was revoked"
+        );
+        assert_eq!(hub1.last_seen, None);
+        assert_eq!(hub1.seal_key, None);
+        assert_eq!(hub1.version, None);
+        assert!(state.agents.newest("hub-1").is_none());
+
+        // hub-1 can still be removed offline+force even with its failed vpn role.
+        let (status, del) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/hub-1",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{del}");
+        let del_done = finished(&state, del["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(del_done["status"], "succeeded", "{del_done}");
+        assert!(db::get_node("hub-1").await.unwrap().is_none());
+    }));
+
+    // Phase 2 (contrast): when node:add fails AFTER check-in (during role.add), nats_key stays valid.
+    let bootstrap2 = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let agent2 = crate::bus::fake::Agent::new(|kind, _| {
+        if kind == orbit_proto::action::ROLE_ADD {
+            Err("apt install failed".into())
+        } else {
+            Ok(json!({"ok": true}))
+        }
+    });
+    let app2 =
+        crate::app::testing_on_with(&path, &key, Arc::clone(&agent2), Arc::clone(&bootstrap2));
+    laravel::testing::__run(app2.scope(async || {
+        let state = state(&app2).await;
+        let (status, op) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-2",
+                "host": "10.0.0.12",
+                "ssh_host_fingerprint": FP,
+                "roles": ["database"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        for _ in 0..500 {
+            if db::get_node("hub-2")
+                .await
+                .unwrap()
+                .is_some_and(|n| n.nats_key.is_some())
+            {
+                let now = Utc::now();
+                let hb = orbit_proto::Heartbeat {
+                    node: "hub-2".into(),
+                    version: "0.1.0".into(),
+                    started_at: now,
+                    sent_at: now,
+                    runtime_version: None,
+                    sha256: None,
+                    install: None,
+                    seal_key: agent2.seal_key("hub-2"),
+                };
+                let msg = async_nats::Message {
+                    subject: orbit_proto::subject::heartbeat(&state.subject_prefix, "hub-2").into(),
+                    reply: None,
+                    payload: serde_json::to_vec(&hb).unwrap().into(),
+                    headers: None,
+                    status: None,
+                    description: None,
+                    length: 0,
+                };
+                crate::heartbeats::handle_message(&state, msg, Utc::now()).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let issued_seed = bootstrap2.seeds.lock().unwrap()[0].clone();
+        let hub2 = db::get_node("hub-2").await.unwrap().unwrap();
+        assert!(hub2.has_checked_in());
+        assert!(
+            hub2.nats_key.is_some(),
+            "post-check-in role.add failure must keep nats_key valid"
+        );
+        let auth = state
+            .nats_keys
+            .test_authorize_seed(&state.subject_prefix, &state.token, &issued_seed)
+            .await;
+        assert!(auth["nats"].get("jwt").is_some(), "{auth}");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Round-4 Finding 2a: when `node:role:remove` fails after the agent may have changed the host
+/// (such as a `caddy-reload` error after stopping Reverb and deleting sites, a send timeout, or a
+/// mid-removal error on `app-dev`/`database`), the role is marked `failed` (never restored to
+/// `active`) and any `websocket_nodes` routing record is removed so WebSocket operations and
+/// Instance attach stop choosing the node.
+#[test]
+fn role_remove_partial_failure_marks_role_failed_and_clears_websocket_nodes() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-r4-f2a-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        assert_eq!(kind, orbit_proto::action::ROLE_REMOVE);
+        match params["role"].as_str() {
+            Some("websocket") => Err(
+                "script caddy-reload: sh exited with exit status: 1: caddy reload failed".into(),
+            ),
+            Some("app-dev") => {
+                Err("script instance-host-remove: incus storage delete failed".into())
+            }
+            Some("database") => Err("node db1 did not answer within 1800s".into()),
+            other => Err(format!("unexpected role {other:?}")),
+        }
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // 1. websocket role fails mid-removal (caddy-reload after Reverb stopped):
+        // role becomes `failed` and `websocket_nodes` row is deleted.
+        db::insert_node("ws1", "10.0.0.10", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("ws1", "websocket", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("ws1", &agent.seal_key("ws1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("ws1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let v = db::websockets::version().await.unwrap();
+        db::websockets::record_node(&db::websockets::NodeRecord {
+            node: "ws1".into(),
+            epoch: v.epoch,
+            revision: v.revision,
+            address: "10.0.0.10".into(),
+            bridge_address: Some("10.253.0.1".into()),
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(db::websockets::node_records().await.unwrap().len(), 1);
+
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/ws1/roles/websocket",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+
+        let role = db::get_role("ws1", "websocket").await.unwrap().unwrap();
+        assert_eq!(
+            role.status, "failed",
+            "partial role removal failure must mark role failed, not restore active"
+        );
+        let raw_ws_rows: i64 = db::sql("SELECT COUNT(*) FROM websocket_nodes WHERE node = 'ws1'")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            raw_ws_rows, 0,
+            "websocket_nodes row must be deleted when websocket role removal fails partway"
+        );
+        assert!(db::websockets::node_records().await.unwrap().is_empty());
+        assert!(
+            crate::operations::attach::listener_for(
+                "ws1",
+                &db::websockets::node_records().await.unwrap()
+            )
+            .is_none()
+        );
+
+        // 2. app-dev fails after Mailpit was removed -> role marked `failed`.
+        db::insert_node("dev1", "10.0.0.11", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev1", "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("dev1", &agent.seal_key("dev1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/dev1/roles/app-dev",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("dev1", "app-dev")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+
+        // 3. database with purge_data times out -> role marked `failed`.
+        db::insert_node("db1", "10.0.0.12", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("db1", "database", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("db1", &agent.seal_key("db1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("db1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/db1/roles/database",
+            Some(json!({"force": true, "purge_data": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("db1", "database")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Round-4 Finding 2b: agent refusals before any host change (`instance.host_busy`,
+/// `host.lock_busy`, expired/unopened orders) and pre-contact refusals (`role_refusal`,
+/// `require_online`) keep the role's previous status (`active` or `failed`) and preserve its
+/// `websocket_nodes` row.
+#[test]
+fn role_remove_refusal_before_change_keeps_previous_status_and_routing() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-r4-f2b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        assert_eq!(kind, orbit_proto::action::ROLE_REMOVE);
+        match params["role"].as_str() {
+            Some("app-dev") => Err(
+                "script instance-host-check: sh exited with exit status: 1: instance.host_busy: Incus project orbit-instances still holds Instance containers; destroy the Instances first"
+                    .into(),
+            ),
+            Some("app-prod") => Err("order expired before the node ran it".into()),
+            Some("websocket") => {
+                Err("host.lock_busy: /var/lib/orbit/agent/roles.lock is held".into())
+            }
+            other => Err(format!("unexpected role {other:?}")),
+        }
+    });
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // 1. `instance.host_busy` from agent keeps `active` active (and `failed` failed).
+        db::insert_node("dev1", "10.0.0.10", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("dev1", "app-dev", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("dev1", &agent.seal_key("dev1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("dev1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/dev1/roles/app-dev",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("dev1", "app-dev")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active",
+            "instance.host_busy refusal must restore active"
+        );
+
+        // When previous was `failed`, the same refusal keeps `failed`.
+        db::set_role("dev1", "app-dev", "failed", Utc::now())
+            .await
+            .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/dev1/roles/app-dev",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("dev1", "app-dev")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+
+        // 2. Expired order refused before running keeps `active`.
+        db::insert_node("prod1", "10.0.0.11", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("prod1", "app-prod", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("prod1", &agent.seal_key("prod1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("prod1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/prod1/roles/app-prod",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("prod1", "app-prod")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        // 3. `host.lock_busy` refusal on `websocket` keeps `active` AND keeps `websocket_nodes`.
+        db::insert_node("ws1", "10.0.0.12", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_role("ws1", "websocket", "active", Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("ws1", &agent.seal_key("ws1"))
+            .await
+            .unwrap();
+        db::record_heartbeat("ws1", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let v = db::websockets::version().await.unwrap();
+        db::websockets::record_node(&db::websockets::NodeRecord {
+            node: "ws1".into(),
+            epoch: v.epoch,
+            revision: v.revision,
+            address: "10.0.0.12".into(),
+            bridge_address: None,
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+        let (status, op) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/ws1/roles/websocket",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&state, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(
+            db::get_role("ws1", "websocket")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert_eq!(db::websockets::node_records().await.unwrap().len(), 1);
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

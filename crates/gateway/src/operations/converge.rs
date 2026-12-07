@@ -15,12 +15,13 @@
 //! A websocket node that owes the current app registry revision ([`crate::db::websockets::owing`]) also takes it
 //! (`websocket.registry_apply`), whether or not its other items match, so a node that missed an app change serves it.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
 use orbit_proto::{
-    action,
+    action, is_singleton_role,
     state::{NodeState, STATE_INTERVAL_SECS},
 };
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,25 @@ pub async fn run(
             registry: step_order_id(action::WEBSOCKET_REGISTRY_APPLY, &format!("node-{i}")),
         })
         .collect();
-    let prepared = plans(&state, &targets, full, resumed).await?;
+    let mut prepared = plans(&state, &targets, full, resumed).await?;
+    let mut seen_singletons: HashMap<String, String> = HashMap::new();
+    for (target, entry) in targets.iter().zip(&mut prepared) {
+        if entry.is_err() {
+            continue;
+        }
+        for (role, _) in &target.roles {
+            if !is_singleton_role(role) {
+                continue;
+            }
+            if let Some(holder) = seen_singletons.get(role) {
+                *entry = Err(format!(
+                    "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+                ));
+                break;
+            }
+            seen_singletons.insert(role.clone(), target.node.clone());
+        }
+    }
     let mut results: Vec<Option<Result<Value, String>>> = vec![None; targets.len()];
     let mut ready = Vec::new();
     for (i, p) in prepared.into_iter().enumerate() {
@@ -241,11 +260,27 @@ async fn wait_for_reports(state: &AppState, targets: &[Target]) {
     }
 }
 
+/// Refuses activating or converging any singleton role on `node` while another node holds it
+/// (`db::other_role_holder`), using Orbit's `node.role_conflict` error code.
+async fn check_singleton_roles(node: &str, roles: &[(String, String)]) -> Result<(), String> {
+    for (role, _) in roles {
+        if is_singleton_role(role)
+            && let Some(holder) = db::other_role_holder(role, node).await.map_err(db_err)?
+        {
+            return Err(format!(
+                "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepared, String> {
     let started = Instant::now();
     if db::get_node(&target.node).await.map_err(db_err)?.is_none() {
         return Err("node was removed".into());
     }
+    check_singleton_roles(&target.node, &target.roles).await?;
     let tools = if target.tools {
         db::tools::list(&target.node).await.map_err(db_err)?
     } else {
@@ -278,6 +313,7 @@ async fn apply(
         work,
         observed_at,
     } = p;
+    check_singleton_roles(&target.node, &target.roles).await?;
     let mut out = json!({
         "status": "unchanged",
         "unchanged": work.unchanged,
@@ -407,9 +443,26 @@ async fn record_roles(
             _ => continue,
         };
         if status != before {
-            db::set_role(&target.node, role, status, now)
+            if status == "active" && is_singleton_role(role) {
+                let conflict: Option<String> = laravel::db::transaction(async |_| {
+                    if let Some(holder) = db::other_role_holder(role, &target.node).await? {
+                        return Ok(Some(holder));
+                    }
+                    db::set_role(&target.node, role, status, now).await?;
+                    Ok(None)
+                })
                 .await
                 .map_err(db_err)?;
+                if let Some(holder) = conflict {
+                    return Err(format!(
+                        "node.role_conflict: Role [{role}] is already assigned to node [{holder}]."
+                    ));
+                }
+            } else {
+                db::set_role(&target.node, role, status, now)
+                    .await
+                    .map_err(db_err)?;
+            }
         }
     }
     Ok(failed)

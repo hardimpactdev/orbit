@@ -151,6 +151,13 @@ impl Agents {
             .insert(heartbeat.node.clone(), heartbeat);
     }
 
+    pub fn forget(&self, node: &str) {
+        self.newest
+            .write()
+            .expect("agents lock poisoned")
+            .remove(node);
+    }
+
     #[must_use]
     pub fn newest(&self, node: &str) -> Option<Heartbeat> {
         self.newest
@@ -400,7 +407,7 @@ async fn run_once(state: &AppState) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_message(state: &AppState, msg: async_nats::Message, now: DateTime<Utc>) {
+pub(crate) async fn handle_message(state: &AppState, msg: async_nats::Message, now: DateTime<Utc>) {
     let hb: Heartbeat = match serde_json::from_slice(&msg.payload) {
         Ok(hb) => hb,
         Err(err) => {
@@ -423,20 +430,30 @@ async fn handle_message(state: &AppState, msg: async_nats::Message, now: DateTim
         tracing::warn!(node = %hb.node, "heartbeat with an unusable seal key ignored");
         return;
     }
-    match db::record_seal_key(&hb.node, &hb.seal_key).await {
-        Ok(SealKeyRecord::Recorded) => tracing::info!(node = %hb.node, "seal key recorded"),
-        Ok(SealKeyRecord::Different) => tracing::warn!(
-            node = %hb.node,
-            "heartbeat carries another seal key than the one recorded; orders stay sealed to the recorded key (issue new credentials to change it)"
-        ),
-        Ok(SealKeyRecord::Same | SealKeyRecord::Unknown) => {}
-        Err(err) => tracing::error!(%err, node = %hb.node, "store seal key"),
-    }
     // last_seen uses the Gateway's clock so node clock skew cannot mark a node online.
-    // Nodes join through node:add only; a heartbeat from an unknown name is ignored.
-    match db::record_heartbeat(&hb.node, &hb.version, now).await {
-        Ok(true) => state.agents.record(hb),
-        Ok(false) => tracing::debug!(node = %hb.node, "heartbeat from unknown node ignored"),
+    // Nodes join through node:add only; a heartbeat from an unknown node or a node whose NATS key
+    // was revoked (or not yet issued) is ignored.
+    match db::record_agent_heartbeat(&hb.node, &hb.seal_key, &hb.version, now).await {
+        Ok(Some(SealKeyRecord::Recorded)) => {
+            tracing::info!(node = %hb.node, "seal key recorded");
+            state.agents.record(hb);
+        }
+        Ok(Some(SealKeyRecord::Different)) => {
+            tracing::warn!(
+                node = %hb.node,
+                "heartbeat carries another seal key than the one recorded; orders stay sealed to the recorded key (issue new credentials to change it)"
+            );
+            state.agents.record(hb);
+        }
+        Ok(Some(SealKeyRecord::Same | SealKeyRecord::Unknown)) => {
+            state.agents.record(hb);
+        }
+        Ok(None) => {
+            tracing::debug!(
+                node = %hb.node,
+                "heartbeat from unknown or unkeyed node ignored"
+            );
+        }
         Err(err) => tracing::error!(%err, node = %hb.node, "store heartbeat"),
     }
 }

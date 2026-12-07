@@ -41,6 +41,10 @@ impl NodeStates {
             .insert(state.node.clone(), (state, received_at));
     }
 
+    pub fn forget(&self, node: &str) {
+        self.0.write().unwrap().remove(node);
+    }
+
     /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
     pub fn fresh(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
         self.newest(node)
@@ -78,8 +82,8 @@ pub async fn listen(state: AppState) -> anyhow::Result<()> {
             continue;
         }
         match db::get_node(&observed.node).await {
-            Ok(Some(_)) => {}
-            Ok(None) => continue,
+            Ok(Some(n)) if n.nats_key.is_some() => {}
+            Ok(_) => continue,
             Err(err) => {
                 tracing::error!(%err, "read node for state");
                 continue;

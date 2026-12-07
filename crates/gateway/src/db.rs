@@ -213,6 +213,7 @@ pub async fn reenroll_node(
 }
 
 /// Stores a heartbeat for a known node. Returns false when the Gateway does not know the node.
+#[cfg(test)]
 pub async fn record_heartbeat(name: &str, version: &str, seen: DateTime<Utc>) -> Result<bool> {
     let n = sql("UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1")?
         .bind(name)
@@ -221,6 +222,34 @@ pub async fn record_heartbeat(name: &str, version: &str, seen: DateTime<Utc>) ->
         .update()
         .await?;
     Ok(n > 0)
+}
+
+/// Records an agent heartbeat arriving over NATS (version, `last_seen`, and `seal_key` once) in
+/// one transaction, only while the node holds an active NATS key (`nats_key IS NOT NULL`). A node
+/// whose enrollment key was revoked (or not yet issued) cannot check in even if an earlier NATS
+/// connection lingers. Returns `Ok(None)` when the node is unknown or has no active NATS key.
+pub async fn record_agent_heartbeat(
+    name: &str,
+    seal_key: &str,
+    version: &str,
+    seen: DateTime<Utc>,
+) -> Result<Option<SealKeyRecord>> {
+    laravel::db::transaction(async |_| {
+        let updated = sql(
+            "UPDATE nodes SET version = ?2, last_seen = ?3 WHERE name = ?1 AND nats_key IS NOT NULL",
+        )?
+        .bind(name)
+        .bind(version)
+        .bind(ts(seen))
+        .update()
+        .await?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        let seal = record_seal_key(name, seal_key).await?;
+        Ok(Some(seal))
+    })
+    .await
 }
 
 fn node_row(r: &AnyRow) -> Result<Node> {
@@ -286,6 +315,20 @@ pub async fn set_nats_key(name: &str, nats_key: &str) -> Result<bool> {
         .bind(nats_key)
         .update()
         .await?;
+    Ok(n > 0)
+}
+
+/// Revokes a node's NATS key and clears any pre-join check-in fields (`seal_key`, `last_seen`,
+/// `version`) when `node.add` fails before check-in, so the NATS auth callout and heartbeat intake
+/// refuse any late check-in from the bootstrapped agent.
+pub async fn revoke_unjoined_node(name: &str) -> Result<bool> {
+    let n = sql(
+        "UPDATE nodes SET nats_key = NULL, seal_key = NULL, last_seen = NULL, version = NULL
+         WHERE name = ?1",
+    )?
+    .bind(name)
+    .update()
+    .await?;
     Ok(n > 0)
 }
 
@@ -445,16 +488,42 @@ pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
 }
 
 /// Marks each `removing` role of `node` in `roles` as `failed` (ported from Orbit's
-/// `NodeRemovalRecords::fail` for roles not yet removed when `node.remove` fails partway).
+/// `NodeRemovalRecords::fail` for roles not yet removed when `node.remove` fails partway),
+/// dropping any `websocket_nodes` routing row when `websocket` fails removal.
 pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {
-        sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'removing'")?
-            .bind(node)
-            .bind(role)
-            .statement()
-            .await?;
+        let changed = sql(
+            "UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'removing'",
+        )?
+        .bind(node)
+        .bind(role)
+        .update()
+        .await?;
+        if changed > 0 && role == "websocket" {
+            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+                .bind(node)
+                .delete()
+                .await?;
+        }
     }
     Ok(())
+}
+
+/// Marks a role whose removal failed after the agent may have changed the host as `failed` and
+/// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
+/// Orbit's `NodeRoleRemovalProjection`).
+pub async fn fail_role_removal(node: &str, role: &str, now: DateTime<Utc>) -> Result<()> {
+    laravel::db::transaction(async |_| {
+        set_role(node, role, "failed", now).await?;
+        if role == "websocket" {
+            sql("DELETE FROM websocket_nodes WHERE node = ?1")?
+                .bind(node)
+                .delete()
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Deletes a role from a node, with the record the role keeps there: the websocket role's applied registry and

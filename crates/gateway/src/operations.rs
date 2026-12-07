@@ -539,7 +539,8 @@ async fn load_node(name: &str) -> Result<Option<db::Node>, String> {
 /// `node.setup` with `harden_ssh` root may no longer log in), never replaces the NATS key the agent runs with, and
 /// waits for the role install in flight under the order id it had. When it fails, every role it did not install is
 /// marked `failed`, as Orbit marks the roles of a failed enrollment: a failed role takes `role add` again or `role
-/// remove`, a pending one neither.
+/// remove`, a pending one neither. When it fails before check-in (e.g. heartbeat timeout), it also revokes the node's
+/// NATS key and clears any racing pre-join check-in fields so the bootstrapped agent cannot check in later.
 pub async fn node_add(
     state: AppState,
     target: Target,
@@ -548,11 +549,22 @@ pub async fn node_add(
 ) -> JobResult {
     let name = target.name.clone();
     let roles = target.roles.clone();
-    let res = add_node(&state, target, started, deadline).await;
+    let mut joined = false;
+    let res = add_node(&state, target, started, deadline, &mut joined).await;
     if res.is_err() {
-        db::fail_pending_roles(&name, &roles)
-            .await
-            .map_err(db_err)?;
+        laravel::db::transaction(async |_| {
+            db::fail_pending_roles(&name, &roles).await?;
+            if !joined {
+                db::revoke_unjoined_node(&name).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+        if !joined {
+            state.agents.forget(&name);
+            state.node_states.forget(&name);
+        }
     }
     res
 }
@@ -566,6 +578,7 @@ async fn add_node(
     target: Target,
     started: DateTime<Utc>,
     deadline: DateTime<Utc>,
+    joined: &mut bool,
 ) -> JobResult {
     let name = target.name.clone();
     let operation = current_operation().ok_or("node.add runs inside an Operation")?;
@@ -598,6 +611,7 @@ async fn add_node(
         }
         tokio::time::sleep(HEARTBEAT_POLL).await;
     };
+    *joined = true;
     let heartbeat = Utc::now();
     let setup = match db::operation_step(operation, SETUP_STEP)
         .await
@@ -715,8 +729,36 @@ pub(crate) fn role_remove_params(role: &str, purge: bool) -> Value {
     json!({"role": role, "purge": purge})
 }
 
-/// node.role_remove: the agent acknowledges `role.remove`; then the role is deleted. On
-/// failure the role keeps the status it had before.
+/// Whether an error from `send_action(ROLE_REMOVE)` is a refusal before the agent changed anything
+/// on the host, so restoring the role's previous status is safe. Any other failure (a mid-removal
+/// step failure such as `caddy-reload`, or a send timeout / bus error where the agent may have
+/// stopped services or deleted files) leaves the host partially removed and must mark the role
+/// `failed` and drop its routing record.
+fn role_remove_unchanged_refusal(error: &str) -> bool {
+    const CODES: &[&str] = &["instance.host_busy", "host.lock_busy"];
+    const PHRASES: &[&str] = &[
+        "seal the order for node ",
+        "order expired before the node ran it",
+        "the order's params do not open with this node's seal key",
+        "unknown action kind:",
+        "params.role is required",
+        "unknown role:",
+        "params.purge must be a boolean",
+    ];
+    CODES.iter().any(|code| {
+        error.starts_with(code)
+            || error.contains(&format!(": {code}:"))
+            || error.contains(&format!(" {code}:"))
+            || error.contains(&format!("\n{code}:"))
+    }) || PHRASES.iter().any(|phrase| error.contains(phrase))
+}
+
+/// node.role_remove: the agent acknowledges `role.remove`; then the role is deleted. Refusals
+/// before contact (`role_refusal`, `require_online`, missing seal key) and agent refusals before
+/// any host change (`instance.host_busy`, `host.lock_busy`, expired/unopened orders, invalid
+/// params) restore the role's `previous` status. Any other failure marks the role `failed` and
+/// deletes its routing record (`websocket_nodes` for `websocket`), matching Orbit's
+/// `NodeRoleRemovalProjection`.
 pub async fn role_remove(
     state: AppState,
     node: String,
@@ -730,18 +772,32 @@ pub async fn role_remove(
         .map(|r| format!("{}: {}", r.code, r.message));
     let ready = match refused {
         Some(refused) => Err(refused),
-        None => require_online(&state, &node).await,
+        None => match require_online(&state, &node).await {
+            Ok(()) => match db::node_seal_key(&node).await.map_err(db_err)? {
+                None => Err(format!("node {node} not found")),
+                Some(None) => Err(format!(
+                    "node {node} has no seal key yet: its agent sends one with its first heartbeat"
+                )),
+                Some(Some(_)) => Ok(()),
+            },
+            Err(e) => Err(e),
+        },
     };
-    let res = match ready {
+    let (res, unchanged) = match ready {
         Ok(()) => {
             let params = role_remove_params(&role, purge);
-            send_action(&state, &node, action::ROLE_REMOVE, params).await
+            let res = send_action(&state, &node, action::ROLE_REMOVE, params).await;
+            let unchanged = matches!(&res, Err(err) if role_remove_unchanged_refusal(err));
+            (res, unchanged)
         }
-        Err(e) => Err(e),
+        Err(e) => (Err(e), true),
     };
     match &res {
         Ok(_) => db::delete_role(&node, &role).await.map_err(db_err)?,
-        Err(_) => db::set_role(&node, &role, &previous, Utc::now())
+        Err(_) if unchanged => db::set_role(&node, &role, &previous, Utc::now())
+            .await
+            .map_err(db_err)?,
+        Err(_) => db::fail_role_removal(&node, &role, Utc::now())
             .await
             .map_err(db_err)?,
     }
