@@ -1,0 +1,29 @@
+---
+title: "process:logs"
+sidebarTitle: "process:logs"
+openapi: "/openapi.json GET /api/v1/processes/{process}/logs"
+description: "Read recent redacted log lines from a Process."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Query parameters**:
+  - `lines`: optional integer from `1` to `1000` (default `100`) specifying how many trailing log lines to read.
+- **Execution**:
+  1. Looks up the Process by numeric ID.
+  2. Sends a signed log-read request over NATS to `orbit-agent` on the Process's node to fetch the trailing lines from the service unit or container.
+  3. Redacts stored environment secret values before returning HTTP `200 OK` with `id`, `name`, `lines`, and `logs`. Starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Process has this ID. |
+| `422` | `validation_failed` | `lines` is outside 1 to 1000. |
+| `500` | `internal` | Internal Gateway or agent error. |

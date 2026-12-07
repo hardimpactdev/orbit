@@ -1,0 +1,30 @@
+---
+title: "database:destroy"
+sidebarTitle: "database:destroy"
+openapi: "/openapi.json DELETE /api/v1/database-connections/{database_connection}"
+description: "Drop a managed database or unregister an external database connection."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Attachment guard**: Refuses deletion with HTTP `409` (`database.connection_attached`) while any Instance still attaches the connection. Detach it with [`instance:database:remove`](/api/instance/database-remove) first.
+- **Execution**:
+  - **Managed database (backed by a database server)**: Starts a `database.destroy` Operation and returns HTTP `202 Accepted`. Verifies that no active sessions or blocking dependencies exist before dropping the database, its test databases, and its scoped owner user on the server, then deletes the Gateway record.
+  - **External connection**: Deletes the Gateway record synchronously and returns HTTP `200 OK` with the deleted record. The external database itself is left untouched.
+- **Tracking**: For HTTP `202` responses, poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `409` | `database.connection_attached` | One or more Instances still attach this database connection. |
+| `409` | `database.in_use` | Active sessions or dependencies block dropping the managed database. |
+| `409` | `operation.target_busy` | Another Operation already holds this database or server. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,23 @@
+---
+title: "database:list"
+sidebarTitle: "database:list"
+openapi: "/openapi.json GET /api/v1/database-connections"
+description: "List managed and registered database connections ordered by slug."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads database connection records from SQLite ordered by `slug`. Makes no node contact and starts no Operation.
+- **Redaction**: Returns connection metadata and `has_password`. Stored passwords are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal database error. |

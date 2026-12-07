@@ -51,7 +51,7 @@ Pass `limit` (1 to 200, default 50) and `cursor` to read the next page. `meta.ne
 
 ## Asynchronous Operations
 
-Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:converge`](/api/node/converge), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), [`instance:create`](/api/instance/create), [`instance:destroy`](/api/instance/destroy), and [`instance:deploy`](/api/instance/deploy)) return HTTP `202 Accepted` with the new Operation:
+Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](/api/node/remove), [`node:converge`](/api/node/converge), [`node:role:add`](/api/node/role-add), [`node:role:remove`](/api/node/role-remove), [`instance:create`](/api/instance/create), [`instance:destroy`](/api/instance/destroy), [`instance:deploy`](/api/instance/deploy), [`process:create`](/api/process/create), [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:destroy`](/api/process/destroy), [`route:create`](/api/route/create), [`route:target:set`](/api/route/target-set), [`route:destroy`](/api/route/destroy), [`database:server:create`](/api/database/server-create), [`database:create`](/api/database/create) for managed databases, [`database:destroy`](/api/database/destroy) for managed databases, [`database:user:create`](/api/database/user-create), [`websocket:app:create`](/api/websocket/app-create), and [`websocket:app:destroy`](/api/websocket/app-destroy)) return HTTP `202 Accepted` with the new Operation:
 
 ```json
 {
@@ -135,6 +135,7 @@ Common HTTP statuses and error codes:
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`project:process:list`](/api/project-process/list) | `GET /api/v1/projects/{project}/processes` | List Project processes with cursor pagination. |
+| [`project:process:show`](/api/project-process/show) | `GET /api/v1/projects/{project}/processes/{process}` | Show one Project process template including its command. |
 | [`project:process:create`](/api/project-process/create) | `POST /api/v1/projects/{project}/processes` | Create a Project process template. |
 | [`project:process:update`](/api/project-process/update) | `PUT /api/v1/projects/{project}/processes/{process}` | Update a Project process template. |
 | [`project:process:destroy`](/api/project-process/destroy) | `DELETE /api/v1/projects/{project}/processes/{process}` | Delete a Project process template. |
@@ -156,6 +157,49 @@ Common HTTP statuses and error codes:
 | [`instance:database:remove`](/api/instance/database-remove) | `DELETE /api/v1/instances/{instance}/database-connections/{database_connection}` | Detach a database connection from an Instance. |
 | [`instance:websocket:add`](/api/instance/websocket-add) | `PUT /api/v1/instances/{instance}/websocket-apps/{websocket_app}` | Attach a WebSocket app to an Instance. |
 | [`instance:websocket:remove`](/api/instance/websocket-remove) | `DELETE /api/v1/instances/{instance}/websocket-apps/{websocket_app}` | Detach a WebSocket app from an Instance. |
+
+### Processes
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`process:list`](/api/process/list) | `GET /api/v1/processes` | List running Processes for an Instance or node. |
+| [`process:create`](/api/process/create) | `POST /api/v1/processes` | Create an individual Process on an Instance or node. |
+| [`process:start`](/api/process/start) | `POST /api/v1/processes/{process}/start` | Start a Process and set its desired state to running. |
+| [`process:stop`](/api/process/stop) | `POST /api/v1/processes/{process}/stop` | Stop a Process and set its desired state to stopped. |
+| [`process:logs`](/api/process/logs) | `GET /api/v1/processes/{process}/logs` | Read recent redacted log lines from a Process. |
+| [`process:destroy`](/api/process/destroy) | `DELETE /api/v1/processes/{process}` | Stop and remove a Process from its Instance or node. |
+
+### Routes
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`route:list`](/api/route/list) | `GET /api/v1/routes` | List Routes across the fleet newest first. |
+| [`route:show`](/api/route/show) | `GET /api/v1/routes/{route}` | Show one Route with its domain, targets, and status. |
+| [`route:create`](/api/route/create) | `POST /api/v1/routes` | Create a Route and converge the serving node's web proxy. |
+| [`route:target:set`](/api/route/target-set) | `PUT /api/v1/routes/{route}/target` | Point an existing Route at another Instance of the same Project. |
+| [`route:destroy`](/api/route/destroy) | `DELETE /api/v1/routes/{route}` | Withdraw a Route from the web proxy and delete it. |
+
+### Databases
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`database:server:create`](/api/database/server-create) | `POST /api/v1/database-servers` | Provision a managed database server on a database node. |
+| [`database:server:list`](/api/database/server-list) | `GET /api/v1/database-servers` | List registered database servers and their status. |
+| [`database:server:show`](/api/database/server-show) | `GET /api/v1/database-servers/{database_server}` | Show one database server and the databases hosted on it. |
+| [`database:create`](/api/database/create) | `POST /api/v1/database-connections` | Create a managed database or register an external connection. |
+| [`database:list`](/api/database/list) | `GET /api/v1/database-connections` | List managed and registered database connections. |
+| [`database:show`](/api/database/show) | `GET /api/v1/database-connections/{database_connection}` | Show one database connection without exposing credentials. |
+| [`database:destroy`](/api/database/destroy) | `DELETE /api/v1/database-connections/{database_connection}` | Drop a managed database or unregister an external connection. |
+| [`database:user:create`](/api/database/user-create) | `POST /api/v1/database-connections/{database_connection}/users` | Create or update a scoped user login on a managed database. |
+
+### Websockets
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`websocket:app:create`](/api/websocket/app-create) | `POST /api/v1/websocket-apps` | Create a WebSocket app and publish it to websocket nodes. |
+| [`websocket:app:list`](/api/websocket/app-list) | `GET /api/v1/websocket-apps` | List WebSocket apps with their public metadata and attached Instances. |
+| [`websocket:app:show`](/api/websocket/app-show) | `GET /api/v1/websocket-apps/{websocket_app}` | Show one WebSocket app and the Instances that attach it. |
+| [`websocket:app:destroy`](/api/websocket/app-destroy) | `DELETE /api/v1/websocket-apps/{websocket_app}` | Remove an unused WebSocket app from the Gateway and websocket nodes. |
 
 ### Operations
 

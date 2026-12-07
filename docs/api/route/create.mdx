@@ -1,0 +1,40 @@
+---
+title: "route:create"
+sidebarTitle: "route:create"
+openapi: "/openapi.json POST /api/v1/routes"
+description: "Create a Route and publish it through the node's web proxy."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `domain`: required fleet-unique hostname (at most 253 characters, normalized to lowercase), such as `acme-dev.orbit`.
+  - `publication`: optional, `private` (default) or `public`.
+  - Choose one target shape:
+    - **Instance app Route**: `instance_id` (required) and optional `web_root` (normalized relative path inside the checkout, such as `docs/public`).
+    - **Private custom proxy**: `node_id` (required) with either `upstream` (`http://` or `https://` URL) or `process_id`.
+    - **Public custom proxy**: `publication: "public"` with `process_id` (required) and optional `ingress_node_id`.
+- **Execution**:
+  1. Validates the domain, target shape, and placement guards.
+  2. Records the Route as `pending`, starts a `route.create` Operation, and returns HTTP `202 Accepted`.
+  3. Sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` on the serving node. The agent renders the full proxy configuration from Gateway state, validates it, swaps it into place, and reloads the web proxy before marking the Route `active`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The named Instance, node, or Process does not exist. |
+| `409` | `route.target_conflict` | Another Route already serves this domain or conflicts with the target. |
+| `409` | `route.publication_held` | Another Route change already holds the serving node. |
+| `409` | `route.executor_unavailable` | The serving node's agent is offline or missing Route support. |
+| `422` | `validation_failed` | One or more fields are invalid or conflicting target fields were combined. |
+| `422` | `route.upstream_invalid` | `upstream` is not a valid `http` or `https` URL. |
+| `422` | `route.target_web_root_unsupported` | The target Instance cannot serve a custom `web_root`. |
+| `500` | `internal` | Internal database error. |

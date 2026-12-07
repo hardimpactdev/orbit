@@ -1,0 +1,23 @@
+---
+title: "websocket:app:list"
+sidebarTitle: "websocket:app:list"
+openapi: "/openapi.json GET /api/v1/websocket-apps"
+description: "List WebSocket apps ordered by name with their public metadata and attached Instances."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads WebSocket app records from SQLite ordered by `name`, including each app's attached `instance_ids`. Makes no node contact and starts no Operation.
+- **Redaction**: Returns `id`, `name`, `app_id`, `key`, and `instance_ids`. App secrets are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,38 @@
+---
+title: "database:server:create"
+sidebarTitle: "database:server:create"
+openapi: "/openapi.json POST /api/v1/database-servers"
+description: "Provision a managed database server on a database node."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `slug`: required unique server slug (1 to 63 lowercase letters, digits, or inner hyphens).
+  - `node_id`: required numeric ID of an active node with the `database` role.
+  - `driver`: optional engine driver: `mysql` (default), `pgsql`, or `redis` (runs Valkey).
+  - `tag`: optional container image tag. Defaults to `8.4` for `mysql`, `18` for `pgsql`, and `8.1` for `redis`.
+  - `port`: optional TCP port (`1` to `65535`) published on private fleet addresses only. Defaults to `3306` (`mysql`), `5432` (`pgsql`), or `6379` (`redis`).
+- **Execution**:
+  1. Validates the request and checks that the slug is free or matches a retry of a failed creation.
+  2. Generates an admin password and stores it encrypted in the Gateway. Admin passwords never appear in API responses or Operation logs.
+  3. Starts a `database_server.create` Operation and returns HTTP `202 Accepted`.
+  4. Sends actions over NATS to `orbit-agent` on the target node to launch the isolated database container on private addresses and verify the admin login.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The target node does not exist. |
+| `409` | `database.server_slug_conflict` | Another database server already uses this slug with different settings. |
+| `409` | `database.server_removing` | A removal is still in progress for this database server. |
+| `409` | `operation.target_busy` | Another Operation already holds this server. |
+| `422` | `validation_failed` | One or more body fields are missing or invalid. |
+| `500` | `internal` | Internal database error. |

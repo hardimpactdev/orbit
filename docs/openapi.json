@@ -918,7 +918,7 @@
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/ProjectProcess"
+                        "$ref": "#/components/schemas/ProjectProcessListItem"
                       }
                     },
                     "meta": {
@@ -1038,13 +1038,55 @@
       }
     },
     "/api/v1/projects/{project}/processes/{process}": {
+      "get": {
+        "operationId": "project-process-show",
+        "summary": "Show a Project process",
+        "tags": [
+          "Project processes"
+        ],
+        "description": "Returns one Project process template by name, including `spec.command`. Environment values are returned as `[REDACTED]`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/ProjectProcessName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Project process template.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectProcess"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
       "put": {
         "operationId": "project-process-update",
         "summary": "Update a Project process",
         "tags": [
           "Project processes"
         ],
-        "description": "Updates a Project process template, merging sent `spec` fields onto the stored spec.",
+        "description": "Updates a Project process template, replacing `name` and `environments` and merging sent `spec` fields onto the stored spec.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -1070,7 +1112,8 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 63,
-                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "example": "queue"
                   },
                   "environments": {
                     "type": "array",
@@ -1082,12 +1125,13 @@
                         "production",
                         "development"
                       ]
-                    }
+                    },
+                    "example": [
+                      "production"
+                    ]
                   },
                   "spec": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Partial spec update merged onto the stored spec. Send `[REDACTED]` for an existing environment key to keep its stored value."
+                    "$ref": "#/components/schemas/ProjectProcessSpecUpdate"
                   }
                 }
               }
@@ -2064,6 +2108,1538 @@
         }
       }
     },
+    "/api/v1/processes": {
+      "get": {
+        "operationId": "process-list",
+        "summary": "List Processes",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Lists running Processes for an Instance or node, with desired state, live status, and redacted environment values.",
+        "parameters": [
+          {
+            "name": "target_type",
+            "in": "query",
+            "required": true,
+            "description": "Owner kind (`instance` or `node`).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "instance",
+                "node"
+              ]
+            },
+            "example": "instance"
+          },
+          {
+            "name": "target_id",
+            "in": "query",
+            "required": true,
+            "description": "Numeric ID of the owning Instance or node.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Processes owned by the target.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Process"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "process-create",
+        "summary": "Create a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Starts a `process.create` Operation that installs an individual service unit or container on an Instance or node.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "target_type",
+                  "target_id",
+                  "name",
+                  "runtime",
+                  "command"
+                ],
+                "properties": {
+                  "target_type": {
+                    "type": "string",
+                    "enum": [
+                      "instance",
+                      "node"
+                    ],
+                    "description": "Owner kind where the Process runs.",
+                    "example": "instance"
+                  },
+                  "target_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Numeric ID of the owning Instance or node.",
+                    "example": 1
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Process name, unique on the target.",
+                    "example": "queue"
+                  },
+                  "runtime": {
+                    "type": "string",
+                    "enum": [
+                      "systemd",
+                      "docker"
+                    ],
+                    "description": "Execution runtime."
+                  },
+                  "command": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "description": "Command and arguments."
+                  },
+                  "image": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 255,
+                    "description": "Container image reference. Required for `docker`, disallowed for `systemd`."
+                  },
+                  "working_directory": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 4096,
+                    "description": "Absolute working directory path without `..` segments."
+                  },
+                  "environment": {
+                    "type": "object",
+                    "maxProperties": 100,
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "description": "Environment variables. Values are stored as secrets and redacted in read responses."
+                  },
+                  "ports": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`."
+                  },
+                  "volumes": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "$ref": "#/components/schemas/ProjectProcessVolume"
+                    },
+                    "description": "Volume mounts for `docker`."
+                  },
+                  "user": {
+                    "type": "string",
+                    "maxLength": 32,
+                    "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+                    "description": "Existing non-root Linux account for a node `systemd` Process."
+                  },
+                  "preset": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "Optional development preset name."
+                  },
+                  "required_mount_paths": {
+                    "type": "array",
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "description": "Canonical absolute mount paths required by the Process."
+                  },
+                  "start": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Start the Process after creating it."
+                  },
+                  "keep_alive": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep the Process running continuously."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`operation.target_busy` or `process.name_taken`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed` or `process.target_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processes/{process}/start": {
+      "post": {
+        "operationId": "process-start",
+        "summary": "Start a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Starts a `process.start` Operation to start the Process and set its desired state to `running`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.start` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Another Operation holds this Process (`operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processes/{process}/stop": {
+      "post": {
+        "operationId": "process-stop",
+        "summary": "Stop a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Starts a `process.stop` Operation to stop the Process and set its desired state to `stopped`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.stop` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`operation.target_busy` or `process.node_service_endpoint_in_use`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processes/{process}/logs": {
+      "get": {
+        "operationId": "process-logs",
+        "summary": "Read Process logs",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Returns recent redacted log lines from the Process's service unit or container.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          },
+          {
+            "name": "lines",
+            "in": "query",
+            "required": false,
+            "description": "Number of trailing log lines to return (1 to 1000, default 100).",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted Process log output.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProcessLogs"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/processes/{process}": {
+      "delete": {
+        "operationId": "process-destroy",
+        "summary": "Remove a Process",
+        "tags": [
+          "Processes"
+        ],
+        "description": "Starts a `process.destroy` Operation to stop and remove the Process from its Instance or node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProcessId"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Owning Instance ID to confirm removal of a container Instance Process."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `process.destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`operation.target_busy`, `process.instance_mismatch`, or `process.required_by_database_server`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/routes": {
+      "get": {
+        "operationId": "route-list",
+        "summary": "List Routes",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Lists Routes across the fleet newest first, including their ordered targets.",
+        "responses": {
+          "200": {
+            "description": "Routes newest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Route"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "route-create",
+        "summary": "Create a Route",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.create` Operation that reserves the domain and runs a web proxy converge (`route.caddy_converge`) on the serving node.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "domain"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^[A-Za-z0-9.*-]{1,253}$",
+                    "description": "Fleet-unique hostname normalized to lowercase.",
+                    "example": "acme-dev.orbit"
+                  },
+                  "publication": {
+                    "type": "string",
+                    "enum": [
+                      "private",
+                      "public"
+                    ],
+                    "default": "private",
+                    "description": "Whether the Route is served on the private fleet network or public ingress."
+                  },
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Target Instance ID for an app Route.",
+                    "example": 12
+                  },
+                  "web_root": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 255,
+                    "description": "Optional relative web root inside the checkout (requires `instance_id`).",
+                    "example": "docs/public"
+                  },
+                  "node_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Node ID serving a private custom proxy.",
+                    "example": 2
+                  },
+                  "upstream": {
+                    "type": "string",
+                    "maxLength": 253,
+                    "pattern": "^https?://",
+                    "description": "HTTP or HTTPS upstream URL for a private custom proxy (requires `node_id`).",
+                    "example": "http://127.0.0.1:8081"
+                  },
+                  "process_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Managed Process ID for a custom proxy."
+                  },
+                  "ingress_node_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional ingress node ID for a public custom proxy (requires `process_id`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed`, `route.upstream_invalid`, or `route.target_web_root_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/routes/{route}": {
+      "get": {
+        "operationId": "route-show",
+        "summary": "Show a Route",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Returns one Route record with its domain, targets, and status.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Route record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Route"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "route-destroy",
+        "summary": "Remove a Route",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.destroy` Operation that runs a web proxy converge (`route.caddy_converge`) to withdraw the Route and deletes the record.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Remove the Route record even if a serving node is offline."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.target_conflict`, `route.publication_held`, or `route.executor_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/routes/{route}/target": {
+      "put": {
+        "operationId": "route-target-set",
+        "summary": "Set a Route target",
+        "tags": [
+          "Routes"
+        ],
+        "description": "Starts a `route.target_set` Operation to point an existing Route at another Instance of its Project and run a web proxy converge (`route.caddy_converge`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RouteId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "instance_id"
+                ],
+                "properties": {
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Active Instance ID belonging to the Route's Project.",
+                    "example": 11
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `route.target_set` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`route.target_conflict`, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, or `route.executor_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed` or `route.web_root_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-servers": {
+      "get": {
+        "operationId": "database-server-list",
+        "summary": "List database servers",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Lists registered managed database servers ordered by slug without exposing passwords.",
+        "responses": {
+          "200": {
+            "description": "Database servers ordered by slug.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DatabaseServer"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "database-server-create",
+        "summary": "Create a database server",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_server.create` Operation to provision a managed MySQL, PostgreSQL, or Valkey server on a `database` node.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "slug",
+                  "node_id"
+                ],
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Unique database server slug.",
+                    "example": "app-postgres"
+                  },
+                  "node_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Numeric ID of an active node with the `database` role.",
+                    "example": 2
+                  },
+                  "driver": {
+                    "type": "string",
+                    "enum": [
+                      "mysql",
+                      "pgsql",
+                      "redis"
+                    ],
+                    "default": "mysql",
+                    "description": "Database server engine driver (`redis` runs Valkey)."
+                  },
+                  "tag": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Optional image tag. Defaults to `8.4` (`mysql`), `18` (`pgsql`), or `8.1` (`redis`)."
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "Optional TCP port on private fleet addresses. Defaults to `3306` (`mysql`), `5432` (`pgsql`), or `6379` (`redis`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database_server.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.server_slug_conflict`, `database.server_removing`, or `operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/database-servers/{database_server}": {
+      "get": {
+        "operationId": "database-server-show",
+        "summary": "Show a database server",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Returns one managed database server and the databases hosted on it without exposing passwords.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The database server record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseServerDetail"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections": {
+      "get": {
+        "operationId": "database-list",
+        "summary": "List database connections",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Lists managed and registered database connections ordered by slug without exposing passwords.",
+        "responses": {
+          "200": {
+            "description": "Database connections ordered by slug.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DatabaseConnection"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "database-create",
+        "summary": "Create or register a database",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.create` Operation (`202`) when `server` is provided, or registers an external database connection synchronously (`201`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "slug"
+                ],
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                    "description": "Unique database connection slug.",
+                    "example": "acme-dev"
+                  },
+                  "server": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "description": "Managed database server slug. Excludes external registration fields.",
+                    "example": "app-postgres"
+                  },
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "With `server` (`mysql`/`pgsql`): attach to and assign ownership to this Instance and create test databases."
+                  },
+                  "test_processes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                    "default": 8,
+                    "description": "Parallel test database pool size (requires `server` and `instance_id`)."
+                  },
+                  "locale": {
+                    "type": "string",
+                    "enum": [
+                      "C.UTF-8",
+                      "C"
+                    ],
+                    "description": "Optional PostgreSQL locale (requires a `pgsql` server)."
+                  },
+                  "patterns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Key prefix patterns for a `redis` server ACL user."
+                  },
+                  "allow": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Permitted command categories or commands for a `redis` server ACL user."
+                  },
+                  "driver": {
+                    "type": "string",
+                    "enum": [
+                      "mysql",
+                      "pgsql",
+                      "sqlite",
+                      "redis"
+                    ],
+                    "description": "Driver for registering an external connection."
+                  },
+                  "node_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional associated node ID for an external connection."
+                  },
+                  "host": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "Hostname or IP address for an external `mysql`, `pgsql`, or `redis` connection."
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535,
+                    "description": "TCP port for an external `mysql`, `pgsql`, or `redis` connection."
+                  },
+                  "database": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ],
+                    "description": "Database name (`mysql`/`pgsql`) or numeric index `0` to `999` (`redis`)."
+                  },
+                  "path": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Absolute Unix file path for an external `sqlite` connection."
+                  },
+                  "username": {
+                    "type": "string",
+                    "maxLength": 128,
+                    "description": "Login username for an external connection."
+                  },
+                  "password": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "description": "Login password for an external connection. Stored encrypted and never returned."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Registered external database connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseConnection"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `database.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The named database server does not exist (`database.server_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`database.slug_conflict`, `database.name_conflict`, `database.server_inactive`, or `database.server_in_use`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed`, `database.driver_unsupported`, or `database.user_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}": {
+      "get": {
+        "operationId": "database-show",
+        "summary": "Show a database connection",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Returns one database connection with its server, host, port, and user count without exposing passwords.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The database connection record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseConnectionDetail"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "database-destroy",
+        "summary": "Remove a database connection",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.destroy` Operation (`202`) to drop a managed database, or unregisters an external connection synchronously (`200`). Refused while attached to any Instance.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unregistered external database connection.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseConnection"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the running `database.destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.connection_attached`, `database.in_use`, or `operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/users": {
+      "post": {
+        "operationId": "database-user-create",
+        "summary": "Create a database user",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_user.create` Operation to create or update a scoped login on a managed MySQL or PostgreSQL database.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Database login identifier (1 to 32 characters).",
+                    "example": "reporting"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Login password. Stored encrypted and never returned."
+                  },
+                  "read_only": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Grant read-only privileges on the database."
+                  },
+                  "replication": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "PostgreSQL only: grant logical replication with read-only table access."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database_user.create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.name_conflict`, `database.server_in_use`, or `operation.target_busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation_failed`, `database.server_required`, `database.driver_unsupported`, or `database.user_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/websocket-apps": {
+      "get": {
+        "operationId": "websocket-app-list",
+        "summary": "List WebSocket apps",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Lists WebSocket apps ordered by name with their public metadata and attached Instance IDs. Secrets are never returned.",
+        "responses": {
+          "200": {
+            "description": "WebSocket apps ordered by name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WebSocketApp"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "websocket-app-create",
+        "summary": "Create a WebSocket app",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Generates credentials for a new WebSocket app, starts a `websocket.app_create` Operation, and publishes the app list to `websocket` nodes.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                    "description": "Unique lowercase kebab app name (`gateway` is reserved).",
+                    "example": "acme-dev"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `websocket.app_create` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict (`websocket.app_limit` or `websocket.runtime_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/websocket-apps/{websocket_app}": {
+      "get": {
+        "operationId": "websocket-app-show",
+        "summary": "Show a WebSocket app",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Returns one WebSocket app by name with its public metadata and attached Instance IDs. Secrets are never returned.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebSocketAppName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The WebSocket app record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WebSocketApp"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "websocket-app-destroy",
+        "summary": "Remove a WebSocket app",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Starts a `websocket.app_destroy` Operation to remove an unused WebSocket app and publish the updated app list to `websocket` nodes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebSocketAppName"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `websocket.app_destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`websocket.app_reserved`, `websocket.app_in_use`, or `websocket.runtime_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/operations": {
       "get": {
         "operationId": "operation-list",
@@ -2298,9 +3874,45 @@
         "schema": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 63
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
         },
         "example": "acme"
+      },
+      "ProcessId": {
+        "name": "process",
+        "in": "path",
+        "required": true,
+        "description": "Numeric Process ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 1
+      },
+      "RouteId": {
+        "name": "route",
+        "in": "path",
+        "required": true,
+        "description": "Numeric Route ID.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "example": 1
+      },
+      "DatabaseServerSlug": {
+        "name": "database_server",
+        "in": "path",
+        "required": true,
+        "description": "Database server slug.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+        },
+        "example": "app-postgres"
       }
     },
     "responses": {
@@ -2526,7 +4138,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, or `instance.start`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, `instance.start`, `process.create`, `process.start`, `process.stop`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, or `websocket.app_destroy`."
           },
           "input": {
             "type": "object",
@@ -2778,7 +4390,7 @@
               "type": "string",
               "maxLength": 4096
             },
-            "description": "Command and arguments (omitted in list responses)."
+            "description": "Command and arguments (1 to 64 strings without line breaks or NUL bytes)."
           },
           "image": {
             "type": [
@@ -2786,6 +4398,7 @@
               "null"
             ],
             "maxLength": 255,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/:@-]*$",
             "description": "Container image reference. Required for `docker`, disallowed for `systemd`."
           },
           "working_directory": {
@@ -2794,11 +4407,14 @@
               "null"
             ],
             "maxLength": 4096,
-            "description": "Absolute working directory path without `..` segments."
+            "description": "Absolute working directory path without `..` segments, line breaks, or NUL bytes."
           },
           "environment": {
             "type": "object",
             "maxProperties": 100,
+            "propertyNames": {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
             "additionalProperties": {
               "type": "string",
               "maxLength": 4096
@@ -2811,7 +4427,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Port mappings (`[ip:]host:container[/tcp|udp]`) for `docker`."
+            "description": "Port mappings (`[ip:]host:container[/tcp|udp]` with ports 1 to 65535) for `docker`."
           },
           "volumes": {
             "type": "array",
@@ -2819,7 +4435,7 @@
             "items": {
               "$ref": "#/components/schemas/ProjectProcessVolume"
             },
-            "description": "Volume mounts for `docker`."
+            "description": "Volume mounts for `docker`. Omitted `read_only` values default to `false`."
           },
           "keep_alive": {
             "type": [
@@ -2834,7 +4450,7 @@
               "null"
             ],
             "maxLength": 4096,
-            "description": "Absolute path to an environment file (development-only `systemd`)."
+            "description": "Absolute path to an environment file without `..` segments (development-only `systemd`)."
           },
           "required_mount_paths": {
             "type": "array",
@@ -2843,7 +4459,7 @@
               "type": "string",
               "maxLength": 4096
             },
-            "description": "Canonical absolute mount paths required by development-only `systemd` templates."
+            "description": "Unique canonical absolute mount paths required by development-only `systemd` templates."
           },
           "preset": {
             "type": "string",
@@ -2851,14 +4467,232 @@
               "vite",
               "vp-dev"
             ],
-            "description": "Optional development preset (`vite` on create)."
+            "description": "Optional development preset (`vite` on create, with canonical command `[\"vite\", \"--host=0.0.0.0\", \"--port=5173\", \"--strictPort\"]`)."
           },
           "preset_version": {
             "type": "integer",
             "enum": [
               1
             ],
-            "description": "Preset schema version (`1`)."
+            "description": "Preset schema version (`1`). Requires `preset`."
+          }
+        }
+      },
+      "ProjectProcessListSpec": {
+        "type": "object",
+        "required": [
+          "runtime"
+        ],
+        "additionalProperties": true,
+        "description": "Project process spec summary returned by `project:process:list`. Omits `command` and redacts `environment` values as `[REDACTED]`.",
+        "properties": {
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "systemd",
+              "docker"
+            ],
+            "description": "Execution runtime."
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 255
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          },
+          "environment": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Environment keys with values redacted as `[REDACTED]`."
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectProcessVolume"
+            }
+          },
+          "keep_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "environment_file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required_mount_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "vite",
+              "vp-dev"
+            ]
+          },
+          "preset_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          }
+        }
+      },
+      "ProjectProcessSpecUpdate": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "Partial spec merged onto the stored spec. Changing `runtime` starts from an empty spec. Setting a scalar field to `null` removes it. Send `[REDACTED]` for an existing `environment` key to keep its stored secret.",
+        "properties": {
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "systemd",
+              "docker"
+            ]
+          },
+          "command": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          "image": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 255
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          },
+          "environment": {
+            "type": "object",
+            "maxProperties": 100,
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          "ports": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string"
+            }
+          },
+          "volumes": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/ProjectProcessVolume"
+            }
+          },
+          "keep_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "environment_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 4096
+          },
+          "required_mount_paths": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "vite",
+              "vp-dev"
+            ]
+          },
+          "preset_version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          }
+        }
+      },
+      "ProjectProcessListItem": {
+        "type": "object",
+        "required": [
+          "id",
+          "project_id",
+          "name",
+          "environments",
+          "spec"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Project process UUID."
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "Owning Project ID."
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+            "description": "Process template name, unique within the Project."
+          },
+          "environments": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": {
+              "type": "string",
+              "enum": [
+                "production",
+                "development"
+              ]
+            },
+            "description": "Target environments where this template applies."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ProjectProcessListSpec"
           }
         }
       },
@@ -3122,6 +4956,580 @@
           "key_count": {
             "type": "integer",
             "description": "Number of environment keys affected."
+          }
+        }
+      },
+      "Process": {
+        "type": "object",
+        "required": [
+          "id",
+          "target_type",
+          "target_id",
+          "name",
+          "runtime",
+          "working_directory",
+          "runtime_config",
+          "keep_alive",
+          "desired_state",
+          "status",
+          "runtime_status",
+          "failed_step",
+          "error_code",
+          "cpu",
+          "memory_bytes",
+          "user",
+          "observed_at",
+          "runtime_error_code"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Process ID."
+          },
+          "target_type": {
+            "type": "string",
+            "enum": [
+              "instance",
+              "node"
+            ],
+            "description": "Owner kind (`instance` or `node`)."
+          },
+          "target_id": {
+            "type": "integer",
+            "description": "Owning Instance or node ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Process name."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "systemd",
+              "docker"
+            ],
+            "description": "Execution runtime."
+          },
+          "working_directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Working directory, or null."
+          },
+          "runtime_config": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Runtime configuration (command, image, ports, volumes); environment values are redacted."
+          },
+          "keep_alive": {
+            "type": "boolean",
+            "description": "True when Orbit keeps the Process running continuously."
+          },
+          "desired_state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "stopped"
+            ],
+            "description": "Gateway-recorded desired state."
+          },
+          "status": {
+            "type": "string",
+            "description": "Process lifecycle status."
+          },
+          "runtime_status": {
+            "type": "string",
+            "description": "Live status reported by `orbit-agent`."
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Step where the last Operation failed, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last Operation error code, or null."
+          },
+          "cpu": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Observed CPU percentage, or null."
+          },
+          "memory_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Observed memory usage in bytes, or null."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "System account running the Process, or null."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the runtime was last observed, or null."
+          },
+          "runtime_error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Last runtime error code, or null."
+          }
+        }
+      },
+      "ProcessLogs": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "lines",
+          "logs"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Process ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Process name."
+          },
+          "lines": {
+            "type": "integer",
+            "description": "Number of log lines requested."
+          },
+          "logs": {
+            "type": "string",
+            "description": "Trailing log lines joined by newlines, with stored environment secrets redacted."
+          }
+        }
+      },
+      "RouteTarget": {
+        "type": "object",
+        "required": [
+          "id",
+          "instance_id",
+          "position"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Route target row ID."
+          },
+          "instance_id": {
+            "type": "integer",
+            "description": "Target Instance ID."
+          },
+          "position": {
+            "type": "integer",
+            "description": "Target position order, starting from 0."
+          }
+        }
+      },
+      "Route": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "project_id",
+          "node_id",
+          "domain",
+          "provenance",
+          "publication",
+          "status",
+          "failed_step",
+          "error_code",
+          "targets",
+          "process_id",
+          "upstream",
+          "web_root"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric Route ID."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "app",
+              "custom_proxy"
+            ],
+            "description": "Route kind."
+          },
+          "project_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Owning Project ID for an app Route, or null."
+          },
+          "node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Serving node ID, or null."
+          },
+          "domain": {
+            "type": "string",
+            "description": "Published hostname, such as `acme-dev.orbit`."
+          },
+          "provenance": {
+            "type": "string",
+            "enum": [
+              "explicit",
+              "generated"
+            ],
+            "description": "Whether the Route was created explicitly or generated with an Instance."
+          },
+          "publication": {
+            "type": "string",
+            "enum": [
+              "private",
+              "public"
+            ],
+            "description": "Private fleet network or public ingress publication."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "activating",
+              "active",
+              "retiring",
+              "failed"
+            ],
+            "description": "Route lifecycle status."
+          },
+          "failed_step": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failed step when `status` is `failed`, or null."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Failure error code, or null."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteTarget"
+            },
+            "description": "Ordered Instances served by an app Route."
+          },
+          "process_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Target Process ID for a custom proxy, or null."
+          },
+          "upstream": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Upstream URL for a custom proxy, or null."
+          },
+          "web_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relative web root inside the checkout, or null for the Instance default."
+          }
+        }
+      },
+      "DatabaseServer": {
+        "type": "object",
+        "required": [
+          "id",
+          "slug",
+          "driver",
+          "node_id",
+          "process_id",
+          "tag",
+          "port",
+          "status",
+          "default_open",
+          "databases_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric database server ID."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Unique server slug."
+          },
+          "driver": {
+            "type": "string",
+            "enum": [
+              "mysql",
+              "pgsql",
+              "redis"
+            ],
+            "description": "Server engine driver (`redis` runs Valkey)."
+          },
+          "node_id": {
+            "type": "integer",
+            "description": "Node ID running the server."
+          },
+          "process_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Backing Docker Process ID, or null before provisioning finishes."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Container image tag."
+          },
+          "port": {
+            "type": "integer",
+            "description": "Published TCP port on private fleet addresses."
+          },
+          "status": {
+            "type": "string",
+            "description": "Server lifecycle status."
+          },
+          "default_open": {
+            "type": "boolean",
+            "description": "True only when a Valkey server allows passwordless `default` logins."
+          },
+          "databases_count": {
+            "type": "integer",
+            "description": "Number of managed databases hosted on this server."
+          }
+        }
+      },
+      "DatabaseServerDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DatabaseServer"
+          },
+          {
+            "type": "object",
+            "required": [
+              "databases"
+            ],
+            "properties": {
+              "databases": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/DatabaseConnection"
+                },
+                "description": "Managed databases hosted on this server."
+              }
+            }
+          }
+        ]
+      },
+      "DatabaseConnection": {
+        "type": "object",
+        "required": [
+          "id",
+          "slug",
+          "driver",
+          "node_id",
+          "host",
+          "lan_host",
+          "port",
+          "database",
+          "path",
+          "username",
+          "has_password",
+          "server",
+          "owner_instance_id",
+          "test_database",
+          "locale",
+          "test_processes"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric database connection ID."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Unique database connection slug."
+          },
+          "driver": {
+            "type": "string",
+            "enum": [
+              "mysql",
+              "pgsql",
+              "sqlite",
+              "redis"
+            ],
+            "description": "Database driver."
+          },
+          "node_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Associated node ID, or null."
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Primary private host address, or null for `sqlite`."
+          },
+          "lan_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "LAN address when available, or null."
+          },
+          "port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "TCP port, or null for `sqlite`."
+          },
+          "database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical database name or Redis index string, or null."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SQLite file path, or null."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Login username, or null."
+          },
+          "has_password": {
+            "type": "boolean",
+            "description": "True when a password is stored in the Gateway."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Backing managed database server slug, or null for external connections."
+          },
+          "owner_instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Owning Instance ID, or null."
+          },
+          "test_database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Associated test database name, or null."
+          },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "PostgreSQL locale selected at creation, or null."
+          },
+          "test_processes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Parallel test pool count, or null."
+          }
+        }
+      },
+      "DatabaseConnectionDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DatabaseConnection"
+          },
+          {
+            "type": "object",
+            "required": [
+              "users_count"
+            ],
+            "properties": {
+              "users_count": {
+                "type": "integer",
+                "description": "Number of additional scoped users recorded on this connection."
+              }
+            }
+          }
+        ]
+      },
+      "WebSocketApp": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "app_id",
+          "key",
+          "instance_ids"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric WebSocket app ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique lowercase kebab app name."
+          },
+          "app_id": {
+            "type": "string",
+            "description": "Server-assigned app identifier used by Reverb."
+          },
+          "key": {
+            "type": "string",
+            "description": "Public app key used by clients to connect."
+          },
+          "instance_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "IDs of Instances currently attaching this app, in ascending order."
           }
         }
       }

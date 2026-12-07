@@ -1,0 +1,39 @@
+---
+title: "database:user:create"
+sidebarTitle: "database:user:create"
+openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/users"
+description: "Create or update a scoped user login on a managed database."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `username`: required database login identifier (1 to 32 characters). System accounts (such as `root`, `postgres`, or `pg_*`) and the server's admin login are refused.
+  - `password`: required password string. Stored encrypted in the Gateway and never returned by any endpoint.
+  - `read_only`: optional boolean (default `false`). Grants read-only access when `true`; otherwise grants scoped database read-write privileges without superuser rights.
+  - `replication`: optional boolean (default `false`, PostgreSQL only). Grants logical replication access along with read-only table grants.
+- **Execution**:
+  1. Validates that the connection belongs to a managed `mysql` or `pgsql` database server and that `username` does not conflict with an existing account owned elsewhere.
+  2. Starts a `database_user.create` Operation and returns HTTP `202 Accepted`.
+  3. Sends actions over NATS to `orbit-agent` to create or update the login and its scoped grants on the database server. Calling again with an existing user recorded on this connection updates its password and privileges.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `409` | `database.name_conflict` | Another connection or unmanaged account on the server already uses this username. |
+| `409` | `database.server_in_use` | A database removal currently holds the server. |
+| `409` | `operation.target_busy` | Another user Operation already holds this server. |
+| `422` | `validation_failed` | One or more body fields are missing or invalid. |
+| `422` | `database.server_required` | External database connections do not support user creation. |
+| `422` | `database.driver_unsupported` | The server driver does not support SQL user creation or `replication`. |
+| `422` | `database.user_reserved` | The username is a reserved admin or system role. |
+| `500` | `internal` | Internal database error. |

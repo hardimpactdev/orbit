@@ -1,0 +1,23 @@
+---
+title: "database:server:list"
+sidebarTitle: "database:server:list"
+openapi: "/openapi.json GET /api/v1/database-servers"
+description: "List registered database servers and their status."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads database server records from SQLite ordered by `slug`. Makes no node contact and starts no Operation.
+- **Response**: Returns each server's `id`, `slug`, `driver`, `node_id`, `process_id`, `tag`, `port`, `status`, `default_open`, and `databases_count`. Admin passwords are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal database error. |

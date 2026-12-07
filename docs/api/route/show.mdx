@@ -1,0 +1,23 @@
+---
+title: "route:show"
+sidebarTitle: "route:show"
+openapi: "/openapi.json GET /api/v1/routes/{route}"
+description: "Show one Route with its domain, targets, and status."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads one Route record from SQLite by numeric `id`, including its `targets` in position order. Makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Route has this ID. |
+| `500` | `internal` | Internal database error. |

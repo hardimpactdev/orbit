@@ -1,0 +1,24 @@
+---
+title: "websocket:app:show"
+sidebarTitle: "websocket:app:show"
+openapi: "/openapi.json GET /api/v1/websocket-apps/{websocket_app}"
+description: "Show one WebSocket app by name and the Instances that attach it."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads one WebSocket app from SQLite by `name`, including its `app_id`, public `key`, and attached `instance_ids`. Makes no node contact and starts no Operation.
+- **Redaction**: The app's private `secret` is never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No WebSocket app has this name. |
+| `500` | `internal` | Internal database error. |

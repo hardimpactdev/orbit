@@ -1,0 +1,33 @@
+---
+title: "process:destroy"
+sidebarTitle: "process:destroy"
+openapi: "/openapi.json DELETE /api/v1/processes/{process}"
+description: "Stop and remove a Process from its Instance or node."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `instance_id`: numeric ID of the owning Instance; required when destroying a container Instance Process to confirm the target.
+- **Execution**:
+  1. Checks that the Process exists, matches `instance_id` when required, is not owned by a managed database server, and is not busy with another Operation.
+  2. Starts a `process.destroy` Operation and returns HTTP `202 Accepted`.
+  3. Sends signed actions over NATS to `orbit-agent` to stop and remove the unit or container, then deletes the Process record.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Process has this ID. |
+| `409` | `operation.target_busy` | Another Operation already holds this Process. |
+| `409` | `process.instance_mismatch` | `instance_id` does not match the Instance that owns this Process. |
+| `409` | `process.required_by_database_server` | A managed database server owns this Process; remove the database server instead. |
+| `422` | `validation_failed` | `instance_id` is missing when required or invalid. |
+| `500` | `internal` | Internal database error. |

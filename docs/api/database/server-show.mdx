@@ -1,0 +1,24 @@
+---
+title: "database:server:show"
+sidebarTitle: "database:server:show"
+openapi: "/openapi.json GET /api/v1/database-servers/{database_server}"
+description: "Show one database server and the databases hosted on it."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads one database server from SQLite by `slug`, along with its hosted `databases`. Makes no node contact and starts no Operation.
+- **Redaction**: Admin and database passwords are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database server has this slug. |
+| `500` | `internal` | Internal database error. |

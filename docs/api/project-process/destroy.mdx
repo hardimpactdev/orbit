@@ -5,14 +5,10 @@ openapi: "/openapi.json DELETE /api/v1/projects/{project}/processes/{process}"
 description: "Delete a Project process template."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Deletes the Project process template from SQLite and returns HTTP `200 OK` with the deleted record (with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation.
+- **Execution**: Deletes the Project process from SQLite and returns HTTP `200 OK` with the deleted record (including `spec.command`, with `spec.environment` values redacted as `[REDACTED]`). Changes Project configuration only; makes no node contact and starts no Operation.
 
 ## Error codes
 

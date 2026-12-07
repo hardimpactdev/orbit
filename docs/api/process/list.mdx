@@ -1,0 +1,29 @@
+---
+title: "process:list"
+sidebarTitle: "process:list"
+openapi: "/openapi.json GET /api/v1/processes"
+description: "List running Processes for an Instance or node."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads Process records from SQLite for the requested owner (`target_type` and `target_id`). Makes no node contact and starts no Operation.
+- **Query parameters**:
+  - `target_type`: required owner kind (`instance` or `node`).
+  - `target_id`: required numeric ID of the owning Instance or node.
+- **Response**: Returns each Process with its `desired_state` (`running` or `stopped`), lifecycle `status`, observed `runtime_status`, resource usage (`cpu`, `memory_bytes`), and `runtime_config`. Values inside `runtime_config.environment` are always redacted as `[REDACTED]`.
+- **Instance templates**: When an Instance is created, Orbit installs matching [Project processes](/concepts/processes#project-processes) onto the Instance (`process.install_instance_definitions`, installing an Instance's Project processes), which then appear here as individual Processes.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The requested Instance or node does not exist. |
+| `422` | `validation_failed` | `target_type` or `target_id` is missing or invalid. |
+| `500` | `internal` | Internal database error. |

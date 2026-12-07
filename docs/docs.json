@@ -129,6 +129,7 @@
             "group": "Project processes",
             "pages": [
               "api/project-process/list",
+              "api/project-process/show",
               "api/project-process/create",
               "api/project-process/update",
               "api/project-process/destroy"
@@ -150,6 +151,49 @@
               "api/instance/database-remove",
               "api/instance/websocket-add",
               "api/instance/websocket-remove"
+            ]
+          },
+          {
+            "group": "Processes",
+            "pages": [
+              "api/process/list",
+              "api/process/create",
+              "api/process/start",
+              "api/process/stop",
+              "api/process/logs",
+              "api/process/destroy"
+            ]
+          },
+          {
+            "group": "Routes",
+            "pages": [
+              "api/route/list",
+              "api/route/show",
+              "api/route/create",
+              "api/route/target-set",
+              "api/route/destroy"
+            ]
+          },
+          {
+            "group": "Databases",
+            "pages": [
+              "api/database/server-create",
+              "api/database/server-list",
+              "api/database/server-show",
+              "api/database/create",
+              "api/database/list",
+              "api/database/show",
+              "api/database/destroy",
+              "api/database/user-create"
+            ]
+          },
+          {
+            "group": "Websockets",
+            "pages": [
+              "api/websocket/app-create",
+              "api/websocket/app-list",
+              "api/websocket/app-show",
+              "api/websocket/app-destroy"
             ]
           },
           {

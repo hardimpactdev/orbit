@@ -1,0 +1,33 @@
+---
+title: "route:destroy"
+sidebarTitle: "route:destroy"
+openapi: "/openapi.json DELETE /api/v1/routes/{route}"
+description: "Withdraw a Route from the web proxy and delete it."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional):
+  - `force`: when `true`, removes the Route record even if a serving node is offline. That node reconciles its proxy configuration on its next converge. Defaults to `false`.
+- **Execution**:
+  1. Checks that the Route exists, is not busy, and is not the primary Route of an active Instance.
+  2. Starts a `route.destroy` Operation and returns HTTP `202 Accepted`.
+  3. Sends a web proxy converge (`route.caddy_converge`) action over NATS to `orbit-agent` to withdraw the domain and reload the web proxy, then deletes the Route record.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Route has this ID. |
+| `409` | `route.target_conflict` | An active Instance still requires this Route; destroy the Instance or assign another Route first. |
+| `409` | `route.publication_held` | Another Route change already holds the serving node. |
+| `409` | `route.executor_unavailable` | The serving node's agent is offline and `force` is `false`. |
+| `422` | `validation_failed` | `force` is not a boolean or the JSON body is invalid. |
+| `500` | `internal` | Internal database error. |

@@ -5,20 +5,19 @@ openapi: "/openapi.json PUT /api/v1/projects/{project}/processes/{process}"
 description: "Update a Project process template."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Replaces `name` and `environments`, merges sent `spec` fields onto the stored `spec`, and returns HTTP `200 OK` with the updated Project process. Makes no node contact and starts no Operation.
+- **Execution**: Replaces `name` and `environments`, merges sent `spec` fields onto the stored `spec`, and returns HTTP `200 OK` with the updated Project process (including `spec.command`). Makes no node contact and starts no Operation.
 - **Partial `spec` merge**:
+  - `name`, `environments`, and `spec` are all required in the body.
   - Omitted `spec` fields keep their stored values.
-  - Setting a scalar `spec` field to `null` removes it; setting a collection field (`command`, `environment`, `ports`, `volumes`, `required_mount_paths`) to `null` fails validation.
-  - Changing `spec.runtime` starts from an empty `spec`, so required fields for the new runtime must be sent.
-- **Redacted secrets**: Sending `"[REDACTED]"` as the value of an existing key in `spec.environment` keeps the stored secret for that key. Sending `"[REDACTED]"` for an unknown environment key or anywhere else in `spec` fails validation (`422`).
-- **Renaming**: Changing `name` moves the Project process to the new name immediately. Duplicate names return `409`.
+  - Setting a scalar `spec` field to `null` removes it. Setting a collection field (`command`, `environment`, `ports`, `volumes`, `required_mount_paths`) to `null` fails validation (`422`).
+  - Changing `spec.runtime` starts from an empty `spec`, so all required fields for the new runtime must be sent.
+  - Omitted `read_only` fields on `spec.volumes` items are normalized to `false`.
+- **Redacted secrets**: Sending `"[REDACTED]"` as the exact value of an existing key in `spec.environment` keeps the stored secret for that key. Sending `"[REDACTED]"` for an unknown environment key, as part of a longer string, or anywhere else in `spec` fails validation (`422`).
+- **Presets**: An existing preset (`vite` or `vp-dev`) must keep its stored `preset`, `preset_version`, and canonical command; `preset_version` cannot be set to `null`.
+- **Renaming**: Changing `name` moves the Project process to the new name immediately. Duplicate names on the same Project return `409`.
 
 ## Error codes
 
@@ -27,5 +26,5 @@ description: "Update a Project process template."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug, or no Project process has this name. |
 | `409` | `project_process.name_taken` | Another Project process on this Project already uses the new name. |
-| `422` | `validation_failed` | Body has duplicate or unknown keys, invalid fields, or an invalid `[REDACTED]` value. |
+| `422` | `validation_failed` | Body has duplicate or unsupported keys, invalid fields, or an invalid `[REDACTED]` value. |
 | `500` | `internal` | Internal database error. |

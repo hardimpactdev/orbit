@@ -1,0 +1,22 @@
+---
+title: "route:list"
+sidebarTitle: "route:list"
+openapi: "/openapi.json GET /api/v1/routes"
+description: "List Routes across the fleet newest first."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads Route records from SQLite ordered by `id` descending, including each Route's `targets` in position order. Makes no node contact and starts no Operation.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `500` | `internal` | Internal database error. |

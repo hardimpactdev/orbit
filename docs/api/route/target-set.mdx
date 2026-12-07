@@ -1,0 +1,36 @@
+---
+title: "route:target:set"
+sidebarTitle: "route:target:set"
+openapi: "/openapi.json PUT /api/v1/routes/{route}/target"
+description: "Point an existing Route at another Instance of the same Project."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `instance_id`: required numeric ID of an active Instance belonging to the Route's Project.
+- **Execution**:
+  1. Validates that the Route exists and that `instance_id` names an active Instance of the same Project without leaving another active Instance without its primary Route.
+  2. Starts a `route.target_set` Operation and returns HTTP `202 Accepted`.
+  3. Runs a web proxy converge (`route.caddy_converge`) on the serving node via `orbit-agent` to cut traffic over cleanly without removing the domain. If the Route already points at `instance_id`, the Operation succeeds immediately without node changes.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No Route has this ID. |
+| `409` | `route.target_conflict` | An active Instance would lose its primary Route or already serves a conflicting Route. |
+| `409` | `route.target_app_conflict` | The target Instance belongs to a different Project. |
+| `409` | `route.target_inactive` | The target Instance is not active. |
+| `409` | `route.publication_held` | Another Route change already holds the serving node. |
+| `409` | `route.executor_unavailable` | The serving node's agent is offline or missing Route support. |
+| `422` | `validation_failed` | `instance_id` is missing or invalid. |
+| `422` | `route.web_root_unsupported` | The target Instance cannot serve this Route's `web_root`. |
+| `500` | `internal` | Internal database error. |

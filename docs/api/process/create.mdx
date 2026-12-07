@@ -1,0 +1,47 @@
+---
+title: "process:create"
+sidebarTitle: "process:create"
+openapi: "/openapi.json POST /api/v1/processes"
+description: "Create an individual Process on an Instance or node."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `target_type`: required, `instance` or `node`.
+  - `target_id`: required numeric ID of the owning Instance or node.
+  - `name`: required, 1 to 63 lowercase letters, digits, or inner hyphens.
+  - `runtime`: required, `systemd` or `docker`.
+  - `command`: required list of 1 to 64 argument strings.
+  - `image`: container image reference; required for `docker`, disallowed for `systemd`.
+  - `working_directory`: optional absolute path without `..` segments.
+  - `environment`: optional map of up to 100 environment variables. Values are stored as secrets and redacted in read responses.
+  - `ports`: optional list of up to 100 `[ip:]host:container[/tcp|udp]` port mappings (`docker` only).
+  - `volumes`: optional list of up to 100 `{source, target, read_only}` mount objects (`docker` only).
+  - `user`: optional non-root system user for a node `systemd` Process.
+  - `preset`: optional development preset name.
+  - `required_mount_paths`: optional list of up to 64 required mount paths.
+  - `start`: optional boolean; when `true`, starts the Process after creating it.
+  - `keep_alive`: optional boolean; keeps the Process running during idle periods.
+- **Execution**:
+  1. Validates the request and checks that the target supports the requested runtime and is not busy.
+  2. Starts a `process.create` Operation and returns HTTP `202 Accepted`.
+  3. Sends signed actions over NATS to `orbit-agent` to install the service unit or container on the target and start it when requested. For Project-wide templates copied onto every new Instance, define [Project processes](/api/project-process/create) instead; Orbit runs installing an Instance's Project processes (`process.install_instance_definitions`) automatically on Instance creation.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The target Instance or node does not exist. |
+| `409` | `operation.target_busy` | Another Operation already holds this target. |
+| `409` | `process.name_taken` | Another Process on this target already uses this name. |
+| `422` | `validation_failed` | One or more body fields are invalid. |
+| `422` | `process.target_unsupported` | The target cannot run a Process with this runtime. |
+| `500` | `internal` | Internal database error. |

@@ -1,0 +1,31 @@
+---
+title: "websocket:app:create"
+sidebarTitle: "websocket:app:create"
+openapi: "/openapi.json POST /api/v1/websocket-apps"
+description: "Create a WebSocket app, generate its credentials, and publish it to websocket nodes."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body**:
+  - `name`: required unique app name (1 to 63 lowercase letters, digits, or inner hyphens, matching `^[a-z0-9]+(?:-[a-z0-9]+)*$`). `gateway` is reserved.
+- **Execution**:
+  1. Validates `name` and checks that an active websocket runtime is available.
+  2. Generates the app's `app_id`, public `key`, and private `secret`, stores the encrypted secret in the Gateway, starts a `websocket.app_create` Operation, and returns HTTP `202 Accepted`.
+  3. Publishes the updated app list to `websocket` nodes so Reverb serves the new app without dropping existing apps' connections. Secrets are never returned by any endpoint.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `409` | `websocket.app_limit` | The Gateway already holds the maximum number of WebSocket apps. |
+| `409` | `websocket.runtime_unavailable` | No active websocket runtime is available to apply the change. |
+| `422` | `validation_failed` | `name` is missing, invalid, reserved (`gateway`), or already taken. |
+| `500` | `internal` | Internal database error. |

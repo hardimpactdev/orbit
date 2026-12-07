@@ -35,6 +35,7 @@ Values inside `spec.environment` are treated as secrets:
 | Endpoint | Purpose |
 | --- | --- |
 | [`project:process:list`](/api/project-process/list) | List a Project's process templates ordered by name (`GET /api/v1/projects/{project}/processes`). Commands are omitted from list views. |
+| [`project:process:show`](/api/project-process/show) | Show one Project process template by name, including its command (`GET /api/v1/projects/{project}/processes/{process}`). |
 | [`project:process:create`](/api/project-process/create) | Add a new process template to a Project (`POST /api/v1/projects/{project}/processes`). |
 | [`project:process:update`](/api/project-process/update) | Update a template's name, environments, or spec (`PUT /api/v1/projects/{project}/processes/{process}`). |
 | [`project:process:destroy`](/api/project-process/destroy) | Remove a process template from a Project (`DELETE /api/v1/projects/{project}/processes/{process}`). |
@@ -50,7 +51,7 @@ Editing or deleting a Project process updates the template for future Instances 
 When Orbit creates an Instance on an `app-dev` or `app-prod` node, it reads the Project's process templates and filters them to match the Instance's environment:
 
 1. **Match environment.** Development Instances on `app-dev` receive templates that include `development`; production Instances on `app-prod` receive templates that include `production`.
-2. **Install units.** The Gateway sends `process.install_instance_definitions` to `orbit-agent`, which renders and installs one managed service unit per matching template inside the Instance container.
+2. **Install units.** The Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`), sending `orbit-agent` the matching templates so it renders and installs one managed service unit per template inside the Instance container.
 3. **Wire environment.** Each unit runs inside the Instance with access to the Instance's `.env` configuration (including attached database and websocket keys).
 4. **Track independently.** Every installed unit becomes a Process record owned by that Instance. You can inspect its logs, stop it, or start it individually, and [`instance:destroy`](/api/instance/destroy) removes it when the Instance is deleted.
 

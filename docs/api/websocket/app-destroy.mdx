@@ -1,0 +1,33 @@
+---
+title: "websocket:app:destroy"
+sidebarTitle: "websocket:app:destroy"
+openapi: "/openapi.json DELETE /api/v1/websocket-apps/{websocket_app}"
+description: "Remove an unused WebSocket app from the Gateway and websocket nodes."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Guards**:
+  - The reserved `gateway` app cannot be removed (`409` `websocket.app_reserved`).
+  - An app attached to any Instance cannot be removed (`409` `websocket.app_in_use`); detach it with [`instance:websocket:remove`](/api/instance/websocket-remove) first.
+- **Execution**:
+  1. Checks that the app exists, is not reserved, and has no Instance attachments.
+  2. Starts a `websocket.app_destroy` Operation and returns HTTP `202 Accepted`.
+  3. Removes the app from the Gateway and updates `websocket` nodes so only that app's connections are closed while other apps keep running.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No WebSocket app has this name. |
+| `409` | `websocket.app_reserved` | The reserved `gateway` app cannot be removed. |
+| `409` | `websocket.app_in_use` | One or more Instances still attach this app. |
+| `409` | `websocket.runtime_unavailable` | No active websocket runtime is available to apply the change. |
+| `500` | `internal` | Internal database error. |

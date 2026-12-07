@@ -1,0 +1,24 @@
+---
+title: "database:show"
+sidebarTitle: "database:show"
+openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}"
+description: "Show one database connection without exposing credentials."
+---
+
+<Note>
+  This endpoint is being built.
+</Note>
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: Reads one database connection from SQLite by `slug`, including `users_count`, `server`, `owner_instance_id`, and `has_password`. Makes no node contact and starts no Operation.
+- **Redaction**: Stored passwords are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `500` | `internal` | Internal database error. |
