@@ -119,6 +119,15 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
         .await
         .unwrap();
     let id = instance_on("a", "shop", "laravel-app", "active").await;
+    // Its Conn Server has port 3800 on a; b already serves another Instance's on 3800.
+    let ports = (3800, 3999);
+    db::conn::reserve(id, "a", "10.9.0.5", ports, Utc::now())
+        .await
+        .unwrap();
+    let other = instance_on("b", "blog", "laravel-app", "active").await;
+    db::conn::reserve(other, "b", "10.9.0.6", ports, Utc::now())
+        .await
+        .unwrap();
     let uri = format!("/api/v1/instances/{id}/transfer");
     for (node, status, expected) in [
         ("a", StatusCode::CONFLICT, "instance.same_node"),
@@ -146,6 +155,9 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     assert_eq!(input["destination"], "b");
     assert_eq!(input["container"], "instance-1");
     assert_eq!(input["transfer"].as_str().unwrap().len(), 32);
+    // The Conn Server moves with it: a free port on the destination, its source port kept for a rollback.
+    assert_eq!(input["conn_from"], 3800);
+    assert_eq!(input["conn_to"], 3801);
     // One transfer at a time.
     let (status, res) = post(&s, &uri, Some(json!({"node": "b"}))).await;
     assert_eq!(status, StatusCode::CONFLICT);

@@ -50,7 +50,8 @@ fn active(i: &Instance) -> Result<(), ApiError> {
 async fn answer(id: i64, warning: Option<&str>) -> ApiResult {
     let i = idb::get(id).await?.expect("the Instance exists");
     let p = project_of(&i).await?;
-    let mut v = instance_view(i, &p);
+    let conn = crate::db::conn::get(i.id).await?;
+    let mut v = instance_view(i, &p, conn);
     if let Some(w) = warning {
         v["warning"] = json!(w);
     }

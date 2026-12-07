@@ -61,6 +61,8 @@ struct CreateParams {
     /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the node's Mailpit.
     #[serde(default)]
     mail: mail::Mail,
+    /// The Instance's Conn Server: the node address and port it is published on, its label and project title.
+    conn: super::conn::Conn,
 }
 
 /// Params of `instance.deploy`.
@@ -158,8 +160,10 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     check_url(&p.repository_url)?;
     check_steps(&p.steps)?;
     check_web(p.web.as_ref())?;
+    p.conn.check()?;
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url);
     m.token = p.github_token;
+    m.conn = Some(p.conn);
     m.branch = p.branch;
     m.source = p.source;
     m.seed_archive = p.seed_archive;
@@ -291,6 +295,8 @@ struct Container<'a> {
     /// The units [`Machine::start_units`] waited for, which the check reads again.
     units: Vec<String>,
     mail: mail::Mail,
+    /// A create's Conn Server.
+    conn: Option<super::conn::Conn>,
 }
 
 impl<'a> Container<'a> {
@@ -313,6 +319,7 @@ impl<'a> Container<'a> {
             processes: Vec::new(),
             units: Vec::new(),
             mail: mail::Mail::default(),
+            conn: None,
         }
     }
 
@@ -390,12 +397,25 @@ impl Machine for Container<'_> {
         // A copy and an adopted seed carry another container's machine id.
         if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
             own_machine_id(&self.project, &self.name)?;
+            // The seed holds its default's unit and proxy port; the copy starts with its own.
+            if let Some(conn) = &self.conn {
+                super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
+            }
         }
         start_container(&self.project, &self.name, unshift.as_deref())
     }
 
     fn address(&mut self) -> Result<String, String> {
         address(&self.project, &self.name)
+    }
+
+    fn start_conn(&mut self) -> Result<Value, String> {
+        let conn = self
+            .conn
+            .as_ref()
+            .ok_or("the create names no Conn Server")?;
+        let source = self.source.as_ref().map(|s| s.instance_id);
+        super::conn::start(self.ctx, &self.project, &self.name, self.id, source, conn)
     }
 
     fn checkout_mark(&mut self) -> Result<Option<String>, String> {
@@ -954,8 +974,10 @@ mod tests {
             deploy(&ctx, &bad).unwrap_err(),
             "params.branch is not a branch name"
         );
+        let conn =
+            json!({"listen": "10.44.0.10", "port": 4800, "label": "x.shop", "title": "Shop"});
         let ok = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
-            "application": "/srv/workspace", "environment": {"content": ""}});
+            "application": "/srv/workspace", "environment": {"content": ""}, "conn": conn.clone()});
         assert_eq!(
             parse::<CreateParams>(&ok).unwrap().mail,
             mail::Mail::Mailpit
@@ -968,14 +990,15 @@ mod tests {
         );
         let create_bad = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
             "application": "/srv/workspace", "environment": {"content": ""}, "seed": true,
-            "source": {"instance_id": 2, "snapshot": "seed-0123abc"}});
+            "source": {"instance_id": 2, "snapshot": "seed-0123abc"}, "conn": conn.clone()});
         assert_eq!(
             create(&ctx, &create_bad).unwrap_err(),
             "params.seed: only a default takes the seed"
         );
         let archive = json!({"name": "seed-archive-0001", "sha256": "a".repeat(64), "bytes": 10});
         let copy_from_archive = json!({"instance_id": 1, "instance_name": "x", "repository_url": "https://x/y",
-            "application": "/srv/workspace", "environment": {"content": ""}, "seed_archive": archive});
+            "application": "/srv/workspace", "environment": {"content": ""}, "seed_archive": archive,
+            "conn": conn.clone()});
         assert_eq!(
             create(&ctx, &copy_from_archive).unwrap_err(),
             "params.seed_archive: only a default comes from a seed archive"
@@ -987,6 +1010,23 @@ mod tests {
             create(&ctx, &bad_archive)
                 .unwrap_err()
                 .starts_with("params.seed_archive.sha256")
+        );
+        // Every development Instance runs a Conn Server: a create without one, or with a label the CLI could misread, is
+        // refused before anything runs.
+        let mut no_conn = create_bad.clone();
+        no_conn["seed"] = json!(false);
+        no_conn.as_object_mut().unwrap().remove("conn");
+        assert!(
+            create(&ctx, &no_conn)
+                .unwrap_err()
+                .contains("missing field `conn`")
+        );
+        let mut bad_label = create_bad;
+        bad_label["seed"] = json!(false);
+        bad_label["conn"]["label"] = json!("--help");
+        assert_eq!(
+            create(&ctx, &bad_label).unwrap_err(),
+            "params.conn.label is not <instance>.<project>"
         );
     }
 }

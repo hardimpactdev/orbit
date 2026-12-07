@@ -36,6 +36,8 @@ pub struct Config {
     pub token: String,
     pub node_add_timeout_secs: i64,
     pub domain_suffix: String,
+    /// `ORBIT_CONN_PORTS`, `first-last`: the node ports the Instances' Conn Servers are published on.
+    pub conn_ports: (u16, u16),
     pub bootstrap: bootstrap::Settings,
     /// `ORBIT_NATS_SEED`: the Gateway's NATS keys come from it.
     pub nats_seed: String,
@@ -54,6 +56,19 @@ fn nats_seed() -> anyhow::Result<String> {
     let seed = std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?;
     nats_auth::Keys::from_seed(&seed)?;
     Ok(seed)
+}
+
+/// `first-last`, two ports from 1024 up with `first <= last` (Orbit's T3 ports are 3800-3999).
+fn conn_ports(value: &str) -> anyhow::Result<(u16, u16)> {
+    let parsed = value
+        .split_once('-')
+        .and_then(|(a, b)| Some((a.trim().parse::<u16>().ok()?, b.trim().parse::<u16>().ok()?)));
+    match parsed {
+        Some((first, last)) if 1024 <= first && first <= last => Ok((first, last)),
+        _ => anyhow::bail!(
+            "ORBIT_CONN_PORTS must be first-last, ports from 1024 up, such as 3800-3999"
+        ),
+    }
 }
 
 impl Config {
@@ -82,6 +97,7 @@ impl Config {
                 .parse()
                 .context("ORBIT_NODE_ADD_TIMEOUT_SECS must be a number of seconds")?,
             domain_suffix: var("ORBIT_DOMAIN_SUFFIX", "orbit"),
+            conn_ports: conn_ports(&var("ORBIT_CONN_PORTS", "3800-3999"))?,
             nats_seed: nats_seed()?,
             realtime_url: std::env::var("ORBIT_REALTIME_URL")
                 .ok()
@@ -157,6 +173,8 @@ pub struct AppState {
     pub node_add_timeout: chrono::TimeDelta,
     /// The domain every private Route ends in (`ORBIT_DOMAIN_SUFFIX`), such as `orbit`.
     pub domain_suffix: Arc<str>,
+    /// The node ports the Instances' Conn Servers are published on (`ORBIT_CONN_PORTS`).
+    pub conn_ports: (u16, u16),
     /// The newest state each node reported.
     pub node_states: converge::NodeStates,
     /// Nodes a converge, role change or Tool change holds.
@@ -199,6 +217,7 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
             domain_suffix: config.domain_suffix.as_str().into(),
+            conn_ports: config.conn_ports,
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(ssh),
@@ -232,6 +251,7 @@ impl AppState {
             started_at: chrono::Utc::now(),
             node_add_timeout: chrono::TimeDelta::seconds(600),
             domain_suffix: "orbit".into(),
+            conn_ports: (3800, 3999),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),

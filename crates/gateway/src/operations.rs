@@ -3,6 +3,7 @@
 
 pub mod attach;
 pub mod auto_deploy;
+pub mod conn;
 pub mod converge;
 pub mod deployments;
 pub mod environment;
@@ -325,6 +326,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
                 .to_owned(),
         )),
         instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
+        conn::HOLD => Box::pin(conn::hold(s, op.id, int("held_id")?)),
+        conn::REVOKE => Box::pin(conn::pairing_revoke(
+            s,
+            op.input["consumer"].as_str()?.to_owned(),
+            op.input["serving"].as_str()?.to_owned(),
+        )),
         production::CLONE => Box::pin(production::clone(s, int("instance_id")?)),
         production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
         production::ENV_SYNC => Box::pin(production::sync_environment(s, int("instance_id")?)),

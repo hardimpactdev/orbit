@@ -31,13 +31,13 @@ async fn project(s: &TestState, slug: &str, kind: &str) {
 
 /// A node with an active app-dev role (and one without).
 async fn nodes() {
-    db::insert_node("dev", "h", &["app-dev".into()], Utc::now())
+    db::insert_node("dev", "10.44.0.5", &["app-dev".into()], Utc::now())
         .await
         .unwrap();
     db::set_role("dev", "app-dev", "active", Utc::now())
         .await
         .unwrap();
-    db::insert_node("db", "h", &["database".into()], Utc::now())
+    db::insert_node("db", "10.44.0.6", &["database".into()], Utc::now())
         .await
         .unwrap();
 }
@@ -143,10 +143,16 @@ async fn create_admits_the_default_and_keeps_its_env_secret(app: Application) {
     assert_eq!(v["url"], "https://shop.orbit");
     assert_eq!(v["effective_root"], "public");
     assert_eq!(v["web_port"], 8080);
+    // Its Conn Server's port was reserved with it; the environment id comes once the create ran the server.
+    assert_eq!(
+        v["conn"],
+        json!({"environment_id": null, "url": "http://10.44.0.5:3800"})
+    );
     assert!(!shown.to_string().contains(key));
 
     let (_, listed) = call(&s, Method::GET, &format!("{I}?project=shop"), None).await;
     assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["conn"]["url"], "http://10.44.0.5:3800");
     assert!(!listed.to_string().contains(key));
 
     let (status, again) = create(
@@ -584,6 +590,7 @@ fn answering_agent() -> Application {
                 json!({"container": "instance-1", "address": "10.253.0.30", "branch": "main",
                     "commit": "0123456789abcdef0123456789abcdef01234567",
                     "seed": {"snapshot": "seed-0123456789abcdef0123456789abcdef01234567"},
+                    "conn": {"environment_id": "env-1", "version": "0.7.2"},
                     "phases": {}, "started": []})
             } else {
                 json!({"steps": []})
@@ -627,6 +634,13 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
     let op = crate::api::tests::finished(&s, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(op["status"], "succeeded", "{op}");
     let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    // The Conn Server the create ran is recorded with the environment id the node reported.
+    assert_eq!(op["result"]["conn"]["environment_id"], "env-1", "{op}");
+    let (_, shown) = call(&s, Method::GET, &format!("{I}/{id}"), None).await;
+    assert_eq!(
+        shown["data"]["conn"],
+        json!({"environment_id": "env-1", "url": "http://10.44.0.5:3800"})
+    );
     let i = idb::get(id).await.unwrap().unwrap();
     assert!(
         !i.environment.contains_key("APP_KEY"),

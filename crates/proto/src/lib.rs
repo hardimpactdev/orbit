@@ -142,7 +142,7 @@ pub mod action {
     pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
     /// One whole action: the Instance's container (from the Instance image, or a copy of its default's seed `source`),
     /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes
-    /// started, and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
+    /// started, its Conn Server (`conn`), and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
     /// continues where an earlier run stopped. Progress names each phase; the answer holds every phase's seconds.
     /// With `mail` (`mailpit`, the default, or `project`), its `mail` phase sets up the container's mail path to the node's
     /// Mailpit and, for `mailpit`, points the stock `.env` mailer line at it.
@@ -256,6 +256,13 @@ pub mod action {
     /// `.env` is made. With `replace` the file holds exactly `set` afterwards. After a change, Laravel's cached configuration goes and the running units restart. Answers
     /// `{"environment": {"status", "written", "added", "kept", "unchanged", "removed"}, "restarted"}`: key names, never a value.
     pub const INSTANCE_SYNC_ENVIRONMENT: &str = "instance.sync_environment";
+    /// Params `{"instance_id", "subject", "label", "seal_to"}`. Issues one session of the Instance's Conn Server that
+    /// lasts until revoked; a session an earlier run left under `subject` goes first. Answers `{"session_id", "sealed"}`,
+    /// `sealed` holding `{"token"}` sealed to `seal_to`.
+    pub const CONN_SESSION_ISSUE: &str = "conn.session_issue";
+    /// Params `{"instance_id", "subjects"}`. Revokes the sessions under the subjects on the Instance's Conn Server through its HTTP API, which
+    /// closes their sockets at once. Answers `{"revoked", "absent"}`.
+    pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
     /// Params `{"id", "port", "protocol", "source"}`. Adds or updates one allow rule in the node's
     /// firewall table and makes the table match. Answers `{"table", "changed", "rules"}`.
     pub const FIREWALL_ALLOW: &str = "firewall.allow";

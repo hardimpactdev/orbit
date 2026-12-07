@@ -80,6 +80,21 @@ async fn start(
                 "The Instance has no container to transfer.",
             ));
         };
+        // The Conn Server moves with the container: a port on the destination, recorded when the records move.
+        let conn_from = crate::db::conn::get(i.id).await?.map(|c| c.port);
+        let conn_to = match conn_from {
+            None => None,
+            Some(_) => Some(
+                crate::db::conn::free_port(&body.node, state.conn_ports)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::conflict(
+                            "conn.port_unavailable",
+                            format!("node {} has no free Conn Server port", body.node),
+                        )
+                    })?,
+            ),
+        };
         let plan = transfer::Plan {
             instance_id: i.id,
             source: i.node.clone(),
@@ -88,6 +103,8 @@ async fn start(
             transfer: uuid::Uuid::new_v4().simple().to_string(),
             container,
             address,
+            conn_from,
+            conn_to,
         };
         let op = operations::record(&i.node, transfer::TRANSFER, plan.input()).await?;
         Ok((plan, op))

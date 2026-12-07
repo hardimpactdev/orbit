@@ -48,6 +48,9 @@ struct ImportParams {
     transfer: String,
     sha256: String,
     bytes: u64,
+    /// Where the Instance's Conn Server is published on this node; the export's proxy names the source node.
+    #[serde(default)]
+    conn: Option<super::conn::Conn>,
 }
 
 /// A transfer's object name: 8 to 64 characters of letters, digits, `-` and `_` (an Operation id).
@@ -165,6 +168,9 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     if p.bytes == 0 || p.bytes > BYTE_LIMIT {
         return Err(format!("params.bytes is 1 to {BYTE_LIMIT}"));
     }
+    if let Some(conn) = &p.conn {
+        conn.check()?;
+    }
     let nats = ctx
         .nats
         .as_ref()
@@ -203,8 +209,14 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &name,
             ],
         )?;
-        let started =
-            start_container(&project, &name, None).and_then(|()| address(&project, &name));
+        // The imported proxy listens on the source node's address; it moves to this node's before the first start.
+        let published = match &p.conn {
+            Some(conn) => super::conn::publish(&project, &name, conn),
+            None => Ok(()),
+        };
+        let started = published
+            .and_then(|()| start_container(&project, &name, None))
+            .and_then(|()| address(&project, &name));
         match started {
             Ok(address) => Ok(json!({"container": name, "address": address})),
             Err(e) => {
@@ -579,5 +591,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.starts_with("params.bytes"), "{err}");
+        // The Conn Server's place on this node is checked before any work too.
+        let err = transfer_import(
+            &ctx,
+            &json!({"instance_id": 3, "transfer": "operation-1", "sha256": "a".repeat(64), "bytes": 1,
+                "conn": {"listen": "10.44.0.11", "port": 80, "label": "x.shop", "title": "Shop"}}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "params.conn.port must be 1024 or higher");
     }
 }

@@ -35,6 +35,10 @@ pub struct Plan {
     /// The container and address on the source, to record again after a failure.
     pub container: String,
     pub address: String,
+    /// The Instance's Conn Server port on the source, and the one reserved on the destination; none for an Instance
+    /// without a Conn Server.
+    pub conn_from: Option<u16>,
+    pub conn_to: Option<u16>,
 }
 
 impl Plan {
@@ -43,6 +47,7 @@ impl Plan {
         json!({
             "instance_id": self.instance_id, "source": self.source, "destination": self.destination,
             "transfer": self.transfer, "container": self.container, "address": self.address,
+            "conn_from": self.conn_from, "conn_to": self.conn_to,
         })
     }
 
@@ -55,7 +60,17 @@ impl Plan {
             transfer: s("transfer")?,
             container: s("container")?,
             address: s("address")?,
+            conn_from: port(&input["conn_from"])?,
+            conn_to: port(&input["conn_to"])?,
         })
+    }
+}
+
+/// An optional port: absent or null is none; anything else must be a port.
+fn port(v: &Value) -> Option<Option<u16>> {
+    match v {
+        Value::Null => Some(None),
+        v => v.as_u64().and_then(|p| u16::try_from(p).ok()).map(Some),
     }
 }
 
@@ -98,13 +113,12 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
         json!({"instance_id": id, "transfer": plan.transfer}),
     )
     .await?;
-    let imported = send_action(
-        state,
-        &plan.destination,
-        action::INSTANCE_TRANSFER_IMPORT,
-        json!({"instance_id": id, "transfer": plan.transfer,
-               "sha256": exported["sha256"], "bytes": exported["bytes"]}),
-    )
+    let mut import = json!({"instance_id": id, "transfer": plan.transfer,
+        "sha256": exported["sha256"], "bytes": exported["bytes"]});
+    if let Some(port) = plan.conn_to {
+        import["conn"] = super::instances::conn_publication(&i, &plan.destination, port).await?;
+    }
+    let imported = send_action(state, &plan.destination, action::INSTANCE_TRANSFER_IMPORT, import)
     .await?;
     reached.imported = true;
     let field = |k: &str| {
@@ -132,6 +146,12 @@ async fn steps(state: &AppState, plan: &Plan, reached: &mut Reached) -> JobResul
     .await
     .map_err(db_err)?;
     reached.moved = true;
+    if let Some(port) = plan.conn_to {
+        let host = host(&plan.destination).await?;
+        crate::db::conn::relocate(plan.instance_id, &plan.destination, &host, port, Utc::now())
+            .await
+            .map_err(|e| format!("conn.port_unavailable: port {port} on {}: {e}", plan.destination))?;
+    }
     crate::api::routes::converge(state, &plan.destination, &[], None)
         .await
         .map_err(|e| format!("route on {}: {e}", plan.destination))?;
@@ -176,6 +196,12 @@ async fn roll_back(state: &AppState, plan: &Plan, reached: &Reached) -> Result<(
         )
         .await
         .map_err(db_err)?;
+        if let Some(port) = plan.conn_from {
+            let host = host(&plan.source).await?;
+            crate::db::conn::relocate(plan.instance_id, &plan.source, &host, port, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
         crate::api::routes::converge(state, &plan.destination, &[], None).await?;
         crate::api::routes::converge(state, &plan.source, &[], None).await?;
     }
@@ -207,6 +233,14 @@ async fn roll_back(state: &AppState, plan: &Plan, reached: &Reached) -> Result<(
     Ok(())
 }
 
+async fn host(node: &str) -> Result<String, String> {
+    Ok(crate::db::get_node(node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {node} was removed"))?
+        .host)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,8 +254,16 @@ mod tests {
             transfer: "0b7c0d9e-1111-2222-3333-444455556666".into(),
             container: "orbit-instance-7".into(),
             address: "10.253.0.20".into(),
+            conn_from: Some(3800),
+            conn_to: Some(3801),
         };
         assert_eq!(Plan::from_input(&plan.input()), Some(plan.clone()));
+        let without = Plan {
+            conn_from: None,
+            conn_to: None,
+            ..plan.clone()
+        };
+        assert_eq!(Plan::from_input(&without.input()), Some(without));
         let mut input = plan.input();
         input["destination"] = Value::Null;
         assert_eq!(Plan::from_input(&input), None);

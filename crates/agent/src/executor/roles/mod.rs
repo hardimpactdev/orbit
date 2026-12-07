@@ -14,7 +14,7 @@ pub mod database;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;
-mod runner;
+pub(crate) mod runner;
 pub mod runtime;
 pub mod websocket;
 
@@ -332,7 +332,7 @@ pub fn render(template: &str, values: &[(&str, &str)]) -> String {
 }
 
 /// A step that downloads a pinned artifact into the cache.
-fn fetch(pin: &pins::Artifact, dest: String) -> Step {
+pub(crate) fn fetch(pin: &pins::Artifact, dest: String) -> Step {
     script(
         "fetch",
         runner::FETCH,

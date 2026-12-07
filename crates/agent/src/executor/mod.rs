@@ -131,6 +131,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
             schedules::install_instance_definitions_action(ctx, &req.params)
         }
+        action::CONN_SESSION_ISSUE => instance::session_issue(ctx, &req.params),
+        action::CONN_SESSION_REVOKE => instance::session_revoke(ctx, &req.params),
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             instance::connection_environment(ctx, &req.params)
         }

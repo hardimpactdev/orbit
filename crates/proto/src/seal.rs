@@ -67,6 +67,12 @@ impl SealKey {
         STANDARD.encode(self.0.public_key().as_bytes())
     }
 
+    /// Opens a box [`seal`] made for this key's public half, such as a token an agent sealed to a key the Gateway named in
+    /// an order.
+    pub fn open_sealed(&self, sealed: &str) -> Result<Vec<u8>, SealError> {
+        self.unseal(sealed)
+    }
+
     fn unseal(&self, sealed: &str) -> Result<Vec<u8>, SealError> {
         let bytes = STANDARD.decode(sealed).map_err(|_| SealError::Refused)?;
         self.0.unseal(&bytes).map_err(|_| SealError::Refused)
@@ -170,6 +176,17 @@ impl Order {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_box_sealed_to_a_key_opens_only_with_it() {
+        let key = SealKey::generate();
+        let sealed = seal(&key.public(), b"{\"token\":\"t\"}").unwrap();
+        assert_eq!(key.open_sealed(&sealed).unwrap(), b"{\"token\":\"t\"}");
+        assert_eq!(
+            SealKey::generate().open_sealed(&sealed),
+            Err(SealError::Refused)
+        );
+    }
 
     fn order(key: &SealKey, params: &Value) -> Order {
         Order::sealed(

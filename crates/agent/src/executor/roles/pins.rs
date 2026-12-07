@@ -5,6 +5,7 @@
 //!   `apps/gateway/resources/machine-software/core.yaml`.
 //! - PostgreSQL: `DatabaseDriver::Pgsql => '18'` in `StoreDatabaseServerRequest.php`.
 //! - Reverb: `websocket.repository` and `websocket.ref` in `apps/gateway/config/orbit.php`.
+//! - Conn Server: the newest `linux_x64` release in `apps/gateway/resources/machine-software/conn-server-releases.yaml`.
 
 /// One downloadable file and its SHA-256.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,14 @@ pub const POSTGRES_IMAGE: &str =
     "postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
 /// The major version [`POSTGRES_IMAGE`] runs.
 pub const POSTGRES_MAJOR: &str = "18";
+
+/// The Conn Server every development Instance runs: its release archive holds `conn-server-<version>-linux-x64/` with the
+/// `conn-server` binary and the `sdk-host` it runs Claude's Agent SDK with.
+pub const CONN_SERVER_VERSION: &str = "0.7.2";
+pub const CONN_SERVER: Artifact = Artifact {
+    url: "https://github.com/nckrtl/conn/releases/download/conn-server-v0.7.2/conn-server-0.7.2-linux-x64.tar.gz",
+    sha256: "4e6861f8d0da90e5795b207f5c3cc9daef6881752cf9d97e50b02cf2d68118ab",
+};
 
 pub const REVERB_REPOSITORY: &str = "https://github.com/hardimpactdev/orbit-reverb.git";
 pub const REVERB_REF: &str = "713bceace83d314cbafc707c341e4f8d5e19c3aa";

@@ -80,6 +80,8 @@ pub trait Machine {
     /// Starts the container; a repeat changes nothing.
     fn start_container(&mut self) -> Result<(), String>;
     fn address(&mut self) -> Result<String, String>;
+    /// The Instance's Conn Server running and published; answers `{environment_id, version}`.
+    fn start_conn(&mut self) -> Result<Value, String>;
 
     /// The commit the workspace was checked out at for this Instance, from its checkout mark.
     fn checkout_mark(&mut self) -> Result<Option<String>, String>;
@@ -222,6 +224,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
     let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
     let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
+    let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
     let seed = if plan.seed {
         Some(phases.run("seed", || seed(m, &commit, false))?)
     } else {
@@ -238,6 +241,7 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Stri
         "processes": installed,
         "units": started["units"],
         "started": started["processes"],
+        "conn": conn,
         "seed": seed,
         "phases": phases.into_value(),
     }))
@@ -569,6 +573,10 @@ mod tests {
         fn address(&mut self) -> Result<String, String> {
             Ok("10.0.0.2".into())
         }
+        fn start_conn(&mut self) -> Result<Value, String> {
+            self.call("start_conn")?;
+            Ok(json!({"environment_id": "env-3", "version": "0.7.2"}))
+        }
         fn checkout_mark(&mut self) -> Result<Option<String>, String> {
             Ok(self.mark.clone())
         }
@@ -792,6 +800,7 @@ mod tests {
                 "step:migrate",
                 "install_processes",
                 "start_units",
+                "start_conn",
                 "stop_units",
                 "write_manifest",
                 "snapshot_create:next-c1",
@@ -800,6 +809,8 @@ mod tests {
             ]
         );
         assert_eq!(out["phases"]["container"]["state"], "done");
+        assert_eq!(out["conn"]["environment_id"], "env-3");
+        assert_eq!(out["phases"]["conn"]["state"], "done");
     }
 
     /// The order comes back after the agent died in the second step: the container, the checkout and the first step
@@ -823,6 +834,7 @@ mod tests {
                 "step:migrate",
                 "install_processes",
                 "start_units",
+                "start_conn",
                 "stop_units",
                 "write_manifest",
                 "snapshot_create:next-c1",
@@ -845,7 +857,8 @@ mod tests {
                 "write_env",
                 "set_up_mail",
                 "install_processes",
-                "start_units"
+                "start_units",
+                "start_conn"
             ]
         );
     }

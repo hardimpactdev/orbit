@@ -9,6 +9,7 @@
 //!   Its `mail` phase sets up the container's mail path to the node's Mailpit ([`mail`]).
 //! - `instance.mailpit_setup`: sets up or repairs the Instance's use of the node's Mailpit.
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
+//! - `conn.session_issue`, `conn.session_revoke`: held sessions of the Instance's Conn Server ([`conn`]).
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
 //!   path to its server ([`attach`]).
 //! - `instance.sync_environment`: the stored `.env` values written into `.env`, every other line left as it is
@@ -20,6 +21,7 @@
 //! The Gateway sends every value; the agent checks each one's shape and builds every command itself.
 
 mod attach;
+mod conn;
 mod env;
 mod environment;
 mod github;
@@ -44,6 +46,7 @@ use orbit_incus::Session;
 
 pub use attach::connection_environment;
 pub use environment::sync_environment;
+pub use conn::{session_issue, session_revoke};
 pub use machine::{setup, source_read};
 pub use release::{capacity_read, release_environment, release_read, rollback};
 pub use source::project_source;

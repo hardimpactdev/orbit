@@ -3,6 +3,7 @@
 pub(crate) mod activity;
 mod audit;
 pub(crate) mod caddy;
+mod conn;
 pub(crate) mod converge;
 pub(crate) mod databases;
 pub(crate) mod extensions;
@@ -23,6 +24,8 @@ mod seed_archives;
 mod tools;
 pub(crate) mod websockets;
 
+#[cfg(test)]
+mod conn_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
@@ -66,6 +69,7 @@ pub fn routes(route: &mut Router) {
             caddy::routes(route);
             node_settings::routes(route);
             firewall_rules::routes(route);
+            conn::routes(route);
             converge::routes(route);
             operations::routes(route);
             processes::routes(route);

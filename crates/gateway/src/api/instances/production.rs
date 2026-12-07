@@ -183,7 +183,8 @@ async fn update(
         idb::set_deployment(i.id, branch.as_deref(), shared.as_deref(), Utc::now()).await?;
         let i = idb::get(i.id).await?.expect("the Instance exists");
         let p = project_of(&i).await?;
-        Ok(super::data(super::view(i, &p)))
+        let conn = crate::db::conn::get(i.id).await?;
+        Ok(super::data(super::view(i, &p, conn)))
     })
     .await
 }

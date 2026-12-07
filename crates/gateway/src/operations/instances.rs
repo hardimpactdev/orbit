@@ -326,6 +326,7 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         crate::github::source_token(&state.github_api, &p, crate::github::Access::Write)
             .await?
             .map(|t| t.token);
+    let conn = conn_params(&i, &p).await?;
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -340,6 +341,7 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         "processes": jobs::instance_params(&prepared.records),
         "seed": i.is_default(),
         "seed_archive": seed_archive,
+        "conn": conn,
     });
     let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
         Ok(made) => made,
@@ -362,6 +364,12 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         field("commit")?,
     );
     idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
+        .await
+        .map_err(db_err)?;
+    let environment = made["conn"]["environment_id"]
+        .as_str()
+        .ok_or("create: the answer has no Conn environment id")?;
+    crate::db::conn::set_environment_id(id, environment, Utc::now())
         .await
         .map_err(db_err)?;
     if let Some(snapshot) = made["seed"]["snapshot"].as_str() {
@@ -393,11 +401,49 @@ async fn create_phases(state: &AppState, id: i64, seed_archive: Option<Value>) -
         "steps": made["steps"],
         "units": made["units"],
         "processes": made["started"],
+        "conn": {"environment_id": environment, "url": conn_url(id).await?},
         "schedules": schedules["installed"],
         "route": route,
         "phases": phases,
         "seconds": secs(started),
     }))
+}
+
+/// What `instance.create` sends for the Instance's Conn Server: the node address and port reserved at admission, the
+/// server's label `<instance>.<project slug>` and the workspace project's title.
+async fn conn_params(i: &Instance, p: &Project) -> Result<Value, String> {
+    let env = crate::db::conn::get(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or("instance.conn_missing: the Instance has no Conn Server port")?;
+    publication(i, p, &i.node, env.port).await
+}
+
+/// Where a transfer's destination publishes the Instance's Conn Server: its address and the port reserved there.
+pub async fn conn_publication(i: &Instance, node: &str, port: u16) -> Result<Value, String> {
+    let p = project_by_id(i.project_id).await?;
+    publication(i, &p, node, port).await
+}
+
+async fn publication(i: &Instance, p: &Project, node: &str, port: u16) -> Result<Value, String> {
+    let host = crate::db::get_node(node)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("node {node} was removed"))?
+        .host;
+    Ok(json!({
+        "listen": host,
+        "port": port,
+        "label": format!("{}.{}", i.name, p.slug),
+        "title": p.name,
+    }))
+}
+
+async fn conn_url(id: i64) -> Result<Option<String>, String> {
+    Ok(crate::db::conn::get(id)
+        .await
+        .map_err(db_err)?
+        .map(|c| c.url))
 }
 
 /// instance.deploy: the default's whole `instance.deploy`. On success the seed and the Processes are recorded and the

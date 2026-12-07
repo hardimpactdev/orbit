@@ -36,7 +36,7 @@ use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, p
 use crate::{
     AppState,
     db::{
-        self,
+        self, conn as cdb,
         instances::{self as idb, DEFAULT, Instance, NewInstance, status},
         projects::{self as pdb, Project},
         routes::{self as rdb, NewRoute},
@@ -71,8 +71,8 @@ pub fn routes(route: &mut Router) {
     logs::routes(route);
 }
 
-/// The Instance as the API shows it. Its `.env` values never show.
-fn view(i: Instance, p: &Project) -> Value {
+/// The Instance as the API shows it, with its Conn Server's environment id and URL. Its `.env` values never show.
+fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
     let effective_root = i.root.clone().or_else(|| p.root.clone());
     let url = i.domain.as_ref().map(|d| format!("https://{d}"));
     let seed = i
@@ -109,6 +109,7 @@ fn view(i: Instance, p: &Project) -> Value {
         "shared_paths": i.is_production().then(|| production::shared_paths(&i, p)),
         "auto_deploy": i.is_production().then(|| auto_deploy::view(&i)),
         "power": i.power,
+        "conn": conn.map(|c| json!({"environment_id": c.environment_id, "url": c.url})),
         "created_at": i.created_at,
         "updated_at": i.updated_at,
     })
@@ -464,6 +465,20 @@ async fn create(
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
+        // Its Conn Server's node port is reserved with it, as Orbit's admission reserves the T3 port.
+        let address = super::private_address(&node)?;
+        if cdb::reserve(instance.id, &node.name, &address.to_string(), state.conn_ports, Utc::now())
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::conflict(
+                "conn.port_unavailable",
+                format!(
+                    "node {} has no free Conn Server port in {}-{}",
+                    node.name, state.conn_ports.0, state.conn_ports.1
+                ),
+            ));
+        }
         if let Some(domain) = &c.domain {
             let suffix = format!(".{}", state.domain_suffix);
             let route = NewRoute {
@@ -552,7 +567,8 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let mut items = Vec::with_capacity(rows.len());
     for i in rows {
         let p = project_of(&i).await?;
-        items.push(view(i, &p));
+        let conn = cdb::get(i.id).await?;
+        items.push(view(i, &p, conn));
     }
     Ok(page(items, next))
 }
@@ -565,7 +581,8 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 pub(crate) async fn record(id: &str) -> ApiResult<Value> {
     let i = find(id).await?;
     let p = project_of(&i).await?;
-    Ok(view(i, &p))
+    let conn = cdb::get(i.id).await?;
+    Ok(view(i, &p, conn))
 }
 
 // ---- destroy ----

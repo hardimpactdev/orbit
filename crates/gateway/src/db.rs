@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub mod activities;
 pub mod caddy;
+pub mod conn;
 pub mod databases;
 pub mod deployments;
 pub mod extensions;
