@@ -1,17 +1,19 @@
 # Standing Omega Gateway (Beast)
 
-Status on 2026-12-07: **running**. The standing Omega Gateway and its NATS server run on Beast's host (Node 9) as two
-Processes of the running Orbit, as user `nckrtl`, without sudo. Slice 5 moves them to the gateway node.
+Status on 2026-12-07 14:25 UTC: **running** `758fe8b`, with NATS authentication and sealed orders. The standing Omega Gateway
+and its NATS server run on Beast's host (Node 9) as two Processes of the running Orbit, as user `nckrtl`, without sudo. Sabre
+and Shark are enrolled with their own NATS credentials and run Omega dev Instances. Slice 5 moves the Gateway to the gateway node.
 
 ## Reach it
 
 | What | Address | Auth |
 | --- | --- | --- |
 | Gateway HTTP API | `http://10.44.0.7:8452` (`/health`, `/api/v1/...`) | `Authorization: Bearer <token>` on `/api/v1` |
-| NATS | `nats://10.44.0.7:4252` | none (WireGuard only) |
+| NATS | `nats://10.44.0.7:4252` | the Gateway's nkey, or a node's nkey through the auth callout; anonymous clients are refused |
 
 Both listen only on Beast's WireGuard address. Gateway settings: `ORBIT_SUBJECT_PREFIX=omega`, `ORBIT_DOMAIN_SUFFIX=omega`.
-An Omega agent joins with `ORBIT_NATS_URL=nats://10.44.0.7:4252` and `ORBIT_SUBJECT_PREFIX=omega` (README "Running next to the
+An Omega agent joins with `ORBIT_NATS_URL=nats://10.44.0.7:4252`, `ORBIT_SUBJECT_PREFIX=omega` and
+`ORBIT_NATS_CREDENTIALS` set to the nkey node add issued it (README "Running next to the
 current Orbit"). The bearer token stays until WireGuard identity lands.
 
 ## Orbit Processes (Node 9, beast)
@@ -33,33 +35,36 @@ bin/
   stage [ref]         # build origin/<ref> (default main), put it in runtime/<short sha>, print the name
   update <version>    # swap the Gateway to runtime/<version>, roll back on a failed health check
 etc/                  # mode 0700, every file 0600
-  nats.conf           # listen 10.44.0.7:4252, JetStream in data/nats
-  gateway.env         # ORBIT_LISTEN, ORBIT_NATS_URL, ORBIT_SUBJECT_PREFIX, ORBIT_DOMAIN_SUFFIX, ORBIT_DB, ORBIT_TOKEN, APP_KEY
+  nats.conf           # listen 10.44.0.7:4252, JetStream in data/nats, `include nats-auth.conf`
+  nats-auth.conf      # `orbit-gateway nats-config` output: accounts and auth callout, public keys only
+  gateway.env         # ORBIT_LISTEN, ORBIT_NATS_URL, ORBIT_SUBJECT_PREFIX, ORBIT_DOMAIN_SUFFIX, ORBIT_DB, ORBIT_TOKEN, APP_KEY,
+                      # ORBIT_NATS_SEED
   gateway.token       # the bearer token (hex, 32 random bytes); source of ORBIT_TOKEN
   app.key             # APP_KEY (base64:, 32 random bytes) for the laravel-rust encrypted columns
+  nats.seed           # ORBIT_NATS_SEED (base64:, 32 random bytes): the Gateway's NATS user and the auth callout's issuer
 runtime/
-  current -> 0d83c11
-  0d83c11/
+  current -> 758fe8b
+  758fe8b/
     VERSION           # commit, build time, NATS version
     bin/orbit-gateway
     bin/orbit-agent
     bin/nats-server   # v2.15.2, Orbit's version, checked against the release SHA256SUMS
 data/                 # mode 0700
   gateway.db          # SQLite, WAL (header bytes 18-19 are 2; -wal and -shm present)
-  nats/               # JetStream store
-backups/              # one folder per update: gateway.db (+ -wal/-shm) and app.key
+  nats/               # JetStream store (account ORBIT)
+backups/              # one folder per update: gateway.db (+ -wal/-shm), app.key and nats.seed
 src/
   orbit-omega/        # clone of hardimpactdev/orbit-omega, detached at the staged commit
   target/             # cargo target folder
   nats/               # nats-server download and SHA256SUMS
 ```
 
-Read the token on Beast with `cat ~/omega-standing/etc/gateway.token`; never print it into logs or chat. The Gateway does not
-read `APP_KEY` yet; it is in the env file so the laravel-rust move (`dev/laravel-rust-move.md`) finds it. Keep `app.key` with every
-backup: encrypted columns cannot be read without it. Never rotate it without re-encrypting.
+Read the token on Beast with `cat ~/omega-standing/etc/gateway.token`; never print it into logs or chat. Keep `app.key` and
+`nats.seed` with every backup: encrypted columns cannot be read without `app.key`, and without `nats.seed` every node needs new
+credentials. Never rotate `app.key` without re-encrypting.
 
-Current version: `0d83c11` (origin/main `0d83c11`), built and swapped in 2026-12-07 12:08 UTC. `ed9bcf9` and `10230fb` stay in
-`runtime/` for rollback.
+Current version: `758fe8b` (origin/main `758fe8b`), built and started 2026-12-07 14:14 UTC by the move below. `0d83c11`,
+`10230fb` and `ed9bcf9` stay in `runtime/`, but none of them speaks to the new agents (see "To roll back" below).
 
 ## Update
 
@@ -73,7 +78,7 @@ V=$(~/omega-standing/bin/stage)        # or: stage <branch>
 `update <version>`:
 
 1. Stops Process 2973 through `orbit process:stop` and checks that `/health` no longer answers.
-2. Backs up `data/gateway.db`, `-wal` and `-shm` with `etc/app.key` to `backups/<UTC time>-<old>-to-<new>/` and runs
+2. Backs up `data/gateway.db`, `-wal` and `-shm` with `etc/app.key` and `etc/nats.seed` to `backups/<UTC time>-<old>-to-<new>/` and runs
    `PRAGMA integrity_check` on the copy (on failure it starts the old binary again and stops).
 3. Points `runtime/current` at `<version>` (atomic rename).
 4. Starts Process 2973 and polls `http://10.44.0.7:8452/health` for up to 30 seconds.
@@ -114,13 +119,12 @@ INFO async_nats::connector: connected successfully server=4252 max_payload=10485
 INFO orbit_gateway: orbit-gateway started listen=10.44.0.7:8452 db=/home/nckrtl/omega-standing/data/gateway.db nats=nats://10.44.0.7:4252 subjects=omega
 ```
 
-## Sabre and Shark (2026-12-07 12:26 UTC): prepared, agents stopped
+## Sabre and Shark (2026-12-07 14:25 UTC): enrolled with NATS credentials
 
-Sabre (`10.44.0.10`) and Shark (`10.44.0.11`) were enrolled at 12:06 to 12:12 UTC, got app-dev and passed the Instance proof
-below. Their agents were then stopped and disabled (`systemctl disable --now orbit-omega-agent.service`), because Omega's NATS
-must require per-node credentials before they join (Recall `orbit-omega-nats-auth`, move step 4). The Gateway still has both
-node records with app-dev `active`; they show offline. Start the agents again only once NATS auth is live (see "Move to NATS
-authentication and sealed orders" below).
+Sabre (`10.44.0.10`) and Shark (`10.44.0.11`) were first enrolled at 12:06 to 12:12 UTC on the open NATS, then stopped until
+NATS authentication was live (Recall `orbit-omega-nats-auth`). At 14:14 to 14:16 UTC the move below added them again: each
+has its own nkey (`/etc/orbit-omega/nats.nkey`, root, 0600) and seal key (`/var/lib/orbit-omega/agent/seal.key`), runs agent
+`758fe8b`, is online with app-dev `active`, and passed the Instance proof.
 
 - Bootstrapped with `swamp workflow run node-bootstrap` from `swamp/` on Beast: `ssh_user` and `login_user` `nckrtl` (the
   running Orbit's login user there), `ssh_identity_file` Beast's `~/.ssh/id_ed25519`, `name_prefix` `orbit-omega`,
@@ -132,17 +136,29 @@ authentication and sealed orders" below).
 - Incus pool `orbit-omega-instances` on ZFS `orbit-tasks/orbit-omega-instances` (Sabre) and `data/orbit-omega-instances`
   (Shark); project `orbit-omega-instances`; bridge `orbitomegainst0` (10.253.0.1/24) with ufw rules commented
   `orbitomegainst0-*`.
-- Proof: a default Instance and a copy were created and destroyed on each node (Projects `enroll-proof-*`, since removed).
+- Proof (14:17 to 14:23 UTC): on each node a `laravel-app` Project `proof-<node>` (`laravel/laravel`, branch `10.x`, setup
+  steps `composer install`, `.env` with a key, file sessions and cache), its `default` Instance and a copy `copy-one`. All four
+  Instances went `active`, run PHP 8.5.13 from `/opt/orbit-omega-runtime/current`, and answer `GET :8080/` from the node with
+  200 and the Laravel welcome page (26757 bytes). All were destroyed with their Projects; no Omega container is left.
+- Laravel 11 and later fail on these Instances: `Str::studly` calls `mb_split`, and Orbit's static PHP 8.5.13 build
+  (`pins::STATIC_PHP`, also the running Orbit's `/opt/orbit-runtime`) is configured with `--disable-mbregex`. Every request of a
+  fresh `laravel/laravel` 12.x answers 500 (`Call to undefined function Illuminate\Support\mb_split()`). Hence `10.x` above;
+  Composer blocks Laravel 10 for advisories, so the throwaway proof Project set `audit.block-insecure false`. The fix is a
+  static PHP build with mbregex, in the PHP build of hardimpactdev/orbit.
 
-To roll a new agent out: `~/omega-standing/bin/stage`, then copy `runtime/<sha>/bin/orbit-agent` to
-`/opt/orbit-omega-runtime/<sha>/bin/` on each node, flip `current` to it, restart `orbit-omega-agent.service`, and at once
-call role add app-dev again: it builds a new app-dev version carrying the new agent and flips `current` back to a folder
-with PHP. Until it does, Instances see no PHP in the runtime folder. Open: let the agent update path build the full version
-itself, so there is no such gap.
+The first agent on a node is copied by hand: `~/omega-standing/bin/stage`, then copy `runtime/<sha>/bin/orbit-agent` to
+`/opt/orbit-omega-runtime/<sha>/bin/` on the node and flip `current` to it before node-bootstrap starts the unit. Role add
+app-dev then builds a full version (PHP, Composer, the agent) and flips `current` to it. Later agents roll out through the
+core agent Tool (`13669e5`, `dev/agent-tool-contract.md`): its install builds the complete next version from `current`, so
+Instances keep PHP. That path is not yet exercised on Sabre and Shark.
 
 ### Move to NATS authentication and sealed orders
 
-Not done yet: the standing Gateway still runs `0d83c11` with an open NATS. These steps move it to the version with NATS
+Done on 2026-12-07 14:13 to 14:16 UTC (`0d83c11` to `758fe8b`); the old state is in
+`backups/20261207T141357Z-0d83c11-to-758fe8b-nats-auth/` (`gateway.db`, `app.key`, `nats.seed`, `nats.conf`, `nats-store/`).
+The old database held only the Sabre and Shark records, their app-dev roles and 12 proof Operations: no Project, Instance,
+database, Route or Process. Check that again before you repeat these steps on a database that may hold real records.
+These steps move a Gateway to the version with NATS
 authentication and sealed orders (README "NATS authentication and sealed orders"). They start a fresh `gateway.db` and a fresh
 JetStream store, so Sabre and Shark are added again. Run them on Beast as `nckrtl`, in one sitting: steps 6 and 7 must fit in
 node add's 600-second wait. `cd ~/omega-standing` first. Never print `etc/*.seed`, `app.key`, the token or a `*.nkey`.
@@ -161,8 +177,8 @@ node add's 600-second wait. `cd ~/omega-standing` first. Never print `etc/*.seed
    (umask 077; printf 'ORBIT_NATS_SEED=%s\n' "$(cat etc/nats.seed)" >> etc/gateway.env)
    cp -p etc/nats.seed "$B"/
    ```
-   Add `etc/nats.seed` to the files `bin/update` copies into each backup, next to `app.key`: without it a restored database
-   still works, but every node needs new credentials.
+   `bin/update` copies `etc/nats.seed` into each backup next to `app.key` (added on 2026-12-07): without it a restored
+   database still works, but every node needs new credentials.
 4. **Turn on authentication in Process 2972.** Render the authorization part (public keys only) and include it:
    ```
    (set -a; . etc/gateway.env; set +a; runtime/$V/bin/orbit-gateway nats-config) > etc/nats-auth.conf
@@ -205,7 +221,7 @@ node add's 600-second wait. `cd ~/omega-standing` first. Never print `etc/*.seed
    on: `node.setup` (gnupg; root login stays, as `harden_ssh` is false), then `role.add app-dev`, which builds an app-dev
    version carrying the new agent and flips `current`.
 8. **Check.** `GET /api/v1/nodes` shows both nodes online with app-dev `active` and a `nats_key` and `seal_key` each. Repeat the
-   Instance proof below. `orbit process:logs 2973` shows `seal key recorded` once per node.
+   Instance proof (under "Sabre and Shark" above). `orbit process:logs 2973` shows `seal key recorded` once per node.
 
 To roll back: stop 2973, take `include nats-auth.conf` out of `etc/nats.conf`, put `$B/nats-store` back as `data/nats` and
 `$B/gateway.db*` back into `data/`, restart 2972, flip `current` to the previous version and start 2973. The nodes then need the
