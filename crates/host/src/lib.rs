@@ -76,7 +76,7 @@ pub use egress::{curl_proxy, egress_proxy, plain_proxy};
 pub use file::file_ensure;
 pub use lock::{lock_exclusive, lock_private, FileLock, LOCK_WAIT};
 pub use package::{package_ensure, package_read, Installed};
-pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
+pub use probe::{body_output, probe, probe_status, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use publish::{
     caddy_publish, caddy_publish_locked, caddy_reload, caddy_reload_locked, caddy_sites_publish,
     caddy_sites_publish_locked, caddy_sites_revision, file_publish, CaddyReload, FileMode,

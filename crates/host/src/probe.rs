@@ -93,12 +93,26 @@ struct Request {
     /// `body`: the answer that meets the expectation returns `{"body"}`.
     answer: Option<Answer>,
     /// The final status the answer must have. Omitted, curl `--fail` requires a 2xx.
-    status: Option<u16>,
+    status: Option<ExpectedStatus>,
     /// A PEM file of CAs curl trusts for this read. Hostname checking stays on.
     ca: Option<String>,
     /// `host:port:address` for curl `--resolve`. The host and port are the URL's destination.
     /// The TLS host check stays on.
     resolve: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum ExpectedStatus {
+    Exact(u16),
+    Mode(StatusMode),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusMode {
+    Any,
+    Non5xx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -213,7 +227,7 @@ fn shaped(input: &Value) -> bool {
             .all(|key| input.get(*key).is_none_or(Value::is_string))
         && input
             .get("status")
-            .is_none_or(|status| status.as_u64().is_some())
+            .is_none_or(|status| status.as_u64().is_some() || status.is_string())
         && input.get("headers").is_none_or(|headers| {
             headers
                 .as_array()
@@ -248,9 +262,10 @@ impl Request {
                 .is_none_or(|body| self.method == Some(Method::Post) && body.len() <= MAX_BODY)
             && self.headers.len() <= MAX_HEADERS
             && self.headers.iter().all(header)
-            && self
-                .status
-                .is_none_or(|status| (100..=599).contains(&status))
+            && self.status.is_none_or(|status| match status {
+                ExpectedStatus::Exact(code) => (100..=599).contains(&code),
+                ExpectedStatus::Mode(_) => true,
+            })
             && self.ca.as_ref().is_none_or(|path| {
                 // `--cacert` with `--insecure` does not trust that CA: curl skips certificate and hostname checks.
                 !self.insecure && crate::absolute(path) && crate::bounded(path)
@@ -286,14 +301,18 @@ impl Request {
         if self.status.is_none() {
             argv.push("--fail".to_owned());
         }
-        argv.extend(strings(&[
-            "--max-redirs",
-            "0",
-            "--max-filesize",
-            &MAX_FILESIZE.to_string(),
-            "--write-out",
-            STATUS,
-        ]));
+        argv.extend(strings(&["--max-redirs", "0"]));
+        if matches!(self.status, Some(ExpectedStatus::Mode(_)))
+            && self.answer.is_none()
+            && self.prefix.is_none()
+            && self.contains.is_empty()
+            && self.lacks.is_empty()
+        {
+            argv.extend(strings(&["--output", "/dev/null"]));
+        } else {
+            argv.extend(strings(&["--max-filesize", &MAX_FILESIZE.to_string()]));
+        }
+        argv.extend(strings(&["--write-out", STATUS]));
         if pid.is_some() {
             argv.extend(strings(&["--noproxy", "*"]));
         }
@@ -380,6 +399,21 @@ pub fn probe(system: &impl System, input: &Value) -> Result<Probed, Failure> {
     if main {
         return probe_main(system, input).map(|()| Probed { output: None });
     }
+    let request = parse_request(input)?;
+    probe_request(system, &request).map(|(probed, _)| probed)
+}
+
+/// Reads the URL as [`probe`] does and returns the matched final HTTP status code (100..=599).
+///
+/// # Errors
+///
+/// Same as [`probe`]; also refuses main's shorthand shape when it cannot carry a status mode.
+pub fn probe_status(system: &impl System, input: &Value) -> Result<u16, Failure> {
+    let request = parse_request(input)?;
+    probe_request(system, &request).map(|(_, status)| status)
+}
+
+fn parse_request(input: &Value) -> Result<Request, Failure> {
     if !shaped(input) {
         return Err(invalid("probe"));
     }
@@ -387,7 +421,7 @@ pub fn probe(system: &impl System, input: &Value) -> Result<Probed, Failure> {
     if !request.valid() {
         return Err(invalid("probe"));
     }
-    probe_request(system, &request)
+    Ok(request)
 }
 
 /// Main's probe: its decoding, its floor and its expectation on the lossy text. Its command line differs from main's only by
@@ -452,16 +486,21 @@ fn wait(system: &impl System, deadline: Instant) -> bool {
 }
 
 /// A request's probe: one deadline over every state read and every curl read, which gets only what is left of it.
-fn probe_request(system: &impl System, request: &Request) -> Result<Probed, Failure> {
+fn probe_request(system: &impl System, request: &Request) -> Result<(Probed, u16), Failure> {
     let deadline = system.now() + Duration::from_millis(request.budget_ms);
     loop {
         let last = match read(system, request, deadline) {
-            Ok(body) if request.answer.is_some() => {
-                return body_output(body).map(|output| Probed {
-                    output: Some(output),
-                })
+            Ok((body, status)) if request.answer.is_some() => {
+                return body_output(body).map(|output| {
+                    (
+                        Probed {
+                            output: Some(output),
+                        },
+                        status,
+                    )
+                });
             }
-            Ok(_) => return Ok(Probed { output: None }),
+            Ok((_, status)) => return Ok((Probed { output: None }, status)),
             // A body above the cap ends the probe: the same URL answers the same way again.
             Err(failure) if failure.code == "http.probe_too_large" => return Err(failure),
             Err(miss) => miss,
@@ -472,8 +511,12 @@ fn probe_request(system: &impl System, request: &Request) -> Result<Probed, Fail
     }
 }
 
-/// One read: the body of an answer that met the expectation, or the miss.
-fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Vec<u8>, Failure> {
+/// One read: the body and HTTP status code of an answer that met the expectation, or the miss.
+fn read(
+    system: &impl System,
+    request: &Request,
+    deadline: Instant,
+) -> Result<(Vec<u8>, u16), Failure> {
     let unmet = |detail: &str| Failure::new("http.probe_unmet", detail.to_owned());
     let pid = match &request.at {
         Some(at) => {
@@ -509,13 +552,19 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     if request.method == Some(Method::Head) {
         out.clear();
     }
-    if !final_status(request, &status) {
+    let Some(parsed_status) = final_status(request, &status) else {
         let detail = match request.status {
-            Some(expected) => format!("the final status is not {expected}"),
+            Some(ExpectedStatus::Exact(expected)) => format!("the final status is not {expected}"),
+            Some(ExpectedStatus::Mode(StatusMode::Any)) => {
+                "the final status is not an HTTP status".to_owned()
+            }
+            Some(ExpectedStatus::Mode(StatusMode::Non5xx)) => {
+                "the final status is not 1xx-4xx".to_owned()
+            }
             None => "the final status is not 2xx".to_owned(),
         };
         return Err(unmet(&detail));
-    }
+    };
     if !request.met(&out) {
         return Err(unmet("the answer does not meet the expectation"));
     }
@@ -528,16 +577,22 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     if system.now() > deadline {
         return Err(unmet("the answer came after the budget"));
     }
-    Ok(out)
+    Ok((out, parsed_status))
 }
 
-/// The final status is the expected one, or a 2xx when the order names none.
-fn final_status(request: &Request, status: &[u8]) -> bool {
-    let digits = status.len() == STATUS_DIGITS && status.iter().all(u8::is_ascii_digit);
-    match request.status {
-        Some(expected) => digits && status == expected.to_string().as_bytes(),
-        None => digits && status >= &b"200"[..] && status <= &b"299"[..],
+/// Match the final HTTP status emitted by curl. A transport failure's 000 never matches.
+fn final_status(request: &Request, status: &[u8]) -> Option<u16> {
+    if status.len() != STATUS_DIGITS || !status.iter().all(u8::is_ascii_digit) {
+        return None;
     }
+    let code: u16 = std::str::from_utf8(status).ok()?.parse().ok()?;
+    let matched = match request.status {
+        Some(ExpectedStatus::Exact(expected)) => code == expected,
+        Some(ExpectedStatus::Mode(StatusMode::Any)) => (100..=599).contains(&code),
+        Some(ExpectedStatus::Mode(StatusMode::Non5xx)) => (100..=499).contains(&code),
+        None => (200..=299).contains(&code),
+    };
+    matched.then_some(code)
 }
 
 /// Whether `spec` is a `--resolve` pin curl will use for `url`.

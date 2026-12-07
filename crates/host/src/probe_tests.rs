@@ -931,3 +931,67 @@ fn a_resolve_pin_runs_only_when_its_host_and_port_match_the_url() {
     );
     refuses("https://[2001:db8::1]/health", "2001:db8::1:443:192.0.2.10");
 }
+
+#[test]
+fn status_modes_and_probe_status_match_and_discard_unused_bodies() {
+    let script = Script::new(vec![answered(b"", "503")]);
+    assert_eq!(
+        probe_status(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": "any"})
+        ),
+        Ok(503)
+    );
+    let argv = script.curls()[0].clone();
+    assert!(
+        argv.windows(2)
+            .any(|pair| pair[0] == "--output" && pair[1] == "/dev/null"),
+        "status mode without body checks discards the body: {argv:?}"
+    );
+    assert!(!argv.iter().any(|part| part == "--max-filesize"));
+
+    // Transport failure `000` never matches `any`.
+    let script = Script::new(vec![answered(b"", "000")]);
+    assert_eq!(
+        probe_status(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": "any"})
+        )
+        .expect_err("000")
+        .code,
+        "http.probe_unmet"
+    );
+
+    // `non5xx` admits 404 and refuses 503.
+    let script = Script::new(vec![answered(b"", "404")]);
+    assert_eq!(
+        probe_status(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": "non5xx"})
+        ),
+        Ok(404)
+    );
+    let script = Script::new(vec![answered(b"", "503")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": "non5xx"})
+        )
+        .expect_err("503")
+        .code,
+        "http.probe_unmet"
+    );
+
+    // Unknown status strings are refused before curl runs.
+    let script = Script::new(vec![answered(b"", "200")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "status": "2xx"})
+        )
+        .expect_err("bad mode")
+        .code,
+        "host.input_invalid"
+    );
+    assert_eq!(script.curls(), Vec::<Vec<String>>::new());
+}
