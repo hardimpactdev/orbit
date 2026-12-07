@@ -16,6 +16,8 @@ const RELEASE: &str = include_str!("../../../../../node/scripts/reverb-release.s
 const REGISTRY_SITE: &str = include_str!("../../../../../node/caddy/websocket-registry.caddy");
 const REGISTRY_CERT: &str = include_str!("../../../../../node/scripts/registry-cert.sh");
 const CADDY_RELOAD: &str = include_str!("../../../../../node/scripts/caddy-reload.sh");
+const CADDY_DROPIN: &str =
+    include_str!("../../../../../node/systemd/caddy-websocket-registry.conf");
 
 /// The snapshot Reverb starts from before the Gateway sends its registry.
 const EMPTY_SNAPSHOT: &str =
@@ -88,17 +90,28 @@ fn registry_site(s: &Settings) -> String {
     format!("{}/caddy/sites/websocket-registry.caddy", s.etc())
 }
 
+/// The drop-in that gives the Caddy serving the node's sites the registry token: `<prefix>-caddy` or an adopted Caddy.
+fn caddy_dropin(s: &Settings, server: &caddy::Server) -> String {
+    server.dropin(&format!("{}-websocket-registry", s.prefix))
+}
+
 pub fn health_url(s: &Settings) -> String {
     format!("http://127.0.0.1:{}/", s.websocket_port)
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
+    install_for(s, &caddy::server(s))
+}
+
+/// The install steps with the Caddy `server` that serves the node's sites, which serves the registry endpoint too.
+fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
     let flavor = runtime::Flavor::Development;
     let user = s.user().to_string();
     let php = runtime::php(s, flavor);
     let unit_path = format!("/etc/systemd/system/{}", unit(s));
-    let caddy_user = caddy::user(s);
-    let mut steps = caddy::install(s);
+    let caddy_group = &server.group;
+    let dropin = caddy_dropin(s, server);
+    let mut steps = caddy::install_for(s, server);
     steps.extend(runtime::install(s, flavor));
     steps.extend([
         Step::Packages(vec!["git".into(), "unzip".into()]),
@@ -143,15 +156,15 @@ pub fn install(s: &Settings) -> Vec<Step> {
         script(
             "registry-cert",
             REGISTRY_CERT,
-            vec![registry_cert(s), registry_key(s), caddy_user.clone()],
+            vec![registry_cert(s), registry_key(s), caddy_group.clone()],
         ),
-        Step::Dir(Owned::new(registry_dir(s), "root", &caddy_user, 0o750)),
+        Step::Dir(Owned::new(registry_dir(s), "root", caddy_group, 0o750)),
         Step::SecretFile {
-            owned: Owned::new(snapshot_path(s), "root", &caddy_user, 0o640),
+            owned: Owned::new(snapshot_path(s), "root", caddy_group, 0o640),
             template: EMPTY_SNAPSHOT.into(),
         },
         Step::File {
-            owned: Owned::new(registry_site(s), "root", &caddy_user, 0o640),
+            owned: Owned::new(registry_site(s), "root", caddy_group, 0o640),
             content: render(
                 REGISTRY_SITE,
                 &[
@@ -167,10 +180,15 @@ pub fn install(s: &Settings) -> Vec<Step> {
             ),
             check: None,
         },
+        Step::File {
+            owned: Owned::root(dropin.clone(), 0o644),
+            content: render(CADDY_DROPIN, &[("registry_env", &registry_env(s))]),
+            check: None,
+        },
         Step::Service {
-            unit: caddy::unit(s),
+            unit: server.unit.clone(),
             restart_when: vec![],
-            reload_when: vec![registry_site(s), registry_env(s)],
+            reload_when: vec![registry_site(s), registry_env(s), dropin],
         },
         Step::File {
             owned: Owned::root(unit_path.clone(), 0o644),
@@ -225,6 +243,10 @@ fn listener_site(s: &Settings) -> String {
 }
 
 pub fn uninstall(s: &Settings) -> Vec<Step> {
+    uninstall_for(s, &caddy::server(s))
+}
+
+fn uninstall_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
         // The registry and listener sites go first, so a Caddy that stays for another role never loads them
@@ -235,7 +257,10 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
         Step::Remove {
             path: listener_site(s),
         },
-        script("caddy-reload", CADDY_RELOAD, vec![caddy::unit(s)]),
+        Step::Remove {
+            path: caddy_dropin(s, server),
+        },
+        script("caddy-reload", CADDY_RELOAD, vec![server.unit.clone()]),
         Step::Remove {
             path: registry_dir(s),
         },
@@ -334,6 +359,211 @@ mod tests {
                 secs: 60
             })
         );
+    }
+
+    fn adopted() -> caddy::Server {
+        caddy::Server {
+            unit: "caddy.service".into(),
+            caddyfile: "/etc/caddy/Caddyfile".into(),
+            user: "caddy".into(),
+            group: "caddy".into(),
+            binary: "/usr/bin/caddy".into(),
+            home: "/var/lib/caddy".into(),
+            adopted: true,
+        }
+    }
+
+    fn file<'a>(steps: &'a [Step], path: &str) -> &'a str {
+        steps
+            .iter()
+            .find_map(|st| match st {
+                Step::File { owned, content, .. } if owned.path == path => Some(content.as_str()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no file {path}"))
+    }
+
+    #[test]
+    fn the_registry_token_reaches_orbits_own_caddy_by_a_dropin() {
+        let s = settings("orbit-omega");
+        let own = caddy::server(&s);
+        assert!(!own.adopted);
+        let steps = install_for(&s, &own);
+        let dropin =
+            "/etc/systemd/system/orbit-omega-caddy.service.d/orbit-omega-websocket-registry.conf";
+        assert!(
+            file(&steps, dropin)
+                .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
+        );
+        assert!(steps.iter().any(|st| matches!(st,
+            Step::Service { unit, reload_when, .. }
+                if unit == "orbit-omega-caddy.service" && reload_when.iter().any(|p| p == dropin))));
+    }
+
+    #[test]
+    fn install_on_an_adopted_caddy_uses_its_unit_group_and_a_dropin() {
+        let s = settings("orbit-omega");
+        let steps = install_for(&s, &adopted());
+        // Nothing names the `<prefix>-caddy` account or unit, which an adopted node does not have.
+        let plan = format!("{steps:?}");
+        assert!(!plan.contains("orbit-omega-caddy"), "{plan}");
+        // The adopted unit reads the registry token from a drop-in and reloads with it.
+        let dropin = "/etc/systemd/system/caddy.service.d/orbit-omega-websocket-registry.conf";
+        assert!(
+            file(&steps, dropin)
+                .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
+        );
+        let reload = steps
+            .iter()
+            .position(|st| {
+                matches!(st,
+                Step::Service { unit, reload_when, .. }
+                    if unit == "caddy.service"
+                        && reload_when.iter().any(|p| p == dropin)
+                        && reload_when.iter().any(|p| p.ends_with("websocket-registry.caddy")))
+            })
+            .expect("the adopted Caddy reloads on the registry site and drop-in");
+        let reverb = steps
+            .iter()
+            .position(|st| matches!(st, Step::Service { unit, .. } if unit == "orbit-omega-websocket.service"))
+            .unwrap();
+        assert!(reload < reverb);
+        // The adopted Caddy's group reads the key, the snapshot and the site.
+        assert!(steps.iter().any(|st| matches!(st,
+            Step::Script { name: "registry-cert", args, .. } if args[2] == "caddy")));
+        assert!(steps.contains(&Step::SecretFile {
+            owned: Owned::new(
+                "/var/lib/orbit-omega/websocket-registry/snapshot.json",
+                "root",
+                "caddy",
+                0o640
+            ),
+            template: EMPTY_SNAPSHOT.into(),
+        }));
+        assert!(steps.contains(&Step::Dir(Owned::new(
+            "/var/lib/orbit-omega/websocket-registry",
+            "root",
+            "caddy",
+            0o750
+        ))));
+    }
+
+    #[test]
+    fn removal_on_an_adopted_caddy_drops_the_dropin_and_reloads_that_caddy() {
+        let s = settings("orbit-omega");
+        let steps = uninstall_for(&s, &adopted());
+        let dropin = steps
+            .iter()
+            .position(|st| {
+                *st == Step::Remove {
+                    path: "/etc/systemd/system/caddy.service.d/orbit-omega-websocket-registry.conf"
+                        .into(),
+                }
+            })
+            .expect("drop-in removed");
+        let reload = steps
+            .iter()
+            .position(|st| {
+                matches!(st,
+                Step::Script { name: "caddy-reload", args, .. } if args == &["caddy.service"])
+            })
+            .expect("the adopted Caddy reloads");
+        assert!(dropin < reload);
+        assert!(!format!("{steps:?}").contains("orbit-omega-caddy"));
+    }
+
+    /// Runs `reverb-release.sh` against a local repository, with a stand-in for PHP and Composer that writes the
+    /// autoloader.
+    struct ReleaseFixture {
+        dir: tempfile::TempDir,
+        rev: String,
+    }
+
+    impl ReleaseFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                    .arg(&repo)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            std::fs::create_dir(&repo).unwrap();
+            git(&["init", "--quiet"]);
+            std::fs::write(repo.join("artisan"), "<?php\n").unwrap();
+            git(&["add", "artisan"]);
+            git(&["commit", "--quiet", "-m", "one"]);
+            let rev = git(&["rev-parse", "HEAD"]).trim().to_owned();
+            std::fs::write(
+                dir.path().join("composer"),
+                "mkdir -p vendor && echo '<?php' > vendor/autoload.php\n",
+            )
+            .unwrap();
+            std::fs::create_dir(dir.path().join("releases")).unwrap();
+            Self { dir, rev }
+        }
+
+        fn release(&self) -> std::path::PathBuf {
+            self.dir.path().join("releases").join(&self.rev)
+        }
+
+        fn run(&self) -> std::process::Output {
+            let p = |name: &str| self.dir.path().join(name).to_string_lossy().into_owned();
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(RELEASE)
+                .arg("reverb-release")
+                .args([
+                    self.release().to_string_lossy().as_ref(),
+                    &p("repo"),
+                    &self.rev,
+                    "sh",
+                    &p("composer"),
+                ])
+                .output()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn a_release_cut_off_mid_clone_is_built_again() {
+        let fx = ReleaseFixture::new();
+        // A clone cut off before it fetched anything: the old script cloned straight to the release path and later
+        // skipped the clone because `.git` existed.
+        let cut = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(fx.release())
+            .status()
+            .unwrap();
+        assert!(cut.success());
+        let out = fx.run();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
+        assert!(fx.release().join("vendor/autoload.php").is_file());
+        assert!(fx.release().join("artisan").is_file());
+        // The staging folder is gone and a second run keeps the release.
+        let staged = fx
+            .dir
+            .path()
+            .join("releases")
+            .join(format!(".{}.stage", fx.rev));
+        assert!(!staged.exists());
+        let again = fx.run();
+        assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
+    }
+
+    #[test]
+    fn a_failed_build_never_shows_at_the_release_path() {
+        let fx = ReleaseFixture::new();
+        std::fs::write(fx.dir.path().join("composer"), "exit 7\n").unwrap();
+        let out = fx.run();
+        assert!(!out.status.success());
+        assert!(!fx.release().exists());
     }
 
     #[test]

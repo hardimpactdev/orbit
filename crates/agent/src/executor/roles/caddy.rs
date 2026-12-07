@@ -50,6 +50,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// A systemd drop-in named `name` for this Caddy's unit. A role adds its settings to whichever Caddy serves the
+    /// node through one, so the adopted unit and `<prefix>-caddy` get them the same way.
+    pub fn dropin(&self, name: &str) -> String {
+        format!("/etc/systemd/system/{}.d/{name}.conf", self.unit)
+    }
+
     /// The environment `caddy validate` and `caddy adapt` run with, so they see the Caddy user's own folders.
     pub fn env(&self) -> Vec<(&'static str, String)> {
         if self.adopted {
@@ -112,8 +118,13 @@ pub fn caddyfile(s: &Settings) -> String {
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
-    if adopted(s) {
-        return adopted_install(s);
+    install_for(s, &server(s))
+}
+
+/// The install steps for the Caddy `server` that serves the node's sites.
+pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
+    if server.adopted {
+        return adopted_install(s, server);
     }
     let user = user(s);
     let conf = format!("{}/caddy", s.etc());
@@ -167,8 +178,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
 
 /// On a node whose own Caddy Orbit adopted: only the folders Orbit's sites and certificates live in. The adopted Caddy
 /// keeps its own binary, unit and Caddyfile; `caddy.adopt` made that Caddyfile import the sites folder.
-fn adopted_install(s: &Settings) -> Vec<Step> {
-    let server = server(s);
+fn adopted_install(s: &Settings, server: &Server) -> Vec<Step> {
     let conf = format!("{}/caddy", s.etc());
     vec![
         Step::Dir(Owned::root(s.etc(), 0o755)),
@@ -248,6 +258,8 @@ mod tests {
         assert!(unit.contains("User=orbit-caddy"));
         assert!(unit.contains("ExecStart=/opt/orbit/caddy/2.11.7/caddy run"));
         // The binary (and the unit file, always) restarts Caddy; the Caddyfile only reloads it.
+        // A role's settings for Caddy come in drop-ins, the same for an adopted Caddy.
+        assert!(!unit.contains("EnvironmentFile"));
         assert!(steps.contains(&Step::Service {
             unit: "orbit-caddy.service".into(),
             restart_when: vec!["/opt/orbit/caddy/2.11.7/caddy".into()],

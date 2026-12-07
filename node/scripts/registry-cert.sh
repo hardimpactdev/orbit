@@ -1,10 +1,15 @@
 # Makes the self-signed certificate of Reverb's registry endpoint on 127.0.0.1, once. Reverb trusts exactly this
-# certificate (SSL_CERT_FILE); Caddy reads the key through its group.
-# Args: cert key group. Prints `changed` or `unchanged`.
+# certificate (SSL_CERT_FILE); the Caddy that serves the node's sites reads the key through its group, so a kept key
+# follows that group when another Caddy (an adopted one) takes over. Args: cert key group. Prints `changed` or `unchanged`.
 set -eu
 cert=$1 key=$2 group=$3
 if [ -s "$cert" ] && [ -s "$key" ]; then
-	echo unchanged
+	if [ "$(stat -c %G "$key")" = "$group" ]; then
+		echo unchanged
+	else
+		chown "root:$group" "$key"
+		echo changed
+	fi
 	exit 0
 fi
 umask 077

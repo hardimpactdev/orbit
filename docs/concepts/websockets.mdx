@@ -13,6 +13,8 @@ Orbit provides managed realtime messaging for your applications by running **one
 
 Instead of running a separate realtime server and port for every application, each node with the `websocket` [role](/concepts/nodes-and-roles#roles) runs one shared Reverb server (`orbit-reverb`) that loads its app registry from the Gateway. Each Project gets its own isolated **websocket app** (with separate apps for development and production when needed).
 
+When the role is added, the agent builds the pinned Reverb release under a staging name and renames it into place only when its checkout and Composer install are complete. An interrupted install leaves nothing at the release path, so the next `role.add` or `node:converge` starts it again. Reverb pulls its registry from an endpoint on `127.0.0.1` that the Caddy serving the node's sites provides: Orbit's own `<prefix>-caddy` or, once Orbit adopted it (`POST /api/v1/nodes/{node}/caddy/adopt`), the node's own Caddy. The role gives that Caddy unit the endpoint's token through a systemd drop-in (`<unit>.d/<prefix>-websocket-registry.conf`), lets the Caddy's group read the endpoint's key and snapshot, and reloads that unit. Removing the role removes the drop-in and reloads the same unit.
+
 Each websocket app has its own generated credentials stored in the Gateway:
 
 | Field | Description |

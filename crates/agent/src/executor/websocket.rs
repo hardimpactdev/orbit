@@ -201,7 +201,7 @@ fn apply(
     let path = websocket::snapshot_path(s);
     // Root's, readable by the Caddy group, which serves it as Reverb's registry endpoint.
     let mode = FileMode {
-        owner: Some((0, group_id(&caddy::user(s))?)),
+        owner: Some((0, group_id(&caddy::server(s).group)?)),
         mode: 0o640,
     };
     let _lock = publish_registry(&path, snapshot, mode)?;
@@ -283,7 +283,7 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
     )]);
     let published = {
         let _guard = route::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let gid = route::group_id(&caddy::user(s))?;
+        let gid = route::group_id(&caddy::server(s).group)?;
         route::publish(s, websocket::LISTENER_FILE, &desired, gid)?
     };
     // Caddy makes its local authority when it first serves a `tls internal` site.

@@ -298,7 +298,7 @@ fn bind(s: &Settings) -> Option<(UnixListener, u64)> {
     let path = socket_path(s);
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).ok()?;
-    let gid = crate::executor::group_id(&caddy::user(s)).ok()?;
+    let gid = crate::executor::group_id(&caddy::server(s).group).ok()?;
     std::os::unix::fs::chown(&path, Some(0), Some(gid)).ok()?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).ok()?;
     listener.set_nonblocking(true).ok()?;
