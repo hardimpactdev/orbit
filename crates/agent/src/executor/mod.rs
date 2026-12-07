@@ -89,6 +89,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_SERVER_CLOSE => database::server_close(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
+        action::DATABASE_REGISTER => database::register(ctx, &req.params),
+        action::DATABASE_TEST_CLEAN => database::test_clean(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
         action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
         action::DATABASE_SERVER_DESTROY => database::server_destroy(ctx, &req.params),

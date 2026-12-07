@@ -28,9 +28,9 @@ pub(super) const ROLES_READ_SQL: &str = "SELECT rolname::text, oid::bigint, \
      coalesce(shobj_description(oid, 'pg_authid') = $2::text, false) \
      FROM pg_catalog.pg_authid WHERE rolname::text = ANY($1)";
 
-/// Parameterized catalog read of the plan's database (oid, owner oid, allow_connections).
-pub(super) const DATABASE_READ_SQL: &str = "SELECT oid::bigint, datdba::bigint, datallowconn \
-     FROM pg_catalog.pg_database WHERE datname = $1::name";
+/// Parameterized catalog read of the plan's databases (name, oid, owner oid, allow_connections).
+pub(super) const DATABASE_READ_SQL: &str = "SELECT datname::text, oid::bigint, datdba::bigint, datallowconn \
+     FROM pg_catalog.pg_database WHERE datname::text = ANY($1)";
 
 /// Parameterized blocker count for a database: sessions, replication slots, prepared transactions and subscriptions.
 pub(super) const DB_BLOCKERS_SQL: &str = "SELECT count(*) FROM (\
@@ -40,13 +40,13 @@ pub(super) const DB_BLOCKERS_SQL: &str = "SELECT count(*) FROM (\
      UNION ALL SELECT 1 FROM pg_catalog.pg_subscription WHERE subdbid::bigint = $1\
      ) blockers";
 
-/// Parameterized blocker count for roles outside the database being dropped (what the logins own or are granted inside
-/// the database goes with it, and so does the database itself).
+/// Parameterized blocker count for roles outside the databases being dropped (what the logins own or are granted inside
+/// the dropped databases goes with them, and so do the databases themselves).
 pub(super) const ROLE_BLOCKERS_OUTSIDE_DB_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_shdepend dep \
      WHERE dep.refclassid = 'pg_catalog.pg_authid'::regclass \
        AND dep.refobjid::bigint = ANY($1) \
-       AND dep.dbid::bigint <> $2 \
-       AND NOT (dep.dbid = 0 AND dep.classid = 'pg_catalog.pg_database'::regclass AND dep.objid::bigint = $2)";
+       AND NOT (dep.dbid::bigint = ANY($2)) \
+       AND NOT (dep.dbid = 0 AND dep.classid = 'pg_catalog.pg_database'::regclass AND dep.objid::bigint = ANY($2))";
 
 /// Parameterized blocker count for roles when no database is being dropped.
 pub(super) const ROLE_BLOCKERS_ALL_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_shdepend dep \
@@ -65,8 +65,8 @@ pub(super) const VERIFY_ROLE_STALE_SQL: &str = "SELECT EXISTS (\
 const VERIFY_DB_EXISTS_FOR_RESTORE_SQL: &str = "SELECT EXISTS (\
      SELECT 1 FROM pg_catalog.pg_database WHERE oid::bigint = $1 AND datname = $2::name)";
 
-/// Parameterized verification that neither the dropped database OID nor any dropped role OID remains.
-const REMAINING_SQL: &str = "SELECT (SELECT count(*) FROM pg_catalog.pg_database WHERE oid::bigint = $1) \
+/// Parameterized verification that neither any dropped database OID nor any dropped role OID remains.
+const REMAINING_SQL: &str = "SELECT (SELECT count(*) FROM pg_catalog.pg_database WHERE oid::bigint = ANY($1)) \
      + (SELECT count(*) FROM pg_catalog.pg_authid WHERE oid::bigint = ANY($2))";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,15 @@ pub(super) struct Held {
 #[derive(Debug)]
 pub(super) struct Plan<'a> {
     pub(super) database: &'a str,
+    /// All databases belonging to this connection: primary plus any recorded test pool members.
+    pub(super) databases: Vec<&'a str>,
     pub(super) owner: &'a str,
+    /// Whether the owner role itself should be dropped (false when shared by another connection of the same Instance).
+    pub(super) drop_owner: bool,
+    /// Whether an existing plain owner is accepted regardless of attempt tag (shared Instance owner).
+    pub(super) adopt_owner: bool,
+    /// MySQL test prefix grant to revoke when the owner stays.
+    pub(super) test_prefix: Option<&'a str>,
     /// The recorded extra logins and whether each record holds REPLICATION.
     pub(super) users: Vec<(&'a str, bool)>,
     /// The connection's create attempt; a connection with none has no provable owner.
@@ -119,7 +127,45 @@ fn reserved(driver: Driver, name: &str) -> bool {
 impl<'a> Plan<'a> {
     pub(super) fn from_params(driver: Driver, params: &'a Value) -> Result<Self, String> {
         let database = name_param(params, "database")?;
+        let databases = match &params["databases"] {
+            Value::Null => vec![database],
+            Value::Array(items) => {
+                if items.is_empty() || items.len() > 34 {
+                    return Err("params.databases must hold 1 to 34 database names".into());
+                }
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let name = item
+                        .as_str()
+                        .filter(|n| valid_name(n))
+                        .ok_or("params.databases holds an invalid database name")?;
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                if !out.contains(&database) {
+                    return Err("params.databases must include params.database".into());
+                }
+                out
+            }
+            _ => return Err("params.databases must be a list".into()),
+        };
         let owner = name_param(params, "owner")?;
+        let drop_owner = match &params["drop_owner"] {
+            Value::Null => true,
+            Value::Bool(b) => *b,
+            _ => return Err("params.drop_owner must be a boolean".into()),
+        };
+        let adopt_owner = match &params["adopt_owner"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err("params.adopt_owner must be a boolean".into()),
+        };
+        let test_prefix = match &params["test_prefix"] {
+            Value::Null => None,
+            Value::String(p) if valid_name(p) => Some(p.as_str()),
+            _ => return Err("params.test_prefix is invalid".into()),
+        };
         let users = params["users"]
             .as_array()
             .ok_or("params.users must be a list")?
@@ -148,7 +194,11 @@ impl<'a> Plan<'a> {
             .ok_or("params.strict must be a boolean")?;
         Ok(Self {
             database,
+            databases,
             owner,
+            drop_owner,
+            adopt_owner,
+            test_prefix,
             users,
             attempt,
             strict,
@@ -164,7 +214,7 @@ impl<'a> Plan<'a> {
 #[derive(Debug, Default)]
 pub(super) struct Found {
     roles: HashMap<String, Role>,
-    database: Option<Held>,
+    databases: HashMap<String, Held>,
 }
 
 /// Every name of the plan, classified.
@@ -172,7 +222,7 @@ pub(super) struct Found {
 pub(super) struct Classified<'a> {
     owner: (State, Option<i64>),
     users: Vec<(&'a str, State, Option<i64>)>,
-    database: (State, Option<Held>),
+    databases: Vec<(&'a str, State, Option<Held>)>,
 }
 
 fn classify<'a>(plan: &Plan<'a>, found: &Found) -> Classified<'a> {
@@ -182,7 +232,9 @@ fn classify<'a>(plan: &Plan<'a>, found: &Found) -> Classified<'a> {
         Some(_) => State::Foreign,
     };
     let owner_role = found.roles.get(plan.owner);
-    let owner = state(owner_role, &|r| r.tagged && !r.replication);
+    let owner = state(owner_role, &|r| {
+        (plan.adopt_owner || r.tagged) && !r.replication
+    });
     let users = plan
         .users
         .iter()
@@ -192,17 +244,25 @@ fn classify<'a>(plan: &Plan<'a>, found: &Found) -> Classified<'a> {
             (*name, s, role.map(|r| r.oid))
         })
         .collect();
-    let database = match found.database {
-        None => (State::Absent, None),
-        Some(held) => {
-            let own = owner == State::Own && owner_role.map(|r| r.oid) == Some(held.owner);
-            (if own { State::Own } else { State::Foreign }, Some(held))
-        }
-    };
+    let databases = plan
+        .databases
+        .iter()
+        .map(|name| match found.databases.get(*name).copied() {
+            None => (*name, State::Absent, None),
+            Some(held) => {
+                let own = owner == State::Own && owner_role.map(|r| r.oid) == Some(held.owner);
+                (
+                    *name,
+                    if own { State::Own } else { State::Foreign },
+                    Some(held),
+                )
+            }
+        })
+        .collect();
     Classified {
         owner: (owner, owner_role.map(|r| r.oid)),
         users,
-        database,
+        databases,
     }
 }
 
@@ -218,16 +278,25 @@ impl<'a> Classified<'a> {
                 .filter(|(_, s, _)| *s == State::Foreign)
                 .map(|(n, ..)| *n),
         );
-        if self.database.0 == State::Foreign {
-            names.push(plan.database);
-        }
+        names.extend(
+            self.databases
+                .iter()
+                .filter(|(_, s, _)| *s == State::Foreign)
+                .map(|(n, ..)| *n),
+        );
         names
     }
 
+    fn own_databases(&self) -> Vec<(&'a str, Held)> {
+        self.databases
+            .iter()
+            .filter_map(|(name, s, held)| (*s == State::Own).then_some((*name, (*held)?)))
+            .collect()
+    }
+
+    #[cfg(test)]
     fn own_database(&self) -> Option<Held> {
-        (self.database.0 == State::Own)
-            .then_some(self.database.1)
-            .flatten()
+        self.own_databases().first().map(|(_, h)| *h)
     }
 
     /// The logins to drop, extra users first, each bound to its OID.
@@ -237,7 +306,9 @@ impl<'a> Classified<'a> {
             .iter()
             .filter_map(|(n, s, oid)| (*s == State::Own).then_some((*n, (*oid)?)))
             .collect();
-        if let (State::Own, Some(oid)) = self.owner {
+        if plan.drop_owner
+            && let (State::Own, Some(oid)) = self.owner
+        {
             roles.push((plan.owner, oid));
         }
         roles
@@ -298,31 +369,35 @@ async fn read_found(conn: &mut PgConnection, plan: &Plan<'_>) -> Result<Found, S
             },
         );
     }
-    let db_row: Option<(i64, i64, bool)> = sqlx::query_as(DATABASE_READ_SQL)
-        .bind(plan.database)
-        .fetch_optional(&mut *conn)
+    let db_names: Vec<String> = plan.databases.iter().map(|s| (*s).to_owned()).collect();
+    let db_rows: Vec<(String, i64, i64, bool)> = sqlx::query_as(DATABASE_READ_SQL)
+        .bind(&db_names)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|_| "database.query_failed: failed to read database catalog".to_owned())?;
-    if let Some((oid, owner, allow_connections)) = db_row {
-        found.database = Some(Held {
-            oid,
-            owner,
-            allow_connections,
-        });
+    for (name, oid, owner, allow_connections) in db_rows {
+        found.databases.insert(
+            name,
+            Held {
+                oid,
+                owner,
+                allow_connections,
+            },
+        );
     }
     Ok(found)
 }
 
 async fn blockers_count(
     conn: &mut PgConnection,
-    database: Option<(&str, i64)>,
+    databases: &[(&str, i64)],
     roles: &[(&str, i64)],
 ) -> Result<i64, String> {
     let mut total = 0_i64;
-    if let Some((name, oid)) = database {
+    for (name, oid) in databases {
         let count: i64 = sqlx::query_scalar(DB_BLOCKERS_SQL)
-            .bind(oid)
-            .bind(name)
+            .bind(*oid)
+            .bind(*name)
             .fetch_one(&mut *conn)
             .await
             .map_err(|_| "database.query_failed: failed to count database blockers".to_owned())?;
@@ -330,48 +405,56 @@ async fn blockers_count(
     }
     if !roles.is_empty() {
         let role_oids: Vec<i64> = roles.iter().map(|(_, oid)| *oid).collect();
-        let count: i64 = match database {
-            Some((_, db_oid)) => sqlx::query_scalar(ROLE_BLOCKERS_OUTSIDE_DB_SQL)
+        let count: i64 = if !databases.is_empty() {
+            let db_oids: Vec<i64> = databases.iter().map(|(_, oid)| *oid).collect();
+            sqlx::query_scalar(ROLE_BLOCKERS_OUTSIDE_DB_SQL)
                 .bind(&role_oids)
-                .bind(db_oid)
+                .bind(&db_oids)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?,
-            None => sqlx::query_scalar(ROLE_BLOCKERS_ALL_SQL)
+                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?
+        } else {
+            sqlx::query_scalar(ROLE_BLOCKERS_ALL_SQL)
                 .bind(&role_oids)
                 .fetch_one(&mut *conn)
                 .await
-                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?,
+                .map_err(|_| "database.query_failed: failed to count role blockers".to_owned())?
         };
         total += count;
     }
     Ok(total)
 }
 
-async fn restore_database(
+async fn restore_databases(
     _ctx: &Context,
     admin: &session::Admin,
-    name: &str,
-    held: Held,
+    fenced: &[(&str, Held)],
 ) -> Result<(), String> {
+    if fenced.is_empty() {
+        return Ok(());
+    }
     let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
     let res = async {
-        let exists: bool = sqlx::query_scalar(VERIFY_DB_EXISTS_FOR_RESTORE_SQL)
-            .bind(held.oid)
-            .bind(name)
-            .fetch_one(&mut conn)
-            .await
-            .map_err(|_| {
-                "database.query_failed: failed to verify database for restore".to_owned()
-            })?;
-        if exists {
-            sqlx::raw_sql(AssertSqlSafe(restore_database_sql(
-                name,
-                held.allow_connections,
-            )))
-            .execute(&mut conn)
-            .await
-            .map_err(|_| "database.query_failed: failed to restore ALLOW_CONNECTIONS".to_owned())?;
+        for &(name, held) in fenced {
+            let exists: bool = sqlx::query_scalar(VERIFY_DB_EXISTS_FOR_RESTORE_SQL)
+                .bind(held.oid)
+                .bind(name)
+                .fetch_one(&mut conn)
+                .await
+                .map_err(|_| {
+                    "database.query_failed: failed to verify database for restore".to_owned()
+                })?;
+            if exists {
+                sqlx::raw_sql(AssertSqlSafe(restore_database_sql(
+                    name,
+                    held.allow_connections,
+                )))
+                .execute(&mut conn)
+                .await
+                .map_err(|_| {
+                    "database.query_failed: failed to restore ALLOW_CONNECTIONS".to_owned()
+                })?;
+            }
         }
         Ok::<_, String>(())
     }
@@ -384,7 +467,7 @@ async fn restore_database(
 #[derive(Debug)]
 pub(super) struct Removal<'a> {
     name: &'a str,
-    database: Option<Held>,
+    databases: Vec<(&'a str, Held)>,
     roles: Vec<(&'a str, i64)>,
     kept: Vec<&'a str>,
 }
@@ -411,30 +494,26 @@ pub(super) fn prepare<'a>(
     }
     Ok(Removal {
         name: plan.database,
-        database: classified.own_database(),
+        databases: classified.own_databases(),
         roles: classified.own_roles(plan),
         kept,
     })
 }
 
 impl Removal<'_> {
-    fn bound_database(&self) -> Option<(&str, Held)> {
-        self.database.map(|held| (self.name, held))
+    fn bound_databases(&self) -> Vec<(&str, i64)> {
+        self.databases.iter().map(|(n, h)| (*n, h.oid)).collect()
     }
 
     /// Refuses while anything uses what would go; nothing has changed yet.
     pub(super) fn check(&self, _ctx: &Context, admin: &session::Admin) -> Result<(), String> {
-        if self.database.is_none() && self.roles.is_empty() {
+        if self.databases.is_empty() && self.roles.is_empty() {
             return Ok(());
         }
+        let bound = self.bound_databases();
         let blockers = session::block_on(async {
             let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
-            let count = blockers_count(
-                &mut conn,
-                self.bound_database().map(|(n, h)| (n, h.oid)),
-                &self.roles,
-            )
-            .await;
+            let count = blockers_count(&mut conn, &bound, &self.roles).await;
             let _ = conn.close().await;
             count
         })??;
@@ -444,17 +523,18 @@ impl Removal<'_> {
         Ok(())
     }
 
-    /// Runs the drop; on failure, restores the database's `ALLOW_CONNECTIONS`. Then proves each name is gone.
+    /// Runs the drop; on failure, restores `ALLOW_CONNECTIONS` on every fenced database that survived.
+    /// Then proves each dropped OID is gone.
     pub(super) fn run(&self, ctx: &Context, admin: &session::Admin) -> Result<(), String> {
-        if self.database.is_none() && self.roles.is_empty() {
+        if self.databases.is_empty() && self.roles.is_empty() {
             return Ok(());
         }
-        let database = self.bound_database();
+        let bound = self.bound_databases();
         session::block_on(async {
             let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
-            let mut fenced = false;
+            let mut fenced: Vec<(&str, Held)> = Vec::new();
             let outcome = async {
-                if let Some((name, held)) = database {
+                for &(name, held) in &self.databases {
                     let matches: bool = sqlx::query_scalar(VERIFY_DB_OID_SQL)
                         .bind(held.oid)
                         .bind(name)
@@ -473,15 +553,19 @@ impl Removal<'_> {
                         .map_err(|_| {
                             "database.query_failed: failed to fence database".to_owned()
                         })?;
-                    fenced = true;
-                    if blockers_count(&mut conn, Some((name, held.oid)), &self.roles).await? != 0 {
-                        return Err(in_use(name));
-                    }
+                    fenced.push((name, held));
+                }
+                if !self.databases.is_empty()
+                    && blockers_count(&mut conn, &bound, &self.roles).await? != 0
+                {
+                    return Err(in_use(self.name));
+                }
+                for &(name, _) in &self.databases {
                     sqlx::raw_sql(AssertSqlSafe(drop_database_sql(name)))
                         .execute(&mut conn)
                         .await
                         .map_err(|err| drop_sqlx_error(name, &err))?;
-                    fenced = false;
+                    fenced.retain(|(f, _)| *f != name);
                 }
                 for (role_name, role_oid) in &self.roles {
                     let changed: bool = sqlx::query_scalar(VERIFY_ROLE_STALE_SQL)
@@ -500,9 +584,10 @@ impl Removal<'_> {
                         .await
                         .map_err(|err| drop_sqlx_error(self.name, &err))?;
                 }
+                let db_oids: Vec<i64> = self.databases.iter().map(|(_, h)| h.oid).collect();
                 let role_oids: Vec<i64> = self.roles.iter().map(|(_, oid)| *oid).collect();
                 let left: i64 = sqlx::query_scalar(REMAINING_SQL)
-                    .bind(self.database.map_or(0_i64, |h| h.oid))
+                    .bind(&db_oids)
                     .bind(&role_oids)
                     .fetch_one(&mut conn)
                     .await
@@ -520,12 +605,11 @@ impl Removal<'_> {
             .await;
             let _ = conn.close().await;
             if let Err(error) = outcome {
-                if fenced
-                    && let Some((db, held)) = database
-                    && let Err(restore_err) = restore_database(ctx, admin, db, held).await
+                if !fenced.is_empty()
+                    && let Err(restore_err) = restore_databases(ctx, admin, &fenced).await
                 {
                     return Err(format!(
-                        "{error}; restoring ALLOW_CONNECTIONS on {db} failed too: {restore_err}"
+                        "{error}; restoring ALLOW_CONNECTIONS failed too: {restore_err}"
                     ));
                 }
                 return Err(error);
@@ -580,10 +664,12 @@ async fn my_read_account(
     }))
 }
 
-fn my_classify_owner(account: Option<&MyAccount>) -> State {
+fn my_classify_owner(account: Option<&MyAccount>, adopt_owner: bool) -> State {
     match account {
         None => State::Absent,
-        Some(a) if !a.elevated && !a.elsewhere && !a.replication && a.tagged => State::Own,
+        Some(a) if !a.elevated && !a.elsewhere && !a.replication && (adopt_owner || a.tagged) => {
+            State::Own
+        }
         Some(_) => State::Foreign,
     }
 }
@@ -598,10 +684,10 @@ fn my_classify_extra(account: Option<&MyAccount>) -> State {
 
 async fn my_blocked(
     conn: &mut MySqlConnection,
-    database: Option<&str>,
+    databases: &[&str],
     users: &[&str],
 ) -> Result<bool, String> {
-    if let Some(db) = database {
+    for &db in databases {
         let sessions: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
              WHERE ID <> CONNECTION_ID() AND DB = ?",
@@ -645,23 +731,27 @@ async fn my_blocked(
 async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<Value, String> {
     let mut conn = admin.my_connect("mysql").await?;
     let outcome = async {
-        // Phase 1: classify owner, extra users and database.
+        // Phase 1: classify owner, extra users and every planned database.
         let owner_acc = my_read_account(&mut conn, plan.owner, plan.attempt).await?;
-        let owner_state = my_classify_owner(owner_acc.as_ref());
+        let owner_state = my_classify_owner(owner_acc.as_ref(), plan.adopt_owner);
         let mut user_states = Vec::with_capacity(plan.users.len());
         for (name, _) in &plan.users {
             let acc = my_read_account(&mut conn, name, plan.attempt).await?;
             user_states.push((*name, my_classify_extra(acc.as_ref())));
         }
-        let db_state = if !mysql::schema_exists(&mut conn, plan.database).await? {
-            State::Absent
-        } else if owner_state == State::Own
-            && mysql::database_granted(&mut conn, plan.owner, plan.database).await?
-        {
-            State::Own
-        } else {
-            State::Foreign
-        };
+        let mut db_states = Vec::with_capacity(plan.databases.len());
+        for &db in &plan.databases {
+            let s = if !mysql::schema_exists(&mut conn, db).await? {
+                State::Absent
+            } else if owner_state == State::Own
+                && mysql::database_granted(&mut conn, plan.owner, db).await?
+            {
+                State::Own
+            } else {
+                State::Foreign
+            };
+            db_states.push((db, s));
+        }
 
         let mut kept = Vec::new();
         if owner_state == State::Foreign {
@@ -672,8 +762,10 @@ async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<
                 kept.push(*name);
             }
         }
-        if db_state == State::Foreign {
-            kept.push(plan.database);
+        for (db, state) in &db_states {
+            if *state == State::Foreign {
+                kept.push(*db);
+            }
         }
         if plan.strict && !kept.is_empty() {
             return Err(format!(
@@ -682,39 +774,44 @@ async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<
             ));
         }
 
-        let drop_db = (db_state == State::Own).then_some(plan.database);
+        let drop_dbs: Vec<&str> = db_states
+            .iter()
+            .filter_map(|(db, s)| (*s == State::Own).then_some(*db))
+            .collect();
         let mut drop_users: Vec<&str> = user_states
             .iter()
             .filter_map(|(n, s)| (*s == State::Own).then_some(*n))
             .collect();
-        if owner_state == State::Own {
+        if plan.drop_owner && owner_state == State::Own {
             drop_users.push(plan.owner);
         }
 
-        if drop_db.is_none() && drop_users.is_empty() {
+        if drop_dbs.is_empty() && drop_users.is_empty() {
             return Ok(json!({
                 "database": plan.database,
+                "databases": Vec::<&str>::new(),
                 "dropped": false,
                 "users": Vec::<&str>::new(),
                 "kept": kept,
             }));
         }
 
-        if my_blocked(&mut conn, drop_db, &drop_users).await? {
+        if my_blocked(&mut conn, &drop_dbs, &drop_users).await? {
             return Err(in_use(plan.database));
         }
 
         // Phase 2: MySQL has no OIDs; re-verify classification immediately before each DROP.
-        if let Some(db) = drop_db
-            && mysql::schema_exists(&mut conn, db).await?
-        {
+        for &db in &drop_dbs {
+            if !mysql::schema_exists(&mut conn, db).await? {
+                continue;
+            }
             let owner_now = my_read_account(&mut conn, plan.owner, plan.attempt).await?;
-            if my_classify_owner(owner_now.as_ref()) != State::Own
+            if my_classify_owner(owner_now.as_ref(), plan.adopt_owner) != State::Own
                 || !mysql::database_granted(&mut conn, plan.owner, db).await?
             {
                 return Err(stale(db));
             }
-            if my_blocked(&mut conn, Some(db), &[]).await? {
+            if my_blocked(&mut conn, &[db], &[]).await? {
                 return Err(in_use(db));
             }
             sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE `{db}`")))
@@ -726,6 +823,27 @@ async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<
                     "database.destroy_incomplete: {db} is still on the server"
                 ));
             }
+            if !plan.drop_owner {
+                let escaped = mysql::escape_grant_database(db);
+                let _ = sqlx::raw_sql(AssertSqlSafe(format!(
+                    "REVOKE ALL PRIVILEGES ON `{escaped}`.* FROM '{}'@'%'",
+                    plan.owner
+                )))
+                .execute(&mut conn)
+                .await;
+            }
+        }
+        if !plan.drop_owner
+            && owner_state == State::Own
+            && let Some(prefix) = plan.test_prefix
+        {
+            let escaped = mysql::escape_grant_database(prefix);
+            let _ = sqlx::raw_sql(AssertSqlSafe(format!(
+                "REVOKE ALL PRIVILEGES ON `{escaped}%`.* FROM '{}'@'%'",
+                plan.owner
+            )))
+            .execute(&mut conn)
+            .await;
         }
 
         for user in &drop_users {
@@ -733,14 +851,14 @@ async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<
                 continue;
             };
             let ok = if *user == plan.owner {
-                my_classify_owner(Some(&acc)) == State::Own
+                my_classify_owner(Some(&acc), plan.adopt_owner) == State::Own
             } else {
                 my_classify_extra(Some(&acc)) == State::Own
             };
             if !ok {
                 return Err(stale(plan.database));
             }
-            if my_blocked(&mut conn, None, &[*user]).await? {
+            if my_blocked(&mut conn, &[], &[*user]).await? {
                 return Err(in_use(plan.database));
             }
             sqlx::raw_sql(AssertSqlSafe(format!("DROP USER '{user}'@'%'")))
@@ -759,7 +877,8 @@ async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<
 
         Ok(json!({
             "database": plan.database,
-            "dropped": drop_db.is_some(),
+            "databases": drop_dbs,
+            "dropped": !drop_dbs.is_empty(),
             "users": drop_users,
             "kept": kept,
         }))
@@ -784,7 +903,8 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
             removal.run(ctx, &admin)?;
             Ok(json!({
                 "database": plan.database,
-                "dropped": removal.database.is_some(),
+                "databases": removal.databases.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+                "dropped": !removal.databases.is_empty(),
                 "users": removal.roles.iter().map(|(n, _)| n).collect::<Vec<_>>(),
                 "kept": removal.kept,
             }))

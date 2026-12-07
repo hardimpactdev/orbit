@@ -223,14 +223,26 @@ pub async fn server_version(admin: &session::Admin) -> Result<String, String> {
     version.map_err(|_| "database.query_failed: reading MySQL version failed".to_owned())
 }
 
-/// Creates an attempt-tagged MySQL owner account and its database, grants `ALL PRIVILEGES` on the
-/// escaped database pattern, and verifies TCP owner login (including wrong-password refusal).
+pub fn grant_owner_prefix_sql(owner: &str, prefix: &str) -> String {
+    let target = escape_grant_database(prefix);
+    format!("GRANT ALL PRIVILEGES ON `{target}%`.* TO '{owner}'@'%'")
+}
+
+/// Creates an attempt-tagged (or adopted) MySQL owner account and its databases, grants `ALL PRIVILEGES`
+/// on each escaped database (and optional test prefix), and verifies TCP owner login.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Carries the full MySQL create specification including optional test pool"
+)]
 pub async fn create_async(
     admin: &session::Admin,
     database: &str,
+    databases: &[&str],
     user: &str,
     password: &str,
     attempt: &str,
+    adopt_owner: bool,
+    test_prefix: Option<&str>,
 ) -> Result<(), String> {
     let mut conn = admin.my_connect("mysql").await?;
     let work = async {
@@ -238,8 +250,24 @@ pub async fn create_async(
         if user_elsewhere(&mut conn, user).await? {
             return Err(super::create_conflict(database, user));
         }
+        let mut keep_open = false;
         match read_owner(&mut conn, user).await? {
             None => exec(&mut conn, create_user_sql(user, attempt, password)).await?,
+            Some(found) if adopt_owner && found.plain => {
+                if found.open {
+                    exec(
+                        &mut conn,
+                        format!(
+                            "ALTER USER '{user}'@'%' IDENTIFIED BY {}",
+                            literal(password)
+                        ),
+                    )
+                    .await?;
+                    keep_open = true;
+                } else {
+                    exec(&mut conn, alter_locked_sql(user, password)).await?;
+                }
+            }
             Some(found) if found.tag.as_deref() == Some(attempt) && found.plain => {
                 if !(found.open && found.credential) {
                     exec(&mut conn, alter_locked_sql(user, password)).await?;
@@ -247,29 +275,52 @@ pub async fn create_async(
             }
             Some(_) => return Err(super::create_conflict(database, user)),
         }
-        let locked = read_owner(&mut conn, user).await?;
-        if !locked.is_some_and(|a| a.credential && a.plain && a.tag.as_deref() == Some(attempt)) {
-            return Err("database.query_failed: MySQL owner credential did not install".into());
+        if !keep_open {
+            let locked = read_owner(&mut conn, user).await?;
+            if !locked.is_some_and(|a| {
+                a.credential && a.plain && (adopt_owner || a.tag.as_deref() == Some(attempt))
+            }) {
+                return Err("database.query_failed: MySQL owner credential did not install".into());
+            }
+            exec(&mut conn, format!("ALTER USER '{user}'@'%' ACCOUNT UNLOCK")).await?;
         }
-        exec(&mut conn, format!("ALTER USER '{user}'@'%' ACCOUNT UNLOCK")).await?;
 
-        if schema_exists(&mut conn, database).await?
-            && !database_granted(&mut conn, user, database).await?
-        {
-            return Err(super::create_conflict(database, user));
+        for db in databases {
+            if schema_exists(&mut conn, db).await? && !database_granted(&mut conn, user, db).await?
+            {
+                return Err(super::create_conflict(db, user));
+            }
         }
-        exec(&mut conn, grant_owner_sql(user, database)).await?;
-        exec(
-            &mut conn,
-            format!("CREATE DATABASE IF NOT EXISTS `{database}`"),
-        )
-        .await?;
-        if !schema_exists(&mut conn, database).await?
-            || !database_granted(&mut conn, user, database).await?
-        {
-            return Err(
-                "database.query_failed: MySQL database or owner grant did not apply".into(),
-            );
+        if let Some(prefix) = test_prefix {
+            let like_pat = format!("{}%", escape_grant_database(prefix));
+            let existing: Vec<String> = sqlx::query_scalar(
+                "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE ?",
+            )
+            .bind(&like_pat)
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to inspect MySQL test prefix".to_owned())?;
+            for found in existing {
+                if !databases.contains(&found.as_str()) {
+                    return Err(super::create_conflict(&found, user));
+                }
+            }
+        }
+        for db in databases {
+            exec(&mut conn, grant_owner_sql(user, db)).await?;
+        }
+        if let Some(prefix) = test_prefix {
+            exec(&mut conn, grant_owner_prefix_sql(user, prefix)).await?;
+        }
+        for db in databases {
+            exec(&mut conn, format!("CREATE DATABASE IF NOT EXISTS `{db}`")).await?;
+            if !schema_exists(&mut conn, db).await?
+                || !database_granted(&mut conn, user, db).await?
+            {
+                return Err(
+                    "database.query_failed: MySQL database or owner grant did not apply".into(),
+                );
+            }
         }
         Ok::<_, String>(())
     }

@@ -174,6 +174,13 @@ pub mod action {
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";
+    /// Params `{"driver", "address", "port", "root_password", "database", "username", "password", "attempt"}`.
+    /// Proves ownership of an existing SQL database and plain login on a managed server without re-creating it,
+    /// refuses foreign or elevated roles, and tags the owner role with `attempt`.
+    pub const DATABASE_REGISTER: &str = "database.register";
+    /// Params `{"driver", "address", "port", "root_password", "owner", "databases", "attempt"}`.
+    /// Resets one or more databases in a connection's recorded test pool so they are clean for the next test run.
+    pub const DATABASE_TEST_CLEAN: &str = "database.test_clean";
     /// Params `{"driver", "database", "users", ...}`. Drops a database and its logins (SQL) or ACL user (Valkey).
     pub const DATABASE_DESTROY: &str = "database.destroy";
     /// Params `{"driver", "database", "owner", "username", "password", "read_only", "replication"}`.
@@ -386,6 +393,8 @@ pub mod action {
         CADDY_ADOPT_RESTORE,
         DATABASE_SERVER_CREATE,
         DATABASE_CREATE,
+        DATABASE_REGISTER,
+        DATABASE_TEST_CLEAN,
         DATABASE_DESTROY,
         DATABASE_USER_CREATE,
         DATABASE_SERVER_DESTROY,

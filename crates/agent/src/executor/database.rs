@@ -24,6 +24,7 @@ mod dump;
 pub mod import;
 mod mysql;
 pub mod read;
+mod register;
 mod session;
 mod sql;
 mod valkey;
@@ -44,6 +45,7 @@ use super::{
     },
 };
 
+pub use register::{register, test_clean};
 pub use valkey::server_close;
 
 /// Statement and idle-in-transaction timeout for admin sqlx sessions, in milliseconds.
@@ -418,10 +420,11 @@ fn attempt_tag(attempt: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Whether an existing role may be claimed by this `database.create` attempt: only when it carries
-/// this attempt's tag and holds no elevated attribute.
-fn owner_allowed(tag: Option<&str>, elevated: bool, attempt: &str) -> bool {
-    tag == Some(attempt) && !elevated
+/// Whether an existing role may be claimed by this `database.create` attempt: only when it holds
+/// no elevated attribute and either carries this attempt's tag or is an adopted owner recorded by
+/// the Gateway (`adopt_owner`, e.g. an Instance's shared owner or a pool repair).
+fn owner_allowed(tag: Option<&str>, elevated: bool, attempt: &str, adopt_owner: bool) -> bool {
+    !elevated && (adopt_owner || tag == Some(attempt))
 }
 
 /// Role DDL for a new database owner, created locked and tagged with the create attempt
@@ -505,15 +508,17 @@ async fn pg_database_owner_matches(
 
 async fn create_async(
     admin: &session::Admin,
-    database: &str,
+    databases: &[&str],
     user: &str,
     password: &str,
     locale: Option<&str>,
     attempt: &str,
+    adopt_owner: bool,
 ) -> Result<(), String> {
+    let database = databases[0];
     let verifier = Zeroizing::new(scram(password, &salt()?));
 
-    // Phase 1: create/verify the attempt-tagged owner and check database conflict in one locked transaction.
+    // Phase 1: create/verify the attempt-tagged (or adopted) owner and check all database conflicts in one locked transaction.
     let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
     let owner_tx = async {
         sqlx::raw_sql("BEGIN; LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
@@ -531,11 +536,14 @@ async fn create_async(
         .map_err(|_| "database.query_failed: failed to read role catalog".to_owned())?;
         match existing {
             None => pg_exec(&mut conn, pg_create_role_sql(user, attempt)).await?,
-            Some((tag, elevated)) if owner_allowed(tag.as_deref(), elevated, attempt) => {}
+            Some((tag, elevated))
+                if owner_allowed(tag.as_deref(), elevated, attempt, adopt_owner) => {}
             Some(_) => return Err(create_conflict(database, user)),
         }
-        if pg_database_owner_matches(&mut conn, database, user).await? == Some(false) {
-            return Err(create_conflict(database, user));
+        for db in databases {
+            if pg_database_owner_matches(&mut conn, db, user).await? == Some(false) {
+                return Err(create_conflict(db, user));
+            }
         }
         pg_install_verifier(&mut conn, user, &verifier).await?;
         let installed: bool = sqlx::query_scalar(
@@ -563,61 +571,69 @@ async fn create_async(
         return Err(err);
     }
 
-    // Phase 2: create the database if absent (outside transaction) and revoke PUBLIC on the database.
+    // Phase 2: create every planned database (primary + optional test pool) if absent and revoke PUBLIC.
     let db_phase = async {
-        match pg_database_owner_matches(&mut conn, database, user).await? {
-            Some(false) => return Err(create_conflict(database, user)),
-            Some(true) => {}
-            None => {
-                let created = sqlx::raw_sql(AssertSqlSafe(pg_create_database_sql(
-                    database, user, locale,
-                )))
-                .execute(&mut conn)
-                .await;
-                if let Err(err) = created {
-                    if session::duplicate_database_error(&err) {
-                        match pg_database_owner_matches(&mut conn, database, user).await? {
-                            Some(true) => {}
-                            _ => return Err(create_conflict(database, user)),
+        for db in databases {
+            match pg_database_owner_matches(&mut conn, db, user).await? {
+                Some(false) => return Err(create_conflict(db, user)),
+                Some(true) => {}
+                None => {
+                    let created =
+                        sqlx::raw_sql(AssertSqlSafe(pg_create_database_sql(db, user, locale)))
+                            .execute(&mut conn)
+                            .await;
+                    if let Err(err) = created {
+                        if session::duplicate_database_error(&err) {
+                            match pg_database_owner_matches(&mut conn, db, user).await? {
+                                Some(true) => {}
+                                _ => return Err(create_conflict(db, user)),
+                            }
+                        } else {
+                            return Err(
+                                "database.query_failed: failed to create database".to_owned()
+                            );
                         }
-                    } else {
-                        return Err("database.query_failed: failed to create database".to_owned());
                     }
                 }
             }
+            pg_exec(&mut conn, pg_restrict_database_sql(db)).await?;
         }
-        pg_exec(&mut conn, pg_restrict_database_sql(database)).await
+        Ok::<_, String>(())
     }
     .await;
     let _ = conn.close().await;
     db_phase?;
 
-    // Phase 3: restrict the public schema inside the new database and read back the grants.
-    let mut inside = admin.pg_connect(database, Some(ADMIN_TIMEOUT)).await?;
-    let restrict = async {
-        pg_exec(&mut inside, pg_restrict_schema_sql(user)).await?;
-        let restricted: bool = sqlx::query_scalar(
-            "SELECT NOT has_database_privilege('public', current_database(), 'CONNECT') \
-                AND NOT has_database_privilege('public', current_database(), 'TEMPORARY') \
-                AND NOT has_schema_privilege('public', 'public', 'CREATE') \
-                AND has_schema_privilege($1::name, 'public', 'CREATE') \
-                AND has_schema_privilege($1::name, 'public', 'USAGE')",
-        )
-        .bind(user)
-        .fetch_one(&mut inside)
-        .await
-        .map_err(|_| "database.query_failed: failed to verify schema restrictions".to_owned())?;
-        if !restricted {
-            return Err(
-                "database.query_failed: database and public schema restrictions did not apply"
-                    .into(),
-            );
+    // Phase 3: restrict the public schema inside every planned database and read back the grants.
+    for db in databases {
+        let mut inside = admin.pg_connect(db, Some(ADMIN_TIMEOUT)).await?;
+        let restrict = async {
+            pg_exec(&mut inside, pg_restrict_schema_sql(user)).await?;
+            let restricted: bool = sqlx::query_scalar(
+                "SELECT NOT has_database_privilege('public', current_database(), 'CONNECT') \
+                    AND NOT has_database_privilege('public', current_database(), 'TEMPORARY') \
+                    AND NOT has_schema_privilege('public', 'public', 'CREATE') \
+                    AND has_schema_privilege($1::name, 'public', 'CREATE') \
+                    AND has_schema_privilege($1::name, 'public', 'USAGE')",
+            )
+            .bind(user)
+            .fetch_one(&mut inside)
+            .await
+            .map_err(|_| {
+                "database.query_failed: failed to verify schema restrictions".to_owned()
+            })?;
+            if !restricted {
+                return Err(
+                    "database.query_failed: database and public schema restrictions did not apply"
+                        .into(),
+                );
+            }
+            Ok::<_, String>(())
         }
-        Ok::<_, String>(())
+        .await;
+        let _ = inside.close().await;
+        restrict?;
     }
-    .await;
-    let _ = inside.close().await;
-    restrict?;
 
     // Phase 4: prove the owner can log in over TCP with its password.
     let owner_options = session::pg_options(
@@ -642,6 +658,38 @@ async fn create_async(
     Ok(())
 }
 
+/// Parses the optional `databases` list for `database.create` (primary + test pool databases),
+/// defaulting to `[primary]` when omitted. At most 34 databases (`1 + 1 + 32`).
+fn create_databases_param<'a>(
+    params: &'a Value,
+    primary: &'a str,
+    db_max: usize,
+) -> Result<Vec<&'a str>, String> {
+    match &params["databases"] {
+        Value::Null => Ok(vec![primary]),
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > 34 {
+                return Err("params.databases must hold 1 to 34 database names".into());
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let name = item
+                    .as_str()
+                    .filter(|n| valid_name_max(n, db_max))
+                    .ok_or("params.databases holds an invalid database name")?;
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            if !out.contains(&primary) {
+                return Err("params.databases must include params.database".into());
+            }
+            Ok(out)
+        }
+        _ => Err("params.databases must be an array".into()),
+    }
+}
+
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let driver = session::driver(params)?;
     if driver == Driver::Redis {
@@ -658,6 +706,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         Driver::Redis => unreachable!(),
     };
     let database = name_param_max(params, "database", db_max)?;
+    let databases = create_databases_param(params, database, db_max)?;
     let user = name_param_max(params, "username", user_max)?;
     let password = str_param(params, "password")?;
     session::check_password(driver, password)?;
@@ -665,10 +714,21 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
     if !attempt_tag(attempt) {
         return Err("params.attempt must be 32 lower-case hex digits".into());
     }
+    let adopt_owner = bool_param(params, "adopt_owner")?;
+    let test_prefix = match &params["test_prefix"] {
+        Value::Null => None,
+        Value::String(p) if valid_name_max(p, db_max) => Some(p.as_str()),
+        _ => return Err("params.test_prefix is not a valid name".into()),
+    };
     match driver {
         Driver::Pgsql => {
             if user == "postgres" || user.starts_with("pg_") {
                 return Err("database.user_reserved: the owner is a system role".into());
+            }
+            for db in &databases {
+                if *db == "postgres" || db.starts_with("template") {
+                    return Err("database.system_database: the database name is reserved".into());
+                }
             }
             let locale = match &params["locale"] {
                 Value::Null => None,
@@ -677,12 +737,20 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
             };
             let admin = session::Admin::from_params(ctx, params)?;
             session::block_on(create_async(
-                &admin, database, user, password, locale, attempt,
+                &admin,
+                &databases,
+                user,
+                password,
+                locale,
+                attempt,
+                adopt_owner,
             ))??;
         }
         Driver::Mysql => {
-            if mysql::system_database(database) {
-                return Err("database.name_reserved: the database name is reserved".into());
+            for db in &databases {
+                if mysql::system_database(db) {
+                    return Err("database.name_reserved: the database name is reserved".into());
+                }
             }
             if mysql::reserved_owner(user) {
                 return Err("database.user_reserved: the owner is a system account".into());
@@ -695,12 +763,24 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
             }
             let admin = session::Admin::from_params(ctx, params)?;
             session::block_on(mysql::create_async(
-                &admin, database, user, password, attempt,
+                &admin,
+                database,
+                &databases,
+                user,
+                password,
+                attempt,
+                adopt_owner,
+                test_prefix,
             ))??;
         }
         Driver::Redis => unreachable!(),
     }
-    Ok(json!({"database": database, "username": user, "login_checked": true}))
+    Ok(json!({
+        "database": database,
+        "databases": databases,
+        "username": user,
+        "login_checked": true,
+    }))
 }
 
 // ---- database.destroy ----
@@ -1127,15 +1207,18 @@ mod tests {
             "CREATE ROLE \"shop\" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; \
              COMMENT ON ROLE \"shop\" IS '0123456789abcdef0123456789abcdef'"
         );
-        // An existing login is accepted only when this attempt tagged it and it has no elevated flag.
-        assert!(owner_allowed(Some(ATTEMPT), false, ATTEMPT));
-        assert!(!owner_allowed(None, false, ATTEMPT));
+        // An existing login is accepted only when this attempt tagged it (or adopt_owner is set) and it has no elevated flag.
+        assert!(owner_allowed(Some(ATTEMPT), false, ATTEMPT, false));
+        assert!(!owner_allowed(None, false, ATTEMPT, false));
         assert!(!owner_allowed(
             Some("ffffffffffffffffffffffffffffffff"),
             false,
-            ATTEMPT
+            ATTEMPT,
+            false,
         ));
-        assert!(!owner_allowed(Some(ATTEMPT), true, ATTEMPT));
+        assert!(!owner_allowed(Some(ATTEMPT), true, ATTEMPT, false));
+        assert!(owner_allowed(None, false, ATTEMPT, true));
+        assert!(!owner_allowed(None, true, ATTEMPT, true));
 
         let install = pg_install_verifier_sql("shop");
         assert!(install.contains("current_setting('creation.verifier')"));

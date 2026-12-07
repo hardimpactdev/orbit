@@ -14,7 +14,11 @@ fn role(oid: i64, tagged: bool) -> Role {
 fn plan(strict: bool) -> Plan<'static> {
     Plan {
         database: "shop",
+        databases: vec!["shop"],
         owner: "shop",
+        drop_owner: true,
+        adopt_owner: false,
+        test_prefix: None,
         users: vec![("reader", false)],
         attempt: Some(ATTEMPT),
         strict,
@@ -30,9 +34,13 @@ fn held(owner: i64) -> Held {
 }
 
 fn found(roles: &[(&str, Role)], database: Option<Held>) -> Found {
+    let mut databases = HashMap::new();
+    if let Some(h) = database {
+        databases.insert("shop".to_owned(), h);
+    }
     Found {
         roles: roles.iter().map(|(n, r)| ((*n).to_owned(), *r)).collect(),
-        database,
+        databases,
     }
 }
 
@@ -101,6 +109,56 @@ fn an_extra_login_with_unrecorded_replication_is_foreign() {
 }
 
 #[test]
+fn pool_databases_and_shared_owner_follow_drop_owner_and_adopt_rules() {
+    let params = json!({
+        "database": "app",
+        "databases": ["app", "app_test", "app_test_test_1", "app_test_test_2"],
+        "owner": "proj_default",
+        "drop_owner": false,
+        "adopt_owner": true,
+        "users": [],
+        "attempt": ATTEMPT,
+        "strict": true,
+    });
+    let p = Plan::from_params(Driver::Pgsql, &params).unwrap();
+    assert_eq!(
+        p.databases,
+        ["app", "app_test", "app_test_test_1", "app_test_test_2"]
+    );
+    assert!(!p.drop_owner);
+    assert!(p.adopt_owner);
+
+    let mut dbs = HashMap::new();
+    for (idx, name) in p.databases.iter().enumerate() {
+        dbs.insert(
+            (*name).to_owned(),
+            Held {
+                oid: 500 + idx as i64,
+                owner: 10,
+                allow_connections: true,
+            },
+        );
+    }
+    // Adopted plain owner (tagged=false because another DB in the same Instance created it) is accepted.
+    let f = Found {
+        roles: HashMap::from([("proj_default".to_owned(), role(10, false))]),
+        databases: dbs,
+    };
+    let c = classify(&p, &f);
+    assert!(c.foreign(&p).is_empty());
+    assert_eq!(c.own_databases().len(), 4);
+    // Shared owner stays because drop_owner is false.
+    assert!(c.own_roles(&p).is_empty());
+
+    // When drop_owner is true (last DB for that Instance), the owner IS included for drop.
+    let mut last_params = params.clone();
+    last_params["drop_owner"] = json!(true);
+    let last_p = Plan::from_params(Driver::Pgsql, &last_params).unwrap();
+    let last_c = classify(&last_p, &f);
+    assert_eq!(last_c.own_roles(&last_p), [("proj_default", 10)]);
+}
+
+#[test]
 fn the_drop_closes_the_database_and_counts_blockers_before_anything_goes() {
     assert_eq!(
         fence_database_sql("shop"),
@@ -146,7 +204,7 @@ fn blockers_cover_sessions_replication_subscriptions_and_outside_dependencies() 
     }
     assert!(
         ROLE_BLOCKERS_OUTSIDE_DB_SQL
-            .contains("refobjid::bigint = ANY($1) AND dep.dbid::bigint <> $2"),
+            .contains("refobjid::bigint = ANY($1) AND NOT (dep.dbid::bigint = ANY($2))"),
         "{ROLE_BLOCKERS_OUTSIDE_DB_SQL}"
     );
     assert!(
@@ -197,7 +255,7 @@ fn the_read_queries_roles_and_the_database_with_parameters() {
     assert!(
         ROLES_READ_SQL.contains("coalesce(shobj_description(oid, 'pg_authid') = $2::text, false)")
     );
-    assert!(DATABASE_READ_SQL.contains("datname = $1::name"));
+    assert!(DATABASE_READ_SQL.contains("datname::text = ANY($1)"));
     let f = found(
         &[
             ("shop", role(16384, true)),
@@ -218,7 +276,7 @@ fn the_read_queries_roles_and_the_database_with_parameters() {
     assert_eq!(f.roles["shop"], role(16384, true));
     assert!(f.roles["reader"].elevated);
     assert_eq!(
-        f.database,
+        f.databases.get("shop").copied(),
         Some(Held {
             oid: 16386,
             owner: 16384,
