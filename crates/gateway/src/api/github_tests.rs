@@ -370,6 +370,47 @@ async fn destroy_forgets_the_app_and_names_github_s_delete_page(app: Application
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn destroy_with_no_app_answers_404_and_keeps_a_pending_registration(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/github/app/install",
+        Some(json!({"name": "Orbit Acme", "owner": "acme", "gateway_url": "https://gw.example"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let given = state_of(body["data"]["url"].as_str().unwrap());
+
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "github.app_missing");
+
+    // The pending registration stays intact so GitHub's callback redirect can still complete.
+    assert!(gdb::registration().await.unwrap().is_some());
+    let (status, show) = call(&s, Method::GET, "/api/v1/github/app", None).await;
+    assert_eq!(status, StatusCode::OK, "{show}");
+    assert_eq!(show["data"]["status"], "pending");
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/app-manifests/code-1/conversions",
+            conversion(),
+        )
+        .prevent_stray_requests();
+    let res = s
+        .app
+        .get(format!(
+            "/api/v1/github/app/callback?state={given}&code=code-1"
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "{}", res.text());
+    let body: Value = serde_json::from_str(&res.text()).unwrap();
+    assert_eq!(body["data"]["status"], "registered");
+    assert_eq!(body["data"]["app_id"], 77);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn adopt_keeps_an_existing_app_s_key_once_github_accepts_it(app: Application) {
     let s = state(&app).await;
     let body = json!({"app_id": 77, "private_key": TEST_KEY, "webhook_secret": WEBHOOK_SECRET});
@@ -605,6 +646,7 @@ async fn the_merge_check_reads_the_required_check_through_the_app(_app: Applicat
         Err(GitHubError::Invalid("commit"))
     );
 }
+
 
 async fn mcp(s: &TestState, method: &str, params: Value) -> Value {
     let res = s
