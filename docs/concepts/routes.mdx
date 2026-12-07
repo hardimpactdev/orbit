@@ -41,6 +41,20 @@ Whenever a Route is created, retargeted, or removed, Orbit runs a full web proxy
 
 If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 
+## Serving a Cluster through its Router
+
+A Cluster can have one **Router**: a member node whose web proxy serves the Cluster's Routes for every member. Private DNS answers the Cluster's names with the Router's address, and the Router forwards each request over HTTPS to the member node that hosts the Instance. The Gateway endpoints for Clusters are not built yet; the node side works as described here.
+
+- **Certificates.** The Router and each member serve their Routes with certificates signed by the Gateway's Orbit CA. Each node makes its own private key, and the key never leaves the node. The Gateway signs the node's certificate request and sends back only the certificate. A certificate that does not hold the node's key or does not name the domain is refused before anything changes.
+- **Checked forwarding.** The Router checks each member's certificate against the Orbit root CA for the Route's name. Before private DNS moves to the Router, the Router probes every member and its own sites over TLS.
+- **Who reaches what.** Only the Cluster's members reach the Router's sites; other connections are closed. Once the Router serves a Route, the member that hosts it answers only the Router and sends everyone else HTTP `421` with `Orbit Route served by the Cluster Router`.
+- **Activate and deactivate.** Activating a Cluster publishes all its Routes on the Router; deactivating it withdraws them, and the members serve their Routes directly again.
+- **Unset.** Clearing the Router first lets the members serve directly again, then moves DNS back, then removes the Router's sites and certificates. Caddy stays on the node.
+
+### Reaching the old Orbit's Instances
+
+One wildcard Route, `*.old.test`, sends visits to the old Orbit's web proxy. The Router keeps the first label and swaps the suffix, so `shop.old.test` reaches the old Orbit as `shop.test`. The old Orbit's certificates come from the same Orbit CA, so the Router checks them the same way.
+
 ## Route endpoints
 
 All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/concepts/operations).

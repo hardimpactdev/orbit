@@ -10,6 +10,11 @@
 //! (`route_publication/caddy/routes.rs`: `container_wake`): while the Instance's asleep marker exists, a visit first
 //! goes to the Gateway's activation endpoint (`forward_auth`), which wakes the Instance and answers once it runs; then
 //! the proxy serves the visit. Every other visit is written to the Instance's access log, which dates its last visit.
+//!
+//! Behind a Cluster Router (`cluster.rs`) a Route's site carries a Gateway-signed certificate (`"tls": "orbit"`), so the
+//! Router can check it with the Orbit root, and its Router's addresses (`router_sources`): the site then answers only
+//! the Router and sends every other visitor a 421. Both go away when the Gateway sends the site without them
+//! (`cluster:router:unset`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,10 +24,10 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use super::{Context, process, roles::caddy};
+use super::{Context, process, roles::caddy, tls};
 
-/// One converge at a time, as Orbit's Caddy publication lock.
-static LOCK: Mutex<()> = Mutex::new(());
+/// One Caddy publication at a time (Route and Router sites, their certificates), as Orbit's Caddy publication lock.
+pub(super) static LOCK: Mutex<()> = Mutex::new(());
 
 const ROUTE_FILE_PREFIX: &str = "route-";
 
@@ -35,6 +40,10 @@ pub struct Site {
     pub upstream: String,
     /// The wake handler of a development Instance's Route.
     pub wake: Option<Wake>,
+    /// Serve the Gateway-signed certificate of the domain (`"tls": "orbit"`), not one from Caddy's internal authority.
+    pub orbit_certificate: bool,
+    /// The Cluster Router's addresses. When set, only they reach the site; everyone else gets a 421.
+    pub router_sources: Vec<String>,
 }
 
 /// Where a visit to a sleeping Instance goes first.
@@ -97,12 +106,35 @@ fn parse(params: &Value) -> Result<Vec<Site>, String> {
             if !token(domain) || !token(upstream) {
                 return Err(format!("site {domain:?} has an invalid domain or upstream"));
             }
+            let orbit_certificate = match v["tls"].as_str() {
+                None if v["tls"].is_null() => false,
+                Some("internal") => false,
+                Some("orbit") if !public => true,
+                _ => {
+                    return Err(
+                        "site.tls must be internal or orbit, and orbit only on a private Route"
+                            .into(),
+                    );
+                }
+            };
+            if orbit_certificate && !tls::valid_domain(domain) {
+                return Err(format!("site {domain:?} cannot hold an Orbit certificate"));
+            }
+            let router_sources = match &v["router_sources"] {
+                Value::Null => Vec::new(),
+                other => tls::sources(other, 1).map_err(|e| format!("site.router_sources: {e}"))?,
+            };
+            if !router_sources.is_empty() && !orbit_certificate {
+                return Err("site.router_sources needs \"tls\": \"orbit\"".into());
+            }
             Ok(Site {
                 id: v["id"].as_i64().ok_or("site.id is required")?,
                 domain: domain.into(),
                 public,
                 upstream: upstream.into(),
                 wake: parse_wake(&v["wake"])?,
+                orbit_certificate,
+                router_sources,
             })
         })
         .collect()
@@ -121,21 +153,38 @@ pub fn file_name(domain: &str) -> String {
 /// authority (Orbit uses its own); a public one listens on the bare domain with
 /// `tls force_automate`. The proxy streams (`flush_interval -1`) and allows long requests.
 /// `hibernation` is the folder of the asleep markers and access logs.
-pub fn render(site: &Site, hibernation: &str) -> String {
+/// `certificates` is the folder of the Gateway-signed pairs ([`tls::certificates`]).
+pub fn render(site: &Site, hibernation: &str, certificates: &str) -> String {
     let (address, tls) = if site.public {
-        (site.domain.clone(), "tls force_automate")
+        (site.domain.clone(), "tls force_automate".to_string())
+    } else if site.orbit_certificate {
+        (
+            format!("https://{}", site.domain),
+            tls::directive(certificates, &site.domain),
+        )
     } else {
-        (format!("https://{}", site.domain), "tls internal")
+        (
+            format!("https://{}", site.domain),
+            "tls internal".to_string(),
+        )
     };
     let proxy = format!(
         "reverse_proxy {upstream} {{\n        flush_interval -1\n        \
          transport http {{\n            read_timeout 1h\n            response_header_timeout 1h\n        }}\n    }}",
         upstream = site.upstream,
     );
-    let handlers = match &site.wake {
+    let mut handlers = match &site.wake {
         None => proxy,
         Some(wake) => container_wake(wake, hibernation, &proxy),
     };
+    if !site.router_sources.is_empty() {
+        // `handle` runs before `route` and the proxy, so a visitor that is not the Router never reaches them.
+        handlers = format!(
+            "@orbit_direct not remote_ip {sources}\n    handle @orbit_direct {{\n        \
+             respond \"Orbit Route served by the Cluster Router\" 421\n    }}\n    {handlers}",
+            sources = site.router_sources.join(" "),
+        );
+    }
     format!(
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
          {address} {{\n    {tls}\n    {handlers}\n}}\n",
@@ -192,39 +241,58 @@ pub fn candidate(live: &str, sites: &str, staged: &str) -> Result<String, String
 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let sites = parse(params)?;
+    let certificates = tls::parse_certificates(&params["certificates"])?;
     let s = &ctx.roles;
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let conf = format!("{}/caddy", s.etc());
-    let live_sites = format!("{conf}/sites");
-    let caddyfile = format!("{conf}/Caddyfile");
-    let group = caddy::user(s);
-    let gid = group_id(&group)?;
-
-    let mut desired = BTreeMap::new();
     let hibernation = caddy::hibernation(s);
+    let folder = tls::certificates(s);
+    let mut desired = BTreeMap::new();
     for site in &sites {
         if desired
-            .insert(file_name(&site.domain), render(site, &hibernation))
+            .insert(file_name(&site.domain), render(site, &hibernation, &folder))
             .is_some()
         {
             return Err(format!("domain {} is sent twice", site.domain));
         }
     }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gid = group_id(&caddy::user(s))?;
+    let installed = tls::install(s, &certificates, gid)?;
+    let mut out = publish(s, ROUTE_FILE_PREFIX, &desired, gid)?;
+    // Caddy reads certificate files when it loads its configuration.
+    if out["reloaded"] == false && !installed.is_empty() {
+        reload(s)?;
+        out["reloaded"] = json!(true);
+    }
+    out["certificates_changed"] = json!(installed);
+    Ok(out)
+}
+
+/// Makes the node's Caddy serve exactly `desired` among the site files that start with `prefix`: stages every site
+/// file with the new ones, validates the candidate as the Caddy user, then swaps the changed files in, drops the
+/// files with `prefix` that are not in `desired`, and reloads. Files with another prefix are kept. A failed validation
+/// leaves the live files as they were. The caller holds [`LOCK`].
+pub(super) fn publish(
+    s: &super::roles::Settings,
+    prefix: &str,
+    desired: &BTreeMap<String, String>,
+    gid: u32,
+) -> Result<Value, String> {
+    let conf = format!("{}/caddy", s.etc());
+    let live_sites = format!("{conf}/sites");
+    let caddyfile = format!("{conf}/Caddyfile");
+    let group = caddy::user(s);
     let existing = list_caddy_files(&live_sites)?;
 
     // Stage every site the new configuration has, then validate it as the Caddy user.
     let staged = format!("{conf}/.staged-{}", uuid::Uuid::new_v4());
     let result = (|| {
         make_dir(&staged, gid)?;
-        for name in existing
-            .iter()
-            .filter(|n| !n.starts_with(ROUTE_FILE_PREFIX))
-        {
+        for name in existing.iter().filter(|n| !n.starts_with(prefix)) {
             let content = fs::read(format!("{live_sites}/{name}"))
                 .map_err(|e| format!("read {name}: {e}"))?;
             write(&format!("{staged}/{name}"), &content, gid)?;
         }
-        for (name, content) in &desired {
+        for (name, content) in desired {
             write(&format!("{staged}/{name}"), content.as_bytes(), gid)?;
         }
         let live = fs::read_to_string(&caddyfile).map_err(|e| format!("read Caddyfile: {e}"))?;
@@ -239,9 +307,9 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let _ = fs::remove_dir_all(&staged);
     result?;
 
-    // Swap: write the changed Route files, drop the Routes that went.
+    // Swap: write the changed files, drop the ones that went.
     let mut changed = Vec::new();
-    for (name, content) in &desired {
+    for (name, content) in desired {
         let path = format!("{live_sites}/{name}");
         if fs::read(&path).is_ok_and(|old| old == content.as_bytes()) {
             continue;
@@ -254,7 +322,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let mut removed = Vec::new();
     for name in existing
         .iter()
-        .filter(|n| n.starts_with(ROUTE_FILE_PREFIX) && !desired.contains_key(*n))
+        .filter(|n| n.starts_with(prefix) && !desired.contains_key(*n))
     {
         fs::remove_file(format!("{live_sites}/{name}"))
             .map_err(|e| format!("remove {name}: {e}"))?;
@@ -262,7 +330,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let reloaded = !(changed.is_empty() && removed.is_empty());
     if reloaded {
-        process::run(&["systemctl", "reload", &caddy::unit(s)], b"", &[])?;
+        reload(s)?;
     }
     Ok(json!({
         "sites": desired.keys().collect::<Vec<_>>(),
@@ -270,6 +338,17 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         "removed": removed,
         "reloaded": reloaded,
     }))
+}
+
+/// Reloads the node's Caddy. Its `ExecReload` forces the reload, so certificate files that changed under an unchanged
+/// configuration are read again.
+pub(super) fn reload(s: &super::roles::Settings) -> Result<(), String> {
+    process::run(&["systemctl", "reload", &caddy::unit(s)], b"", &[]).map(|_| ())
+}
+
+/// Every site file name in the node's sites folder.
+pub(super) fn site_files(s: &super::roles::Settings) -> Result<Vec<String>, String> {
+    list_caddy_files(&format!("{}/caddy/sites", s.etc()))
 }
 
 fn validate(s: &super::roles::Settings, user: &str, config: &str) -> Result<(), String> {
@@ -305,7 +384,7 @@ fn list_caddy_files(dir: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn group_id(name: &str) -> Result<u32, String> {
+pub(super) fn group_id(name: &str) -> Result<u32, String> {
     let c = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
     // SAFETY: getgrnam reads a NUL-terminated name and returns a pointer into static storage
     // or null; the gid is copied out before any other call.
@@ -316,14 +395,14 @@ fn group_id(name: &str) -> Result<u32, String> {
     Ok(unsafe { (*gr).gr_gid })
 }
 
-fn make_dir(path: &str, gid: u32) -> Result<(), String> {
+pub(super) fn make_dir(path: &str, gid: u32) -> Result<(), String> {
     fs::create_dir(path).map_err(|e| format!("create {path}: {e}"))?;
     std::os::unix::fs::chown(path, Some(0), Some(gid)).map_err(|e| e.to_string())?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())
 }
 
 /// A root-owned file the Caddy group reads (0640).
-fn write(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
+pub(super) fn write(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
     use std::io::Write;
     let _ = fs::remove_file(path);
     let mut f = fs::OpenOptions::new()
@@ -341,6 +420,8 @@ fn write(path: &str, content: &[u8], gid: u32) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const CERTS: &str = "/etc/orbit/caddy/certificates";
+
     #[test]
     fn sites_render_one_proxy_each() {
         let site = Site {
@@ -349,9 +430,11 @@ mod tests {
             public: false,
             upstream: "http://127.0.0.1:9000".into(),
             wake: None,
+            orbit_certificate: false,
+            router_sources: Vec::new(),
         };
         assert_eq!(
-            render(&site, "/var/lib/orbit/caddy/hibernation"),
+            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS),
             "# Managed by Orbit: route 3. route.caddy_converge rewrites this file.\n\
              https://docs.orbit {\n    tls internal\n    reverse_proxy http://127.0.0.1:9000 {\n        \
              flush_interval -1\n        transport http {\n            read_timeout 1h\n            \
@@ -363,6 +446,7 @@ mod tests {
                 ..site
             },
             "/var/lib/orbit/caddy/hibernation",
+            CERTS,
         );
         assert!(public.contains("\ndocs.orbit {\n    tls force_automate\n"));
         assert_eq!(file_name("docs.orbit"), "route-docs.orbit.caddy");
@@ -381,8 +465,10 @@ mod tests {
                 origin: "http://10.0.0.1:8080".into(),
                 host: Some("gateway.orbit".into()),
             }),
+            orbit_certificate: false,
+            router_sources: Vec::new(),
         };
-        let text = render(&site, "/var/lib/orbit/caddy/hibernation");
+        let text = render(&site, "/var/lib/orbit/caddy/hibernation", CERTS);
         assert_eq!(
             text,
             "# Managed by Orbit: route 4. route.caddy_converge rewrites this file.\n\
@@ -409,6 +495,46 @@ mod tests {
         ] {
             let sites = json!({"sites": [{"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://x", "wake": bad}]});
             assert!(parse(&sites).is_err(), "{sites}");
+        }
+    }
+
+    #[test]
+    fn behind_a_router_a_site_serves_its_orbit_certificate_to_the_router_only() {
+        let params = json!({"sites": [{"id": 5, "domain": "shop.test", "publication": "private",
+            "upstream": "http://10.0.3.7:8080", "tls": "orbit", "router_sources": ["10.0.0.1", "10.6.0.1"]}]});
+        let site = parse(&params).unwrap().remove(0);
+        assert!(site.orbit_certificate);
+        assert_eq!(
+            render(&site, "/var/lib/orbit/caddy/hibernation", CERTS),
+            "# Managed by Orbit: route 5. route.caddy_converge rewrites this file.\n\
+             https://shop.test {\n    \
+             tls /etc/orbit/caddy/certificates/shop.test/cert.pem /etc/orbit/caddy/certificates/shop.test/key.pem\n    \
+             @orbit_direct not remote_ip 10.0.0.1 10.6.0.1\n    \
+             handle @orbit_direct {\n        respond \"Orbit Route served by the Cluster Router\" 421\n    }\n    \
+             reverse_proxy http://10.0.3.7:8080 {\n        flush_interval -1\n        transport http {\n            \
+             read_timeout 1h\n            response_header_timeout 1h\n        }\n    }\n}\n"
+        );
+        // Unset: the same Route without them is served directly again, with Caddy's own certificate.
+        let direct = parse(
+            &json!({"sites": [{"id": 5, "domain": "shop.test", "publication": "private",
+            "upstream": "http://10.0.3.7:8080"}]}),
+        )
+        .unwrap()
+        .remove(0);
+        let text = render(&direct, "/var/lib/orbit/caddy/hibernation", CERTS);
+        assert!(text.contains("tls internal") && !text.contains("orbit_direct"));
+        for bad in [
+            json!({"tls": "orbit", "publication": "public"}),
+            json!({"tls": "acme"}),
+            json!({"router_sources": ["10.0.0.1"]}),
+            json!({"tls": "orbit", "router_sources": []}),
+            json!({"tls": "orbit", "router_sources": ["10.0.0.1 {"]}),
+        ] {
+            let mut site = json!({"id": 5, "domain": "shop.test", "publication": "private", "upstream": "http://x"});
+            for (k, v) in bad.as_object().unwrap() {
+                site[k] = v.clone();
+            }
+            assert!(parse(&json!({"sites": [site]})).is_err(), "{bad}");
         }
     }
 

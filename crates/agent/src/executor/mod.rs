@@ -4,6 +4,7 @@
 //! action module and add one arm to `dispatch`.
 
 pub mod bus;
+mod cluster;
 mod database;
 pub mod firewall;
 mod instance;
@@ -17,6 +18,7 @@ mod role;
 pub mod roles;
 mod route;
 pub mod schedules;
+mod tls;
 pub mod tools;
 mod websocket;
 
@@ -55,6 +57,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
         action::ROUTE_CADDY_CONVERGE => route::converge(ctx, &req.params),
+        action::TLS_CERTIFICATE_REQUEST => tls::request(ctx, &req.params),
+        action::CLUSTER_ROUTER_PREPARE => cluster::prepare(ctx, &req.params),
+        action::CLUSTER_ROUTER_PUBLISH => cluster::publish(ctx, &req.params),
+        action::CLUSTER_ROUTER_PROBE => cluster::probe(ctx, &req.params),
+        action::CLUSTER_ROUTER_WITHDRAW => cluster::withdraw(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
@@ -290,6 +297,41 @@ pub(crate) mod tests {
             assert_eq!(res.error.as_deref(), Some(error), "{kind}");
         }
         assert!(dispatch(&ctx, &req("websocket.runtime_read")).ok);
+    }
+
+    #[test]
+    fn cluster_router_kinds_reach_their_actions() {
+        let ctx = ctx();
+        for (kind, params, error) in [
+            (
+                "tls.certificate_request",
+                json!({}),
+                "route.input_invalid: params.domains must list 1 to 256 domains",
+            ),
+            (
+                "cluster.router_prepare",
+                json!({"x": 1}),
+                "route.input_invalid: cluster.router_prepare takes no params",
+            ),
+            (
+                "cluster.router_publish",
+                json!({}),
+                "route.input_invalid: params.cluster_id must be a positive integer",
+            ),
+            (
+                "cluster.router_probe",
+                json!({}),
+                "route.input_invalid: params.probes must list 1 to 256 probes",
+            ),
+            (
+                "cluster.router_withdraw",
+                json!({"x": 1}),
+                "route.input_invalid: cluster.router_withdraw takes no params",
+            ),
+        ] {
+            let res = dispatch(&ctx, &req_with(kind, params));
+            assert_eq!(res.error.as_deref(), Some(error), "{kind}");
+        }
     }
 
     #[test]
