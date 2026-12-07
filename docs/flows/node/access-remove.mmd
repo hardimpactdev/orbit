@@ -3,38 +3,32 @@ sequenceDiagram
   %% kind: node.access.remove
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Revoke node service access<br/>DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}
   %%> Request:
-  %%> - `DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}` with a bearer token
-  %%> - MCP: `tools/call` with name `node-access-remove` and arguments `serving_node_id` and `consumer_node_id`
+  %%> - `DELETE /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}`, parameters `serving_node_id`, `consumer_node_id`
+  %%> - MCP: `tools/call node-access-remove`
   Note over G: Check token and parameters<br/>Authorization · node IDs
   %%> Validation:
-  %%> - verifies the bearer token (`401 unauthorized`) and checks that both node IDs are positive integers (`422 validation_failed`)
+  %%> - verifies the bearer token (`401 unauthorized`) and positive integer node IDs (`422 validation_failed`)
   alt allowed
-    G->>D: Look up nodes and delete grant<br/>node_access · Activity
+    G->>D: Write the record<br/>node_access
     %%> What it does:
-    %%> - verifies both `serving_node_id` and `consumer_node_id` exist (`404 not_found`)
-    %%> - deletes the `node_access` grant if present and records an Activity row in one transaction
-    D-->>G: Removal result<br/>already_absent · self_lockout
-    %%> Returns:
-    %%> - both node summaries (`id`, `name`), `already_absent`, and `self_lockout`
+    %%> - verifies both nodes exist (`404 not_found`), deletes the `node_access` grant if present, and records an Activity row in one transaction
     opt consumer holds Conn sessions on serving node
       G->>D: Withdraw held sessions<br/>queue conn.pairing_revoke
       %%> What it does:
-      %%> - immediately clears stored bearers for held Conn sessions on the serving node's Instances so `conn:environment:session` stops serving them
-      %%> - schedules `conn.pairing_revoke` Operations to revoke those sessions on each Conn Server
-      D-->>G: Sessions withdrawn
+      %%> - immediately withdraws held Conn sessions on the serving node's Instances so `conn:environment:session` stops serving them and schedules `conn.pairing_revoke` Operations
     end
     G-->>C: 200 Removed<br/>data
     %%> Result:
-    %%> - returns `{ "data": { "consumer_node", "serving_node", "already_absent", "self_lockout" } }`
+    %%> - returns `consumer_node`, `serving_node`, `already_absent`, and `self_lockout`
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Result:
-    %%> - returns the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
+    %%> - returns `unauthorized`, `not_found`, `validation_failed`, or `internal`
   end

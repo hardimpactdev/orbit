@@ -24,6 +24,11 @@ description: "Grant one node access to another node's services."
 
 <div className="flow-at" data-chart="node/access-add"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer identity and access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
+- Reframed node access as granting one node access to another node's services and aligned error codes (`401`, `404`, `422`, `500`) with the current API page.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |

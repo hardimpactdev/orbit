@@ -3,33 +3,29 @@ sequenceDiagram
   %% kind: node.access.add
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=control tone=blue
-  %% lane D icon=database pill=records tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Grant node service access<br/>PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}
   %%> Request:
-  %%> - `PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}` with a bearer token
-  %%> - MCP: `tools/call` with name `node-access-add` and arguments `serving_node_id` and `consumer_node_id`
+  %%> - `PUT /api/v1/nodes/{serving_node_id}/access/{consumer_node_id}`, parameters `serving_node_id`, `consumer_node_id`
+  %%> - MCP: `tools/call node-access-add`
   Note over G: Check token and parameters<br/>Authorization · node IDs
   %%> Validation:
-  %%> - verifies the bearer token (`401 unauthorized`) and checks that both node IDs are positive integers (`422 validation_failed`)
+  %%> - verifies the bearer token (`401 unauthorized`) and positive integer node IDs (`422 validation_failed`)
   alt allowed
-    G->>D: Look up nodes and write grant<br/>node_access · Activity
+    G->>D: Write the record<br/>node_access
     %%> What it does:
-    %%> - verifies both `serving_node_id` and `consumer_node_id` exist (`404 not_found`)
-    %%> - inserts the `node_access` grant if missing and records an Activity row in one transaction
+    %%> - verifies both nodes exist (`404 not_found`), inserts the `node_access` grant if missing, and records an Activity row in one transaction
     %%> Not included:
-    %%> - no node contact, no NATS action, and no Operation started
-    D-->>G: Grant result<br/>already_exists
-    %%> Returns:
-    %%> - both node summaries (`id`, `name`) and whether the grant already existed
+    %%> - no node contact, no Operation, no NATS action
     G-->>C: 200 Grant<br/>data
     %%> Result:
-    %%> - returns `{ "data": { "consumer_node", "serving_node", "already_exists" } }`
+    %%> - returns `consumer_node`, `serving_node`, and `already_exists`
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Result:
-    %%> - returns the standard error envelope (`unauthorized`, `not_found`, `validation_failed`, or `internal`)
+    %%> - returns `unauthorized`, `not_found`, `validation_failed`, or `internal`
   end

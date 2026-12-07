@@ -24,6 +24,11 @@ description: "Revoke one node's access to another node's services and withdraw i
 
 <div className="flow-at" data-chart="node/access-remove"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer identity and access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
+- Added the optional step that withdraws held Conn sessions on the serving node's Instances and queues `conn.pairing_revoke`, and aligned error codes (`401`, `404`, `422`, `500`) with the current API page.
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
