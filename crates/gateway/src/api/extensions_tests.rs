@@ -253,3 +253,33 @@ async fn disabling_keeps_the_switch_table_free_of_the_extension(app: Application
     switch(&s, "probe", "disable").await;
     assert!(crate::db::extensions::enabled().await.unwrap().is_empty());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_conn_extension_serves_profiles_behind_its_switch(app: Application) {
+    let s = state(&app).await;
+    let (status, body) = call(&s, Method::GET, "/api/v1/conn/profiles", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "extension.disabled");
+    assert!(
+        !tool_names(&s)
+            .await
+            .contains(&"conn-profile-list".to_owned())
+    );
+
+    switch(&s, "conn", "enable").await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/conn/profiles",
+        Some(json!({"name": "home"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (body, is_error) = tool(&s, "conn-profile-list", json!({})).await;
+    assert!(!is_error, "{body}");
+    assert_eq!(body["data"][0]["name"], "home");
+    // A request without a known calling node cannot read or bind its own profile.
+    let (body, is_error) = tool(&s, "conn-me", json!({})).await;
+    assert!(is_error);
+    assert_eq!(code(&body), "peer.identity_unknown");
+}

@@ -9,8 +9,6 @@ publish = false
 futures.workspace = true
 laravel-rust.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
 
 [lints]

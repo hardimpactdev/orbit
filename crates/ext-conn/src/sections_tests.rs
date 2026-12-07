@@ -1,0 +1,344 @@
+use serde_json::{Map, Value, json};
+
+use super::*;
+use crate::validation::{Table, Validator};
+
+/// The paths that fail when `value` is written to `section`.
+fn failures(section: &str, value: &Value) -> Vec<String> {
+    let mut v = Validator::default();
+    check(&mut v, section, "v", value);
+    match v.finish() {
+        Ok(()) => Vec::new(),
+        Err(refusal) => {
+            let mut paths: Vec<String> = refusal.details.unwrap()["errors"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            paths.sort();
+            paths
+        }
+    }
+}
+
+fn passes(section: &str, value: &Value) -> bool {
+    failures(section, value).is_empty()
+}
+
+fn workspace() -> Value {
+    json!({"id": "w1", "name": "Work", "color": "blue", "icon": null})
+}
+
+#[test]
+fn section_names_are_the_named_sections_and_device_types() {
+    for known in [
+        "workspaces",
+        "appearance",
+        "attachedThreads",
+        "sidebarHiddenThreads",
+        "panels",
+        "devices.iphone",
+        "devices.mac-mini2",
+    ] {
+        assert!(is_known(known), "{known}");
+    }
+    for unknown in [
+        "theme",
+        "devices",
+        "devices.",
+        "devices.Phone",
+        "devices.x",
+        "devices.a.b",
+        "devices.1phone",
+        "devices.abcdefghijklmnopqrstuvwxy",
+    ] {
+        assert!(!is_known(unknown), "{unknown}");
+    }
+}
+
+#[test]
+fn workspaces_are_a_list_of_workspaces_with_distinct_ids() {
+    assert!(passes(WORKSPACES, &json!([])));
+    assert!(passes(WORKSPACES, &json!([workspace()])));
+    assert!(
+        !passes(WORKSPACES, &Value::Null),
+        "workspaces cannot be removed"
+    );
+    assert!(!passes(WORKSPACES, &json!({})));
+    assert_eq!(
+        failures(WORKSPACES, &json!([workspace(), workspace()])),
+        ["v.1.id"]
+    );
+    let mut no_icon = workspace();
+    no_icon.as_object_mut().unwrap().remove("icon");
+    assert_eq!(failures(WORKSPACES, &json!([no_icon])), ["v.0.icon"]);
+    let mut extra = workspace();
+    extra["owner"] = json!("me");
+    assert_eq!(failures(WORKSPACES, &json!([extra])), ["v.0.owner"]);
+    let mut blank = workspace();
+    blank["name"] = json!("  ");
+    assert_eq!(failures(WORKSPACES, &json!([blank])), ["v.0.name"]);
+}
+
+#[test]
+fn a_workspace_picture_is_a_png_jpeg_or_webp_data_url() {
+    let with = |image: &str| {
+        let mut w = workspace();
+        w["image"] = json!(image);
+        json!([w])
+    };
+    assert!(passes(
+        WORKSPACES,
+        &with("data:image/png;base64,iVBORw0KGgo=")
+    ));
+    assert!(passes(WORKSPACES, &with("data:image/webp;base64,UklGR+/a")));
+    assert!(!passes(
+        WORKSPACES,
+        &with("data:image/svg+xml;base64,PHN2Zz4=")
+    ));
+    assert!(!passes(WORKSPACES, &with("https://example.com/a.png")));
+    let mut refs = workspace();
+    refs["projectRefs"] = json!(["env-1:orbit", "env 1:orbit", "orbit"]);
+    assert_eq!(
+        failures(WORKSPACES, &json!([refs])),
+        ["v.0.projectRefs.1", "v.0.projectRefs.2"]
+    );
+}
+
+#[test]
+fn appearance_holds_a_mode_a_contrast_and_safe_colors() {
+    let fine = json!({
+        "schema": 1, "mode": "dark", "contrast": 100,
+        "themes": {"dark": {"id": "nord", "source": "builtin", "colors": {"background": "#2e3440"}}},
+        "customThemes": [{"id": "c1", "name": "Mine", "appearance": "light", "colors": {"accent": "rgb(1, 2, 3)"}}],
+    });
+    assert!(passes(APPEARANCE, &fine));
+    let mut bad = fine.clone();
+    bad["mode"] = json!("dim");
+    bad["contrast"] = json!(201);
+    assert_eq!(failures(APPEARANCE, &bad), ["v.contrast", "v.mode"]);
+    let mut markup = fine.clone();
+    markup["customThemes"][0]["colors"]["accent"] = json!("<script>");
+    assert_eq!(
+        failures(APPEARANCE, &markup),
+        ["v.customThemes.0.colors.accent"]
+    );
+    let mut float = fine;
+    float["schema"] = json!(1.0);
+    assert_eq!(failures(APPEARANCE, &float), ["v.schema"]);
+}
+
+#[test]
+fn a_thread_set_names_each_thread_once_with_ids_of_its_pattern() {
+    let set = |threads: Value| json!({"schema": 1, "threads": threads});
+    assert!(passes(ATTACHED_THREADS, &set(json!([]))));
+    let thread = json!({"environmentId": "e1", "threadId": "t1"});
+    assert!(passes(ATTACHED_THREADS, &set(json!([thread]))));
+    assert_eq!(
+        failures(ATTACHED_THREADS, &set(json!([thread, thread]))),
+        ["v.threads"]
+    );
+    assert_eq!(
+        failures(
+            SIDEBAR_HIDDEN_THREADS,
+            &set(json!([{"environmentId": "e:1", "threadId": "t 1"}]))
+        ),
+        ["v.threads.0.environmentId", "v.threads.0.threadId"]
+    );
+    let long = "x".repeat(255);
+    assert!(passes(
+        ATTACHED_THREADS,
+        &set(json!([{"environmentId": long, "threadId": long}]))
+    ));
+    assert!(!passes(ATTACHED_THREADS, &set(json!({}))));
+    let many = |n: usize| {
+        set(Value::Array(
+            (0..n)
+                .map(|i| json!({"environmentId": "e", "threadId": format!("t{i}")}))
+                .collect(),
+        ))
+    };
+    assert!(passes(ATTACHED_THREADS, &many(500)));
+    assert_eq!(failures(ATTACHED_THREADS, &many(501)), ["v.threads"]);
+}
+
+#[test]
+fn a_device_section_holds_scalars_or_short_lists_of_them() {
+    let device = |values: Value| json!({"schema": 1, "values": values});
+    assert!(passes(
+        "devices.iphone",
+        &device(
+            json!({"fontSize": 14, "compact": true, "font": "Inter", "pinned": ["a", 1], "last": null})
+        )
+    ));
+    assert_eq!(
+        failures("devices.iphone", &device(json!({"nested": {"a": 1}}))),
+        ["v.values.nested"]
+    );
+    assert_eq!(
+        failures("devices.iphone", &device(json!({"list": vec![1; 33]}))),
+        ["v.values.list"]
+    );
+    assert_eq!(
+        failures("devices.iphone", &device(json!({"long": "x".repeat(513)}))),
+        ["v.values.long"]
+    );
+    assert_eq!(
+        failures("devices.iphone", &device(json!({"snake_case": 1}))),
+        ["v.values"]
+    );
+    assert_eq!(failures("devices.iphone", &device(json!({}))), ["v.values"]);
+}
+
+#[test]
+fn sections_have_size_limits() {
+    let big = json!({"schema": 1, "values": {"a": "x".repeat(512), "b": "x".repeat(512)}});
+    assert!(passes("devices.mac", &big));
+    let values: Map<String, Value> = (0..128)
+        .map(|i| (format!("k{i}"), json!("x".repeat(512))))
+        .collect();
+    assert_eq!(
+        failures("devices.mac", &json!({"schema": 1, "values": values})),
+        ["v"],
+        "a device section over 64 KB"
+    );
+}
+
+fn orbit_panel() -> Value {
+    json!({"id": "tasks", "driver": "orbit", "name": "Tasks", "orbitProject": "orbit", "url": "https://tasks.example.com/"})
+}
+
+#[test]
+fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
+    let panels = |items: Value| json!({"schema": 2, "items": items});
+    let mut v = Validator::default();
+    check(
+        &mut v,
+        PANELS,
+        "v",
+        &panels(
+            json!([{"id": "files", "driver": "builtin", "custom": {"kept": true}}, orbit_panel()]),
+        ),
+    );
+    let lookups = v.take_lookups();
+    assert!(v.finish().is_ok());
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0].table, Table::Projects);
+    assert_eq!(lookups[0].path, "v.items.1.orbitProject");
+
+    assert_eq!(
+        failures(PANELS, &json!({"schema": 1, "items": []})),
+        ["v.schema"]
+    );
+    assert_eq!(
+        failures(PANELS, &panels(json!([orbit_panel(), orbit_panel()]))),
+        ["v.items.1.id"]
+    );
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(json!([{"id": "files", "driver": "builtin", "url": "https://x/"}]))
+        ),
+        ["v.items.0.url"]
+    );
+    assert_eq!(
+        failures(PANELS, &panels(json!([{"id": "Files", "driver": "web"}]))),
+        ["v.items.0.driver", "v.items.0.id"]
+    );
+}
+
+#[test]
+fn an_orbit_panel_needs_a_web_url_or_a_loopback_dev_url() {
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut p = orbit_panel();
+        change(&mut p);
+        failures(PANELS, &json!({"schema": 2, "items": [p]}))
+    };
+    assert_eq!(with(&|_| {}), Vec::<String>::new());
+    assert_eq!(
+        with(&|p| p["url"] = json!("https://user:pw@example.com/")),
+        ["v.items.0.url"]
+    );
+    assert_eq!(
+        with(&|p| p["url"] = json!("ftp://example.com/")),
+        ["v.items.0.url"]
+    );
+    assert_eq!(
+        with(&|p| {
+            p.as_object_mut().unwrap().remove("url");
+        }),
+        ["v.items.0.url"]
+    );
+    let dev = |url: &str| {
+        with(&|p| {
+            p.as_object_mut().unwrap().remove("url");
+            p["dev"] = json!({"node": "mac", "path": "/src/app", "url": url});
+        })
+    };
+    assert_eq!(dev("http://localhost:5173/"), Vec::<String>::new());
+    assert_eq!(dev("http://[::1]:8080"), Vec::<String>::new());
+    assert_eq!(dev("http://localhost/"), ["v.items.0.dev.url"]);
+    assert_eq!(dev("http://example.com:80/"), ["v.items.0.dev.url"]);
+    assert_eq!(dev("http://127.0.0.1:70000/"), ["v.items.0.dev.url"]);
+    assert_eq!(
+        with(&|p| p["tools"] = json!([{"name": "run"}, {"name": "run"}])),
+        ["v.items.0.tools.1.name"]
+    );
+}
+
+#[test]
+fn a_device_section_lives_under_devices_which_goes_with_its_last_type() {
+    let mut settings = Map::new();
+    with(
+        &mut settings,
+        "devices.iphone",
+        json!({"schema": 1, "values": {"a": 1}}),
+    );
+    with(
+        &mut settings,
+        "devices.mac",
+        json!({"schema": 1, "values": {"b": 2}}),
+    );
+    assert_eq!(settings["devices"].as_object().unwrap().len(), 2);
+    with(&mut settings, "devices.iphone", Value::Null);
+    with(&mut settings, "devices.mac", Value::Null);
+    assert!(!settings.contains_key("devices"));
+    with(&mut settings, APPEARANCE, json!({"mode": "dark"}));
+    with(&mut settings, APPEARANCE, Value::Null);
+    assert!(settings.is_empty());
+}
+
+#[test]
+fn an_empty_hidden_thread_list_is_stored_as_the_canonical_empty_list() {
+    let empty = json!({"schema": 1, "threads": []});
+    assert_eq!(stored(SIDEBAR_HIDDEN_THREADS, Value::Null), empty);
+    assert_eq!(
+        stored(SIDEBAR_HIDDEN_THREADS, json!({"schema": 7, "threads": []})),
+        empty
+    );
+    assert_eq!(stored(ATTACHED_THREADS, Value::Null), Value::Null);
+}
+
+#[test]
+fn a_document_may_not_grow_past_eight_device_types_but_may_shrink() {
+    let with_types = |n: usize| {
+        let mut settings = Map::new();
+        for i in 0..n {
+            with(
+                &mut settings,
+                &format!("devices.d{i}x"),
+                json!({"schema": 1, "values": {"a": 1}}),
+            );
+        }
+        settings
+    };
+    let check = |after: usize, before: usize| {
+        let mut v = Validator::default();
+        check_limits(&mut v, &with_types(after), &with_types(before));
+        v.finish().is_ok()
+    };
+    assert!(check(8, 7));
+    assert!(!check(9, 8));
+    assert!(check(9, 10), "a write that shrinks passes");
+}

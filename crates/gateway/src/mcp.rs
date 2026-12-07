@@ -18,7 +18,7 @@ use axum::{
 };
 use futures::future::BoxFuture;
 use laravel::{container::Inject, routing::Router};
-use orbit_extension::ToolCall;
+use orbit_extension::{Caller, ToolCall};
 use serde_json::{Value, json};
 
 use crate::{
@@ -228,7 +228,11 @@ fn error_result(error: &ApiError) -> Value {
     tool_result(body.to_string(), true)
 }
 
-async fn handle(state: Inject<AppState>, body: Bytes) -> Response {
+async fn handle(
+    state: Inject<AppState>,
+    caller: Option<axum::Extension<Caller>>,
+    body: Bytes,
+) -> Response {
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return rpc_error(
             StatusCode::BAD_REQUEST,
@@ -261,7 +265,15 @@ async fn handle(state: Inject<AppState>, body: Bytes) -> Response {
             Ok(tools) => rpc_result(id, json!({ "tools": tools })),
             Err(err) => rpc_error(StatusCode::INTERNAL_SERVER_ERROR, id, -32603, &err.text()),
         },
-        "tools/call" => call(&state, id, params).await,
+        "tools/call" => {
+            call(
+                &state,
+                id,
+                params,
+                caller.map(|axum::Extension(caller)| caller),
+            )
+            .await
+        }
         _ => rpc_error(StatusCode::NOT_FOUND, id, -32601, "Method not found."),
     }
 }
@@ -286,7 +298,8 @@ async fn list() -> ApiResult<Vec<Value>> {
         .collect())
 }
 
-async fn call(state: &AppState, id: &Value, params: &Value) -> Response {
+/// Runs a tool. An extension's tool runs with the request's caller as [`Caller::current`].
+async fn call(state: &AppState, id: &Value, params: &Value, caller: Option<Caller>) -> Response {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(entry) = catalogue().into_iter().find(|e| e.name == name) else {
         return rpc_error(
@@ -312,7 +325,9 @@ async fn call(state: &AppState, id: &Value, params: &Value) -> Response {
         Call::CoreState(call) => call(state.clone(), arguments)
             .await
             .map(|data| json!({ "data": data })),
-        Call::Extension(call) => call(arguments).await.map_err(ApiError::from),
+        Call::Extension(call) => Caller::scope(caller, call(arguments))
+            .await
+            .map_err(ApiError::from),
     };
     rpc_result(
         id,
