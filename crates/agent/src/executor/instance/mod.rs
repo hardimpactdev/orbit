@@ -38,7 +38,7 @@ pub use attach::connection_environment;
 mod power;
 mod rootfs;
 mod transfer;
-pub use power::{activity, power_discard, sleep, wake};
+pub use power::{activity, power_discard, power_forget, sleep, wake};
 pub use rootfs::container_root;
 pub use transfer::{transfer_export, transfer_import, transfer_restore};
 
@@ -1128,8 +1128,8 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("remove mirror: {e}")),
     }
-    // A slept Instance's plan, limits record and asleep marker go with its container.
-    power_discard(ctx, p.instance_id)?;
+    // A slept Instance's plan, limits record, asleep marker and access logs go with its container.
+    power_forget(ctx, p.instance_id)?;
     Ok(json!({"container": name, "removed": existed}))
 }
 

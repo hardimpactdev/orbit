@@ -186,6 +186,43 @@ pub fn power_discard(ctx: &Context, id: u64) -> Result<(), String> {
     }
 }
 
+/// After the container went: drops Instance `id`'s sleep state, its asleep marker and its Caddy access logs, so the
+/// node keeps nothing of it.
+pub fn power_forget(ctx: &Context, id: u64) -> Result<(), String> {
+    power_discard(ctx, id)?;
+    remove_traces(
+        &format!("{}/power", ctx.roles.state),
+        &caddy::hibernation(&ctx.roles),
+        &checked_id(id)?,
+    )
+    .map_err(|e| format!("remove sleep state: {e}"))
+}
+
+/// Removes Instance `id`'s empty state folder and its access logs, the rolled ones included.
+fn remove_traces(state: &str, hibernation: &str, id: &str) -> std::io::Result<()> {
+    match std::fs::remove_dir(format!("{state}/{id}")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let prefix = format!("app-instance-{id}");
+    let entries = match std::fs::read_dir(hibernation) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // `app-instance-7.log` and Caddy's rolled `app-instance-7-<time>.log`, never `app-instance-70.log`.
+        let rest = name.strip_prefix(&prefix).unwrap_or_default();
+        if name.ends_with(".log") && (rest == ".log" || rest.starts_with('-')) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn checked_id(id: u64) -> Result<String, String> {
     if id == 0 {
         return Err("params.instance_id must be positive".into());
@@ -205,6 +242,31 @@ mod tests {
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"
         );
+    }
+
+    #[test]
+    fn forgetting_an_instance_removes_only_its_traces() {
+        let base = std::env::temp_dir().join(format!("orbit-forget-{}", uuid::Uuid::new_v4()));
+        let (state, logs) = (base.join("power"), base.join("hibernation"));
+        std::fs::create_dir_all(state.join("7")).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in [
+            "app-instance-7.log",
+            "app-instance-7-2026-12-07T12-00-00.000.log",
+            "app-instance-70.log",
+        ] {
+            std::fs::write(logs.join(name), "visit\n").unwrap();
+        }
+        remove_traces(state.to_str().unwrap(), logs.to_str().unwrap(), "7").unwrap();
+        assert!(!state.join("7").exists());
+        let left: Vec<String> = std::fs::read_dir(&logs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["app-instance-70.log"]);
+        // A repeat finds nothing to remove.
+        remove_traces(state.to_str().unwrap(), logs.to_str().unwrap(), "7").unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

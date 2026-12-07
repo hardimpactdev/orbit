@@ -1,0 +1,53 @@
+---
+title: "Sleep, transfer and logs"
+description: "How a development Instance sleeps and wakes on a visit, moves to another app-dev node, and shows its application and Process logs."
+---
+
+A development Instance runs in its own container on an `app-dev` node. The node agent can put that container to sleep and wake it on the next visit, move it to another `app-dev` node, and read its logs. This page describes what happens on the node. The Gateway endpoints that start this work are not built yet; until then the agent actions exist, but no API call reaches them.
+
+## Sleep and wake
+
+A sleeping Instance keeps its Route and its address. Its first visit wakes it, and the visitor gets the page as soon as the app answers, usually in well under a second.
+
+### What sleep does
+
+Sleep first creates the Instance's asleep marker, then freezes the container and pushes its memory to swap. The agent records which memory pages each process had in RAM, so the wake can read exactly those pages back. When the container's memory does not fit in swap, sleep stops the container instead, and the next wake boots it.
+
+Sleep refuses while the Instance's Route on the node has no wake handler (`instance.sleep_route_unready`), so a sleeping Instance is never left without a way to wake it.
+
+### How a visit wakes the Instance
+
+Each development Instance's Route carries a wake handler. While the asleep marker exists, the node's web server first sends the visit to the Gateway's activation endpoint, `/api/v1/runtime-activations/app-instance/<id>`. The Gateway asks the agent to wake the Instance and answers once it runs; then the visit goes to the app as usual.
+
+The wake reads the recorded pages back from swap, unfreezes the container, and waits up to 30 seconds for the app's web port to answer. Only then does it remove the marker. A wake that fails keeps the marker, so visitors never reach an app that does not answer.
+
+### How Orbit knows an Instance is idle
+
+The web server writes every visit to the Instance's access log on the node, except visits that wake it and health probes (requests with the header `X-Orbit-Probe: 1`). The time the log last changed is the Instance's last visit. The access log is kept to 1 MiB.
+
+## Transfer to another node
+
+A transfer moves a development Instance's container, with everything in it, to another `app-dev` node. The Instance keeps its ID and Project.
+
+1. The source node stops the container and exports it. The Instance is unavailable from here until the Route moves.
+2. The export travels to the destination node, which checks its SHA-256 digest and size before it imports the container and starts it. The container gets a new address on the destination.
+3. The destination installs the Instance's units with its own values, the Route moves to the destination, and the source container is removed.
+
+If the move fails before the Route moves, the source container starts again and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
+
+## Logs
+
+Orbit reads two kinds of log on a node, with one rule for every line: each line is cut to 8 KiB and passes through secret redaction, which replaces credentials, tokens, `Authorization` headers, PEM blocks and values of secret-named keys with `[REDACTED]`.
+
+| Source | What is read |
+| --- | --- |
+| Development Instance | `storage/logs/laravel.log` in the application folder, or the newest `laravel-*.log` when that file is absent. |
+| Process | The Process unit's journal, each entry cut at 256 KiB as [`process:logs`](/concepts/processes) does. |
+
+The agent reads an Instance's log from the node without entering the container. Links in the application folder resolve inside the container, never on the node, and a log file owned by `root` is refused.
+
+### Live log streams
+
+A live stream sends the newest lines first (1 to 1,000, from at most the last 256 KiB), then new lines as they are written, at most one batch every 250 ms. A node serves at most 16 streams. Each stream is limited to 32 KiB per second, with a 256 KiB burst, and the node to 256 KiB per second; lines over the limit are counted as dropped. A file that falls more than 4 MiB behind skips ahead and reports the skipped bytes.
+
+A stream ends when its source can no longer be read (`source_unavailable`), or when the node has heard nothing about its streams from the Gateway for 60 seconds (`list_unavailable`).

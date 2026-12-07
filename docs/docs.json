@@ -73,6 +73,7 @@
               "concepts/processes",
               "concepts/schedules",
               "concepts/tools",
+              "concepts/sleep-transfer-and-logs",
               "concepts/routes",
               "concepts/databases",
               "concepts/websockets",
