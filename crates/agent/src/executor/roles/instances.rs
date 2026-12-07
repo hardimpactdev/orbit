@@ -588,22 +588,9 @@ pub fn converge(host: &Host) -> Result<bool, String> {
         .is_ok_and(|s| s.success());
     let mut changes = 0;
 
-    let missing = match orbit_incus::pool_read(&json!({"pool": host.pool, "timeout_ms": 30_000})) {
-        Ok(_) => false,
-        Err(f) if f.code == "incus.pool_missing" => true,
-        Err(f) => return Err(incus(f)),
-    };
-    let order = pool_order(host, missing, nested, filesystem, zfs_dataset_exists)?;
-    changes += orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
-        "incus.pool_driver_unsupported" => format!(
-            "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
-            host.pool
-        ),
-        _ => incus(f),
-    })?;
-
-    let pool_now =
-        orbit_incus::pool_read(&json!({"pool": host.pool, "timeout_ms": 30_000})).map_err(incus)?;
+    let (pool_changes, pool_now) =
+        converge_pool(host, None, nested, filesystem, zfs_dataset_exists)?;
+    changes += pool_changes;
     if pool_now.driver == "zfs"
         && converge_zfs_arc(
             &host.zfs_arc_conf,
@@ -647,11 +634,7 @@ pub fn converge(host: &Host) -> Result<bool, String> {
             format!("{subnet}.1/24")
         }
     };
-    changes += orbit_incus::network_ensure(&json!({
-        "project": "default", "name": host.bridge, "state": "present", "type": "bridge", "timeout_ms": 60_000,
-        "config": {"ipv4.address": address, "ipv4.nat": "true", "ipv6.address": "none"},
-    }))
-    .map_err(incus)?;
+    changes += orbit_incus::network_ensure(&bridge_order(&host.bridge, &address)).map_err(incus)?;
     let gateway = address.split('/').next().unwrap_or_default();
     let cidr = network_cidr(&address)?;
     if admit_bridge(&host.bridge, gateway, "ufw")? {
@@ -680,10 +663,74 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     Ok(changes > 0)
 }
 
+/// The `incus.network.ensure` order for the Instance bridge: NAT IPv4, no IPv6, and `raw.dnsmasq: port=0`
+/// so dnsmasq serves DHCP without exposing DNS on port 53 to containers (`instance-host.yml`).
+pub fn bridge_order(bridge: &str, address: &str) -> serde_json::Value {
+    json!({
+        "project": "default",
+        "name": bridge,
+        "state": "present",
+        "type": "bridge",
+        "timeout_ms": 60_000,
+        "config": {
+            "ipv4.address": address,
+            "ipv4.nat": "true",
+            "ipv6.address": "none",
+            "raw.dnsmasq": "port=0",
+        },
+    })
+}
+
+/// Whether `pool` is already this prefix's ZFS Incus pool on `dataset`.
+fn is_owned_zfs_pool(pool: &orbit_incus::PoolRead, owner_key: &str, dataset: &str) -> bool {
+    pool.driver == "zfs"
+        && pool.config.get(owner_key).map(String::as_str) == Some("true")
+        && (pool.config.get("source").map(String::as_str) == Some(dataset)
+            || pool.config.get("zfs.pool_name").map(String::as_str) == Some(dataset))
+}
+
+/// Reads the pool, enforces [`pool_order`] (including the pre-existing ZFS dataset guard), converges
+/// the pool through `orbit-incus`, and reads back the resulting pool.
+pub fn converge_pool(
+    host: &Host,
+    socket: Option<&str>,
+    nested: bool,
+    filesystem: impl Fn(&str) -> Option<String>,
+    zfs_exists: impl Fn(&str) -> Result<bool, String>,
+) -> Result<(u32, orbit_incus::PoolRead), String> {
+    let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
+    let mut read_req = json!({"pool": host.pool, "timeout_ms": 30_000});
+    if let Some(socket) = socket {
+        read_req["socket"] = json!(socket);
+    }
+    let existing = match orbit_incus::pool_read(&read_req) {
+        Ok(pool) => Some(pool),
+        Err(f) if f.code == "incus.pool_missing" => None,
+        Err(f) => return Err(incus(f)),
+    };
+    let mut order = pool_order(host, existing.as_ref(), nested, filesystem, zfs_exists)?;
+    if let Some(socket) = socket {
+        order["socket"] = json!(socket);
+    }
+    let changes = orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
+        "incus.pool_driver_unsupported" => format!(
+            "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
+            host.pool
+        ),
+        _ => incus(f),
+    })?;
+    let pool_now = orbit_incus::pool_read(&read_req).map_err(incus)?;
+    Ok((changes, pool_now))
+}
+
 /// The `incus.pool.ensure` order for the host's pool:
-/// - A pool that is there needs nothing made (`pool_ensure` only checks its driver is `zfs` or `btrfs`).
+/// - A pool that is there needs nothing made (`pool_ensure` only checks its driver is `zfs` or `btrfs`),
+///   except when `zfs_parent_dataset` is configured and `<parent>/<pool>` already exists without
+///   belonging to this prefix's Incus pool, which fails closed.
 /// - A missing pool on a node with [`Host::zfs_parent_dataset`] creates a ZFS Incus pool on
-///   `<parent>/<pool>` tagged with [`Host::pool_owner`], after checking that `<parent>` exists.
+///   `<parent>/<pool>` tagged with [`Host::pool_owner`], after checking that `<parent>` exists and
+///   `<parent>/<pool>` does NOT already exist (failing closed so role removal never deletes a
+///   pre-existing dataset).
 /// - A missing pool on a nested node without `zfs_parent_dataset` goes in [`Host::nested_source`]
 ///   with the `btrfs` driver (root only, others may pass through, as Incus's own pool folder),
 ///   which must lie on btrfs (`8cdd193`).
@@ -691,10 +738,10 @@ pub fn converge(host: &Host) -> Result<bool, String> {
 ///   `instance.host_unavailable`.
 pub fn pool_order(
     host: &Host,
-    missing: bool,
+    existing: Option<&orbit_incus::PoolRead>,
     nested: bool,
     filesystem: impl Fn(&str) -> Option<String>,
-    zfs_exists: impl Fn(&str) -> bool,
+    zfs_exists: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<serde_json::Value, String> {
     let btrfs_order = || {
         json!({
@@ -705,29 +752,48 @@ pub fn pool_order(
             "timeout_ms": 60_000,
         })
     };
-    if !missing {
-        return Ok(match &host.zfs_parent_dataset {
-            Some(parent) => json!({
-                "pool": host.pool,
-                "driver": "zfs",
-                "source": format!("{parent}/{}", host.pool),
-                "config": {host.pool_owner.as_str(): "true"},
-                "timeout_ms": 60_000,
-            }),
-            None => btrfs_order(),
-        });
+    if let Some(pool) = existing {
+        return match &host.zfs_parent_dataset {
+            Some(parent) => {
+                let dataset = format!("{parent}/{}", host.pool);
+                if matches!(pool.driver.as_str(), "zfs" | "btrfs")
+                    && !is_owned_zfs_pool(pool, &host.pool_owner, &dataset)
+                    && zfs_exists(&dataset)?
+                {
+                    return Err(format!(
+                        "instance.host_unavailable: ZFS dataset {dataset} already exists and is not Incus pool {} owned by {}",
+                        host.pool, host.pool_owner
+                    ));
+                }
+                Ok(json!({
+                    "pool": host.pool,
+                    "driver": "zfs",
+                    "source": dataset,
+                    "config": {host.pool_owner.as_str(): "true"},
+                    "timeout_ms": 60_000,
+                }))
+            }
+            None => Ok(btrfs_order()),
+        };
     }
     if let Some(parent) = &host.zfs_parent_dataset {
-        if !zfs_exists(parent) {
+        if !zfs_exists(parent)? {
             return Err(format!(
                 "instance.host_unavailable: ZFS parent dataset {parent} does not exist for pool {}",
                 host.pool
             ));
         }
+        let dataset = format!("{parent}/{}", host.pool);
+        if zfs_exists(&dataset)? {
+            return Err(format!(
+                "instance.host_unavailable: ZFS dataset {dataset} already exists and is not Incus pool {} owned by {}",
+                host.pool, host.pool_owner
+            ));
+        }
         return Ok(json!({
             "pool": host.pool,
             "driver": "zfs",
-            "source": format!("{parent}/{}", host.pool),
+            "source": dataset,
             "config": {host.pool_owner.as_str(): "true"},
             "timeout_ms": 60_000,
         }));
@@ -760,15 +826,28 @@ pub fn pool_order(
     }
 }
 
-/// Whether `dataset` exists according to `zfs list -H -o name -- <dataset>`.
-fn zfs_dataset_exists(dataset: &str) -> bool {
-    std::process::Command::new("zfs")
+/// Whether `dataset` exists according to `zfs list -H -o name -- <dataset>`. Fails closed on
+/// unexpected errors so a broken or unreadable `zfs` invocation is never mistaken for absence.
+fn zfs_dataset_exists(dataset: &str) -> Result<bool, String> {
+    let out = std::process::Command::new("zfs")
         .args(["list", "-H", "-o", "name", "--", dataset])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+        .map_err(|e| {
+            format!("instance.host_unavailable: cannot check ZFS dataset {dataset}: {e}")
+        })?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("dataset does not exist") || lower.contains("no such pool") {
+        return Ok(false);
+    }
+    Err(format!(
+        "instance.host_unavailable: cannot check ZFS dataset {dataset}: {}",
+        orbit_redact::redact_tail(&stderr, 3)
+    ))
 }
 
 /// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them
@@ -1721,8 +1800,8 @@ esac
         let host = nested_host(&dir);
         assert_eq!(host.pool, "orbit-omega-instances");
         let btrfs = |_: &str| Some("btrfs".to_owned());
-        let no_zfs = |_: &str| false;
-        let order = pool_order(&host, true, true, btrfs, no_zfs).expect("the pool order");
+        let no_zfs = |_: &str| Ok(false);
+        let order = pool_order(&host, None, true, btrfs, no_zfs).expect("the pool order");
         let folder = std::fs::metadata(&host.nested_source).expect("the pool folder");
         assert!(folder.is_dir());
         use std::os::unix::fs::PermissionsExt;
@@ -1733,10 +1812,24 @@ esac
         assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
         // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
         assert_eq!(
-            pool_order(&host, true, true, btrfs, no_zfs),
+            pool_order(&host, None, true, btrfs, no_zfs),
             Ok(order.clone())
         );
-        assert_eq!(pool_order(&host, false, true, btrfs, no_zfs), Ok(order));
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            "/1.0/storage-pools/orbit-omega-instances",
+            json!({"name": "orbit-omega-instances", "driver": "btrfs", "config": {}}),
+        );
+        let existing = orbit_incus::pool_read(&json!({
+            "socket": fake.socket(),
+            "pool": "orbit-omega-instances",
+            "timeout_ms": 5000,
+        }))
+        .expect("pool read");
+        assert_eq!(
+            pool_order(&host, Some(&existing), true, btrfs, no_zfs),
+            Ok(order)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1752,7 +1845,7 @@ esac
         else {
             panic!("no host step")
         };
-        let order = pool_order(&host, true, false, |_| None, |ds| ds == "fast")
+        let order = pool_order(&host, None, false, |_| None, |ds| Ok(ds == "fast"))
             .expect("the zfs pool order");
         assert_eq!(order["pool"], "omega-instances");
         assert_eq!(order["driver"], "zfs");
@@ -1760,13 +1853,152 @@ esac
         assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
 
         // Missing parent dataset refuses before any Incus call.
-        let err = pool_order(&host, true, false, |_| None, |_| false).unwrap_err();
+        let err = pool_order(&host, None, false, |_| None, |_| Ok(false)).unwrap_err();
         assert!(err.starts_with("instance.host_unavailable:"), "{err}");
         assert!(
             err.contains("ZFS parent dataset fast does not exist"),
             "{err}"
         );
+        // Pre-existing <parent>/<pool> dataset refuses before adopting it.
+        let err = pool_order(
+            &host,
+            None,
+            false,
+            |_| None,
+            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("instance.host_unavailable:"), "{err}");
+        assert!(err.contains("fast/omega-instances"), "{err}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn converge_pool_refuses_preexisting_zfs_dataset_and_keeps_owned_pool_converging() {
+        let mut s = settings("orbit-omega");
+        s.instance_project = Some("omega-instances".into());
+        s.zfs_parent_dataset = Some("fast".into());
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no host step")
+        };
+
+        // 1. Pre-existing <parent>/<pool> dataset with no Incus pool: fails closed with zero POSTs.
+        let fake = orbit_incus::fake::Fake::new();
+        let err = converge_pool(
+            &host,
+            Some(&fake.socket()),
+            false,
+            |_| None,
+            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("instance.host_unavailable:"), "{err}");
+        assert!(err.contains("fast/omega-instances"), "{err}");
+        assert!(
+            fake.calls().iter().all(|c| c.method == "GET"),
+            "refused before any Incus write: {:?}",
+            fake.calls()
+        );
+
+        // 2. Clean parent without child dataset: creates pool tagged with owner key.
+        let (changes, created) = converge_pool(
+            &host,
+            Some(&fake.socket()),
+            false,
+            |_| None,
+            |ds| Ok(ds == "fast"),
+        )
+        .expect("fresh ZFS pool");
+        assert_eq!(changes, 1);
+        assert_eq!(created.driver, "zfs");
+        assert_eq!(
+            created.config.get("user.orbit-omega.instance-host").map(String::as_str),
+            Some("true")
+        );
+
+        // 3. Re-converge on existing owned pool (like real Beast's fast/omega-instances): succeeds with 0 changes.
+        let calls_before = fake.calls().len();
+        let (changes, again) = converge_pool(
+            &host,
+            Some(&fake.socket()),
+            false,
+            |_| None,
+            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+        )
+        .expect("owned ZFS pool converges");
+        assert_eq!(changes, 0);
+        assert_eq!(again.driver, "zfs");
+        assert!(fake.calls()[calls_before..].iter().all(|c| c.method == "GET"));
+
+        // 4. Existing Incus pool on fast/omega-instances owned by another prefix or unowned: fails closed.
+        let foreign = orbit_incus::fake::Fake::new();
+        foreign.insert(
+            "/1.0/storage-pools/omega-instances",
+            json!({
+                "name": "omega-instances",
+                "driver": "zfs",
+                "config": {
+                    "source": "fast/omega-instances",
+                    "user.orbit.instance-host": "true"
+                }
+            }),
+        );
+        let err = converge_pool(
+            &host,
+            Some(&foreign.socket()),
+            false,
+            |_| None,
+            |ds| Ok(ds == "fast" || ds == "fast/omega-instances"),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("instance.host_unavailable:"), "{err}");
+        assert!(foreign.calls().iter().all(|c| c.method == "GET"));
+    }
+
+    #[test]
+    fn bridge_order_disables_dnsmasq_dns_on_fresh_and_existing_bridges() {
+        let fake = orbit_incus::fake::Fake::new();
+        let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
+        order["socket"] = json!(fake.socket());
+        assert_eq!(order["config"]["raw.dnsmasq"], "port=0");
+
+        // Fresh bridge gets raw.dnsmasq=port=0.
+        assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
+        let doc = fake
+            .doc("/1.0/networks/orbitomegainst0?project=default")
+            .expect("bridge");
+        assert_eq!(doc["config"]["raw.dnsmasq"], "port=0");
+        assert_eq!(orbit_incus::network_ensure(&order), Ok(0));
+
+        // Existing bridge from an earlier install without raw.dnsmasq is patched on converge.
+        let existing = orbit_incus::fake::Fake::new();
+        existing.insert(
+            "/1.0/networks/orbitomegainst0?project=default",
+            json!({
+                "name": "orbitomegainst0",
+                "type": "bridge",
+                "managed": true,
+                "description": "",
+                "config": {
+                    "ipv4.address": "10.253.2.1/24",
+                    "ipv4.nat": "true",
+                    "ipv6.address": "none"
+                },
+                "used_by": []
+            }),
+        );
+        let mut order = bridge_order("orbitomegainst0", "10.253.2.1/24");
+        order["socket"] = json!(existing.socket());
+        assert_eq!(orbit_incus::network_ensure(&order), Ok(1));
+        assert!(existing.calls().iter().any(|c| c.method == "PATCH"));
+        let doc = existing
+            .doc("/1.0/networks/orbitomegainst0?project=default")
+            .expect("patched bridge");
+        assert_eq!(doc["config"]["raw.dnsmasq"], "port=0");
+        assert_eq!(orbit_incus::network_ensure(&order), Ok(0));
     }
 
     #[test]
@@ -1774,8 +2006,8 @@ esac
         let dir = std::env::temp_dir().join(format!("orbit-pool-{}", uuid::Uuid::new_v4()));
         let host = nested_host(&dir);
         let ext4 = |_: &str| Some("ext2/ext3".to_owned());
-        let no_zfs = |_: &str| false;
-        let refused = pool_order(&host, true, true, ext4, no_zfs).unwrap_err();
+        let no_zfs = |_: &str| Ok(false);
+        let refused = pool_order(&host, None, true, ext4, no_zfs).unwrap_err();
         assert!(
             refused.starts_with("instance.host_unavailable:"),
             "{refused}"
@@ -1786,12 +2018,12 @@ esac
         std::fs::create_dir_all(dir.join("blocked")).unwrap();
         std::fs::write(&blocked.nested_source, "").unwrap();
         let refused =
-            pool_order(&blocked, true, true, |_: &str| Some("btrfs".into()), no_zfs).unwrap_err();
+            pool_order(&blocked, None, true, |_: &str| Some("btrfs".into()), no_zfs).unwrap_err();
         assert!(refused.contains("cannot make the pool folder"), "{refused}");
         // A real node without zfs_parent_dataset refuses and creates no folder.
         let real = pool_order(
             &nested_host(&dir.join("real")),
-            true,
+            None,
             false,
             |_: &str| Some("btrfs".into()),
             no_zfs,
