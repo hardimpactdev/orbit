@@ -1,4 +1,4 @@
-//! HTTP API. Each resource family lives in its own module and adds its routes in `router`.
+//! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
 mod databases;
 mod gateway;
@@ -14,55 +14,57 @@ mod websockets;
 pub(crate) mod tests;
 
 use axum::{
-    Json, Router,
-    extract::{
-        Request, State,
-        rejection::{JsonRejection, QueryRejection},
-    },
+    Json,
+    extract::rejection::{JsonRejection, QueryRejection},
     http::{StatusCode, header},
-    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+};
+use laravel::{
+    container::Inject,
+    http::{Next, Request, middleware},
+    routing::Router,
 };
 use serde_json::json;
 
 use crate::AppState;
 
-pub fn router(state: AppState) -> Router {
-    let v1 = Router::new()
-        .merge(gateway::routes())
-        .merge(nodes::routes())
-        .merge(operations::routes())
-        .merge(processes::routes())
-        .merge(projects::routes())
-        .merge(instances::routes())
-        .merge(routes::routes())
-        .merge(databases::routes())
-        .merge(websockets::routes())
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
-
-    Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        .nest("/api/v1", v1)
-        .with_state(state)
+/// Registers `/health` and every family's routes under `/api/v1`, behind the bearer token.
+pub fn routes(route: &mut Router) {
+    route.get("/health", async || Json(json!({"status": "ok"})));
+    route
+        .prefix("/api/v1")
+        .middleware(require_token)
+        .group(|route| {
+            gateway::routes(route);
+            nodes::routes(route);
+            operations::routes(route);
+            processes::routes(route);
+            projects::routes(route);
+            instances::routes(route);
+            routes::routes(route);
+            databases::routes(route);
+            websockets::routes(route);
+        });
 }
 
-async fn require_token(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+#[middleware]
+async fn require_token(
+    state: Inject<AppState>,
+    request: Request,
+    next: Next,
+) -> laravel::http::Response {
+    let given = request
+        .header(header::AUTHORIZATION.as_str())
         .and_then(|v| v.strip_prefix("Bearer "));
     match given {
         Some(token) if constant_time_eq(token.as_bytes(), state.token.as_bytes()) => {
-            next.run(req).await
+            next.run(request).await
         }
-        _ => ApiError::new(
+        _ => laravel::http::IntoResponse::into_response(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "missing or invalid bearer token",
-        )
-        .into_response(),
+        )),
     }
 }
 
@@ -137,6 +139,21 @@ impl ApiError {
             code,
             message: message.into(),
         }
+    }
+
+    /// The error for a status the framework answers with, such as a path no route matches.
+    pub fn from_status(status: StatusCode) -> Self {
+        let code = match status {
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+            s if s.is_server_error() => "internal",
+            _ => "bad_request",
+        };
+        Self::new(
+            status,
+            code,
+            status.canonical_reason().unwrap_or("error").to_lowercase(),
+        )
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {

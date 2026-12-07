@@ -6,9 +6,9 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use super::{base64, resolve_name};
-use crate::api::tests::{call, state};
+use crate::api::tests::{TestState, call, state};
+use crate::db;
 use crate::db::instances::{self as idb, status};
-use crate::{AppState, db};
 
 const I: &str = "/api/v1/instances";
 
@@ -16,7 +16,7 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-async fn project(s: &AppState, slug: &str, kind: &str) {
+async fn project(s: &TestState, slug: &str, kind: &str) {
     let body = if kind == "generic" {
         json!({"slug": slug, "type": "generic"})
     } else {
@@ -28,19 +28,19 @@ async fn project(s: &AppState, slug: &str, kind: &str) {
 }
 
 /// A node with an active app-dev role (and one without).
-fn nodes(s: &AppState) {
+fn nodes(s: &TestState) {
     let conn = s.db.lock().unwrap();
     db::insert_node(&conn, "dev", "h", &["app-dev".into()], Utc::now()).unwrap();
     db::set_role(&conn, "dev", "app-dev", "active", Utc::now()).unwrap();
     db::insert_node(&conn, "db", "h", &["database".into()], Utc::now()).unwrap();
 }
 
-async fn create(s: &AppState, body: Value) -> (StatusCode, Value) {
+async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
     call(s, Method::POST, I, Some(body)).await
 }
 
 /// Waits for the Operation's job to end (it fails: no node answers).
-async fn settle(s: &AppState, op: &Value) {
+async fn settle(s: &TestState, op: &Value) {
     let id = op["id"].as_str().unwrap();
     for _ in 0..100 {
         let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
@@ -213,7 +213,7 @@ async fn create_refuses_what_orbit_refuses() {
     assert_eq!(code(&body), "project.has_instances");
 }
 
-async fn op_of(s: &AppState, instance: i64) -> String {
+async fn op_of(s: &TestState, instance: i64) -> String {
     let (_, ops) = call(
         s,
         Method::GET,

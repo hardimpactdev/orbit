@@ -5,14 +5,14 @@
 //! as `[REDACTED]`, Operation inputs leave them out, and logs have them replaced.
 
 use axum::{
-    Json, Router,
+    Json,
     body::Bytes,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
-    routing::{get, post},
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -60,14 +60,14 @@ const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
 const MAX_LOG_LINES: u32 = 1000;
 const DEFAULT_LOG_LINES: u32 = 100;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/processes", get(list).post(create))
-        .route("/processes/{process}", axum::routing::delete(destroy))
-        .route("/processes/{process}/start", post(start))
-        .route("/processes/{process}/stop", post(stop))
-        .route("/processes/{process}/restart", post(restart))
-        .route("/processes/{process}/logs", get(logs))
+pub fn routes(route: &mut Router) {
+    route.get("/processes", list);
+    route.post("/processes", create);
+    route.delete("/processes/{process}", destroy);
+    route.post("/processes/{process}/start", start);
+    route.post("/processes/{process}/stop", stop);
+    route.post("/processes/{process}/restart", restart);
+    route.get("/processes/{process}/logs", logs);
 }
 
 /// The Process as the API shows it, with environment values redacted.
@@ -163,7 +163,7 @@ struct ListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -362,7 +362,7 @@ fn valid_user(name: &str) -> bool {
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
@@ -438,7 +438,7 @@ fn begin(
 }
 
 async fn control(
-    state: AppState,
+    state: Inject<AppState>,
     raw: String,
     kind: &'static str,
     agent: &'static str,
@@ -448,22 +448,22 @@ async fn control(
     Ok(accepted(op))
 }
 
-async fn start(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+async fn start(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
     control(state, raw, kind::PROCESS_START, action::PROCESS_START).await
 }
 
-async fn stop(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+async fn stop(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
     control(state, raw, kind::PROCESS_STOP, action::PROCESS_STOP).await
 }
 
-async fn restart(State(state): State<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+async fn restart(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
     control(state, raw, kind::PROCESS_RESTART, action::PROCESS_RESTART).await
 }
 
 /// The optional body `{"instance_id": n}`, which an Instance's Process must send to confirm
 /// its owner.
 async fn destroy(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(raw): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -516,7 +516,7 @@ struct LogsQuery {
 /// The unit's newest journal entries, newest first, with the Process's environment values
 /// redacted. Starts no Operation.
 async fn logs(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(raw): Path<String>,
     query: Result<Query<LogsQuery>, QueryRejection>,
 ) -> ApiResult {

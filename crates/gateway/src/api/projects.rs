@@ -12,13 +12,13 @@ pub(crate) mod rules;
 mod tests;
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -32,14 +32,13 @@ use crate::{
 };
 use rules::{Errors, ProjectType};
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/projects", get(list).post(create))
-        .route(
-            "/projects/{project}",
-            get(show).patch(update).delete(destroy),
-        )
-        .merge(processes::routes())
+pub fn routes(route: &mut Router) {
+    route.get("/projects", list);
+    route.post("/projects", create);
+    route.get("/projects/{project}", show);
+    route.patch("/projects/{project}", update);
+    route.delete("/projects/{project}", destroy);
+    processes::routes(route);
 }
 
 fn view(p: Project) -> Value {
@@ -176,7 +175,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
 
 /// Answers 201 with a new Project, or 200 when an identical one exists (a retry).
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -258,7 +257,7 @@ struct ListQuery {
 
 /// Projects ordered by name, then id. The cursor holds the last `id:name`.
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -297,7 +296,7 @@ async fn list(
     ))
 }
 
-async fn show(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
     Ok(data(view(find_project(&state, &project)?)))
 }
 
@@ -465,7 +464,7 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
 }
 
 async fn update(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
@@ -525,7 +524,7 @@ fn refuse_with_instances(slug: &str, instances: i64) -> ApiResult<()> {
 }
 
 /// Deletes the Project and its project processes, and answers with the deleted record.
-async fn destroy(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+async fn destroy(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let p = pdb::get_project(&conn, &project)?
         .ok_or_else(|| ApiError::not_found(format!("project {project} not found")))?;

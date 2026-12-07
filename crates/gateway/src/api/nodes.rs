@@ -1,12 +1,12 @@
 //! Node routes: nodes, their roles, and a debug route to send an agent an action.
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     response::Response,
-    routing::{delete, get, post},
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::{ROLES, action, is_role};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,13 +18,15 @@ use crate::{
     operations::{self, is_online, kind},
 };
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/nodes", get(list).post(add))
-        .route("/nodes/{node}", get(show).delete(remove))
-        .route("/nodes/{node}/roles", get(role_list).post(role_add))
-        .route("/nodes/{node}/roles/{role}", delete(role_remove))
-        .route("/nodes/{node}/actions", post(run_action))
+pub fn routes(route: &mut Router) {
+    route.get("/nodes", list);
+    route.post("/nodes", add);
+    route.get("/nodes/{node}", show);
+    route.delete("/nodes/{node}", remove);
+    route.get("/nodes/{node}/roles", role_list);
+    route.post("/nodes/{node}/roles", role_add);
+    route.delete("/nodes/{node}/roles/{role}", role_remove);
+    route.post("/nodes/{node}/actions", run_action);
 }
 
 /// A node as the API shows it.
@@ -74,7 +76,7 @@ struct AddBody {
 }
 
 async fn add(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<AddBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(mut body) = body?;
@@ -125,7 +127,7 @@ struct ListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -141,11 +143,11 @@ async fn list(
     Ok(page(nodes.into_iter().map(view).collect::<Vec<_>>(), next))
 }
 
-async fn show(State(state): State<AppState>, Path(node): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
     Ok(data(view(find_node(&state, &node)?)))
 }
 
-async fn remove(State(state): State<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
+async fn remove(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult<Response> {
     find_node(&state, &node)?;
     let busy = db::list_operations(
         &state.db.lock().unwrap(),
@@ -170,7 +172,7 @@ async fn remove(State(state): State<AppState>, Path(node): Path<String>) -> ApiR
     Ok(accepted(op))
 }
 
-async fn role_list(State(state): State<AppState>, Path(node): Path<String>) -> ApiResult {
+async fn role_list(state: Inject<AppState>, Path(node): Path<String>) -> ApiResult {
     Ok(data(find_node(&state, &node)?.roles))
 }
 
@@ -180,7 +182,7 @@ struct RoleBody {
 }
 
 async fn role_add(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(node): Path<String>,
     body: Result<Json<RoleBody>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -227,7 +229,7 @@ async fn role_add(
 }
 
 async fn role_remove(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((node, role)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     find_node(&state, &node)?;
@@ -268,7 +270,7 @@ struct ActionBody {
 /// Kinds with their own endpoint are refused so the Gateway's records stay right; Process
 /// actions also carry environment secrets, which an Operation input would show.
 async fn run_action(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(node): Path<String>,
     body: Result<Json<ActionBody>, JsonRejection>,
 ) -> ApiResult<Response> {

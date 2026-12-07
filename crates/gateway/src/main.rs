@@ -1,6 +1,7 @@
 //! The Orbit Gateway: HTTP API, MCP, SQLite state and auth. Runs on the gateway node's host.
 
 mod api;
+mod app;
 mod db;
 mod heartbeats;
 #[cfg(test)]
@@ -9,10 +10,12 @@ mod operations;
 mod redact;
 mod secret;
 
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 
+#[derive(Clone)]
 pub struct Config {
     pub nats_url: String,
     pub subject_prefix: String,
@@ -43,6 +46,7 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        app::listen_address(&self.listen)?;
         anyhow::ensure!(
             orbit_proto::is_subject_token(&self.subject_prefix),
             "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
@@ -70,44 +74,33 @@ pub struct AppState {
     pub domain_suffix: Arc<str>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
-    let config = Config::from_env()?;
-    config.validate()?;
-    let conn =
-        db::open(&config.db_path).with_context(|| format!("open database {}", config.db_path))?;
-    let nats = async_nats::connect(&config.nats_url)
-        .await
-        .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
-    let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        nats,
-        subject_prefix: config.subject_prefix.as_str().into(),
-        token: config.token.into(),
-        started_at: chrono::Utc::now(),
-        node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
-        domain_suffix: config.domain_suffix.as_str().into(),
-    };
-    operations::resume(&state).context("resume operations")?;
-
-    let heartbeats = tokio::spawn(heartbeats::run(state.clone()));
-
-    let listener = tokio::net::TcpListener::bind(&config.listen)
-        .await
-        .with_context(|| format!("listen on {}", config.listen))?;
-    tracing::info!(listen = %config.listen, db = %config.db_path, nats = %config.nats_url, subjects = %config.subject_prefix, "orbit-gateway started");
-
-    tokio::select! {
-        res = axum::serve(listener, api::router(state)).with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        }) => res?,
-        res = heartbeats => res??,
+impl AppState {
+    /// Opens the database and connects to NATS.
+    pub async fn connect(config: &Config) -> anyhow::Result<Self> {
+        let conn = db::open(&config.db_path)
+            .with_context(|| format!("open database {}", config.db_path))?;
+        let nats = async_nats::connect(&config.nats_url)
+            .await
+            .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+        Ok(Self {
+            db: Arc::new(Mutex::new(conn)),
+            nats,
+            subject_prefix: config.subject_prefix.as_str().into(),
+            token: config.token.as_str().into(),
+            started_at: chrono::Utc::now(),
+            node_add_timeout: chrono::TimeDelta::seconds(config.node_add_timeout_secs),
+            domain_suffix: config.domain_suffix.as_str().into(),
+        })
     }
-    Ok(())
+}
+
+fn main() -> ExitCode {
+    let config = match Config::from_env().and_then(|c| c.validate().map(|()| c)) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("orbit-gateway: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    app::serve(config).run()
 }

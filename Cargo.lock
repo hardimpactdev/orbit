@@ -2776,9 +2776,7 @@ dependencies = [
  "serde_json",
  "sha1_smol",
  "tokio",
- "tower",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 

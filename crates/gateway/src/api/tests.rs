@@ -1,27 +1,47 @@
 //! Handler tests against an in-memory database. NATS is not running, so node contact
 //! is only tested through the offline paths; the local run covers the agent paths.
 
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use axum::{
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
+use axum::http::{Method, StatusCode};
 use chrono::{TimeDelta, Utc};
+use laravel::Application;
+use laravel::config::Env;
+use laravel::crypt::{Cipher, Encrypter};
+use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-use super::router;
 use crate::{AppState, db};
 
-pub(crate) async fn state() -> AppState {
+/// The Gateway's state with the laravel application that serves it.
+#[derive(Clone)]
+pub(crate) struct TestState {
+    pub app: Application,
+    state: AppState,
+}
+
+impl Deref for TestState {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        &self.state
+    }
+}
+
+pub(crate) async fn state() -> TestState {
+    state_with(|_| {}).await
+}
+
+/// A test state after `change` adjusts the Gateway's settings.
+pub(crate) async fn state_with(change: impl FnOnce(&mut AppState)) -> TestState {
     // No server listens here; the client keeps retrying in the background.
     let nats = async_nats::ConnectOptions::new()
         .retry_on_initial_connect()
         .connect("nats://127.0.0.1:1")
         .await
         .unwrap();
-    AppState {
+    let mut state = AppState {
         db: Arc::new(Mutex::new(db::open(":memory:").unwrap())),
         nats,
         subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
@@ -29,34 +49,34 @@ pub(crate) async fn state() -> AppState {
         started_at: Utc::now(),
         node_add_timeout: TimeDelta::seconds(600),
         domain_suffix: "orbit".into(),
-    }
+    };
+    change(&mut state);
+    let env = Env::from_iter([("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc))]);
+    let app = crate::app::configure("127.0.0.1:8080", env)
+        .with_services({
+            let state = state.clone();
+            move |services| {
+                services.instance(state);
+            }
+        })
+        .create();
+    TestState { app, state }
 }
 
 pub(crate) async fn call(
-    state: &AppState,
+    state: &TestState,
     method: Method,
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("authorization", "Bearer t");
-    if body.is_some() {
-        req = req.header("content-type", "application/json");
+    let mut req = state.app.request(method, uri).token("t");
+    if let Some(body) = body {
+        req = req.json(body);
     }
-    let body = body.map_or(Body::empty(), |b| Body::from(b.to_string()));
-    let res = router(state.clone())
-        .oneshot(req.body(body).unwrap())
-        .await
-        .unwrap();
-    let status = res.status();
-    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let res = req.await;
     (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
     )
 }
 
@@ -65,7 +85,7 @@ fn heartbeat(state: &AppState, node: &str) {
 }
 
 /// Polls operation:show until the Operation leaves `running`.
-async fn finished(state: &AppState, id: &str) -> Value {
+async fn finished(state: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, body) = call(
             state,
@@ -83,16 +103,20 @@ async fn finished(state: &AppState, id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn unknown_paths_and_methods_answer_with_the_envelope() {
+    let state = state().await;
+    let (status, body) = call(&state, Method::GET, "/api/v1/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    let (status, body) = call(&state, Method::PUT, "/api/v1/nodes", None).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+}
+
+#[tokio::test]
 async fn requires_token() {
     let state = state().await;
-    let res = router(state)
-        .oneshot(
-            Request::get("/api/v1/gateway/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let res = state.app.get("/api/v1/gateway/status").await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -157,8 +181,7 @@ async fn node_add_succeeds_on_first_heartbeat() {
 
 #[tokio::test]
 async fn node_add_fails_after_timeout() {
-    let mut state = state().await;
-    state.node_add_timeout = TimeDelta::zero();
+    let state = state_with(|s| s.node_add_timeout = TimeDelta::zero()).await;
     let (_, body) = call(
         &state,
         Method::POST,

@@ -8,13 +8,13 @@
 use std::fmt;
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
@@ -67,13 +67,12 @@ const COLLECTIONS: &[&str] = &[
     "required_mount_paths",
 ];
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/projects/{project}/processes", get(list).post(create))
-        .route(
-            "/projects/{project}/processes/{process}",
-            get(show).put(update).delete(destroy),
-        )
+pub fn routes(route: &mut Router) {
+    route.get("/projects/{project}/processes", list);
+    route.post("/projects/{project}/processes", create);
+    route.get("/projects/{project}/processes/{process}", show);
+    route.put("/projects/{project}/processes/{process}", update);
+    route.delete("/projects/{project}/processes/{process}", destroy);
 }
 
 /// The project process as the API shows it; `with_command: false` leaves the command out (lists).
@@ -718,7 +717,7 @@ struct ListQuery {
 
 /// Project processes ordered by name, without their commands.
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(project): Path<String>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
@@ -739,7 +738,7 @@ async fn list(
 }
 
 async fn show(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((project, process)): Path<(String, String)>,
 ) -> ApiResult {
     let p = find_project(&state, &project)?;
@@ -754,7 +753,7 @@ fn name_taken() -> ApiError {
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -788,7 +787,7 @@ async fn create(
 
 /// Replaces the name and environments and applies the sent spec members to the stored spec.
 async fn update(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((project, process)): Path<(String, String)>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult {
@@ -843,7 +842,7 @@ async fn update(
 }
 
 async fn destroy(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((project, process)): Path<(String, String)>,
 ) -> ApiResult {
     let p = find_project(&state, &project)?;

@@ -1,18 +1,18 @@
 //! Gateway routes.
 
-use axum::{Router, extract::State, routing::get};
 use chrono::{TimeDelta, Utc};
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::ONLINE_WINDOW_SECS;
 use serde_json::json;
 
 use super::{ApiResult, data};
 use crate::{AppState, db};
 
-pub fn routes() -> Router<AppState> {
-    Router::new().route("/gateway/status", get(status))
+pub fn routes(route: &mut Router) {
+    route.get("/gateway/status", status);
 }
 
-async fn status(State(state): State<AppState>) -> ApiResult {
+async fn status(state: Inject<AppState>) -> ApiResult {
     let now = Utc::now();
     let online_since = now - TimeDelta::seconds(ONLINE_WINDOW_SECS);
     let (database_ok, nodes) = {

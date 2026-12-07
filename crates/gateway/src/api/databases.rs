@@ -10,13 +10,13 @@
 //! not part of this Gateway yet.
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
-    routing::{get, post},
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,16 +48,15 @@ const PASSWORD_LENGTH: usize = 40;
 const DATABASE_MAX_LENGTH: usize = 63;
 const USER_MAX_LENGTH: usize = 32;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/database-servers", get(server_list).post(server_create))
-        .route("/database-servers/{server}", get(server_show))
-        .route("/database-connections", get(list).post(create))
-        .route(
-            "/database-connections/{database}",
-            get(show).delete(destroy),
-        )
-        .route("/database-connections/{database}/users", post(user_create))
+pub fn routes(route: &mut Router) {
+    route.get("/database-servers", server_list);
+    route.post("/database-servers", server_create);
+    route.get("/database-servers/{server}", server_show);
+    route.get("/database-connections", list);
+    route.post("/database-connections", create);
+    route.get("/database-connections/{database}", show);
+    route.delete("/database-connections/{database}", destroy);
+    route.post("/database-connections/{database}/users", user_create);
 }
 
 // ---- names ----
@@ -201,7 +200,7 @@ fn validate_server(b: &ServerBody) -> ApiResult<()> {
 }
 
 async fn server_create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<ServerBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -255,7 +254,7 @@ struct ListQuery {
 }
 
 async fn server_list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -276,7 +275,7 @@ async fn server_list(
     Ok(page(items, next))
 }
 
-async fn server_show(State(state): State<AppState>, Path(slug): Path<String>) -> ApiResult {
+async fn server_show(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult {
     let server = find_server(&state, &slug)?;
     let conn = state.db.lock().unwrap();
     let databases = ddb::list_databases(&conn, Some(server.id), None, 10_000)?;
@@ -316,7 +315,7 @@ struct CreateBody {
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -423,7 +422,7 @@ struct DatabaseListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<DatabaseListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -448,7 +447,7 @@ async fn list(
     Ok(page(items, next))
 }
 
-async fn show(State(state): State<AppState>, Path(slug): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult {
     let d = find(&state, &slug)?;
     Ok(data(view(&state.db.lock().unwrap(), d)?))
 }
@@ -467,7 +466,7 @@ fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
     Ok(server)
 }
 
-async fn destroy(State(state): State<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
+async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let d = find(&state, &slug)?;
     let attached = ddb::instance_attachments(&state.db.lock().unwrap(), d.id)?;
     if attached > 0 || d.owner_instance_id.is_some() {
@@ -540,7 +539,7 @@ fn validate_user(b: &UserBody) -> ApiResult<()> {
 }
 
 async fn user_create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(slug): Path<String>,
     body: Result<Json<UserBody>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -608,7 +607,7 @@ mod tests {
     use axum::http::Method;
 
     use super::*;
-    use crate::api::tests::{call, state};
+    use crate::api::tests::{TestState, call, state};
 
     #[test]
     fn names_follow_orbit() {
@@ -632,7 +631,7 @@ mod tests {
         assert!(!system_database("shop"));
     }
 
-    fn database_node_record(s: &AppState, online: bool) {
+    fn database_node_record(s: &TestState, online: bool) {
         let conn = s.db.lock().unwrap();
         db::insert_node(&conn, "db", "h", &["database".into()], Utc::now()).unwrap();
         db::set_role(&conn, "db", "database", "active", Utc::now()).unwrap();
@@ -698,7 +697,7 @@ mod tests {
     }
 
     /// An active server `pg` on online node `db`.
-    fn active_server(s: &AppState) -> i64 {
+    fn active_server(s: &TestState) -> i64 {
         database_node_record(s, true);
         let conn = s.db.lock().unwrap();
         let id = ddb::upsert_server(&conn, "pg", "pgsql", "db", "18", 5432, Utc::now())

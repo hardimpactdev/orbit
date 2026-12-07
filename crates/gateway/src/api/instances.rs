@@ -9,12 +9,12 @@ mod setup_steps;
 use std::io::Read as _;
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     response::Response,
-    routing::get,
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -34,11 +34,12 @@ use crate::{
 
 use super::projects::rules::{self, Errors, ProjectType};
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/instances", get(list).post(create))
-        .route("/instances/{instance}", get(show).delete(destroy))
-        .merge(setup_steps::routes())
+pub fn routes(route: &mut Router) {
+    route.get("/instances", list);
+    route.post("/instances", create);
+    route.get("/instances/{instance}", show);
+    route.delete("/instances/{instance}", destroy);
+    setup_steps::routes(route);
 }
 
 /// The Instance as the API shows it. Its `.env` values never show.
@@ -243,7 +244,7 @@ fn base64(bytes: &[u8]) -> String {
 
 /// Records the Instance as `creating` and starts instance.create.
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -364,7 +365,7 @@ struct ListQuery {
 
 /// Instances in id order. The cursor holds the last id.
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -406,7 +407,7 @@ async fn list(
     Ok(page(items, next))
 }
 
-async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let i = find(&conn, &id)?;
     let p = project_of(&conn, &i)?;
@@ -417,7 +418,7 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
 
 /// Starts instance.destroy. Refuses while another Operation runs on the Instance, and for a default that still has
 /// copies (Orbit's `instance.default_has_copies`).
-async fn destroy(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let i = {
         let conn = state.db.lock().unwrap();
         let i = find(&conn, &id)?;

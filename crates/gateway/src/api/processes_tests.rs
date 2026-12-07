@@ -5,8 +5,8 @@ use axum::http::{Method, StatusCode};
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::api::tests::{call, state};
-use crate::{AppState, db};
+use crate::api::tests::{TestState, call, state};
+use crate::db;
 
 const P: &str = "/api/v1/processes";
 
@@ -14,7 +14,7 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or_default()
 }
 
-async fn with_node() -> AppState {
+async fn with_node() -> TestState {
     let s = state().await;
     db::insert_node(&s.db.lock().unwrap(), "n1", "h", &[], Utc::now()).unwrap();
     s
@@ -28,7 +28,7 @@ fn body() -> Value {
     })
 }
 
-async fn wait(s: &AppState, id: &str) -> Value {
+async fn wait(s: &TestState, id: &str) -> Value {
     for _ in 0..100 {
         let (_, b) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
         if b["data"]["status"] != "running" {

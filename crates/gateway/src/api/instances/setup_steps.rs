@@ -5,11 +5,11 @@
 //! only to callers with the token, as in Orbit.
 
 use axum::{
-    Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    Json,
+    extract::{Path, rejection::JsonRejection},
     http::StatusCode,
-    routing::{get, patch},
 };
+use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,13 +24,11 @@ pub const MAX_TIMEOUT: i64 = 540;
 pub const MAX_STEPS: usize = 32;
 pub const MAX_COMMAND: usize = 4096;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/projects/{project}/setup-steps", get(list).post(create))
-        .route(
-            "/projects/{project}/setup-steps/{step}",
-            patch(update).delete(destroy),
-        )
+pub fn routes(route: &mut Router) {
+    route.get("/projects/{project}/setup-steps", list);
+    route.post("/projects/{project}/setup-steps", create);
+    route.patch("/projects/{project}/setup-steps/{step}", update);
+    route.delete("/projects/{project}/setup-steps/{step}", destroy);
 }
 
 fn valid_name(n: &str) -> bool {
@@ -169,13 +167,13 @@ fn not_found(name: &str) -> ApiError {
     )
 }
 
-async fn list(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+async fn list(state: Inject<AppState>, Path(project): Path<String>) -> ApiResult {
     let p = find_project(&state, &project)?;
     Ok(data(idb::setup_steps(&state.db.lock().unwrap(), p.id)?))
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(project): Path<String>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult {
@@ -210,7 +208,7 @@ async fn create(
 }
 
 async fn update(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,
     body: Result<Json<UpdateBody>, JsonRejection>,
 ) -> ApiResult {
@@ -265,7 +263,7 @@ async fn update(
 }
 
 async fn destroy(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path((project, name)): Path<(String, String)>,
 ) -> ApiResult {
     let p = find_project(&state, &project)?;

@@ -9,13 +9,13 @@
 //! reach, so the node's Caddy serves the snapshot to Reverb instead.
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
-    routing::get,
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,10 +43,11 @@ pub const GATEWAY_APP: &str = "gateway";
 const IDENTIFIER_LENGTH: usize = 20;
 const SECRET_LENGTH: usize = 40;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/websocket-apps", get(list).post(create))
-        .route("/websocket-apps/{app}", get(show).delete(destroy))
+pub fn routes(route: &mut Router) {
+    route.get("/websocket-apps", list);
+    route.post("/websocket-apps", create);
+    route.get("/websocket-apps/{app}", show);
+    route.delete("/websocket-apps/{app}", destroy);
 }
 
 fn view(conn: &rusqlite::Connection, a: App) -> rusqlite::Result<Value> {
@@ -116,7 +117,7 @@ struct CreateBody {
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -161,7 +162,7 @@ async fn create(
     Ok(accepted(op))
 }
 
-async fn destroy(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
+async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<Response> {
     let app = find(&state, &name)?;
     if app.name == GATEWAY_APP {
         return Err(ApiError::conflict(
@@ -213,7 +214,7 @@ struct ListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -234,7 +235,7 @@ async fn list(
     Ok(page(items, next))
 }
 
-async fn show(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult {
     let app = find(&state, &name)?;
     Ok(data(view(&state.db.lock().unwrap(), app)?))
 }
@@ -244,9 +245,9 @@ mod tests {
     use axum::http::Method;
 
     use super::*;
-    use crate::api::tests::{call, state};
+    use crate::api::tests::{TestState, call, state};
 
-    fn runtime(s: &AppState) {
+    fn runtime(s: &TestState) {
         let conn = s.db.lock().unwrap();
         db::insert_node(&conn, "ws", "h", &["websocket".into()], Utc::now()).unwrap();
         db::set_role(&conn, "ws", "websocket", "active", Utc::now()).unwrap();

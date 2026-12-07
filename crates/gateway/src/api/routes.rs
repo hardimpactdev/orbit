@@ -8,13 +8,13 @@
 //! this Gateway; a private Route uses Caddy's internal certificate authority instead.
 
 use axum::{
-    Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    Json,
+    extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
     http::StatusCode,
     response::Response,
-    routing::{get, post, put},
 };
 use chrono::Utc;
+use laravel::{container::Inject, routing::Router};
 use orbit_proto::action;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,12 +41,13 @@ pub mod kind {
 /// Roles that install Caddy, so a node with one of them can serve Routes.
 const CADDY_ROLES: [&str; 3] = ["app-dev", "app-prod", "websocket"];
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/routes", get(list).post(create))
-        .route("/routes/converge", post(converge_node))
-        .route("/routes/{route}", get(show).delete(destroy))
-        .route("/routes/{route}/target", put(target_set))
+pub fn routes(route: &mut Router) {
+    route.get("/routes", list);
+    route.post("/routes", create);
+    route.post("/routes/converge", converge_node);
+    route.get("/routes/{route}", show);
+    route.delete("/routes/{route}", destroy);
+    route.put("/routes/{route}/target", target_set);
 }
 
 fn view(r: Route) -> Value {
@@ -277,7 +278,7 @@ fn validate_create(b: &CreateBody, suffix: &str) -> ApiResult<NewRoute> {
 }
 
 async fn create(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -317,7 +318,7 @@ struct ListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -341,7 +342,7 @@ async fn list(
     Ok(page(routes.into_iter().map(view).collect::<Vec<_>>(), next))
 }
 
-async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     Ok(data(view(find(&state, &id)?)))
 }
 
@@ -355,7 +356,7 @@ struct DestroyBody {
 }
 
 async fn destroy(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(id): Path<String>,
     body: Option<Json<DestroyBody>>,
 ) -> ApiResult<Response> {
@@ -412,7 +413,7 @@ struct TargetBody {
 }
 
 async fn target_set(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     Path(id): Path<String>,
     body: Result<Json<TargetBody>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -486,7 +487,7 @@ struct ConvergeBody {
 
 /// Renders a node's Routes again (Orbit's `orbit:caddy-build NODE`), for example after a failure.
 async fn converge_node(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     body: Result<Json<ConvergeBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
@@ -546,7 +547,7 @@ mod tests {
     use axum::http::Method;
 
     use super::*;
-    use crate::api::tests::{call, state};
+    use crate::api::tests::{TestState, call, state};
 
     #[test]
     fn domains_are_normalized_hostnames() {
@@ -606,7 +607,7 @@ mod tests {
         json!({"domain": domain, "node": "web", "upstream": "http://127.0.0.1:9000"})
     }
 
-    fn web_node(s: &AppState, role: &str, online: bool) {
+    fn web_node(s: &TestState, role: &str, online: bool) {
         let conn = s.db.lock().unwrap();
         db::insert_node(&conn, "web", "h", &[role.into()], Utc::now()).unwrap();
         db::set_role(&conn, "web", role, "active", Utc::now()).unwrap();
@@ -615,7 +616,7 @@ mod tests {
         }
     }
 
-    async fn post_route(s: &AppState, body: Value) -> (StatusCode, Value) {
+    async fn post_route(s: &TestState, body: Value) -> (StatusCode, Value) {
         call(s, Method::POST, "/api/v1/routes", Some(body)).await
     }
 

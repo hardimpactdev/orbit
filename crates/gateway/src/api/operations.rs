@@ -1,10 +1,7 @@
 //! Operation routes.
 
-use axum::{
-    Router,
-    extract::{Path, Query, State, rejection::QueryRejection},
-    routing::get,
-};
+use axum::extract::{Path, Query, rejection::QueryRejection};
+use laravel::{container::Inject, routing::Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -18,10 +15,9 @@ use crate::{
 /// Seconds a caller waits before reading a running Operation again.
 pub const POLL_AFTER_SECS: u64 = 2;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/operations", get(list))
-        .route("/operations/{id}", get(show))
+pub fn routes(route: &mut Router) {
+    route.get("/operations", list);
+    route.get("/operations/{id}", show);
 }
 
 /// The Operation as the API shows it: the record plus `poll_after_seconds` (null once finished).
@@ -42,7 +38,7 @@ struct ListQuery {
 }
 
 async fn list(
-    State(state): State<AppState>,
+    state: Inject<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> ApiResult {
     let Query(q) = query?;
@@ -80,7 +76,7 @@ async fn list(
     Ok(page(items, next))
 }
 
-async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn show(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {
     let not_found = || ApiError::not_found(format!("operation {id} not found"));
     let uuid: Uuid = id.parse().map_err(|_| not_found())?;
     match db::get_operation(&state.db.lock().unwrap(), uuid)? {

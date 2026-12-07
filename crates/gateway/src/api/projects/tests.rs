@@ -5,8 +5,8 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use super::refuse_with_instances;
-use crate::api::tests::{call, state};
-use crate::{AppState, db};
+use crate::api::tests::{TestState, call, state};
+use crate::db;
 
 const P: &str = "/api/v1/projects";
 
@@ -19,7 +19,7 @@ fn laravel(slug: &str) -> Value {
     })
 }
 
-async fn create(s: &AppState, body: Value) -> (StatusCode, Value) {
+async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
     call(s, Method::POST, P, Some(body)).await
 }
 
@@ -421,17 +421,16 @@ async fn project_process_bodies_are_checked() {
 
 #[tokio::test]
 async fn duplicate_keys_are_refused() {
-    use tower::ServiceExt;
+    use laravel::testing::MakesHttpRequests;
     let s = state().await;
     create(&s, laravel("orbit")).await;
     let body = r#"{"name":"web","environments":["production"],"spec":{"runtime":"docker","image":"r","command":["x"],"environment":{"A":"1","A":"2"}}}"#;
-    let req = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri(format!("{P}/orbit/processes"))
-        .header("authorization", "Bearer t")
+    let res = s
+        .app
+        .post(format!("{P}/orbit/processes"))
+        .token("t")
         .header("content-type", "application/json")
-        .body(axum::body::Body::from(body))
-        .unwrap();
-    let res = crate::api::router(s).oneshot(req).await.unwrap();
+        .body(body)
+        .await;
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
