@@ -116,6 +116,10 @@ else
   label="$CWD ($BRANCH): cargo $*"
 fi
 
+if [ -x "$HERE/fanout-prune.sh" ]; then
+  "$HERE/fanout-prune.sh" --quiet || true
+fi
+
 mig_guard_or_refuse "$HOST"
 mig_slot_acquire "$label"
 trap mig_slot_release EXIT
@@ -150,7 +154,7 @@ else
     cd "$CWD" || exit 2
     export CARGO_TARGET_DIR="$target" CARGO_BUILD_JOBS="$JOBS" CARGO_INCREMENTAL=0
     if [ -n "$wrapper" ]; then
-      export RUSTC_WRAPPER="$wrapper" SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-40G}"
+      export RUSTC_WRAPPER="$wrapper" SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
     fi
     exec nice -n 10 cargo "$@"
   )

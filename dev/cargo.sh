@@ -7,12 +7,88 @@
 # At most MIG_CARGO_SLOTS (default 2) cargo runs at once per host, shared with dev/fanout and the weekend tooling
 # (dev/fanout/fanout-slots.sh). Each run gets half the host's cores (CARGO_BUILD_JOBS), so two slots fill the host
 # without going over it. Every agent on Beast and Shark runs cargo through this script.
+#
+# Disk safety on Linux hosts:
+#   - Refuses CARGO_TARGET_DIR inside a tmpfs /tmp (prevents RAM/swap exhaustion).
+#   - Maps builds inside ~/omega-builds/<task> to ~/cargo-target/<task> when CARGO_TARGET_DIR is unset.
+#   - Enables sccache (if installed) and CARGO_INCREMENTAL=0 by default to shrink target dirs.
+#   - Runs dev/fanout/fanout-prune.sh --quiet before starting and refuses if free disk < 20 GiB.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-# shellcheck source=fanout/fanout-slots.sh
+# shellcheck source=dev/fanout/fanout-slots.sh
 . "$here/fanout/fanout-slots.sh"
+
+# Refuse putting Rust target dirs on a RAM-backed tmpfs /tmp.
+is_tmp_tmpfs() {
+  local mounts="${MIG_PROC_MOUNTS:-/proc/mounts}"
+  [ -r "$mounts" ] && awk '$2 == "/tmp" && $3 == "tmpfs" {found=1} END {exit !found}' "$mounts"
+}
+check_not_tmpfs() {
+  case "${1:-}" in
+    /tmp | /tmp/*)
+      if is_tmp_tmpfs; then
+        echo "dev/cargo.sh: refusing target dir '$1' because /tmp is a RAM-backed tmpfs; use ~/cargo-target/<task> instead" >&2
+        exit 2
+      fi
+      ;;
+  esac
+}
+check_not_tmpfs "${CARGO_TARGET_DIR:-}"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--target-dir" ]; then
+    check_not_tmpfs "$arg"
+  elif [[ "$arg" == --target-dir=* ]]; then
+    check_not_tmpfs "${arg#--target-dir=}"
+  fi
+  prev=$arg
+done
+
+# When invoked inside ~/omega-builds/<task> without an explicit target dir, route into ~/cargo-target/<task>.
+if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "${HOME:-}" ]; then
+  case "${PWD%/}" in
+    "${HOME%/}/omega-builds/"*)
+      rel=${PWD#"${HOME%/}/omega-builds/"}
+      task=${rel%%/*}
+      if [ -n "$task" ]; then
+        export CARGO_TARGET_DIR="${MIG_CARGO_TARGET_ROOT:-$HOME/cargo-target}/$task"
+      fi
+      ;;
+  esac
+fi
+
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+if [ -z "${RUSTC_WRAPPER:-}" ]; then
+  sccache_bin=$(command -v sccache 2>/dev/null || true)
+  [ -n "$sccache_bin" ] || { [ -x "${HOME:-}/.local/bin/sccache" ] && sccache_bin="$HOME/.local/bin/sccache"; }
+  if [ -n "$sccache_bin" ]; then
+    export RUSTC_WRAPPER="$sccache_bin"
+    export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
+    export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-30G}"
+  fi
+fi
+
+# Opportunistically prune stale build targets on Linux build hosts before checking disk headroom.
+if [ "$(uname -s)" = "Linux" ] && [ -x "$here/fanout/fanout-prune.sh" ]; then
+  "$here/fanout/fanout-prune.sh" --quiet || true
+fi
+
+# Refuse starting a build if the target filesystem is critically low on disk space.
+disk_floor_gb="${MIG_CARGO_MIN_DISK_GB:-20}"
+if [ "$disk_floor_gb" -gt 0 ] 2>/dev/null && command -v python3 >/dev/null 2>&1; then
+  check_path="${CARGO_TARGET_DIR:-$PWD}"
+  while [ ! -e "$check_path" ] && [ "$check_path" != "/" ]; do
+    check_path=$(dirname "$check_path")
+  done
+  avail_gb=$(python3 -I -c 'import os, sys; st = os.statvfs(sys.argv[1]); print(int(st.f_bavail * st.f_frsize // (1024 ** 3)))' "$check_path" 2>/dev/null || echo "")
+  if [ -n "$avail_gb" ] && [ "$avail_gb" -lt "$disk_floor_gb" ]; then
+    echo "dev/cargo.sh: refusing build — only ${avail_gb}G free on $check_path (floor ${disk_floor_gb}G); run dev/fanout/fanout-prune.sh" >&2
+    exit 11
+  fi
+fi
+
 cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( cores / ${MIG_CARGO_SLOTS} > 0 ? cores / ${MIG_CARGO_SLOTS} : 1 ))}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(( cores / MIG_CARGO_SLOTS > 0 ? cores / MIG_CARGO_SLOTS : 1 ))}"
 mig_slot_acquire "cargo $* ($(basename "$PWD"))"
 status=0
 cargo "$@" || status=$?

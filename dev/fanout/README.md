@@ -48,7 +48,8 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 | `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `mig-build.sh` | cargo under the host's 2 cargo slots and the guard; `--sync` builds a local checkout in `~/omega-builds/<task>` on the host |
 | `fanout-proof.sh --host <host> <clone> <label> -- <command>` | `mig-proof.sh` | A proof in the foreground: guard, stale-runtime refusal, log and record on the Mac |
 | `fanout-x.sh --host <host> <clone> -- <command>` | `mig-x.sh`, `mig-common.sh` | Run a command in a clone as agent (or `--root`) |
-| `fanout-guard.sh <host>` | `migration-guard.sh` | ok or pause: memory floor, swap growth, load |
+| `fanout-guard.sh <host>` | `migration-guard.sh` | ok or pause: memory floor, swap growth, load, free disk floor, `/tmp` tmpfs cap |
+| `fanout-prune.sh [--dry-run\|--quiet]` | (new) | Safe LRU + age pruner for `~/cargo-target`, `~/omega-builds` targets/mirrors, and dead `/tmp/*-target` dirs |
 | `fanout-slots.sh`, `fanout-slot-run.sh` | `mig-slots.sh`, `mig-slot-run.sh` | The per-host cargo semaphore |
 | `fanout-common.sh`, `fanout-state.py` | `migration-common.sh`, `migration-state.py` | Shared steps; base manifest and clone registry |
 
@@ -60,10 +61,13 @@ served Orbit's PHP fleet and proof jobs.
 - **Capacity:** at most 6 running bases and clones on Beast, 4 on Shark, 2 on Sabre. Running `mig-base`, `omega-base` and every
   clone of either tool set count. `create` refuses at the cap (exit 12) and when the guard says pause (exit 11).
 - **Guard:** nothing new starts when available memory is below the floor (Beast 30 GB, Shark 12 GB, Sabre 4 GB), swap grew more
-  than 2 GB since the round's baseline, or load5 is above 2x the cores. A new round records a new baseline:
-  `fanout-guard.sh --baseline <host>`.
+  than 2 GB since the round's baseline, load5 is above 2x the cores, free disk on `$HOME` is below the floor (Beast/Shark 40 GB,
+  Sabre 10 GB), or `/tmp` tmpfs is over 60% full. A new round records a new baseline: `fanout-guard.sh --baseline <host>`.
+- **Disk hygiene:** `fanout-build.sh` and `dev/cargo.sh` invoke `fanout-prune.sh --quiet` to keep `~/cargo-target` (default 60 GB
+  LRU cap, 6h max age), `~/omega-builds` (20 GB cap, 24h mirror age) and dead `/tmp/*-target` dirs bounded without touching active builds.
 - **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal; `bash
-  dev/fanout/tests/inner.test.sh` checks the inner guests' limits and the inner `gateway.env`.
+  dev/fanout/tests/inner.test.sh` checks the inner guests' limits and the inner `gateway.env`; `bash
+  dev/fanout/tests/disk-guard.test.sh` checks the disk/tmpfs guard, stale-target pruner and `dev/cargo.sh` tmpfs check.
 - **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
   `omega-host-copy.sh --runtime`.
 - **LAN only:** every script reaches a host by its LAN address from one table in `fanout-common.sh` (Beast 192.168.6.20, Shark

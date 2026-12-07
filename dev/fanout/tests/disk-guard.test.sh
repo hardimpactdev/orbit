@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Tests for disk/tmpfs checks in fanout-guard.sh, stale target pruning in fanout-prune.sh,
+# and tmpfs target refusal in dev/cargo.sh.
+#   bash dev/fanout/tests/disk-guard.test.sh
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+fail=0
+check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+# --- 1. fanout-guard.sh disk & /tmp tmpfs checks ---
+fake_proc="$tmp/proc"
+fake_home="$tmp/home"
+mkdir -p "$fake_proc" "$fake_home"
+cat >"$fake_proc/meminfo" <<'EOF'
+MemTotal:       64000000 kB
+MemAvailable:   40000000 kB
+SwapTotal:       8000000 kB
+SwapFree:        7500000 kB
+EOF
+echo "1.00 1.20 1.10 1/100 1234" >"$fake_proc/loadavg"
+echo "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0" >"$fake_proc/mounts"
+
+run_guard() {
+  env HOME="$fake_home" MIGRATION_GUARD_LOCAL=1 MIGRATION_GUARD_PROC="$fake_proc" MIGRATION_GUARD_CORES=12 "$@" \
+    bash "$HERE/fanout-guard.sh" shark 2>&1
+}
+
+out=$(run_guard MIGRATION_GUARD_DISK_AVAIL_GB=200 MIGRATION_GUARD_TMP_PCT=5); rc=$?
+check "guard passes with healthy disk & /tmp" "$rc" 0
+check "guard reports free disk in facts" "$(grep -c 'disk 200.0G free (floor 40G)' <<<"$out")" 1
+check "guard reports /tmp pct in facts" "$(grep -c '/tmp 5% (limit 60%)' <<<"$out")" 1
+
+out=$(run_guard MIGRATION_GUARD_DISK_AVAIL_GB=15 MIGRATION_GUARD_TMP_PCT=5); rc=$?
+check "guard pauses when free disk below 40G floor" "$rc" 1
+check "guard states disk floor reason" "$(grep -c 'free disk 15.0G below the 40G floor' <<<"$out")" 1
+
+out=$(run_guard MIGRATION_GUARD_DISK_AVAIL_GB=200 MIGRATION_GUARD_TMP_PCT=75); rc=$?
+check "guard pauses when /tmp tmpfs exceeds 60%" "$rc" 1
+check "guard states /tmp tmpfs reason" "$(grep -c '/tmp tmpfs 75% full (limit 60%)' <<<"$out")" 1
+
+out=$(run_guard MIGRATION_GUARD_DISK_AVAIL_GB=15 MIGRATION_GUARD_DISK_FLOOR_GB=0 MIGRATION_GUARD_TMP_PCT=75 MIGRATION_GUARD_TMP_MAX_PCT=0); rc=$?
+check "guard allows disabling disk and tmp checks with 0" "$rc" 0
+
+# --- 2. fanout-prune.sh safety, age, and LRU pruning ---
+p_root="$tmp/prune"
+mkdir -p "$p_root/cargo-target/old-branch/debug" \
+         "$p_root/cargo-target/fresh-branch/debug" \
+         "$p_root/cargo-target/lru-old/debug" \
+         "$p_root/cargo-target/lru-newer/debug" \
+         "$p_root/omega-builds/bin" \
+         "$p_root/omega-builds/stale-task/target/debug" \
+         "$p_root/omega-builds/recent-task/target/debug" \
+         "$p_root/tmp/dead-s6-target/debug" \
+         "$p_root/tmp/not-cargo-target"
+
+dd if=/dev/zero of="$p_root/cargo-target/old-branch/debug/a" bs=1024 count=64 2>/dev/null
+dd if=/dev/zero of="$p_root/cargo-target/fresh-branch/debug/a" bs=1024 count=64 2>/dev/null
+dd if=/dev/zero of="$p_root/cargo-target/lru-old/debug/a" bs=1024 count=2048 2>/dev/null
+dd if=/dev/zero of="$p_root/cargo-target/lru-newer/debug/a" bs=1024 count=2048 2>/dev/null
+dd if=/dev/zero of="$p_root/omega-builds/stale-task/target/debug/a" bs=1024 count=64 2>/dev/null
+dd if=/dev/zero of="$p_root/tmp/dead-s6-target/debug/a" bs=1024 count=64 2>/dev/null
+touch "$p_root/omega-builds/bin/nats-server"
+touch "$p_root/tmp/not-cargo-target/keep.txt"
+
+python3 - "$p_root" <<'PY'
+import os, sys, time
+root = sys.argv[1]
+now = time.time()
+def set_age(path, hours):
+    t = now - hours * 3600
+    for dp, dns, fns in os.walk(path):
+        os.utime(dp, (t, t))
+        for fn in fns:
+            os.utime(os.path.join(dp, fn), (t, t))
+    os.utime(path, (t, t))
+
+set_age(os.path.join(root, "cargo-target/old-branch"), 10)
+set_age(os.path.join(root, "cargo-target/fresh-branch"), 0.1)
+set_age(os.path.join(root, "cargo-target/lru-old"), 3)
+set_age(os.path.join(root, "cargo-target/lru-newer"), 2)
+set_age(os.path.join(root, "omega-builds/bin"), 100)
+set_age(os.path.join(root, "omega-builds/stale-task"), 30)
+set_age(os.path.join(root, "omega-builds/recent-task"), 0.1)
+set_age(os.path.join(root, "tmp/dead-s6-target"), 2)
+set_age(os.path.join(root, "tmp/not-cargo-target"), 48)
+PY
+
+# Budget 0.0025G (~2.6MB) forces lru-old (2MB) eviction while keeping lru-newer (2MB) + fresh-branch (64KB)
+env MIG_CARGO_TARGET_ROOT="$p_root/cargo-target" \
+    MIG_OMEGA_BUILDS_ROOT="$p_root/omega-builds" \
+    MIG_TMP_ROOT="$p_root/tmp" \
+    MIG_PRUNE_LOCK="$p_root/prune.lock" \
+    MIG_PRUNE_EMERGENCY_FREE_GB=0 \
+    bash "$HERE/fanout-prune.sh" --max-age-hours 6 --sync-age-hours 24 --min-age-min 30 --max-target-gb 0.0025 >/dev/null
+
+check "prune removed old-branch target (>6h)" "$( [ -e "$p_root/cargo-target/old-branch" ] && echo exists || echo gone )" gone
+check "prune kept fresh-branch target (<30m)" "$( [ -d "$p_root/cargo-target/fresh-branch" ] && echo kept || echo gone )" kept
+check "prune evicted lru-old over budget" "$( [ -e "$p_root/cargo-target/lru-old" ] && echo exists || echo gone )" gone
+check "prune kept lru-newer within budget" "$( [ -d "$p_root/cargo-target/lru-newer" ] && echo kept || echo gone )" kept
+check "prune preserved omega-builds/bin" "$( [ -f "$p_root/omega-builds/bin/nats-server" ] && echo kept || echo gone )" kept
+check "prune removed stale-task mirror (>24h)" "$( [ -e "$p_root/omega-builds/stale-task" ] && echo exists || echo gone )" gone
+check "prune kept recent-task mirror (<30m)" "$( [ -d "$p_root/omega-builds/recent-task/target" ] && echo kept || echo gone )" kept
+check "prune removed /tmp cargo target" "$( [ -e "$p_root/tmp/dead-s6-target" ] && echo exists || echo gone )" gone
+check "prune ignored non-cargo /tmp/*-target" "$( [ -f "$p_root/tmp/not-cargo-target/keep.txt" ] && echo kept || echo gone )" kept
+
+# --- 3. dev/cargo.sh refuses tmpfs /tmp target dir ---
+out=$(env MIG_PROC_MOUNTS="$fake_proc/mounts" CARGO_TARGET_DIR="/tmp/bad-target" bash "$REPO/dev/cargo.sh" --version 2>&1); rc=$?
+check "dev/cargo.sh refuses CARGO_TARGET_DIR on tmpfs /tmp" "$rc" 2
+check "dev/cargo.sh explains tmpfs refusal" "$(grep -c 'RAM-backed tmpfs' <<<"$out")" 1
+
+out=$(env MIG_PROC_MOUNTS="$fake_proc/mounts" bash "$REPO/dev/cargo.sh" check --target-dir=/tmp/bad-target 2>&1); rc=$?
+check "dev/cargo.sh refuses --target-dir=/tmp on tmpfs" "$rc" 2
+
+exit "$fail"
