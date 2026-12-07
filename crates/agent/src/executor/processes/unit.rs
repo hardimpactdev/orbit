@@ -277,6 +277,8 @@ pub trait Files {
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     /// Removes a file; answers whether it existed.
     fn remove(&mut self, path: &Path) -> io::Result<bool>;
+    /// Removes an empty folder; answers whether it existed.
+    fn remove_dir(&mut self, path: &Path) -> io::Result<bool>;
     /// `cp --preserve=mode,ownership,timestamps`.
     fn copy_preserving(&mut self, from: &Path, to: &Path) -> io::Result<()>;
     /// The names in a folder; none when the folder does not exist.
@@ -351,6 +353,13 @@ impl Files for Local {
 
     fn remove(&mut self, path: &Path) -> io::Result<bool> {
         match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            other => other.map(|()| true),
+        }
+    }
+
+    fn remove_dir(&mut self, path: &Path) -> io::Result<bool> {
+        match fs::remove_dir(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             other => other.map(|()| true),
         }

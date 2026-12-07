@@ -393,6 +393,11 @@ async fn an_instance_process_is_recorded_for_its_container(app: Application) {
     assert_eq!(p["node"], "n1");
     // Without a working directory it runs in the application folder.
     assert_eq!(p["runtime_config"]["working_directory"], "/srv/workspace");
+    // It reads the application's `.env`, as Orbit's container Processes do.
+    assert_eq!(
+        p["runtime_config"]["environment_file"],
+        "/srv/workspace/.env"
+    );
 
     // It runs as the app account and names none.
     b["name"] = json!("other");
@@ -702,4 +707,48 @@ async fn update_takes_the_tool_a_systemd_process_runs(app: Application) {
             .contains("docker"),
         "{res}"
     );
+}
+
+/// Process logs lose the Process's values, its Instance's `.env` values and every secret the
+/// shared patterns find.
+#[test]
+fn logs_redact_the_instance_env_and_secret_patterns() {
+    let p = db::processes::Process {
+        id: 3,
+        node: "n1".into(),
+        instance_id: Some(5),
+        project_process_id: None,
+        name: "queue".into(),
+        runtime: "systemd".into(),
+        spec: json!({"command": ["/bin/true"], "environment": {"API_KEY": "process-own-secret"}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        desired_state: "running".into(),
+        status: "active".into(),
+        runtime_status: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let instance = json!({"DB_PASSWORD": "instance-db-pass", "REVERB_APP_SECRET": "reverb-secret-xyz",
+                          "APP_ENV": "production"});
+    let out = json!({"output": "using process-own-secret\n\
+        db instance-db-pass ws reverb-secret-xyz env production\n\
+        connecting to postgres://app:dsn-password@db:5432/app\n\
+        Authorization: Bearer abcdefghijklmnopqrstu\n\
+        APP_KEY=base64:c2VjcmV0LWFwcC1rZXk="});
+    let values = super::log_secrets(&p, instance.as_object());
+    let text = crate::redact::log_text(out["output"].as_str().unwrap(), &values);
+    for secret in [
+        "process-own-secret",
+        "instance-db-pass",
+        "reverb-secret-xyz",
+        "dsn-password",
+        "abcdefghijklmnopqrstu",
+        "c2VjcmV0LWFwcC1rZXk",
+    ] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    assert!(text.contains("env production"), "{text}");
+    assert!(text.contains("postgres://[REDACTED]@db:5432/app"), "{text}");
 }

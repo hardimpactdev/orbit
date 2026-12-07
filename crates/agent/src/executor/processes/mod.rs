@@ -1,7 +1,10 @@
 //! `process.*`: a Process's systemd unit on this node or in one of its Instance containers.
 //!
 //! Each action is whole: `process.create` renders the unit, writes its environment file,
-//! stages and verifies a candidate, publishes it and sets the desired state. Every call acts
+//! stages and verifies a candidate, publishes it and sets the desired state. The environment
+//! file is named by its content's digest and the unit names that file, so a failed change
+//! brings back the previous unit with its own environment; the previous file goes only once
+//! the new unit is active. Every call acts
 //! only on a unit that carries the Process's marker (see [`unit`]).
 //!
 //! A call with `instance_id` acts in that Instance's container through Incus ([`container`]),
@@ -78,7 +81,8 @@ macro_rules! on_target {
     };
 }
 
-/// `/etc/<prefix>/processes`: one root-only environment file per Process.
+/// `/etc/<prefix>/processes`: a folder per Process of root-only environment files, each named
+/// by its content's digest (`<id>/<sha256>.env`).
 fn environment_dir(ctx: &Context) -> String {
     format!("{}/processes", ctx.roles.etc())
 }
@@ -252,38 +256,122 @@ fn create<P: Programs, F: Files>(
     if !account_exists(node, &spec.user)? {
         return Err(invalid(&format!("no account {} on the system", spec.user)));
     }
-    let env_path = format!("{environment_dir}/{}.env", spec.id);
-    let io_fail =
-        |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
-    match &files.environment {
-        Some((path, content)) => {
-            node.files
-                .make_dir(Path::new(environment_dir), 0o700)
-                .map_err(|e| io_fail("prepare-environment", e))?;
-            node.files
-                .write_root(Path::new(path), content, 0o600)
-                .map_err(|e| io_fail("write-environment", e))?;
-        }
-        None => {
-            node.files
-                .remove(Path::new(&env_path))
-                .map_err(|e| io_fail("remove-environment", e))?;
-        }
-    }
-    let staged = unit::stage(node, spec.id, &files.unit, &files.content)?;
+    // The environment file is named by its content, so the unit that names it changes with it:
+    // the previous unit keeps its own file until the new one is active, and a rollback brings
+    // back both.
+    let written = match &files.environment {
+        Some((path, content)) => write_environment(node, environment_dir, spec.id, path, content)?,
+        None => false,
+    };
     let desired = if start {
         Desired::Running
     } else {
         Desired::Stopped
     };
-    let activated = unit::activate(node, &files.unit, Change::after(&staged), desired)?;
+    let activated = unit::stage(node, spec.id, &files.unit, &files.content).and_then(|staged| {
+        unit::activate(node, &files.unit, Change::after(&staged), desired).map(|a| (staged, a))
+    });
+    let (staged, activated) = match activated {
+        Ok(done) => done,
+        Err(error) => {
+            if written && let Some((path, _)) = &files.environment {
+                drop_unreferenced(node, &files.unit, path);
+            }
+            return Err(error);
+        }
+    };
+    let keep = files.environment.as_ref().map(|(path, _)| path.as_str());
+    let environment_left = prune_environment(node, environment_dir, spec.id, keep).is_err();
     let state = unit::status(node, spec.id, &files.unit)?;
     Ok(json!({
         "unit": files.unit,
         "changed": staged.staged,
         "state": state,
         "backup_left": activated.backup_left,
+        "environment_left": environment_left,
     }))
+}
+
+/// Writes the Process's root-only environment file at its content's path, unless it is there.
+/// Answers whether this call wrote it.
+fn write_environment<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    environment_dir: &str,
+    id: u64,
+    path: &str,
+    content: &str,
+) -> Result<bool, ProcessError> {
+    let io_fail =
+        |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
+    let folder = render::environment_folder(environment_dir, id);
+    for dir in [environment_dir, folder.as_str()] {
+        node.files
+            .make_dir(Path::new(dir), 0o700)
+            .map_err(|e| io_fail("prepare-environment", e))?;
+    }
+    let current = node
+        .files
+        .read(Path::new(path))
+        .map_err(|e| io_fail("inspect-environment", e))?;
+    if current.as_deref() == Some(content) {
+        return Ok(false);
+    }
+    node.files
+        .write_root(Path::new(path), content, 0o600)
+        .map_err(|e| io_fail("write-environment", e))?;
+    Ok(true)
+}
+
+/// Removes the environment file a failed change wrote, unless the unit in place names it.
+fn drop_unreferenced<P: Programs, F: Files>(node: &mut Node<P, F>, unit: &str, path: &str) {
+    let units = node.units.clone();
+    if let Ok(text) = node.files.read(&units.join(unit))
+        && !text.is_some_and(|t| t.contains(path))
+    {
+        let _ = node.files.remove(Path::new(path));
+    }
+}
+
+/// Removes the Process's environment files other than `keep`, and its folder when nothing is
+/// kept. Only files named by a digest are the Process's; any other entry stays.
+fn prune_environment<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    environment_dir: &str,
+    id: u64,
+    keep: Option<&str>,
+) -> Result<(), ProcessError> {
+    let io_fail =
+        |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
+    let folder = render::environment_folder(environment_dir, id);
+    let names = node
+        .files
+        .list(Path::new(&folder))
+        .map_err(|e| io_fail("list-environment", e))?;
+    for name in names {
+        let path = format!("{folder}/{name}");
+        if keep == Some(path.as_str()) || !digest_file(&name) {
+            continue;
+        }
+        node.files
+            .remove(Path::new(&path))
+            .map_err(|e| io_fail("remove-environment", e))?;
+    }
+    if keep.is_none() {
+        node.files
+            .remove_dir(Path::new(&folder))
+            .map_err(|e| io_fail("remove-environment", e))?;
+    }
+    Ok(())
+}
+
+/// Whether `name` is an environment file name: a SHA-256 hex digest and `.env`.
+fn digest_file(name: &str) -> bool {
+    name.strip_suffix(".env").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// Whether the system has an account named `user`: `getent passwd` exits 2 for none.
@@ -355,7 +443,7 @@ fn destroy<P: Programs, F: Files>(
     Ok(json!({"unit": unit, "removed": removed}))
 }
 
-/// Removes the Process's unit and its environment file; answers whether it had a unit.
+/// Removes the Process's unit and its environment files; answers whether it had a unit.
 fn remove_with_environment<P: Programs, F: Files>(
     node: &mut Node<P, F>,
     environment_dir: &str,
@@ -363,9 +451,7 @@ fn remove_with_environment<P: Programs, F: Files>(
     unit: &str,
 ) -> Result<bool, ProcessError> {
     let removed = unit::remove(node, process_id, unit)?;
-    node.files
-        .remove(Path::new(&format!("{environment_dir}/{process_id}.env")))
-        .map_err(|e| converge_failed("remove-environment".into(), Output::io(&e)))?;
+    prune_environment(node, environment_dir, process_id, None)?;
     Ok(removed)
 }
 
@@ -589,6 +675,10 @@ mod tests {
         calls: Vec<String>,
         /// Accounts `getent passwd` does not know.
         missing: Vec<String>,
+        /// `systemctl restart` fails, as for a command that does not start.
+        restart_fails: bool,
+        /// `systemd-analyze verify` refuses the candidate.
+        verify_fails: bool,
     }
 
     impl Programs for Fake {
@@ -596,6 +686,16 @@ mod tests {
             self.calls
                 .push(format!("{program} {}", arguments.join(" ")));
             match (program, arguments) {
+                ("systemctl", ["restart", _]) if self.restart_fails => Output {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "Job failed".into(),
+                },
+                ("systemd-analyze", _) if self.verify_fails => Output {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "bad unit".into(),
+                },
                 ("systemctl", ["is-active", _]) => Output {
                     exit_code: 0,
                     stdout: "active\n".into(),
@@ -673,7 +773,10 @@ mod tests {
         assert!(unit.contains("X-Orbit-Process-ID=3\n"));
         assert!(unit.contains("User=orbit\n"));
         assert!(!unit.contains("hunter22"));
-        let env = format!("{}/3.env", s.env);
+        let env = env_files(&s, 3);
+        assert_eq!(env.len(), 1);
+        let env = env[0].clone();
+        assert!(unit.contains(&format!("EnvironmentFile={}\n", env.display())));
         assert!(
             fs::read_to_string(&env)
                 .unwrap()
@@ -701,7 +804,149 @@ mod tests {
         let out = destroy(&mut s.node, &s.env, &target).unwrap();
         assert_eq!(out["removed"], true);
         assert!(!s.node.units.join("orbit-process-3-web.service").exists());
-        assert!(!Path::new(&env).exists());
+        assert!(!env.exists());
+        assert!(!Path::new(&format!("{}/3", s.env)).exists());
+    }
+
+    /// The environment files of Process `id`.
+    fn env_files(s: &Sandbox, id: u64) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(format!("{}/{id}", s.env)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+        files.sort();
+        files
+    }
+
+    fn unit_text(s: &Sandbox, unit: &str) -> String {
+        fs::read_to_string(s.node.units.join(unit)).unwrap()
+    }
+
+    fn env_named_by(s: &Sandbox, unit: &str) -> String {
+        let text = unit_text(s, unit);
+        let path = text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("EnvironmentFile=")
+                    .filter(|p| !p.starts_with('-'))
+            })
+            .expect("the unit names an environment file");
+        fs::read_to_string(path).unwrap()
+    }
+
+    /// A changed environment whose unit does not start rolls back to the previous unit, which
+    /// still reads its own environment file; the new file goes.
+    #[test]
+    fn a_failed_update_restores_the_previous_unit_with_its_environment() {
+        let mut s = sandbox();
+        let unit = "orbit-process-3-web.service";
+        create_with(
+            &mut s,
+            json!({"process_id": 3, "name": "web", "command": ["/bin/old"],
+                   "environment": {"TOKEN": "old"}, "start": true}),
+        )
+        .unwrap();
+        let before = unit_text(&s, unit);
+        let files_before = env_files(&s, 3);
+
+        s.node.programs.restart_fails = true;
+        let err = create_with(
+            &mut s,
+            json!({"process_id": 3, "name": "web", "command": ["/bin/new"],
+                   "environment": {"TOKEN": "new"}, "start": true}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProcessError::StartFailed { restored: true, .. }),
+            "{err}"
+        );
+        assert_eq!(unit_text(&s, unit), before);
+        assert!(env_named_by(&s, unit).contains("TOKEN=\"old\""));
+        assert_eq!(env_files(&s, 3), files_before);
+
+        // An empty environment that fails keeps the previous file as well.
+        let err = create_with(
+            &mut s,
+            json!({"process_id": 3, "name": "web", "command": ["/bin/new"], "start": true}),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProcessError::StartFailed { .. }), "{err}");
+        assert!(env_named_by(&s, unit).contains("TOKEN=\"old\""));
+
+        // Once a change takes, the previous file goes.
+        s.node.programs.restart_fails = false;
+        create_with(
+            &mut s,
+            json!({"process_id": 3, "name": "web", "command": ["/bin/new"],
+                   "environment": {"TOKEN": "new"}, "start": true}),
+        )
+        .unwrap();
+        assert!(env_named_by(&s, unit).contains("TOKEN=\"new\""));
+        assert_eq!(env_files(&s, 3).len(), 1);
+        assert_ne!(env_files(&s, 3), files_before);
+
+        // An update to no environment leaves no file.
+        create_with(
+            &mut s,
+            json!({"process_id": 3, "name": "web", "command": ["/bin/new"], "start": true}),
+        )
+        .unwrap();
+        assert!(!unit_text(&s, unit).contains("EnvironmentFile"));
+        assert!(env_files(&s, 3).is_empty());
+    }
+
+    /// A refused candidate or a failed first create leaves no environment file behind.
+    #[test]
+    fn a_refused_change_leaves_the_environment_alone() {
+        let mut s = sandbox();
+        s.node.programs.verify_fails = true;
+        let first = json!({"process_id": 4, "name": "web", "command": ["/bin/a"],
+                           "environment": {"SECRET": "s1"}, "start": true});
+        let err = create_with(&mut s, first.clone()).unwrap_err();
+        assert!(
+            matches!(err, ProcessError::CandidateInvalid { .. }),
+            "{err}"
+        );
+        assert!(env_files(&s, 4).is_empty());
+
+        s.node.programs.verify_fails = false;
+        s.node.programs.restart_fails = true;
+        assert!(create_with(&mut s, first.clone()).is_err());
+        assert!(!s.node.units.join("orbit-process-4-web.service").exists());
+        assert!(env_files(&s, 4).is_empty());
+
+        s.node.programs.restart_fails = false;
+        create_with(&mut s, first).unwrap();
+        let files = env_files(&s, 4);
+        s.node.programs.verify_fails = true;
+        let err = create_with(
+            &mut s,
+            json!({"process_id": 4, "name": "web", "command": ["/bin/a"],
+                   "environment": {"SECRET": "s2"}, "start": true}),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProcessError::CandidateInvalid { .. }),
+            "{err}"
+        );
+        assert_eq!(env_files(&s, 4), files);
+        assert!(env_named_by(&s, "orbit-process-4-web.service").contains("SECRET=\"s1\""));
+    }
+
+    /// A unit with the Process's name that is not its own refuses the change before any
+    /// environment file changes.
+    #[test]
+    fn a_name_collision_leaves_the_environment_alone() {
+        let mut s = sandbox();
+        fs::write(s.node.units.join("orbit-process-5-web.service"), "[Unit]\n").unwrap();
+        let err = create_with(
+            &mut s,
+            json!({"process_id": 5, "name": "web", "command": ["/bin/a"],
+                   "environment": {"SECRET": "s"}, "start": true}),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProcessError::NameCollision { .. }), "{err}");
+        assert!(env_files(&s, 5).is_empty());
     }
 
     #[test]
@@ -787,8 +1032,9 @@ mod tests {
             "[Unit]\nX-Orbit-Process-ID=1\n",
         )
         .unwrap();
-        fs::create_dir_all(&s.env).unwrap();
-        fs::write(format!("{}/1.env", s.env), "A=1\n").unwrap();
+        let seed_env = format!("{}/1/{}.env", s.env, "a".repeat(64));
+        fs::create_dir_all(format!("{}/1", s.env)).unwrap();
+        fs::write(&seed_env, "# Orbit Process 1\nA=1\n").unwrap();
         fs::write(s.node.units.join("orbit-process-2-web.service"), "[Unit]\n").unwrap();
         fs::write(s.node.units.join("orbit-frankenphp.service"), "[Unit]\n").unwrap();
         let list = vec![placed(json!({
@@ -800,7 +1046,8 @@ mod tests {
         assert_eq!(out["installed"][0]["process_id"], 7);
         assert_eq!(out["installed"][0]["unit"], "orbit-process-7-queue.service");
         assert!(!s.node.units.join("orbit-process-1-queue.service").exists());
-        assert!(!Path::new(&format!("{}/1.env", s.env)).exists());
+        assert!(!Path::new(&seed_env).exists());
+        assert!(!Path::new(&format!("{}/1", s.env)).exists());
         assert!(s.node.units.join("orbit-process-2-web.service").exists());
         assert!(s.node.units.join("orbit-frankenphp.service").exists());
         let unit = fs::read_to_string(s.node.units.join("orbit-process-7-queue.service")).unwrap();
@@ -895,5 +1142,129 @@ mod tests {
         let mut node = node_with(&crate::executor::tests::ctx(), System, Local);
         assert!(account_exists(&mut node, "root").unwrap());
         assert!(!account_exists(&mut node, "orbit-no-such-account").unwrap());
+    }
+
+    /// A real run against systemd, as root in a throwaway container:
+    /// `<test binary> --ignored --exact executor::processes::tests::real_systemd_process_env --nocapture`.
+    /// A worker reads `DB_*` from the Instance's `.env`; an update whose start fails (a drop-in
+    /// refuses `TOKEN=new`) rolls back to the old unit, which starts again with its old
+    /// environment; the journal with a DSN is written to `/tmp/orbit-proof-journal.txt` for the
+    /// Gateway's redaction.
+    #[test]
+    #[ignore = "needs root and systemd; run in a throwaway container"]
+    fn real_systemd_process_env() {
+        use std::{thread::sleep, time::Duration};
+        let root = PathBuf::from("/tmp/orbit-proof");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::write(
+            root.join("app/.env"),
+            "APP_URL=https://proof.test\nDB_DATABASE=proofdb\nDB_PASSWORD=pg-proof-pass\n",
+        )
+        .unwrap();
+        // As the agent places them: candidates and environment files under `/etc`, beside the units.
+        let etc = PathBuf::from("/etc/orbitproof");
+        let _ = fs::remove_dir_all(&etc);
+        let env_dir = etc.join("processes").display().to_string();
+        let unit = "orbitproof-process-41-worker.service";
+        // The start fails while the unit's environment says TOKEN=new.
+        let dropin = PathBuf::from(format!("/etc/systemd/system/{unit}.d"));
+        fs::create_dir_all(&dropin).unwrap();
+        fs::write(
+            dropin.join("proof.conf"),
+            "[Service]\nExecStartPre=/bin/sh -c 'test \"$TOKEN\" != new'\n",
+        )
+        .unwrap();
+        let mut node = Node {
+            prefix: "orbitproof".into(),
+            units: UNITS.into(),
+            candidates: etc.join("systemd-candidates"),
+            programs: System,
+            files: Local,
+        };
+        let script = "echo \"worker DB_DATABASE=$DB_DATABASE TOKEN=$TOKEN APP_URL=$APP_URL\"; \
+                      echo \"connecting to postgres://app:$DB_PASSWORD@db:5432/$DB_DATABASE\"; \
+                      exec sleep infinity";
+        let spec = |token: &str| {
+            let input: CreateInput = serde_json::from_value(json!({
+                "process_id": 41, "name": "worker", "user": "nobody",
+                "command": ["/bin/sh", "-c", script],
+                "environment": {"TOKEN": token},
+                "environment_file": root.join("app/.env"),
+                "start": true
+            }))
+            .unwrap();
+            place(&crate::executor::tests::ctx(), input, instance::FLAVOR)
+                .unwrap()
+                .spec
+        };
+        let journal = |node: &mut Node<System, Local>| {
+            sleep(Duration::from_secs(2));
+            let out = logs(
+                node,
+                &LogsInput {
+                    instance_id: None,
+                    process_id: 41,
+                    name: "worker".into(),
+                    lines: 20,
+                },
+            )
+            .unwrap();
+            out["output"].as_str().unwrap().to_owned()
+        };
+        let show_env = |label: &str| {
+            let files = fs::read_dir(format!("{env_dir}/41"))
+                .map(|d| {
+                    d.map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .collect()
+                })
+                .unwrap_or_else(|_| Vec::<String>::new());
+            println!("{label}: environment files {files:?}");
+            files
+        };
+
+        let out = create(&mut node, &env_dir, spec("old"), true).unwrap();
+        println!("create TOKEN=old: {out}");
+        let first = journal(&mut node);
+        assert!(
+            first.contains("worker DB_DATABASE=proofdb TOKEN=old APP_URL=https://proof.test"),
+            "{first}"
+        );
+        let before = show_env("after create");
+        assert_eq!(before.len(), 1);
+
+        let err = create(&mut node, &env_dir, spec("new"), true).unwrap_err();
+        println!("update TOKEN=new: {err}");
+        assert!(
+            matches!(err, ProcessError::StartFailed { restored: true, .. }),
+            "{err}"
+        );
+        let state = unit::status(&mut node, 41, unit).unwrap();
+        println!("state after rollback: {state}");
+        assert_eq!(state, "active");
+        let text = fs::read_to_string(format!("{UNITS}/{unit}")).unwrap();
+        assert!(text.contains(&before[0]), "the old unit names its old file");
+        assert_eq!(show_env("after failed update"), before);
+        let now = journal(&mut node);
+        let newest = now
+            .lines()
+            .find(|l| l.contains("worker DB_DATABASE"))
+            .unwrap();
+        println!("newest worker line: {newest}");
+        assert!(newest.contains("TOKEN=old"), "{now}");
+        fs::write("/tmp/orbit-proof-journal.txt", &now).unwrap();
+
+        let target = Target {
+            instance_id: None,
+            process_id: 41,
+            name: "worker".into(),
+        };
+        fs::remove_dir_all(&dropin).unwrap();
+        println!(
+            "destroy: {}",
+            destroy(&mut node, &env_dir, &target).unwrap()
+        );
+        assert!(show_env("after destroy").is_empty());
+        assert!(!Path::new(&format!("{env_dir}/41")).exists());
     }
 }

@@ -1,7 +1,8 @@
 //! Process routes: running units on a node, owned by an Instance or by the node itself. An
 //! Instance's Process runs in its container as the app account, as Orbit's container Processes
-//! do: it names no `user`, its command may start with a program on the container's `PATH`, and
-//! without a working directory it runs in the application folder.
+//! do: it names no `user`, its command may start with a program on the container's `PATH`,
+//! without a working directory it runs in the application folder, and it reads the
+//! application's `.env`.
 //!
 //! State changes answer 202 with an Operation; process:list reads only the Gateway's records
 //! and process:logs asks the agent directly. Environment values are secrets: answers show them
@@ -443,13 +444,11 @@ async fn create(
     // The name check, the Process and its Operation are one transaction.
     let (p, op) = super::transaction(async move || {
         let node = owner_node(&body.owner).await?;
-        if let Owner::Instance(i) = body.owner
-            && !body.spec.contains_key("working_directory")
-        {
+        if let Owner::Instance(i) = body.owner {
             let app = operations::instances::application_of(i)
                 .await?
                 .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?;
-            body.spec.insert("working_directory".into(), json!(app));
+            jobs::place_in_container(&mut body.spec, &app);
         }
         if pdb::find_by_name(&body.owner, &body.name).await?.is_some() {
             return Err(ApiError::conflict(
@@ -542,9 +541,11 @@ fn retire_secrets(old: &Map<String, Value>, mut new: Map<String, Value>) -> Map<
     new
 }
 
-/// The values a Process's logs are redacted against: its environment and the values updates replaced.
-fn log_secrets(p: &Process) -> Vec<String> {
-    let mut values = redact::values(p.spec.get("environment").and_then(Value::as_object));
+/// The values a Process's logs are redacted against: its environment, its Instance's `.env` values and the values
+/// updates replaced.
+fn log_secrets(p: &Process, instance: Option<&Map<String, Value>>) -> Vec<String> {
+    let own = p.spec.get("environment").and_then(Value::as_object);
+    let mut values = redact::values(own.into_iter().chain(instance));
     let retired = p
         .spec
         .get(RETIRED)
@@ -837,7 +838,11 @@ async fn logs(
     let id = process_id(&raw)?;
     let p = find(id).await?;
     super::require_named_node_online(&state, &p.node, "node.unavailable").await?;
-    let values = log_secrets(&p);
+    let instance = match p.instance_id {
+        Some(id) => db::instances::get(id).await?.map(|i| i.environment),
+        None => None,
+    };
+    let values = log_secrets(&p, instance.as_ref());
     if q.follow == Some(true) {
         if p.instance_id.is_some() {
             return Err(ApiError::conflict(
@@ -918,7 +923,7 @@ mod retired_tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let values = log_secrets(&p);
+        let values = log_secrets(&p, None);
         for v in [
             "older-secret",
             "first-secret",

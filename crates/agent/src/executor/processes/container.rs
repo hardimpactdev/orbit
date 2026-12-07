@@ -161,6 +161,17 @@ impl Files for Container {
         Ok(existed)
     }
 
+    fn remove_dir(&mut self, path: &Path) -> io::Result<bool> {
+        let out = self.must(&[
+            "sh",
+            "-c",
+            "[ ! -d \"$1\" ] || { rmdir -- \"$1\" && echo removed; }",
+            "sh",
+            path_text(path)?,
+        ])?;
+        Ok(out.trim() == "removed")
+    }
+
     fn copy_preserving(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         self.must(&[
             "cp",

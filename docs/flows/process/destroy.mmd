@@ -42,7 +42,7 @@ sequenceDiagram
     %%> - agent checks its results journal first so a resent order never runs twice
     alt systemd on node
       A->>N: Stop, disable, remove unit<br/>reload · reset-failed · remove env file
-      %%> Verifies the `X-Orbit-Process-ID` marker (`process.name_collision` if unmarked), disables and stops the unit, deletes the unit file and `/etc/orbit/processes/{id}.env`, reloads systemd, and clears failed state. Already absent units succeed with `removed: false`.
+      %%> Verifies the `X-Orbit-Process-ID` marker (`process.name_collision` if unmarked), disables and stops the unit, deletes the unit file and `/etc/orbit/processes/{id}/`, reloads systemd, and clears failed state. Already absent units succeed with `removed: false`.
     else docker on node
       A->>N: Remove labeled container<br/>remove parked · remove env file · keep volumes
       %%> Verifies `orbit.managed` and `orbit.process.id` labels, stops and removes the container and any parked rollback containers, removes the root-only env file, and keeps named volumes.

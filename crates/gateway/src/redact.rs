@@ -1,8 +1,8 @@
-//! Redacts a record's stored environment values out of log text.
+//! Redacts log text: first each stored environment value of the record, then the shared secret
+//! patterns. Every log answer the Gateway gives goes through [`log_text`].
 //!
-//! Ported from Orbit's PHP Gateway, `App\Domain\Logs\LogRedactor` (`valuesFor`,
-//! `replaceCovered`); the old Rust has no counterpart. The secret-pattern pass that follows it
-//! there comes with the shared redaction crate.
+//! Ported from Orbit's PHP Gateway, `App\Domain\Logs\LogRedactor` (`valuesFor`, `redact`,
+//! `replaceCovered`); the old Rust has no counterpart.
 
 use serde_json::{Map, Value};
 
@@ -43,10 +43,10 @@ const SETTING_KEYS: &[&str] = &[
     "MAIL_ENCRYPTION",
 ];
 
-/// The values to replace, longest first: each environment value of eight bytes or more,
-/// except the values of [`SETTING_KEYS`].
-pub fn values(environment: Option<&Map<String, Value>>) -> Vec<String> {
-    let mut values: Vec<String> = environment
+/// The values to replace, longest first: each value of the given environments of eight bytes
+/// or more, except the values of [`SETTING_KEYS`].
+pub fn values<'a>(environments: impl IntoIterator<Item = &'a Map<String, Value>>) -> Vec<String> {
+    let mut values: Vec<String> = environments
         .into_iter()
         .flatten()
         .filter(|(k, _)| !SETTING_KEYS.contains(&k.to_ascii_uppercase().as_str()))
@@ -60,10 +60,11 @@ pub fn values(environment: Option<&Map<String, Value>>) -> Vec<String> {
 }
 
 /// What every log answer goes through before it leaves the Gateway, as Orbit's `LogRedactor` does: the stored values,
-/// then the shared secret patterns (`orbit-redact`: URL credentials, bearer and Authorization values, secret-named
-/// keys, PEM blocks). The node does not redact a one-shot read.
+/// then the shared secret patterns for command output ([`orbit_redact::redact_credentials`]: URL credentials, bearer
+/// and Authorization values, secret-named keys such as `APP_KEY`, PEM blocks, 64-digit hex credentials, terminal
+/// escapes). The node does not redact a one-shot read.
 pub fn log_text(text: &str, values: &[String]) -> String {
-    orbit_redact::redact_text(&redact(text, values))
+    orbit_redact::redact_credentials(&redact(text, values))
 }
 
 /// Sanitizes a JSON value for Activity properties and other safe views: replaces values of sensitive keys (while
@@ -297,5 +298,51 @@ mod tests {
         );
         assert_eq!(out["[INVALID_PROPERTY_NAME]"], "[REDACTED]");
         assert!(out.get("bad\nkey").is_none());
+    }
+
+    /// Secrets the record does not store are still found by their shape.
+    #[test]
+    fn log_text_always_runs_the_secret_patterns() {
+        let log = "connect postgres://app:s3cretpass@db:5432/app\n\
+                   Authorization: Bearer abcdefghijklmnop\n\
+                   APP_KEY=base64:Zm9vYmFyYmF6cXV4\n\
+                   plain line";
+        let out = log_text(log, &[]);
+        for secret in ["s3cretpass", "abcdefghijklmnop", "Zm9vYmFyYmF6cXV4"] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+        assert!(out.contains("postgres://[REDACTED]@db:5432/app"), "{out}");
+        assert!(out.contains("plain line"));
+        let out = log_text("token is my-stored-value", &["my-stored-value".to_owned()]);
+        assert_eq!(out, "token is [REDACTED]");
+    }
+
+    #[test]
+    fn values_come_from_every_environment_given() {
+        let a = json!({"DB_PASSWORD": "hunter2hunter2", "APP_ENV": "production"});
+        let b = json!({"REVERB_APP_SECRET": "reverb-secret-1", "SAME": "hunter2hunter2"});
+        assert_eq!(
+            values([a.as_object().unwrap(), b.as_object().unwrap()]),
+            vec!["reverb-secret-1".to_owned(), "hunter2hunter2".to_owned()]
+        );
+    }
+
+    /// A real run: redacts the journal a real Process wrote (the agent's `real_systemd_process_env`
+    /// proof) with the values of its Instance `.env`. `ORBIT_PROOF_LOG` and `ORBIT_PROOF_ENV`
+    /// name the files.
+    #[test]
+    #[ignore = "reads the files of a real run"]
+    fn redact_a_real_journal() {
+        let log = std::fs::read_to_string(std::env::var("ORBIT_PROOF_LOG").unwrap()).unwrap();
+        let env: Map<String, Value> =
+            std::fs::read_to_string(std::env::var("ORBIT_PROOF_ENV").unwrap())
+                .unwrap()
+                .lines()
+                .filter_map(|l| l.split_once('='))
+                .map(|(k, v)| (k.to_owned(), Value::from(v)))
+                .collect();
+        let out = log_text(&log, &values([&env]));
+        println!("{out}");
+        assert!(!out.contains("pg-proof-pass"), "{out}");
     }
 }

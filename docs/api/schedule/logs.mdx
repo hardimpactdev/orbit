@@ -11,7 +11,7 @@ description: "Read the newest journal entries of a Schedule's runs."
 - **Execution**: Synchronous read; starts no Operation. Checks that the Schedule is `active` and its node is online (`503 schedule.node_unreachable` if offline), then sends a `schedule.logs` order over NATS JetStream (`orbit.agent.{node}.orders`, 30-second timeout, params sealed to the node's key) and waits for the receipt on `orbit.agent.{node}.receipts`. `orbit-agent` verifies the container and service unit ownership marker, then reads the newest journal entries in reverse order, cutting any entry at 256 KiB and stopping at 1 MiB.
 - **Query parameters** (unknown parameters are refused with `422 validation_failed`):
   - `lines`: optional integer from `1` to `1000` (default `100`).
-- **Redaction**: The Gateway replaces the Instance's `.env` secret values and the Schedule's `command` before returning `200 OK`.
+- **Redaction**: The Gateway replaces the Instance's `.env` secret values and the Schedule's `command`, then every secret the shared patterns find (URL credentials, bearer tokens, `KEY=value` secrets, PEM blocks), before returning `200 OK`.
 - **Response**: `{"data": {"id", "name", "lines", "output"}}`.
 - **Admission**: Only an `active` Schedule.
 

@@ -432,9 +432,9 @@ fn logs_answer(
             "the node answered without output and truncated",
         ));
     };
-    let mut values = redact::values(Some(environment));
+    let mut values = redact::values([environment]);
     values.push(s.command.clone());
-    let output = redact::redact(output, &values);
+    let output = redact::log_text(output, &values);
     Ok(
         json!({"id": s.id, "name": s.name, "lines": lines, "output": output, "truncated": truncated}),
     )

@@ -185,6 +185,18 @@ pub struct InstanceTarget {
     pub application: String,
 }
 
+/// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`
+/// and `ProcessTargetResolver` do: without a working directory it runs in `application`, and
+/// without an environment file it reads the application's `.env` (APP_URL, DB_*, REVERB_* and
+/// the rest), when that file exists. A production Instance's `application` is the same path in
+/// each release container.
+pub fn place_in_container(spec: &mut Map<String, Value>, application: &str) {
+    spec.entry("working_directory")
+        .or_insert_with(|| json!(application));
+    spec.entry("environment_file")
+        .or_insert_with(|| json!(format!("{application}/.env")));
+}
+
 /// One Process to install from a Project process.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Planned {
@@ -194,8 +206,7 @@ pub struct Planned {
 }
 
 /// The Project processes an Instance of `environment` gets, as Process specs placed in its
-/// container: without a working directory they run in `application` (Orbit's
-/// `ContainerProcesses::placed`). Docker Processes are not built yet, so a matching docker
+/// container ([`place_in_container`]). Docker Processes are not built yet, so a matching docker
 /// Project process refuses the whole install before anything changes.
 pub fn plan(
     definitions: &[ProjectProcess],
@@ -229,8 +240,7 @@ pub fn plan(
                         .map(|v| ((*k).to_owned(), v.clone()))
                 })
                 .collect();
-            spec.entry("working_directory")
-                .or_insert_with(|| json!(application));
+            place_in_container(&mut spec, application);
             Planned {
                 project_process_id: d.id.clone(),
                 name: d.name.clone(),
@@ -427,9 +437,31 @@ mod tests {
             planned[1].spec["working_directory"],
             json!("/srv/workspace/x")
         );
+        // Without its own environment file a Process reads the application's `.env`.
+        assert_eq!(
+            planned[1].spec["environment_file"],
+            json!("/srv/workspace/.env")
+        );
         let err = plan(&defs, "production", "/srv/workspace").unwrap_err();
         assert!(err.starts_with("process.target_unsupported"), "{err}");
         assert!(err.contains("prod-only"));
+    }
+
+    /// A production Instance's Processes read the release's application `.env` too.
+    #[test]
+    fn a_production_process_reads_the_application_env() {
+        let defs = [definition(
+            "worker",
+            &["production"],
+            json!({"runtime": "systemd", "command": ["/usr/local/bin/worker"]}),
+        )];
+        let planned = plan(&defs, "production", "/srv/workspace/app").unwrap();
+        assert_eq!(
+            Value::Object(planned[0].spec.clone()),
+            json!({"command": ["/usr/local/bin/worker"],
+                   "working_directory": "/srv/workspace/app",
+                   "environment_file": "/srv/workspace/app/.env"})
+        );
     }
 
     fn process(instance_id: Option<i64>) -> Process {

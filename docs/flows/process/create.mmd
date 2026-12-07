@@ -57,7 +57,7 @@ sequenceDiagram
       %%> - checks the account exists (`process.invalid`) and renders the unit with `X-Orbit-Process-ID={id}` (in a container: `www-data`, umask `0007`, container `PATH`)
       opt environment provided
         A->>N: Write root-only env file<br/>mode 0600
-        %%> Writes values to `/etc/orbit/processes/{id}.env` (mode `0600`) on the node or inside the container, never in the unit file.
+        %%> Writes values to `/etc/orbit/processes/{id}/{sha256}.env` (mode `0600`), named by its content, on the node or inside the container, never in the unit file. The unit names that file, so a changed environment is a new unit and the previous unit keeps its own file.
       end
       A->>N: Stage and verify candidate<br/>systemd-analyze verify
       %%> Checks unit ownership (`process.name_collision` if an unmarked unit exists) and validates the candidate (`process.candidate_invalid`).

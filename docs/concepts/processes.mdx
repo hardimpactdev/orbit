@@ -45,8 +45,8 @@ Updating a Docker Process replaces its container and discards the old container'
 `environment` is always a string-to-string map (up to 100 variables; keys match `[A-Za-z_][A-Za-z0-9_]*`; values are single-line strings up to 4,096 bytes), never a list of `NAME=VALUE` strings.
 
 - **Redaction everywhere:** API responses replace every `environment` value with `[REDACTED]`. Operation inputs omit environment values completely.
-- **Root-only environment files:** Managed private values are written to a root-only `0600` file under `/etc/orbit/processes/<id>.env` (never inline in `/etc/systemd/system` unit files or container command lines).
-- **Container units:** Instance systemd units set `HOME=/var/www`, `PATH` for the container runtime, and `NODE_USE_SYSTEM_CA=1`. When a template specifies `environment_file` (such as the Instance's `.env`), systemd loads it as an optional `EnvironmentFile=-...`.
+- **Root-only environment files:** Managed private values are written to a root-only `0600` file `/etc/orbit/processes/<id>/<sha256>.env`, named by its content, so a failed change rolls back to the previous unit with its previous values (never inline in `/etc/systemd/system` unit files or container command lines).
+- **Container units:** Instance systemd units set `HOME=/var/www`, `PATH` for the container runtime, and `NODE_USE_SYSTEM_CA=1`. Every Instance Process, in development and production, reads the application's `.env` by default (`environment_file`, loaded as an optional `EnvironmentFile=-...`), so it gets `APP_URL`, `DB_*` and `REVERB_*`.
 - **Retired secret redaction:** When `process:update` replaces or removes an environment value, the Gateway retains up to 100 replaced values internally so older log lines stay redacted after a secret rotates.
 
 ## Project processes

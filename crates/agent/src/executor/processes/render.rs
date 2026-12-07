@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use sha2::{Digest as _, Sha256};
+
 use super::unit::{ProcessError, invalid, unit_name};
 
 /// What a unit is rendered from. `environment` holds secrets: never log it.
@@ -47,14 +49,36 @@ pub struct Files {
     pub unit: String,
     pub content: String,
     /// `(path, content)` of the environment file, when the Process has environment values.
+    /// The file is named by its content's digest ([`environment_path`]), so a changed
+    /// environment is a new file and the unit that names it is a new unit.
     pub environment: Option<(String, String)>,
 }
 
 /// The restart policy when the Process names none.
 pub const DEFAULT_RESTART_POLICY: &str = "always";
 
-/// Renders the unit `<prefix>-process-<id>-<name>.service`. `environment_dir` holds one
-/// root-only file per Process, `<environment_dir>/<id>.env`.
+/// The folder of Process `id`'s environment files: `<environment_dir>/<id>`.
+pub fn environment_folder(environment_dir: &str, id: u64) -> String {
+    format!("{environment_dir}/{id}")
+}
+
+/// The environment file with `content`: `<environment_dir>/<id>/<sha256 of content>.env`.
+pub fn environment_path(environment_dir: &str, id: u64, content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    let mut name = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(name, "{byte:02x}");
+    }
+    format!("{}/{name}.env", environment_folder(environment_dir, id))
+}
+
+/// The first line of every environment file of Process `id`.
+pub fn environment_marker(id: u64) -> String {
+    format!("# Orbit Process {id}\n")
+}
+
+/// Renders the unit `<prefix>-process-<id>-<name>.service`. `environment_dir` holds the
+/// root-only environment files, one folder per Process ([`environment_path`]).
 pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files, ProcessError> {
     let unit = unit_name(prefix, spec.id, &spec.name)?;
     let bad = |check: &str| Err(invalid(check));
@@ -108,7 +132,7 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     let environment = if spec.environment.is_empty() {
         None
     } else {
-        let mut content = format!("# Orbit Process {}\n", spec.id);
+        let mut content = environment_marker(spec.id);
         for (name, value) in &spec.environment {
             if !environment_key(name) || value.contains(['\0', '\r', '\n']) {
                 return bad("environment names are identifiers and values have no line breaks");
@@ -119,7 +143,10 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
                 value.replace('\\', "\\\\").replace('"', "\\\"")
             );
         }
-        Some((format!("{environment_dir}/{}.env", spec.id), content))
+        Some((
+            environment_path(environment_dir, spec.id, &content),
+            content,
+        ))
     };
 
     let mut content = format!(
@@ -259,15 +286,22 @@ mod tests {
         let files = render(&spec(), "orbit", "/etc/orbit/processes").unwrap();
         assert_eq!(files.unit, "orbit-process-8-test-worker.service");
         let (path, env) = files.environment.expect("environment file");
-        assert_eq!(path, "/etc/orbit/processes/8.env");
         assert_eq!(env, "# Orbit Process 8\nDATA=\"a\\\"b\\\\c\"\n");
+        // The file is named by its content's digest.
+        let digest = path
+            .strip_prefix("/etc/orbit/processes/8/")
+            .and_then(|p| p.strip_suffix(".env"))
+            .expect("the Process's folder");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(path, environment_path("/etc/orbit/processes", 8, &env));
         assert_eq!(
-            files.content,
+            files.content.replace(digest, "DIGEST"),
             "[Unit]\nDescription=Orbit process test-worker\nX-Orbit-Process-ID=8\n\
              After=network-online.target\nWants=network-online.target\n\
              RequiresMountsFor=/srv/work\\x20directory\n\n\
              [Service]\nType=simple\nUser=orbit\nWorkingDirectory=/srv/work\\x20directory\n\
-             EnvironmentFile=/etc/orbit/processes/8.env\n\
+             EnvironmentFile=/etc/orbit/processes/8/DIGEST.env\n\
              ExecStart=\"/bin/echo\" \"$$literal%%\"\nRestart=always\nRestartSec=2\n\n\
              [Install]\nWantedBy=multi-user.target\n"
         );
@@ -310,8 +344,11 @@ mod tests {
             path: "/opt/php/bin:/usr/bin:/bin".into(),
         };
         let files = render(&s, "orbit", "/etc/orbit/processes").unwrap();
+        let (path, env) = files.environment.clone().unwrap();
         assert_eq!(
-            files.content,
+            files
+                .content
+                .replace(&path, "/etc/orbit/processes/8/DIGEST.env"),
             "[Unit]\nDescription=Orbit process test-worker\nX-Orbit-Process-ID=8\n\
              After=network.target\n\n\
              [Service]\nType=simple\nUser=www-data\nGroup=www-data\nUMask=0007\n\
@@ -319,15 +356,27 @@ mod tests {
              Environment=HOME=/var/www\nEnvironment=PATH=/opt/php/bin:/usr/bin:/bin\n\
              Environment=NODE_USE_SYSTEM_CA=1\n\
              EnvironmentFile=-/srv/workspace/.env\n\
-             EnvironmentFile=/etc/orbit/processes/8.env\n\
+             EnvironmentFile=/etc/orbit/processes/8/DIGEST.env\n\
              ExecStart=\"/opt/php/bin/php\" \"artisan\" \"queue:work\"\nRestart=always\nRestartSec=2\n\n\
              [Install]\nWantedBy=multi-user.target\n"
         );
         // The values stay in the root-only file, as on the node.
-        let (path, env) = files.environment.unwrap();
-        assert_eq!(path, "/etc/orbit/processes/8.env");
+        assert!(path.starts_with("/etc/orbit/processes/8/"));
         assert!(env.contains("DATA="));
         assert!(!files.content.contains("a\"b"));
+    }
+
+    /// A changed environment is a new file, and so a new unit; the same values are the same file.
+    #[test]
+    fn a_changed_environment_names_a_new_file() {
+        let first = render(&spec(), "orbit", "/e").unwrap();
+        let again = render(&spec(), "orbit", "/e").unwrap();
+        assert_eq!(first, again);
+        let mut s = spec();
+        s.environment.insert("DATA".into(), "other".into());
+        let changed = render(&s, "orbit", "/e").unwrap();
+        assert_ne!(first.environment.unwrap().0, changed.environment.unwrap().0);
+        assert_ne!(first.content, changed.content);
     }
 
     #[test]

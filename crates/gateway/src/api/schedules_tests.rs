@@ -467,4 +467,11 @@ async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Appli
     );
     let missing = json!({"unit": "u", "output": ""});
     assert!(super::logs_answer(&sch, &env, 5, &missing).is_err());
+    // Secrets the Gateway does not store are redacted by their shape.
+    let out = json!({"unit": "u", "truncated": false,
+                     "output": "connecting to postgres://app:dsn-password@db/app\nAuthorization: Bearer abcdefghijklmnopq\n"});
+    let text = super::logs_answer(&sch, &env, 5, &out).unwrap()["output"].clone();
+    let text = text.as_str().unwrap();
+    assert!(!text.contains("dsn-password"), "{text}");
+    assert!(!text.contains("abcdefghijklmnopq"), "{text}");
 }

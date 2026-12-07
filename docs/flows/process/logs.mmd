@@ -38,7 +38,7 @@ sequenceDiagram
       A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Redact stored and retired secrets<br/>environment (8+ bytes) · shared patterns
       %%> Security:
-      %%> - replaces stored and retired environment values of 8+ bytes (excluding common Laravel setting keys) and shared secret patterns with `[REDACTED]`
+      %%> - replaces stored and retired environment values of 8+ bytes, and for an Instance Process its Instance's `.env` values (excluding common Laravel setting keys), and shared secret patterns with `[REDACTED]`
       GW-->>C: 200 OK<br/>id · name · lines · logs
     else agent error or timeout
       A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
