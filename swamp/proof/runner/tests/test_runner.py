@@ -72,7 +72,7 @@ class FakeFleet:
 class CasesValidationTest(unittest.TestCase):
     def test_all_cases_files_load_and_plan(self):
         cases_files = sorted(PROOF_ROOT.glob('*/*.cases.yaml'))
-        self.assertGreaterEqual(len(cases_files), 8, 'expected all Slice 4 cases files')
+        self.assertGreaterEqual(len(cases_files), 10, 'expected all Slice 4 cases files')
         commands = set()
         for path in cases_files:
             loaded = spec_module.load(path, PROOF_ROOT / 'batches.yaml')
@@ -82,7 +82,7 @@ class CasesValidationTest(unittest.TestCase):
             defs, _ = selection.definitions(path.read_text(), (PROOF_ROOT / 'batches.yaml').read_text())
             self.assertEqual(len(defs), len(loaded.cases))
             commands.add(loaded.command)
-        for expected in ('mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token', 'node:access:add', 'instance:setup', 'project:source'):
+        for expected in ('mcp:tools', 'conn:environment:session', 'env:update', 'env:sync', 'github:token', 'node:access:add', 'node:access:remove', 'instance:setup', 'project:source', 'project:detect'):
             self.assertIn(expected, commands)
 
     def test_yaml_12_on_key_not_boolean(self):

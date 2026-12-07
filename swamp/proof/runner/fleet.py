@@ -343,10 +343,15 @@ class Fleet:
         if name not in self.nodes:
             raise FleetError(f'enroll_node: unknown node {name}')
         existing = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
-        data = (existing.get('body') or {}).get('data') if isinstance(existing.get('body'), dict) else None
-        if existing['status'] == 200 and isinstance(data, dict) and data.get('online'):
-            return data
         if existing['status'] == 200:
+            # An already-joined node in the base snapshot needs a few seconds after restore to heartbeat.
+            wait_until = time.monotonic() + 25
+            while time.monotonic() < wait_until:
+                data = (existing.get('body') or {}).get('data') if isinstance(existing.get('body'), dict) else None
+                if isinstance(data, dict) and data.get('online'):
+                    return data
+                time.sleep(1.0)
+                existing = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
             rem = self.api({'method': 'DELETE', 'path': f'/api/v1/nodes/{name}', 'follow': 'data.id', 'seconds': 120})
             if rem['status'] not in (200, 202, 204, 404):
                 raise FleetError(f'node:remove {name} returned HTTP {rem["status"]}: {rem.get("body")}')
