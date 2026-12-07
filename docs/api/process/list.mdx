@@ -18,7 +18,7 @@ Use `process:list` to see an owner's Processes with what Orbit intends for each 
 
 ## Response
 
-Processes come ordered by ID. Each has:
+Processes come ordered by ID, with `meta.next_cursor` (`null` on the last page). Each has:
 
 | Field | Description |
 | --- | --- |
@@ -28,7 +28,8 @@ Processes come ordered by ID. Each has:
 | `desired_state` | `running` or `stopped`. |
 | `status` | `creating`, `active`, or `failed`. |
 | `runtime_status` | The unit state from the last action, such as `active` or `inactive`, or `null`. |
-| `runtime_config` | The stored command, working directory, environment, restart policy, mount paths, and user. Environment values are always `[REDACTED]`. |
+| `runtime_config` | The stored `command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, and `user`. Environment values are always `[REDACTED]`. |
+| `created_at`, `updated_at` | Timestamps for the Process record. |
 
 ## Flow
 
@@ -36,6 +37,7 @@ Processes come ordered by ID. Each has:
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and query validation (`404 not_found`, `422 validation_failed`, `500 internal`).
+- Added cursor pagination (`limit`, `cursor`, `meta.next_cursor`) and omitted `cpu` and `memory_bytes` fields.
 - Removed the PHP and Rust handler contrast and used plain `orbit-gateway` naming.
 - Noted `[REDACTED]` environment secret redaction and inclusion of units installed by `process.install_instance_definitions`.
 </Accordion>

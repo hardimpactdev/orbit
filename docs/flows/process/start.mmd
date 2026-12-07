@@ -9,68 +9,56 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance · node
+  participant N as Target node<br/>Instance container · node
   C->>GW: process:start<br/>POST /api/v1/processes/{process}/start
   %%> Request:
   %%> - `POST /api/v1/processes/{process}/start` with the numeric Process ID from `process:list`
   %%> - MCP: `tools/call process-start`
-  Note over GW: Validate, record the Operation<br/>Process: provisioning · process.start
+  Note over GW: Validate and record Operation<br/>process.start · record unchanged
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and positive integer `process` (`422 validation_failed`)
   %%> - the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
   %%> Result:
-  %%> - starts a `process.start` Operation as `running`; `desired_state` does not change yet
-  %%> - nothing has happened on the node yet
+  %%> - starts a `process.start` Operation as `running`; Process `status` and `desired_state` do not change yet
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    GW->>A: Send start action<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends a signed `process.start` action over NATS to `orbit-agent` on the Process's node
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    opt dev preset Process
-      A->>N: Publish dev preset<br/>development route
+    GW->>A: Publish process.start order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online and publishes a `process.start` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
+    alt node Process
+      A->>N: Enable and start unit<br/>systemctl enable --now
+      %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then enables and starts the unit.
+    else Instance Process
+      A->>N: Enable and start in container<br/>Incus exec · systemctl enable --now
+      %%> Verifies the container exists (`process.target_unavailable`) and the unit carries the marker, then enables and starts it inside the container.
     end
-    alt systemd
-      A->>N: Start the Process<br/>apply running state
-      A->>N: Check the unit<br/>verify active
-    else Docker
-      A->>N: Start the container<br/>pinned container ID
-      A->>N: Check the container<br/>verify running
-    else Instance container
-      A->>N: Start unit in container<br/>check readiness
-      %%> What it does:
-      %%> - starts the managed service unit inside the Instance container and verifies readiness
-      %%> - a stopped Instance container fails the start
-    end
-    opt dev preset Process
-      A->>N: Check listener and mark awake
-    end
-    A->>N: Verify the state<br/>confirm active
-    alt Process active
-      N-->>A: active
-      %%> Returns:
-      %%> - the Process is active
-      A-->>GW: ActionResult reply<br/>status: ok
+    A->>N: Read unit state<br/>systemctl is-active
+    alt start succeeds
+      N-->>A: unit state (e.g. active)
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>desired_state: running · succeeded
       %%> Result:
-      %%> - sets Process `desired_state` to `running` and status to `active`
-      %%> - marks `process.start` as `succeeded` with the observed state
-    else start or verify fails
+      %%> - keeps Process `status`, sets `desired_state` to `running` and `runtime_status` to the reported state
+      %%> - marks `process.start` as `succeeded`
+    else node offline, start fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - the unit is missing, fails to start, or the observed state does not match
-      A--xGW: ActionResult error or timeout
-      Note over GW: Mark Process failed<br/>status: failed · rerun after fix
+      %%> - container missing (`process.target_unavailable`), unit missing (`process.not_found`), unmarked unit (`process.name_collision`), or `systemctl` fails (`process.start_failed`)
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Mark Operation failed<br/>Process record unchanged
       %%> Result:
-      %%> - marks the Process failed; `desired_state` does not change
-      %%> - marks `process.start` as `failed`; there is no rollback
+      %%> - Process `status`, `desired_state`, and `runtime_status` stay as they were
+      %%> - marks `process.start` as `failed`
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

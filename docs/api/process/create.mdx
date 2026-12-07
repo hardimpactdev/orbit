@@ -17,34 +17,37 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 
 ## Request body
 
+Duplicate JSON object keys and unsupported keys are refused (`422 validation_failed`).
+
 | Field | Required | Description |
 | --- | --- | --- |
 | `target_type` | yes | `node` or `instance`. |
 | `target_id` | yes | The node name, or the numeric Instance ID. |
 | `name` | yes | 1 to 63 lowercase letters, digits, or inner hyphens. Unique per owner. |
-| `runtime` | yes | `systemd`. Docker Processes are not supported yet and answer `422 process.target_unsupported`. |
-| `command` | yes | 1 to 64 argument strings without line breaks, starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. |
-| `working_directory` | no | Absolute path without `..` segments. Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. |
-| `environment` | no | Up to 100 variables. Orbit writes them to a root-only file (mode `0600`) on the node or in the container, never into the unit, and redacts them in every answer and in logs. |
+| `runtime` | yes | `systemd`. Docker Processes are not built yet and answer `422 process.target_unsupported`. |
+| `command` | yes | 1 to 64 argument strings (at most 4096 characters each, without line breaks or NUL bytes), starting with an absolute path. For an Instance, the first argument may be a program name such as `php`, which resolves to the node's PHP build or the container's `PATH`. |
+| `working_directory` | no | Absolute path without `..` segments, line breaks, or NUL bytes (at most 4096 characters). Defaults to the home folder of the unit's account on a node, and to the application folder (such as `/srv/workspace`) in an Instance. |
+| `environment` | no | Up to 100 variables (valid identifier names; values at most 4096 characters without line breaks or NUL bytes). Orbit stores them encrypted at rest, writes them to a root-only file (mode `0600`) on the node or in the container, never puts them in the unit file, and redacts them in every answer and in logs. Sealed credentials over NATS and NATS authentication are being built. |
 | `restart_policy` | no | `never`, `on-failure`, `always` (default), or `unless-stopped` (same as `always`). |
 | `required_mount_paths` | no | Up to 64 unique canonical absolute paths the unit waits for (`RequiresMountsFor`). |
-| `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account. Refused for an Instance, whose Processes run as the app account `www-data`. |
+| `user` | no | Existing non-root account the unit runs as. Defaults to the agent's account on a node. Refused for an Instance, whose Processes run as `www-data`. |
 | `start` | no | `true` (default) starts and enables the unit. `false` installs it stopped and disabled. |
 
 `image`, `ports`, and `volumes` belong to Docker Processes and are refused for `systemd`.
 
 ## Processes in an Instance container
 
-An Instance's Process runs inside the Instance's container, with the same unit checks, root-only environment file, and redaction as on a node. Its unit runs as `www-data` in group `www-data` with umask `0007`, home `/var/www`, and the container's `PATH`, as the web server does. Its unit name, `orbit-process-<id>-<name>.service`, comes from the Process record, so a copy of an Instance never shares a unit with its default. [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:restart`](/api/process/restart), [`process:logs`](/api/process/logs), and [`process:destroy`](/api/process/destroy) act in the same container. If the container does not exist, the Operation fails with `process.target_unavailable`.
+An Instance's Process runs inside the Instance's container, with the same unit checks, root-only `0600` environment file, and redaction as on a node. Its unit runs as `www-data` in group `www-data` with umask `0007`, home `/var/www`, and the container's `PATH`, as the web server does. Its unit name, `orbit-process-<id>-<name>.service`, comes from the Process record, so a copy of an Instance never shares a unit with its default. [`process:start`](/api/process/start), [`process:stop`](/api/process/stop), [`process:restart`](/api/process/restart), [`process:logs`](/api/process/logs), and [`process:destroy`](/api/process/destroy) act in the same container. If the container does not exist on the node, the Operation fails with `process.target_unavailable`.
 
 ## What happens
 
-1. The Gateway validates the body, checks that the owner exists and has no Process with this name, and records the Process as `creating`. A Process of an Instance carries its `instance_id`.
-2. It starts a `process.create` Operation and answers `202 Accepted`. The Operation input holds the Process ID (`input.process`) but no environment values.
-3. The node's `orbit-agent` renders the unit (in the Instance's container for an Instance), writes a candidate, and verifies it with `systemd-analyze verify`. It then publishes the unit, reloads systemd, and sets the desired state. If the unit does not start, the agent removes it again.
-4. On success the Process becomes `active` and its `runtime_status` shows the unit state. On failure it becomes `failed`; [`process:destroy`](/api/process/destroy) removes it.
+1. The Gateway validates the body, checks that the owner exists and has no Process with this name, and records the Process as `creating` with `desired_state` set to `running` (or `stopped` when `start` is `false`). For an Instance, it defaults `working_directory` to the application folder.
+2. It records a `process.create` Operation and answers `202 Accepted`. The Operation input holds the Process ID (`input.process`), `name`, `target_type`, `target_id`, and `start`, with no environment values.
+3. The Gateway checks that the target node is online and publishes a `process.create` order on NATS JetStream (`orbit.agent.{node}.orders`).
+4. The node's `orbit-agent` pulls the order, checks its results journal so a resent order never runs twice, checks the unit account exists, renders the unit (in the Instance's container for an Instance), writes any root-only `0600` environment file, stages and verifies a candidate with `systemd-analyze verify`, publishes the unit, reloads systemd, and sets the desired state. If activation fails, the agent restores the previous unit or removes the new one.
+5. The agent records the outcome in its results journal and publishes a receipt on `orbit.agent.{node}.receipts`. On success the Process becomes `active` with the reported `runtime_status`. On failure it becomes `failed`; [`process:destroy`](/api/process/destroy) removes it.
 
-The agent never touches a unit that lacks the Process's `X-Orbit-Process-ID` marker. If the unit's account does not exist on the node or in the container, the Operation fails with `process.invalid`.
+The agent never touches a unit that lacks the Process's `X-Orbit-Process-ID` marker (`process.name_collision`). If the unit's account does not exist on the node or in the container, the Operation fails with `process.invalid`.
 
 Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
@@ -54,20 +57,26 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, ssh, and `cfgmgmt` steps with a signed `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
-- Added the admission refusal branch (`401`, `404`, `409`, `422`), split `systemd` and `docker` with `alt`, and removed Gateway scheduler/Horizon and CLI flag syntax.
+- Replaced Swamp, ssh, and `cfgmgmt` steps with a whole-action `process.create` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Removed the Docker execution branch (Docker Processes answer `422 process.target_unsupported` at admission), removed `preset` and `keep_alive` create fields, defaulted `start` to `true`, and aligned admission error codes (`401`, `404`, `409 process.name_taken`, `422`).
 </Accordion>
 
 ### process.install_instance_definitions
 
-[`instance:create`](/api/instance/create) runs `process.install_instance_definitions` as one of its phases. It creates one Process record per [Project process](/concepts/processes#project-processes) whose environments include `development`, in name order. A Project process without a working directory runs in the application folder. The node's `orbit-agent` then removes every other Process unit in the container, such as the ones a copy brings from its default's seed, and installs each Process stopped. `instance.start` starts them right after, and each becomes `running`. A rerun keeps the records it made, and a matching Docker Project process refuses the whole install before anything changes. If the install fails, every Process it recorded is `failed` and the Instance create fails.
+[`instance:create`](/api/instance/create) installs an Instance's Project processes by running `process.install_instance_definitions` as one of its phases, after setup steps and before `instance.start`.
+
+1. The Gateway selects the Project's [Project processes](/concepts/processes#project-processes) whose `environments` include `development`, in name order. If any matching Project process uses `docker`, the whole install is refused with `process.target_unsupported` before anything changes.
+2. It records one Process per matching Project process for the Instance, with `desired_state: "stopped"` and `working_directory` defaulted to the application folder when omitted. A rerun keeps the records it already made for the same Project process.
+3. The Gateway publishes one `process.install_instance_definitions` order on `orbit.agent.{node}.orders`.
+4. Inside the Instance's container, `orbit-agent` removes every other Orbit-marked Process unit and its environment file (such as units a copy brings from its default's seed), leaving unmarked units alone, and installs each listed Process stopped and disabled.
+5. On the receipt (`orbit.agent.{node}.receipts`), each installed Process becomes `active` with `desired_state: "stopped"`. `instance.start` starts them right after and sets each one's `desired_state` to `running`. On failure, every Process recorded by the phase becomes `failed` and the Instance create fails.
 
 <div className="flow-at" data-chart="process/install-instance-definitions"></div>
 
 <Accordion title="Changes from Orbit">
 - Adapted from Orbit's `schedule.install_instance_definitions` chart (no dedicated `process.install_instance_definitions` chart existed).
-- Replaced Swamp and `cfgmgmt` steps with an `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
-- Replaced Schedule copies and timers with installing an Instance's Project processes (`development` on `app-dev`, `production` on `app-prod`).
+- Replaced Swamp and `cfgmgmt` steps with a whole-action `process.install_instance_definitions` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`).
+- Documented installing `development` Project processes into an Instance container (production Instances and Docker Processes are not built yet).
 </Accordion>
 
 ## Error codes
@@ -77,6 +86,6 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The target node or Instance does not exist. |
 | `409` | `process.name_taken` | Another Process of this owner already uses this name. |
-| `422` | `validation_failed` | One or more body fields are invalid. |
+| `422` | `validation_failed` | Body is not a JSON object, has duplicate or unsupported keys, or one or more fields are invalid. |
 | `422` | `process.target_unsupported` | The runtime is `docker`. |
 | `500` | `internal` | Internal database error. |

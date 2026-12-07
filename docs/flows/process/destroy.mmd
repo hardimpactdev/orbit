@@ -9,63 +9,54 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance · node
+  participant N as Target node<br/>Instance container · node
   C->>GW: process:destroy<br/>DELETE /api/v1/processes/{process}
   %%> Request:
-  %%> - `DELETE /api/v1/processes/{process}` with optional `instance_id` (required when destroying a container Instance Process to confirm the target)
+  %%> - `DELETE /api/v1/processes/{process}` with optional `{"instance_id": n}` (required to confirm an Instance's Process; refused for a node's Process)
   %%> - MCP: `tools/call process-destroy`
-  Note over GW: Validate, record the Operation<br/>Process: removing · process.destroy
+  Note over GW: Validate and record Operation<br/>process.destroy · record stays
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid body (`422 validation_failed`)
-  %%> - Process exists (`404 not_found`), matches `instance_id` when required (`409 process.instance_mismatch`), is not owned by a managed database server (`409 process.required_by_database_server`), and is not held by another Operation (`409 operation.target_busy`)
+  %%> - valid bearer token (`401 unauthorized`), positive integer `process`, and valid body (`422 validation_failed`, including missing `instance_id` for an Instance Process)
+  %%> - Process exists (`404 not_found`), `instance_id` matches owner (`409 process.instance_mismatch`), and no other Operation holds it (`409 operation.target_busy`)
   %%> Result:
-  %%> - marks the Process `removing`; the record stays until the node removal succeeds
-  %%> - starts a `process.destroy` Operation as `running`
+  %%> - records a `process.destroy` Operation as `running`; the Process record stays unchanged until node removal succeeds
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    GW->>A: Send destroy action<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends a signed `process.destroy` action over NATS to `orbit-agent` on the Process's node
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    alt systemd
-      A->>N: Disable, stop, and remove unit<br/>reload · clear failed cache
-      %%> Disables and stops the unit, removes its unit file, reloads the service manager, and clears failed state only once the unit and boot link are absent and no PID or pending job remains.
-      A->>N: Check unit removal<br/>verify absent
-    else Docker
-      A->>N: Pin and remove container<br/>keep named volumes
-      %%> Checks the pinned container ID and owner labels, removes the container, and keeps named data volumes.
-      A->>N: Check container removal<br/>verify absent
-    else Instance container
-      A->>N: Remove unit in container<br/>unit and process folder
-      %%> What it does:
-      %%> - disables and stops the unit inside the Instance container, removes its unit file and process folder, reloads the service manager, and verifies the unit is gone
-      %%> - a stopped container fails the run; the record stays
+    GW->>A: Publish process.destroy order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online and publishes a `process.destroy` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
+    alt node Process
+      A->>N: Stop, disable, remove unit<br/>reload · remove env file
+      %%> Verifies the `X-Orbit-Process-ID` marker (`process.name_collision` if unmarked), disables and stops the unit, deletes the unit file and `/etc/orbit/processes/{id}.env`, reloads systemd, and clears failed state. Already absent units succeed with `removed: false`.
+    else Instance Process
+      A->>N: Remove unit in container<br/>Incus exec · remove env file
+      %%> Verifies the container exists (`process.target_unavailable`), then runs the same unit and `0600` environment file removal inside the container.
     end
-    opt managed environment
-      A->>N: Prune environment files<br/>Orbit-managed files only
-    end
-    A->>N: Verify it is gone<br/>runtime and boot state absent
-    %%> Asserts the unit or container and its runtime and boot state are gone; data volumes remain.
-    alt all removed
-      N-->>A: unit or container gone
-      A-->>GW: ActionResult reply<br/>status: ok
+    alt removal succeeds
+      N-->>A: unit and env file gone
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Delete the record<br/>Process removed · succeeded
       %%> Result:
-      %%> - deletes the Process record and stored environment secrets from the Gateway database
-      %%> - marks `process.destroy` as `succeeded`
-    else a step fails
+      %%> - deletes the Process record and its encrypted spec from the Gateway database
+      %%> - marks `process.destroy` as `succeeded` (`unit`, `removed`)
+    else node offline, removal fails, or timeout
       N--xA: Step failed
-      A--xGW: ActionResult error or timeout
-      Note over GW: Keep the record, failed<br/>status: failed · repeat destroy
+      %%> When:
+      %%> - container missing (`process.target_unavailable`), unmarked unit (`process.name_collision`), or removal fails (`process.remove_failed`)
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Keep the record<br/>Operation failed · repeat destroy
       %%> Result:
-      %%> - keeps the Process record marked with the error; repeat `process:destroy` to converge
+      %%> - keeps the Process record unchanged and marks `process.destroy` as `failed`
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

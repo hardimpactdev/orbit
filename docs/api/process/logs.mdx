@@ -11,9 +11,11 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 - **Query parameters**: `lines`, 1 to 1000 (default 100): how many journal entries to read.
 - **Execution**:
-  1. The Gateway looks up the Process and asks the `orbit-agent` on its node for the unit's newest entries.
-  2. The agent reads them from the journal, newest first. It cuts any entry at 256 KiB, marked `[orbit] message cut at 256 KiB`, and stops after 1 MiB in all.
-  3. The Gateway replaces each stored environment value of 8 or more bytes with `[REDACTED]`, except values of common Laravel setting keys such as `APP_ENV`, then answers `200 OK` with `id`, `name`, `lines`, and `logs`.
+  1. The Gateway validates `process` and `lines`, looks up the Process, and checks that its node is online (`503 node.unavailable` if offline).
+  2. It publishes a `process.logs` order on NATS JetStream (`orbit.agent.{node}.orders`) with a 30-second timeout and waits for the receipt on `orbit.agent.{node}.receipts`. For an Instance's Process, the order carries its `instance_id` so the agent reads the journal inside the Instance's container.
+  3. The agent verifies the unit carries the Process's `X-Orbit-Process-ID` marker (`process.not_found` if absent, `process.target_unavailable` if the container is missing), reads the newest entries from the journal in reverse order, cuts any entry at 256 KiB (marked `[orbit] message cut at 256 KiB`), and stops after 1 MiB in all.
+  4. If the agent reports an error or the order times out, the Gateway answers `502 process.logs_failed`.
+  5. The Gateway replaces each stored environment value of 8 or more bytes with `[REDACTED]`, except values of common Laravel setting keys such as `APP_ENV`, then answers `200 OK` with `id`, `name`, `lines`, and `logs`.
 
 ## Flow
 
@@ -21,8 +23,8 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced direct SSH journal reads with a synchronous `orbit-agent` log-read action over NATS (`orbit.agent.{node}.action`) and omitted the `--follow` Reverb streaming branch, which is not part of `process:logs` here.
-- Added the refusal and error branches (`401`, `404`, `422`, `500`) and secret redaction step to match `process:logs`.
+- Replaced direct SSH journal reads with a `process.logs` order over NATS JetStream (`orbit.agent.{node}.orders`) and receipt (`orbit.agent.{node}.receipts`); NATS authentication is being built. Omitted the `--follow` Reverb streaming branch, which is not part of `process:logs` here.
+- Aligned error responses (`401`, `404`, `422`, `502 process.logs_failed`, `503 node.unavailable`, `500`) and secret redaction with the built handler.
 </Accordion>
 
 ## Error codes
@@ -32,6 +34,6 @@ Use `process:logs` to read what a Process wrote recently without SSH access to i
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Process has this ID. |
 | `422` | `validation_failed` | `lines` is outside 1 to 1000, or the path is invalid. |
-| `502` | `process.logs_failed` | The agent could not read the logs, such as when the Process has no unit. |
+| `502` | `process.logs_failed` | The agent could not read the logs (such as `process.not_found` or `process.target_unavailable`) or timed out. |
 | `503` | `node.unavailable` | The Process's node is offline or not connected. |
 | `500` | `internal` | Internal database error. |

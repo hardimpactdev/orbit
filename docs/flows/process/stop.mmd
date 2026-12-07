@@ -9,63 +9,56 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance · node
+  participant N as Target node<br/>Instance container · node
   C->>GW: process:stop<br/>POST /api/v1/processes/{process}/stop
   %%> Request:
   %%> - `POST /api/v1/processes/{process}/stop` with the numeric Process ID from `process:list`
   %%> - MCP: `tools/call process-stop`
-  Note over GW: Validate, record the Operation<br/>Process: provisioning · process.stop
+  Note over GW: Validate and record Operation<br/>process.stop · record unchanged
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
-  %%> - the Process exists (`404 not_found`), is not held by another Operation (`409 operation.target_busy`), and is not required by an attached Instance service (`409 process.node_service_endpoint_in_use`)
+  %%> - valid bearer token (`401 unauthorized`) and positive integer `process` (`422 validation_failed`)
+  %%> - the Process exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
   %%> Result:
-  %%> - starts a `process.stop` Operation as `running`; `desired_state` does not change yet
-  %%> - nothing has happened on the node yet
+  %%> - starts a `process.stop` Operation as `running`; Process `status` and `desired_state` do not change yet
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Failure:
     %%> - records nothing and changes no node
   else admitted
-    GW->>A: Send stop action<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - sends a signed `process.stop` action over NATS to `orbit-agent` on the Process's node
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> What you get:
     %%> - the Operation ID and poll hint at once
     %%> Next:
     %%> - follow the Operation with `operation:show`
-    alt systemd
-      A->>N: Stop the Process<br/>apply stopped state
-      %%> Also cancels an activating unit.
-      A->>N: Check the unit<br/>verify inactive
-    else Docker
-      A->>N: Stop the container<br/>pinned container ID
-      A->>N: Check the container<br/>verify exited
-    else Instance container
-      A->>N: Stop unit in container<br/>check state
-      %%> What it does:
-      %%> - stops the managed service unit inside the Instance container and checks its state
-      %%> - a stopped Instance container fails the stop
+    GW->>A: Publish process.stop order<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - checks the node is online and publishes a `process.stop` order on NATS JetStream (with `instance_id` for an Instance Process)
+    %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication is being built
+    alt node Process
+      A->>N: Disable and stop unit<br/>systemctl disable --now
+      %%> Verifies the `X-Orbit-Process-ID` marker (`process.not_found` if missing, `process.name_collision` if unmarked), then stops and disables the unit.
+    else Instance Process
+      A->>N: Disable and stop in container<br/>Incus exec · systemctl disable --now
+      %%> Verifies the container exists (`process.target_unavailable`) and the unit carries the marker, then stops and disables it inside the container.
     end
-    A->>N: Verify the state<br/>confirm inactive
-    alt Process inactive
-      N-->>A: inactive
-      %%> Returns:
-      %%> - the Process is inactive
-      A-->>GW: ActionResult reply<br/>status: ok
+    A->>N: Read unit state<br/>systemctl is-active
+    alt stop succeeds
+      N-->>A: unit state (e.g. inactive)
+      Note over A: Record in results journal<br/>ack order after receipt stored
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
       Note over GW: Record result<br/>desired_state: stopped · succeeded
       %%> Result:
-      %%> - sets Process `desired_state` to `stopped` and status to `active`
-      %%> - marks `process.stop` as `succeeded` with the observed state
-    else stop or verify fails
+      %%> - keeps Process `status`, sets `desired_state` to `stopped` and `runtime_status` to the reported state
+      %%> - marks `process.stop` as `succeeded`
+    else node offline, stop fails, or timeout
       N--xA: Step failed
       %%> When:
-      %%> - the unit is missing, fails to stop, or the observed state does not match
-      A--xGW: ActionResult error or timeout
-      Note over GW: Mark Process failed<br/>status: failed · rerun after fix
+      %%> - container missing (`process.target_unavailable`), unit missing (`process.not_found`), unmarked unit (`process.name_collision`), or `systemctl` fails (`process.stop_failed`)
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      Note over GW: Mark Operation failed<br/>Process record unchanged
       %%> Result:
-      %%> - marks the Process failed; `desired_state` does not change
-      %%> - marks `process.stop` as `failed`; there is no rollback
+      %%> - Process `status`, `desired_state`, and `runtime_status` stay as they were
+      %%> - marks `process.stop` as `failed`
     end
     loop every 2 s until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

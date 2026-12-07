@@ -10,26 +10,26 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: List Processes<br/>GET /api/v1/processes
   %%> Request:
-  %%> - `GET /api/v1/processes`, query parameters `target_type` (`instance` or `node`) and `target_id`
+  %%> - `GET /api/v1/processes`, query parameters `target_type` (`instance` or `node`), `target_id`, and optional `limit` (1 to 200, default 50) and `cursor`
   %%> - MCP: `tools/call process-list`
-  Note over G: Check bearer token and query<br/>token · target_type · target_id
+  Note over G: Check bearer token and query<br/>token · target · limit · cursor
   %%> Guards:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`)
-  %%> - validates `target_type` and `target_id` (`422 validation_failed`)
+  %%> - validates `target_type`, `target_id`, `limit`, and `cursor` (`422 validation_failed`)
   alt allowed
     G->>D: Read the records<br/>processes
     %%> What it does:
     %%> - checks the requested Instance or node exists (`404 not_found`)
-    %%> - reads each Process with `desired_state`, lifecycle `status`, observed `runtime_status`, `cpu`, `memory_bytes`, and `runtime_config` (including units installed by `process.install_instance_definitions`)
+    %%> - reads each Process ordered by ID with `desired_state`, lifecycle `status`, observed `runtime_status`, `runtime_config`, `created_at`, and `updated_at` (including units installed by `process.install_instance_definitions`)
     %%> - redacts every value inside `runtime_config.environment` as `[REDACTED]`
     %%> Not included:
-    %%> - no node contact, no Operation, no NATS action
-    G-->>C: 200 Processes<br/>data[]
+    %%> - no node contact, no Operation, no NATS order
+    G-->>C: 200 Processes<br/>data[] · meta.next_cursor
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
     %%> - `401 unauthorized`: missing or invalid bearer token
     %%> - `404 not_found`: the requested Instance or node does not exist
-    %%> - `422 validation_failed`: `target_type` or `target_id` is missing or invalid
+    %%> - `422 validation_failed`: `target_type`, `target_id`, `limit`, or `cursor` is missing or invalid
     %%> - `500 internal`: internal database error
   end

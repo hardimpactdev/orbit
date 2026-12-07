@@ -8,9 +8,10 @@ description: "Start a Process and set its desired state to running."
 ## Behavior
 
 1. The Gateway checks that the Process exists and that no other Operation holds it.
-2. It starts a `process.start` Operation and answers `202 Accepted`.
-3. The node's `orbit-agent` enables and starts the unit (`systemctl enable --now`), so it also starts at boot. It acts only on the unit that carries the Process's marker; a Process without a unit fails with `process.not_found`.
-4. On success the Gateway records `desired_state` as `running` and stores the unit state the agent reports in `runtime_status`. On failure both stay as they were.
+2. It records a `process.start` Operation and answers `202 Accepted`. The Process record does not change yet.
+3. The Gateway checks that the Process's node is online and publishes a `process.start` order on NATS JetStream (`orbit.agent.{node}.orders`). For an Instance's Process, the order carries its `instance_id` so the agent acts inside the Instance's container.
+4. The node's `orbit-agent` checks its results journal, verifies the unit carries the Process's `X-Orbit-Process-ID` marker, enables and starts the unit (`systemctl enable --now`), and reads its state. A Process without a unit fails with `process.not_found`; an Instance without a container fails with `process.target_unavailable`.
+5. The agent records the result in its journal and publishes a receipt on `orbit.agent.{node}.receipts`. On success the Gateway sets `desired_state` to `running` and stores the reported unit state in `runtime_status`. On failure the Process record stays unchanged and the Operation is marked `failed`.
 
 Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
@@ -20,8 +21,8 @@ Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `s
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard/node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp, Ansible, ssh, and `cfgmgmt` steps with a signed `orbit-agent` action over NATS (`orbit.agent.{node}.action`).
-- Added the admission refusal branch (`401`, `404`, `409 operation.target_busy`) and plain `orbit-gateway` naming.
+- Replaced Swamp, Ansible, ssh, and `cfgmgmt` steps with a whole-action `process.start` order over NATS JetStream (`orbit.agent.{node}.orders`) and a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication is being built.
+- Removed the Docker and development-preset branches (only `systemd` on a node or in an Instance container is built) and aligned admission errors (`401`, `404`, `409 operation.target_busy`, `422 validation_failed`).
 </Accordion>
 
 ## Error codes

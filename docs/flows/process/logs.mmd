@@ -9,33 +9,37 @@ sequenceDiagram
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance · node
+  participant N as Target node<br/>Instance container · node
   C->>GW: process:logs<br/>GET /api/v1/processes/{process}/logs
   %%> Request:
   %%> - `GET /api/v1/processes/{process}/logs` with optional query parameter `lines` (`1` to `1000`, default `100`)
   %%> - MCP: `tools/call process-logs`
-  Note over GW: Authenticate and validate<br/>bearer token · process · lines
+  Note over GW: Authenticate, validate, check node<br/>token · process · lines · online
   %%> Guards:
   %%> - checks bearer authentication (`401 unauthorized`)
-  %%> - looks up the Process by numeric ID (`404 not_found`) and checks `lines` is between `1` and `1000` (`422 validation_failed`)
-  alt refused
-    GW--xC: Error reply<br/>401 · 404 · 422
+  %%> - validates `process` and `lines` in `1..1000` (`422 validation_failed`)
+  %%> - looks up the Process by numeric ID (`404 not_found`)
+  %%> - checks the Process's node is online (`503 node.unavailable`)
+  alt refused or node offline
+    GW--xC: Error reply<br/>401 · 404 · 422 · 503 · 500
     %%> Failure:
     %%> - contacts no node and starts no Operation
-  else allowed
-    GW->>A: Read bounded logs<br/>orbit.agent.{node}.action
+  else node online
+    GW->>A: Publish process.logs order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends a signed synchronous log-read request over NATS to `orbit-agent` with the resolved Process target and bounded `lines` count; starts no Operation
-    A->>N: Read trailing log lines<br/>service unit or container
+    %%> - publishes a `process.logs` order on NATS JetStream (30 s timeout, with `instance_id` for an Instance Process); starts no Operation
+    %%> - NATS authentication is being built
+    A->>N: Read newest journal entries<br/>journalctl --reverse · 1 MiB cap
+    %%> Verifies the container exists (`process.target_unavailable`) and the unit carries `X-Orbit-Process-ID` (`process.not_found`), reads newest entries on the node or inside the container, cuts any entry at 256 KiB, and stops at 1 MiB.
     alt log read succeeds
-      N-->>A: Trailing log lines
-      A-->>GW: ActionResult reply<br/>log lines
-      Note over GW: Redact stored secrets<br/>environment values
+      N-->>A: Journal entries
+      A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
+      Note over GW: Redact stored secrets<br/>environment values (8+ bytes)
       %%> Security:
-      %%> - scrubs stored environment secret values for this Process before answering
+      %%> - replaces stored environment values of 8+ bytes with `[REDACTED]`, excluding common Laravel setting keys such as `APP_ENV`
       GW-->>C: 200 OK<br/>id · name · lines · logs
     else agent error or timeout
-      A--xGW: ActionResult error or timeout
-      GW--xC: 500 internal<br/>Gateway or agent error
+      A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
+      GW--xC: 502 process.logs_failed<br/>agent error or timeout
     end
   end

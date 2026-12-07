@@ -9,31 +9,35 @@ sequenceDiagram
   participant N as Instance container<br/>systemd units
   Note over GW: Record the Instance's Processes<br/>one per development Project process
   %%> When:
-  %%> - runs as a phase of `instance:create`, after the setup steps and before `instance.start`
+  %%> - runs as a phase of `instance:create`, after `instance.run_steps` and before `instance.start`
   %%> Requirements:
-  %%> - selects the Project processes whose environments include `development`, in name order; a Docker one refuses the install before anything changes
+  %%> - selects the Project processes whose environments include `development`, in name order; a Docker one refuses the install (`process.target_unsupported`) before anything changes
   %%> - records one Process per Project process for the Instance, desired state `stopped`; a rerun keeps the records it made
   %%> - a Project process without a working directory runs in the application folder
-  GW->>A: Send process.install_instance_definitions<br/>orbit.agent.{node}.action
+  GW->>A: Publish install order<br/>orbit.agent.{node}.orders
   %%> Inputs:
-  %%> - `instance_id` and each Process's id, name, command, working directory, environment and environment file over NATS
+  %%> - checks the node is online and publishes one `process.install_instance_definitions` order on NATS JetStream with `instance_id` and each Process spec (`start: false`)
+  %%> - agent checks its results journal first so a resent order never runs twice; NATS authentication and sealed credentials are being built
   A->>N: Remove other Process units<br/>marked units not in the list
   %%> What it does:
-  %%> - stops and deletes every `orbit-process-*` unit with an Orbit marker that is not in the list, and its environment file, such as a copy's units from its default's seed
+  %%> - verifies the Instance container exists (`process.target_unavailable`)
+  %%> - stops and deletes every `orbit-process-*` unit with an Orbit marker not in the list, and its environment file, such as a copy's units from its default's seed
   %%> - leaves units without the marker alone
   loop each Process
     A->>N: Install the unit stopped<br/>verify · 0600 env file
     %%> What it does:
-    %%> - renders the unit for the app account `www-data`, writes values to a root-only `0600` file, checks a candidate with `systemd-analyze verify`, publishes it and leaves it stopped and disabled
+    %%> - renders the unit for `www-data` (group `www-data`, umask `0007`, container `PATH`), writes any values to a root-only `0600` file, checks a candidate with `systemd-analyze verify`, publishes it, and leaves it stopped and disabled
   end
   alt all Processes installed
-    A-->>GW: ActionResult ok<br/>installed · removed
+    Note over A: Record in results journal<br/>ack order after receipt stored
+    A-->>GW: Publish receipt (ok)<br/>orbit.agent.{node}.receipts
     Note over GW: Mark Processes active<br/>desired: stopped
     %%> Result:
-    %%> - each Process is `active`; `instance.start` starts it next and sets its desired state to `running`
-  else a step fails
+    %%> - each Process is `active` with `desired_state: "stopped"` and observed `runtime_status`
+    %%> - `instance.start` starts them next and sets each `desired_state` to `running`
+  else node offline or a step fails
     N--xA: Install failed
-    A--xGW: ActionResult error<br/>failed step and error
+    A--xGW: Publish receipt (error) or timeout<br/>orbit.agent.{node}.receipts
     Note over GW: Mark Processes failed<br/>Instance create fails
     %%> Result:
     %%> - every Process the phase recorded is `failed`, and `instance.create` fails

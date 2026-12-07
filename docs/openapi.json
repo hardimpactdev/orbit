@@ -2315,7 +2315,8 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "data"
+                    "data",
+                    "meta"
                   ],
                   "properties": {
                     "data": {
@@ -2325,15 +2326,7 @@
                       }
                     },
                     "meta": {
-                      "type": "object",
-                      "properties": {
-                        "next_cursor": {
-                          "type": [
-                            "string",
-                            "null"
-                          ]
-                        }
-                      }
+                      "$ref": "#/components/schemas/CursorMeta"
                     }
                   }
                 }
@@ -2357,7 +2350,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Starts a `process.create` Operation that installs a systemd service unit on a node.",
+        "description": "Starts a `process.create` Operation that installs a systemd service unit on a node or inside an Instance container.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2464,10 +2457,13 @@
                     "description": "Volume mounts for `docker`. Docker Processes are not supported yet."
                   },
                   "user": {
-                    "type": "string",
+                    "type": [
+                      "string",
+                      "null"
+                    ],
                     "maxLength": 32,
                     "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
-                    "description": "Existing non-root account the unit runs as. Defaults to the agent's account."
+                    "description": "Existing non-root account the unit runs as on a node (defaults to the agent's account). Refused for `target_type: \"instance\"`, which always runs as `www-data`."
                   },
                   "required_mount_paths": {
                     "type": "array",
@@ -2479,22 +2475,33 @@
                     "description": "Canonical absolute mount paths required by the Process."
                   },
                   "start": {
-                    "type": "boolean",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
                     "default": true,
                     "description": "Start and enable the unit after installing it; `false` installs it stopped and disabled."
                   },
                   "restart_policy": {
-                    "type": "string",
-                    "enum": [
-                      "never",
-                      "on-failure",
-                      "always",
-                      "unless-stopped"
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "never",
+                          "on-failure",
+                          "always",
+                          "unless-stopped"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
                     ],
                     "default": "always",
-                    "description": "systemd restart policy (`unless-stopped` behaves like `always`)."
+                    "description": "systemd `restart_policy` (`unless-stopped` behaves like `always`)."
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -2634,11 +2641,11 @@
     "/api/v1/processes/{process}/restart": {
       "post": {
         "operationId": "process-restart",
-        "summary": "Restart a Process",
+        "summary": "Run process:restart on a Process",
         "tags": [
           "Processes"
         ],
-        "description": "Starts a `process.restart` Operation to restart the Process and set its desired state to `running`.",
+        "description": "Starts a `process.restart` Operation to cycle the Process and set its desired state to `running`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
@@ -2684,7 +2691,7 @@
         "tags": [
           "Processes"
         ],
-        "description": "Returns the newest journal entries of the Process's unit, newest first, with its stored environment values redacted.",
+        "description": "Returns the newest journal entries of the Process's unit (on its node or in its Instance container), newest first, with its stored environment values redacted.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProcessId"
@@ -2774,11 +2781,19 @@
                 "type": "object",
                 "properties": {
                   "instance_id": {
-                    "type": "integer",
-                    "minimum": 1,
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
                     "description": "Owning Instance ID. Required to remove an Instance's Process; refused for a node's Process."
                   }
-                }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -6079,7 +6094,7 @@
           "runtime_config": {
             "type": "object",
             "additionalProperties": true,
-            "description": "`command`, `working_directory`, `environment`, `restart_policy`, `required_mount_paths`, and `user` as stored; environment values are `[REDACTED]`."
+            "description": "`command`, `working_directory`, `environment`, `environment_file`, `restart_policy`, `required_mount_paths`, and `user` as stored; environment values are `[REDACTED]`."
           },
           "created_at": {
             "type": "string",
