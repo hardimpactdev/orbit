@@ -763,6 +763,23 @@ fn teardown_error(step: &str, error: &str) -> String {
     }
 }
 
+/// Runs one teardown step through `run` and reports its phase `teardown:<name>`: `running`, then `done` or `failed`, so a
+/// failed step never stays `running`. Answers its seconds.
+fn teardown_step(
+    step: &TeardownStep,
+    run: impl FnOnce() -> Result<(), String>,
+) -> Result<f64, String> {
+    let phase = format!("teardown:{}", step.name);
+    progress::report(&phase, "running", None, None);
+    let t = Instant::now();
+    let ran = run();
+    let seconds = (t.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    let state = if ran.is_ok() { "done" } else { "failed" };
+    progress::report(&phase, state, Some(seconds), None);
+    ran.map_err(|e| teardown_error(&step.name, &e))?;
+    Ok(seconds)
+}
+
 fn check_teardown(steps: &[TeardownStep]) -> Result<(), String> {
     for step in steps {
         let name_ok = (1..=63).contains(&step.name.len())
@@ -806,37 +823,30 @@ fn teardown(
     let env = [("ORBIT_INSTANCE_ID", instance.as_str())];
     let mut report = Vec::new();
     for step in steps {
-        progress::report(&format!("teardown:{}", step.name), "running", None, None);
-        let t = Instant::now();
-        let secs = step.timeout_seconds.to_string();
-        // Standard output is dropped, as for the setup steps; a failure answers the tail of standard error.
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        as_agent(
-            project,
-            name,
-            WORKSPACE,
-            step.timeout_seconds + 30,
-            &env,
-            &argv,
-        )
-        .map_err(|e| teardown_error(&step.name, &e))?;
-        let seconds = (t.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-        progress::report(
-            &format!("teardown:{}", step.name),
-            "done",
-            Some(seconds),
-            None,
-        );
+        let seconds = teardown_step(step, || {
+            let secs = step.timeout_seconds.to_string();
+            // Standard output is dropped, as for the setup steps; a failure answers the tail of standard error.
+            let argv = [
+                "timeout",
+                "--kill-after=10",
+                &secs,
+                "bash",
+                "-eu",
+                "-c",
+                "exec >/dev/null; eval \"$1\"",
+                "bash",
+                &step.command,
+            ];
+            as_agent(
+                project,
+                name,
+                WORKSPACE,
+                step.timeout_seconds + 30,
+                &env,
+                &argv,
+            )
+            .map(drop)
+        })?;
         report.push(json!({"name": step.name, "seconds": seconds}));
     }
     Ok(Value::Array(report))
@@ -959,6 +969,35 @@ mod tests {
         // Valid for Git, so `git init` takes it; it cannot be asked for as an Instance branch that is also unborn there.
         assert!(valid_branch(UNBORN));
         assert_ne!(UNBORN, "main");
+    }
+
+    /// A teardown step that fails reports `failed` before the action ends, so its phase never stays `running`.
+    #[test]
+    fn a_failed_teardown_step_reports_failed() {
+        use std::sync::{Arc, Mutex};
+        let step = TeardownStep {
+            name: "drop".into(),
+            command: "false".into(),
+            timeout_seconds: 30,
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let err = {
+            let seen = Arc::clone(&seen);
+            let _scope = progress::scope(
+                "op.0",
+                Box::new(move |p| seen.lock().expect("seen").push((p.phase, p.state))),
+            );
+            teardown_step(&step, || Err("runuser exited with 1: boom".into())).unwrap_err()
+        };
+        assert!(err.starts_with("instance.teardown_step_failed:"), "{err}");
+        let seen = seen.lock().expect("seen");
+        assert_eq!(
+            seen.as_slice(),
+            [
+                ("teardown:drop".to_owned(), "running".to_owned()),
+                ("teardown:drop".to_owned(), "failed".to_owned()),
+            ]
+        );
     }
 
     #[test]

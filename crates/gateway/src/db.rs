@@ -378,6 +378,16 @@ impl Status {
         }
     }
 
+    /// The state a phase still `running` takes when the Operation ends with this status: `done` when it succeeded, and
+    /// `interrupted` when it failed, as the phase that failed reported `failed` itself. None while it runs.
+    pub fn settled_phase(self) -> Option<&'static str> {
+        match self {
+            Status::Running => None,
+            Status::Succeeded => Some("done"),
+            Status::Failed => Some("interrupted"),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "running" => Some(Status::Running),
@@ -431,6 +441,15 @@ pub async fn finish_operation(op: &Operation) -> Result<()> {
             .bind(op.finished_at.map(ts))
             .update()
             .await?;
+        // A finished Operation has no running phase: a phase that never reported its end takes the Operation's outcome.
+        if let Some(settled) = op.status.settled_phase() {
+            sql("UPDATE operation_progress SET state = ?2, updated_at = ?3 WHERE operation_id = ?1 AND state = 'running'")?
+                .bind(op.id.to_string())
+                .bind(settled)
+                .bind(ts(op.finished_at.unwrap_or_else(Utc::now)))
+                .update()
+                .await?;
+        }
         for forget in [
             "DELETE FROM operation_secrets WHERE operation = ?1",
             "DELETE FROM operation_plans WHERE operation = ?1",

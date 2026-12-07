@@ -58,7 +58,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
       -H "Authorization: Bearer $ORBIT_TOKEN"
     ```
 
-    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it.
+    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop. For multi-phase Operations such as `instance.create` and `instance.deploy`, `data.progress` lists each phase (`{phase, state, seconds}`) as the agent reports it. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`.
 
     ```bash
     OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"

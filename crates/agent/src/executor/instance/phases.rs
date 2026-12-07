@@ -383,11 +383,11 @@ fn steps(
         let secs = seconds(t);
         ran = true;
         if let Err(e) = outcome {
+            progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
             if step.required {
                 return Err(format!("step {} failed: {e}", step.name));
             }
             // A best-effort step that failed keeps no record, so the next deploy runs it again.
-            progress::report(&format!("step:{}", step.name), "failed", Some(secs), None);
             report.push(json!({"name": step.name, "state": "failed", "seconds": secs, "exit_code": exit_code(&e)}));
             continue;
         }
@@ -953,5 +953,36 @@ mod tests {
         assert!(err.starts_with("steps: step migrate failed"), "{err}");
         assert_eq!(exit_code("runuser exited with 3: boom"), Some(3));
         assert_eq!(exit_code("runuser did not finish within 70s"), None);
+    }
+
+    /// A required setup step that fails reports `failed` before the action ends, so its phase never stays `running`.
+    #[test]
+    fn a_failed_required_step_reports_failed() {
+        use std::sync::{Arc, Mutex};
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("step:migrate".into());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let err = {
+            let seen = Arc::clone(&seen);
+            let _scope = progress::scope(
+                "op.0",
+                Box::new(move |p| {
+                    seen.lock().expect("seen").push((p.phase, p.state));
+                }),
+            );
+            create(&mut m, &plan(&steps)).unwrap_err()
+        };
+        assert!(err.starts_with("steps: step migrate failed"), "{err}");
+        let seen = seen.lock().expect("seen");
+        let last = |phase: &str| {
+            seen.iter()
+                .rev()
+                .find(|(p, _)| p == phase)
+                .map(|(_, s)| s.as_str())
+        };
+        assert_eq!(last("step:migrate"), Some("failed"));
+        assert_eq!(last("steps"), Some("failed"));
+        assert_eq!(last("step:npm"), Some("done"));
     }
 }

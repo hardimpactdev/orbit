@@ -142,4 +142,49 @@ mod tests {
             ]
         );
     }
+
+    /// A finished Operation keeps no `running` phase, even one whose end the agent never reported: it takes `done` when
+    /// the Operation succeeded and `interrupted` when it failed. A phase that reported its end keeps it, and reports
+    /// after the end are ignored.
+    #[laravel::test(app = crate::app::testing)]
+    async fn finishing_an_operation_settles_its_running_phases() {
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        for (status, settled) in [(Status::Failed, "interrupted"), (Status::Succeeded, "done")] {
+            let mut op = operations::record("n1", "instance.deploy", json!({}))
+                .await
+                .unwrap();
+            let order = format!("{}.0", op.id);
+            for (phase, state) in [
+                ("checkout", "done"),
+                ("step:composer", "failed"),
+                ("steps", "running"),
+                ("step:migrate", "running"),
+            ] {
+                assert!(record("n1", &report(&order, phase, state)).await.unwrap());
+            }
+            op.status = status;
+            op.finished_at = Some(Utc::now());
+            db::finish_operation(&op).await.unwrap();
+            assert!(
+                !record("n1", &report(&order, "step:migrate", "running"))
+                    .await
+                    .unwrap()
+            );
+            let states: Vec<_> = list(op.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| (p["phase"].clone(), p["state"].clone()))
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    (json!("checkout"), json!("done")),
+                    (json!("step:composer"), json!("failed")),
+                    (json!("steps"), json!(settled)),
+                    (json!("step:migrate"), json!(settled)),
+                ]
+            );
+        }
+    }
 }
