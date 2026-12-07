@@ -25,7 +25,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
   - Declares `capabilities.tools.listChanged: false` and `serverInfo.name: "Orbit Gateway"`. Does not push list-change notifications.
 - **Tool catalog (`tools/list`)**:
   - Returns core tools and the tools of every enabled [extension](/concepts/extensions) in registration order.
-  - Today the built catalog exposes `extension-list` (read-only), `extension-enable`, and `extension-disable`, plus the tools declared by any enabled extension. Other core API families are not wired into `POST /mcp` yet.
+  - Today the built catalog exposes the core tools `extension-list` (read-only), `extension-enable`, `extension-disable`, `activity-list` and `activity-show` (read-only), `operation-list` and `operation-show` (read-only; `operation-show` takes the Operation UUID as `id`), `websocket-sync`, and `github-app-show`, `github-app-install`, `github-app-sync` and `github-app-destroy`, plus the tools declared by any enabled extension. `operation-list` and `operation-show` return the same shapes as [`operation:list`](/api/operation/list) and [`operation:show`](/api/operation/show). Other core API families are not wired into `POST /mcp` yet.
+  - Every tool call is recorded in [Activity](/api/activity/list), without secret arguments.
   - Each tool entry includes `name`, `description`, `inputSchema`, and `annotations.readOnlyHint`.
   - **Disabled extensions are hidden**: tools belonging to a disabled extension are omitted from `tools/list`. Clients see switch changes the next time they call `tools/list`.
 - **Tool invocation (`tools/call`)**:

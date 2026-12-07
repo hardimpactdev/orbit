@@ -8,6 +8,7 @@ description: "List Operations newest first with optional filters and cursor pagi
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **MCP**: The `operation-list` tool takes the same filters and returns the same rows.
 - **Execution**: Reads Operations newest first from SQLite. Makes no node contact and starts no Operation. Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations. Each row is an Operation summary (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`) that omits `input`, `result`, and `progress`, so a page stays within client reply limits even when Operations carry large inputs or results (such as `database.read` rows or converge output). Call [`operation:show`](/api/operation/show) with an Operation's `id` to read the full record.
 - **Filtering**: Supports optional query parameters `node` (a node name, or `*` for a `node.converge` over several nodes), `kind` (such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `database.create`, or `route.create`), and `status` (`running`, `succeeded`, or `failed`).
 - **Polling**: While `status` is `running`, `poll_after_seconds` starts at `2` seconds, increases by `1` every `10` seconds after the first `10` seconds, and caps at `15` seconds (`min(15, 2 + max(0, elapsed - 10) / 10)`). Once `status` is `succeeded` or `failed`, `poll_after_seconds` is `null`.
