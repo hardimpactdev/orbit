@@ -635,7 +635,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Invalid body, unknown field, unassigned role or no node to converge (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -7192,7 +7199,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Invalid body, unknown field, unassigned role or no node to converge (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

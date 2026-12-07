@@ -35,7 +35,7 @@ sequenceDiagram
     %%> Errors:
     %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node_role.claim_busy`, `operation.target_busy`, `operation.idempotency_conflict`, `instance.host_busy`, `node.has_database_servers`, or `node.has_routes`), or `422` (`validation.failed`, message `The request data is invalid.`, per-field `details` for unknown role, protected `vpn`, invalid body, `purge_data` without `force`, or invalid `Idempotency-Key`); no Operation starts
   else admitted
-    %% deviation: records previous status in input so Operation can resume and restore active or failed on error — resumable Operations
+    %% deviation: records previous status in input so Operation can resume; a refusal before any host change restores it, a later failure marks the role failed — resumable Operations
     Note over GW: Mark removing<br/>save previous status · node.role_remove
     %%> Result:
     %%> - holds the node lock, saves the previous status (`active` or `failed`), sets the role to `removing` in SQLite, and starts a `node.role_remove` Operation with `input: {"role": "<role>", "purge_data": <bool>, "previous": "<active|failed>"}`
@@ -46,9 +46,9 @@ sequenceDiagram
     %%> What it does:
     %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), then requires `last_seen` within 15 seconds while the subscriber is current
     alt node is offline
-      Note over GW: Restore previous status<br/>status: failed
+      Note over GW: Refused before any change<br/>keep previous status
       %%> Result:
-      %%> - publishes no order, restores the role's previous status, releases the node lock, and marks `node.role_remove` as `failed`
+      %%> - publishes no order, keeps the role's previous status (`active` or `failed`), releases the node lock, and marks `node.role_remove` as `failed`
     else node is online
       %% not built yet: restoring public recovery SSH when the last role leaves and withdrawing fleet Caddy sites and private DNS records
       opt the last role leaves (being built)
@@ -81,9 +81,10 @@ sequenceDiagram
       else a step fails or times out
         N--xB: Error receipt or timeout
         B--xGW: Deliver failure
-        Note over GW: Restore previous status<br/>status: failed
+        Note over GW: Mark role failed<br/>or keep it on an early refusal
         %%> Result:
-        %%> - restores the role to its previous status (`active` or `failed`), releases the node lock, and marks `node.role_remove` as `failed`
+        %%> - an agent refusal before any host change keeps the role's previous status; a failure after the agent changed the host, or a timeout, marks the role `failed` and drops a `websocket` role from the websocket node list
+        %%> - releases the node lock and marks `node.role_remove` as `failed`
         %%> On the node:
         %%> - finished steps stay; there is no rollback
         %%> Retry:
