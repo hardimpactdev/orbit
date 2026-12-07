@@ -90,7 +90,7 @@ A node that needs work but is offline fails with `node is offline`. A Tool that 
 - Replaced Swamp, Ansible phases and SSH with one order over NATS JetStream to `orbit-agent`, carrying only the roles that differ.
 - Replaced phase digests stored by the Gateway with the state the agent reports: the digest of each role's last successful apply, recorded on the node, and a drift check of its steps. Drift makes a role run again instead of failing an end check.
 - A node whose roles and Tools all match gets no request at all.
-- Orbit converges nodes one after another, each in its own Operation. Orbit Omega converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge`. It replaces `fleet:converge`.
+- Converges a list of nodes, or every node, in parallel in one `node.converge` Operation through `POST /api/v1/nodes/converge` instead of one node at a time. It replaces `fleet:converge`.
 - Tools converge with the roles. The agent is a Tool, so a new agent version rolls out through converge: one node first, then the rest. Orbit's `fleet:rollout` is gone.
 - Removed `base`: Swamp sets up the node's base layer when the node is added, and converge has no base phase.
 - Removed the network phase, the CI seed listener, the CLI plan and run-folder cleanup.
