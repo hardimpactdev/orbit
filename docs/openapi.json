@@ -613,6 +613,8 @@
                     "$ref": "#/components/schemas/DebugActionKind"
                   },
                   "params": {
+                    "type": "object",
+                    "additionalProperties": true,
                     "description": "Optional JSON parameters for the action. Must not contain secrets.",
                     "example": {}
                   }
