@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::check::{self, Checked, Failure, HealthCheck, Revert, Run, Timing, Wait};
 use super::journal::{MAX_ENTRY_TEXT_BYTES, MESSAGE_CUT};
@@ -32,6 +33,8 @@ use crate::executor::logs::docker::{self as docker_logs, Piece};
 pub const MANAGED: &str = "orbit.managed";
 pub const KIND: &str = "orbit.container.kind";
 pub const PROCESS_ID: &str = "orbit.process.id";
+/// SHA-256 of the container spec, so removing or clearing environment variables recreates the container.
+pub const SPEC: &str = "orbit.process.spec";
 
 /// The code of a replacement that did not read back as ordered; the replace has restored the previous container.
 const READBACK_MISMATCH: &str = "docker.readback_mismatch";
@@ -101,7 +104,7 @@ impl DockerInput {
             return Err(invalid("environment"));
         }
         if let Some(check) = &self.health_check {
-            check.validate().map_err(|e| invalid(&e))?;
+            check.validate().map_err(|e| invalid(&e.to_string()))?;
         }
         Ok((repository.to_owned(), digest.to_owned()))
     }
@@ -278,6 +281,20 @@ fn docker_failed(step: &str, code: String) -> ProcessError {
     )
 }
 
+/// SHA-256 of the container spec [`order`] applies (Orbit's `DockerProcessRenderer::specHash`),
+/// stored in [`SPEC`] so removing or clearing environment variables (or any other spec change)
+/// triggers container recreation even though Docker merges image defaults into `Config.Env`.
+fn spec_hash(input: &DockerInput, restart: &str) -> String {
+    let canonical = json!({
+        "image": input.image,
+        "environment": input.environment,
+        "mounts": input.mounts,
+        "ports": input.ports,
+        "restart": restart,
+    });
+    format!("{:x}", Sha256::digest(canonical.to_string().as_bytes()))
+}
+
 /// The order for [`orbit_docker::container_update`]: the container as the Process names it.
 fn order(input: &DockerInput, name: &str, env: Option<&str>, on_demand: bool) -> Value {
     let restart = match input.restart_policy.as_deref().unwrap_or("unless-stopped") {
@@ -291,7 +308,12 @@ fn order(input: &DockerInput, name: &str, env: Option<&str>, on_demand: bool) ->
         "mounts": input.mounts,
         "ports": input.ports,
         "restart": restart,
-        "labels": {MANAGED: "true", KIND: "process", PROCESS_ID: input.process_id.to_string()},
+        "labels": {
+            MANAGED: "true",
+            KIND: "process",
+            PROCESS_ID: input.process_id.to_string(),
+            SPEC: spec_hash(input, restart),
+        },
         "timeout_seconds": CHANGE_SECONDS,
         "create": true,
     });
@@ -738,6 +760,9 @@ mod tests {
         health: RefCell<Vec<&'static str>>,
         /// Containers parked beside the Process's own, with its marks.
         stray: RefCell<Vec<String>>,
+        /// The container's `orbit.process.spec` label, mirroring `orbit_docker::drift`'s label comparison.
+        spec: RefCell<Option<String>>,
+        parked_spec: RefCell<Option<String>>,
         /// The container's output, oldest first.
         output: RefCell<Vec<Piece>>,
     }
@@ -749,6 +774,7 @@ mod tests {
         fn commit(self: Box<Self>) -> Result<(), String> {
             self.0.log.borrow_mut().push("commit".into());
             *self.0.parked.borrow_mut() = None;
+            *self.0.parked_spec.borrow_mut() = None;
             Ok(())
         }
         fn restore(self: Box<Self>) -> Result<(), String> {
@@ -757,6 +783,8 @@ mod tests {
             self.0.health.borrow_mut().clear();
             let back = self.0.parked.borrow_mut().take();
             *self.0.container.borrow_mut() = back;
+            let back_spec = self.0.parked_spec.borrow_mut().take();
+            *self.0.spec.borrow_mut() = back_spec;
             Ok(())
         }
     }
@@ -809,11 +837,14 @@ mod tests {
                 owner: order["labels"][PROCESS_ID].as_str().map(str::to_owned),
                 health: None,
             };
+            let spec = order["labels"][SPEC].as_str().map(str::to_owned);
             let before = w.container.borrow_mut().replace(now);
+            let before_spec = std::mem::replace(&mut *w.spec.borrow_mut(), spec.clone());
             match before {
-                Some(b) if b.image == image => Ok((0, None)),
+                Some(b) if b.image == image && before_spec == spec => Ok((0, None)),
                 Some(b) => {
                     *w.parked.borrow_mut() = Some(b);
+                    *w.parked_spec.borrow_mut() = before_spec;
                     Ok((1, Some(Box::new(Park(w.clone())))))
                 }
                 None => Ok((1, None)),
@@ -1229,6 +1260,57 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(restarts, ["restart unless-stopped", "restart always"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_or_clearing_env_changes_the_spec_label_and_recreates_the_container() {
+        let mut with_two = input(OLD);
+        with_two.environment.insert("EXTRA".into(), "secret2".into());
+        let with_one = input(OLD);
+        let mut cleared = input(OLD);
+        cleared.environment.clear();
+
+        let o_two = order(&with_two, "orbit-process-7-redis", Some("/e/7.env"), false);
+        let o_one = order(&with_one, "orbit-process-7-redis", Some("/e/7.env"), false);
+        let o_cleared = order(&cleared, "orbit-process-7-redis", None, false);
+        let o_two_again = order(&with_two, "orbit-process-7-redis", Some("/e/7.env"), false);
+
+        let spec = |o: &Value| {
+            o["labels"]["orbit.process.spec"]
+                .as_str()
+                .expect("orbit.process.spec label must be set")
+                .to_owned()
+        };
+        assert_eq!(spec(&o_two).len(), 64);
+        assert_eq!(spec(&o_two), spec(&o_two_again));
+        assert_ne!(spec(&o_two), spec(&o_one), "removing an env var must change the spec hash");
+        assert_ne!(
+            spec(&o_one),
+            spec(&o_cleared),
+            "clearing all env vars must change the spec hash"
+        );
+
+        // Through update: removing one env var and clearing all env vars both recreate the container.
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &with_two).unwrap();
+        let out = update(&engine, &place, &with_one, &Counted::default(), Timing::DEFAULT).unwrap();
+        assert_eq!(out["outcome"], "applied");
+        assert!(world.log.borrow().ends_with(&["commit".to_string()]));
+
+        let out = update(&engine, &place, &cleared, &Counted::default(), Timing::DEFAULT).unwrap();
+        assert_eq!(out["outcome"], "applied");
+        assert!(!dir.join("7.env").exists());
+
+        let out = update(&engine, &place, &cleared, &Counted::default(), Timing::DEFAULT).unwrap();
+        assert_eq!(out["outcome"], "unchanged");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

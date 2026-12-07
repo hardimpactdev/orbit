@@ -16,47 +16,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::unit::{Control, Files, Node, Programs, control, unit_name};
+pub use orbit_proto::{DEFAULT_HEALTH_SECONDS, HealthCheck};
 
-/// The most seconds a health check may take.
-pub const MAX_HEALTH_SECONDS: u64 = 120;
-/// The health check's time when it names none.
-pub const DEFAULT_HEALTH_SECONDS: u64 = 30;
-
-/// A Process's own health check: a command that exits 0 when the Process serves. It runs without a shell, on the node
-/// for a node Process, in the container for an Instance's Process or a docker Process. It carries no secret.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HealthCheck {
-    pub command: Vec<String>,
-    /// How long it may keep failing before the check fails: 1 to 120 seconds, 30 when left out.
-    #[serde(default)]
-    pub timeout_seconds: Option<u64>,
-}
-
-impl HealthCheck {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.command.is_empty()
-            || self.command.len() > 64
-            || self
-                .command
-                .iter()
-                .any(|a| a.is_empty() || a.contains('\0'))
-            || !self.command[0].starts_with('/') && self.command[0].contains('/')
-        {
-            return Err("health_check.command".into());
-        }
-        if self
-            .timeout_seconds
-            .is_some_and(|s| !(1..=MAX_HEALTH_SECONDS).contains(&s))
-        {
-            return Err("health_check.timeout_seconds".into());
-        }
-        Ok(())
-    }
-
-    fn within(&self) -> Duration {
-        Duration::from_secs(self.timeout_seconds.unwrap_or(DEFAULT_HEALTH_SECONDS))
-    }
+fn health_within(check: &HealthCheck) -> Duration {
+    Duration::from_secs(check.timeout_seconds.unwrap_or(DEFAULT_HEALTH_SECONDS))
 }
 
 /// One read of a Process: whether it runs, and a value that changes with every start of it.
@@ -249,7 +212,7 @@ impl Dependent {
     pub fn validate(&self, prefix: &str) -> Result<(), String> {
         unit_name(prefix, self.process_id, &self.name).map_err(|e| e.to_string())?;
         if let Some(check) = &self.health_check {
-            check.validate()?;
+            check.validate().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -302,7 +265,7 @@ impl<P: Programs, F: Files> Checked for Unit<P, F> {
     fn health_within(&self) -> Duration {
         self.health_check
             .as_ref()
-            .map_or(Duration::ZERO, HealthCheck::within)
+            .map_or(Duration::ZERO, health_within)
     }
 }
 

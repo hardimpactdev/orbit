@@ -7,7 +7,6 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::api::projects::processes::has_line_break_or_nul;
 use crate::api::projects::rules::Errors;
 
 /// The spec members a docker Process stores.
@@ -158,24 +157,13 @@ pub fn check(e: &mut Errors, spec: &Map<String, Value>) {
         );
     }
     if let Some(h) = spec.get("health_check").filter(|v| !v.is_null()) {
-        let command_ok = h["command"].as_array().is_some_and(|c| {
-            (1..=64).contains(&c.len())
-                && c.iter().all(|a| {
-                    a.as_str().is_some_and(|a| {
-                        !a.is_empty() && a.len() <= 4096 && !has_line_break_or_nul(a)
-                    })
-                })
-        });
-        let timeout_ok = h
-            .get("timeout_seconds")
-            .is_none_or(|t| t.as_u64().is_some_and(|t| (1..=300).contains(&t)));
-        let keys_ok = h
-            .as_object()
-            .is_some_and(|o| o.keys().all(|k| k == "command" || k == "timeout_seconds"));
-        if !(command_ok && timeout_ok && keys_ok) {
+        let valid = serde_json::from_value::<orbit_proto::HealthCheck>(h.clone())
+            .ok()
+            .is_some_and(|hc| hc.validate().is_ok());
+        if !valid {
             e.add(
                 "health_check",
-                "is {command: 1 to 64 arguments, timeout_seconds?: 1 to 300}",
+                "is {command: 1 to 64 arguments, timeout_seconds?: 1 to 120}",
             );
         }
     }
@@ -279,6 +267,42 @@ mod tests {
         let err = format!("{:?}", e.finish().unwrap_err());
         for field in ["image", "command", "restart_policy"] {
             assert!(err.contains(field), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn health_check_matches_proto_limits() {
+        let image = format!("redis@sha256:{}", "a".repeat(64));
+        for ok in [
+            json!({"command": ["redis-cli", "ping"], "timeout_seconds": 1}),
+            json!({"command": ["/usr/bin/true"], "timeout_seconds": 120}),
+            json!({"command": ["redis-cli", "ping"]}),
+        ] {
+            let mut e = Errors::default();
+            check(
+                &mut e,
+                json!({"image": image, "health_check": ok})
+                    .as_object()
+                    .unwrap(),
+            );
+            assert!(e.finish().is_ok(), "should accept {ok}");
+        }
+        for bad in [
+            json!({"command": ["redis-cli", "ping"], "timeout_seconds": 0}),
+            json!({"command": ["redis-cli", "ping"], "timeout_seconds": 121}),
+            json!({"command": ["redis-cli", "ping"], "timeout_seconds": 300}),
+            json!({"command": ["bin/check"]}),
+            json!({"command": ["../check"]}),
+            json!({"command": ["ok", "bad\nline"]}),
+        ] {
+            let mut e = Errors::default();
+            check(
+                &mut e,
+                json!({"image": image, "health_check": bad})
+                    .as_object()
+                    .unwrap(),
+            );
+            assert!(e.finish().is_err(), "should reject {bad}");
         }
     }
 }
