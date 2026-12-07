@@ -1,4 +1,4 @@
-//! Validation rules shared by the Project and process definition handlers, ported from
+//! Validation rules shared by the Project and project process handlers, ported from
 //! Orbit's GitRepositoryOrigin, GitRepositoryIdentity, GitBranchName, ProjectRoot,
 //! RelativeWebRoot, ProjectCode and GitHubRepository.
 

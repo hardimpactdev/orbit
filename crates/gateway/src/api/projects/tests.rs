@@ -1,4 +1,4 @@
-//! Project and process definition handler tests against an in-memory database.
+//! Project and project process handler tests against an in-memory database.
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
@@ -267,15 +267,15 @@ async fn generic_update_takes_no_repository_fields() {
 }
 
 #[tokio::test]
-async fn destroy_removes_the_project_and_its_definitions() {
+async fn destroy_removes_the_project_and_its_processes() {
     let s = state().await;
     create(&s, laravel("orbit")).await;
-    let def = json!({"name": "queue", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]}});
+    let queue = json!({"name": "queue", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/usr/bin/php", "artisan", "queue:work"]}});
     let (status, _) = call(
         &s,
         Method::POST,
-        &format!("{P}/orbit/process-definitions"),
-        Some(def),
+        &format!("{P}/orbit/processes"),
+        Some(queue),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -286,15 +286,9 @@ async fn destroy_removes_the_project_and_its_definitions() {
         call(&s, Method::GET, &format!("{P}/orbit"), None).await.0,
         StatusCode::NOT_FOUND
     );
-    // A new Project with the same slug starts without the old definitions.
+    // A new Project with the same slug starts without the old project processes.
     create(&s, laravel("orbit")).await;
-    let (_, body) = call(
-        &s,
-        Method::GET,
-        &format!("{P}/orbit/process-definitions"),
-        None,
-    )
-    .await;
+    let (_, body) = call(&s, Method::GET, &format!("{P}/orbit/processes"), None).await;
     assert_eq!(body["data"], json!([]));
 }
 
@@ -305,9 +299,9 @@ fn destroy_refuses_a_project_with_instances() {
     assert!(refuse_with_instances("orbit", 0).is_ok());
 }
 
-// ---- process definitions ----
+// ---- project processes ----
 
-fn docker_def() -> Value {
+fn docker_process() -> Value {
     json!({
         "name": "redis",
         "environments": ["production"],
@@ -323,12 +317,12 @@ fn docker_def() -> Value {
 }
 
 #[tokio::test]
-async fn process_definitions_round_trip_with_redacted_environment() {
+async fn project_processes_round_trip_with_redacted_environment() {
     let s = state().await;
     create(&s, laravel("orbit")).await;
-    let base = format!("{P}/orbit/process-definitions");
+    let base = format!("{P}/orbit/processes");
 
-    let (status, body) = call(&s, Method::POST, &base, Some(docker_def())).await;
+    let (status, body) = call(&s, Method::POST, &base, Some(docker_process())).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let d = &body["data"];
     assert_eq!(d["name"], "redis");
@@ -337,10 +331,10 @@ async fn process_definitions_round_trip_with_redacted_environment() {
     assert_eq!(d["spec"]["volumes"][0]["read_only"], false);
     assert!(!body.to_string().contains("s3cret"));
 
-    let (status, body) = call(&s, Method::POST, &base, Some(docker_def())).await;
+    let (status, body) = call(&s, Method::POST, &base, Some(docker_process())).await;
     assert_eq!(
         (status, code(&body)),
-        (StatusCode::CONFLICT, "process_definition.name_taken")
+        (StatusCode::CONFLICT, "project_process.name_taken")
     );
 
     let (_, body) = call(&s, Method::GET, &base, None).await;
@@ -360,7 +354,7 @@ async fn process_definitions_round_trip_with_redacted_environment() {
     assert_eq!(body["data"]["name"], "cache");
     assert_eq!(body["data"]["spec"]["image"], "redis:7");
     assert_eq!(body["data"]["spec"]["ports"], json!(["6380:6379"]));
-    let stored = db::projects::get_process_definition(
+    let stored = db::projects::get_project_process(
         &s.db.lock().unwrap(),
         body["data"]["project_id"].as_i64().unwrap(),
         "cache",
@@ -397,10 +391,10 @@ async fn process_definitions_round_trip_with_redacted_environment() {
 }
 
 #[tokio::test]
-async fn process_definition_bodies_are_checked() {
+async fn project_process_bodies_are_checked() {
     let s = state().await;
     create(&s, laravel("orbit")).await;
-    let base = format!("{P}/orbit/process-definitions");
+    let base = format!("{P}/orbit/processes");
     let cases = [
         json!({"name": "Web", "environments": ["production"], "spec": {"runtime": "systemd", "command": ["/x"]}}),
         json!({"name": "web", "environments": [], "spec": {"runtime": "systemd", "command": ["/x"]}}),
@@ -418,8 +412,8 @@ async fn process_definition_bodies_are_checked() {
     let (status, _) = call(
         &s,
         Method::POST,
-        &format!("{P}/nope/process-definitions"),
-        Some(docker_def()),
+        &format!("{P}/nope/processes"),
+        Some(docker_process()),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -433,7 +427,7 @@ async fn duplicate_keys_are_refused() {
     let body = r#"{"name":"web","environments":["production"],"spec":{"runtime":"docker","image":"r","command":["x"],"environment":{"A":"1","A":"2"}}}"#;
     let req = axum::http::Request::builder()
         .method(Method::POST)
-        .uri(format!("{P}/orbit/process-definitions"))
+        .uri(format!("{P}/orbit/processes"))
         .header("authorization", "Bearer t")
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body))

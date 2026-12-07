@@ -5,7 +5,7 @@
 //! minus task, maintenance, review-and-merge, container and engine settings. Projects are
 //! Gateway records only: no Node contact and no Operation.
 
-mod process_definitions;
+mod processes;
 mod rules;
 
 #[cfg(test)]
@@ -39,7 +39,7 @@ pub fn routes() -> Router<AppState> {
             "/projects/{project}",
             get(show).patch(update).delete(destroy),
         )
-        .merge(process_definitions::routes())
+        .merge(processes::routes())
 }
 
 fn view(p: Project) -> Value {
@@ -524,7 +524,7 @@ fn refuse_with_instances(slug: &str, instances: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// Deletes the Project and its process definitions, and answers with the deleted record.
+/// Deletes the Project and its project processes, and answers with the deleted record.
 async fn destroy(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
     let conn = state.db.lock().unwrap();
     let p = pdb::get_project(&conn, &project)?

@@ -1,4 +1,4 @@
-//! Projects and their process definitions.
+//! Projects and their project processes.
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -211,16 +211,16 @@ pub fn project_instance_count(_conn: &Connection, _project_id: i64) -> rusqlite:
     Ok(0)
 }
 
-/// Deletes the Project and (by cascade) its process definitions.
+/// Deletes the Project and (by cascade) its project processes.
 pub fn delete_project(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
     Ok(())
 }
 
-// ---- process definitions ----
+// ---- project processes ----
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProcessDefinition {
+pub struct ProjectProcess {
     pub id: String,
     pub project_id: i64,
     pub name: String,
@@ -229,7 +229,7 @@ pub struct ProcessDefinition {
     pub spec: Map<String, Value>,
 }
 
-const DEFINITION_COLUMNS: &str = "id, project_id, name, environments, spec";
+const PROCESS_COLUMNS: &str = "id, project_id, name, environments, spec";
 
 fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> rusqlite::Result<T> {
     serde_json::from_str(&r.get::<_, String>(i)?).map_err(|e| {
@@ -237,8 +237,8 @@ fn json_column<T: serde::de::DeserializeOwned>(r: &rusqlite::Row, i: usize) -> r
     })
 }
 
-fn definition_row(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinition> {
-    Ok(ProcessDefinition {
+fn process_row(r: &rusqlite::Row) -> rusqlite::Result<ProjectProcess> {
+    Ok(ProjectProcess {
         id: r.get(0)?,
         project_id: r.get(1)?,
         name: r.get(2)?,
@@ -247,44 +247,44 @@ fn definition_row(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinition> {
     })
 }
 
-pub fn get_process_definition(
+pub fn get_project_process(
     conn: &Connection,
     project_id: i64,
     name: &str,
-) -> rusqlite::Result<Option<ProcessDefinition>> {
+) -> rusqlite::Result<Option<ProjectProcess>> {
     conn.query_row(
         &format!(
-            "SELECT {DEFINITION_COLUMNS} FROM process_definitions WHERE project_id = ?1 AND name = ?2"
+            "SELECT {PROCESS_COLUMNS} FROM project_processes WHERE project_id = ?1 AND name = ?2"
         ),
         params![project_id, name],
-        definition_row,
+        process_row,
     )
     .optional()
 }
 
-/// The Project's definitions ordered by name, starting after `after`.
-pub fn list_process_definitions(
+/// The Project processes ordered by name, starting after `after`.
+pub fn list_project_processes(
     conn: &Connection,
     project_id: i64,
     after: Option<&str>,
     limit: usize,
-) -> rusqlite::Result<Vec<ProcessDefinition>> {
+) -> rusqlite::Result<Vec<ProjectProcess>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {DEFINITION_COLUMNS} FROM process_definitions
+        "SELECT {PROCESS_COLUMNS} FROM project_processes
          WHERE project_id = ?1 AND (?2 IS NULL OR name > ?2) ORDER BY name LIMIT ?3"
     ))?;
-    stmt.query_map(params![project_id, after, limit as i64], definition_row)?
+    stmt.query_map(params![project_id, after, limit as i64], process_row)?
         .collect()
 }
 
-/// Inserts the definition, or replaces the one with the same id.
-pub fn save_process_definition(
+/// Inserts the project process, or replaces the one with the same id.
+pub fn save_project_process(
     conn: &Connection,
-    d: &ProcessDefinition,
+    d: &ProjectProcess,
     now: DateTime<Utc>,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO process_definitions (id, project_id, name, environments, spec, created_at, updated_at)
+        "INSERT INTO project_processes (id, project_id, name, environments, spec, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, environments = excluded.environments,
              spec = excluded.spec, updated_at = excluded.updated_at",
@@ -300,8 +300,8 @@ pub fn save_process_definition(
     Ok(())
 }
 
-pub fn delete_process_definition(conn: &Connection, id: &str) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM process_definitions WHERE id = ?1", [id])?;
+pub fn delete_project_process(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM project_processes WHERE id = ?1", [id])?;
     Ok(())
 }
 
@@ -326,21 +326,21 @@ mod tests {
     }
 
     #[test]
-    fn destroying_a_project_drops_its_definitions() {
+    fn destroying_a_project_drops_its_processes() {
         let conn = open(":memory:").unwrap();
         let p = insert_project(&conn, &fields("a", "AAA"), Utc::now()).unwrap();
-        let d = ProcessDefinition {
+        let d = ProjectProcess {
             id: "d1".into(),
             project_id: p.id,
             name: "web".into(),
             environments: vec!["production".into()],
             spec: Map::new(),
         };
-        save_process_definition(&conn, &d, Utc::now()).unwrap();
-        assert_eq!(get_process_definition(&conn, p.id, "web").unwrap(), Some(d));
+        save_project_process(&conn, &d, Utc::now()).unwrap();
+        assert_eq!(get_project_process(&conn, p.id, "web").unwrap(), Some(d));
         delete_project(&conn, p.id).unwrap();
         assert!(
-            list_process_definitions(&conn, p.id, None, 10)
+            list_project_processes(&conn, p.id, None, 10)
                 .unwrap()
                 .is_empty()
         );

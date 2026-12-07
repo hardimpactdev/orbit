@@ -71,6 +71,8 @@ const MIGRATIONS: &[&str] = &[
         updated_at   TEXT NOT NULL,
         UNIQUE (project_id, name)
     );",
+    // Records that say which process every new Instance of a Project gets are Project processes.
+    "ALTER TABLE process_definitions RENAME TO project_processes;",
 ];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
@@ -446,6 +448,38 @@ mod tests {
         migrate(&mut conn).unwrap();
         assert!(get_node(&conn, "old").unwrap().is_none());
         assert!(insert_node(&conn, "new", "h", &[], Utc::now()).unwrap());
+    }
+
+    #[test]
+    fn renames_project_process_table_and_keeps_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..3] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'Orbit', 'orbit', 'orb', 'generic', 'none', 't', 't');
+             INSERT INTO process_definitions VALUES ('p1', 1, 'web', '[]', '{}', 't', 't');",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM project_processes WHERE id = 'p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "web");
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%process_definitions%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
     }
 
     #[test]

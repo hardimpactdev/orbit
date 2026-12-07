@@ -1,7 +1,7 @@
-//! Process definition routes: a Project's named process specs, found by name.
+//! Project process routes: a Project's named process specs, found by name.
 //!
-//! Rules follow Orbit's ProcessDefinitionRequest, ProcessDefinitionSpecification,
-//! ProjectDefinitionJsonInspector and the ProjectDefinitions actions. Environment values are
+//! Rules are ported from the running Orbit: its request, specification, JSON inspector and
+//! actions for these records. Environment values are
 //! secrets: answers show them as `[REDACTED]`, and an update that sends `[REDACTED]` for a
 //! key keeps the stored value.
 
@@ -26,7 +26,7 @@ use super::{find_project, rules::Errors};
 use crate::{
     AppState,
     api::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit},
-    db::projects::{self as pdb, ProcessDefinition},
+    db::projects::{self as pdb, ProjectProcess},
 };
 
 pub const REDACTED: &str = "[REDACTED]";
@@ -36,7 +36,7 @@ const DEVELOPMENT: &str = "development";
 const VITE: &str = "vite";
 const VP_DEV: &str = "vp-dev";
 
-/// The vite preset's command in a definition.
+/// The vite preset command in a project process.
 fn vite_command() -> Value {
     json!(["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"])
 }
@@ -69,18 +69,15 @@ const COLLECTIONS: &[&str] = &[
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/projects/{project}/processes", get(list).post(create))
         .route(
-            "/projects/{project}/process-definitions",
-            get(list).post(create),
-        )
-        .route(
-            "/projects/{project}/process-definitions/{definition}",
+            "/projects/{project}/processes/{process}",
             get(show).put(update).delete(destroy),
         )
 }
 
-/// The definition as the API shows it; `with_command: false` leaves the command out (lists).
-fn view(d: ProcessDefinition, with_command: bool) -> Value {
+/// The project process as the API shows it; `with_command: false` leaves the command out (lists).
+fn view(d: ProjectProcess, with_command: bool) -> Value {
     let mut spec = d.spec;
     if let Some(Value::Object(env)) = spec.get_mut("environment") {
         for v in env.values_mut() {
@@ -99,9 +96,9 @@ fn view(d: ProcessDefinition, with_command: bool) -> Value {
     })
 }
 
-fn find_definition(state: &AppState, project_id: i64, name: &str) -> ApiResult<ProcessDefinition> {
-    pdb::get_process_definition(&state.db.lock().unwrap(), project_id, name)?
-        .ok_or_else(|| ApiError::not_found(format!("process definition {name} not found")))
+fn find_process(state: &AppState, project_id: i64, name: &str) -> ApiResult<ProjectProcess> {
+    pdb::get_project_process(&state.db.lock().unwrap(), project_id, name)?
+        .ok_or_else(|| ApiError::not_found(format!("project process {name} not found")))
 }
 
 // ---- body ----
@@ -411,7 +408,7 @@ fn list_member<'a>(
     }
 }
 
-/// Validates the name, environments and effective spec. `stored` is the definition's spec
+/// Validates the name, environments and effective spec. `stored` is the stored project process spec
 /// before an update; `sent` is the spec as sent.
 fn validate(
     name: &Option<Value>,
@@ -534,7 +531,7 @@ fn validate_spec(
         if !development && !docker {
             e.add(
                 "spec.environment",
-                "environment values require docker or a development-only systemd definition",
+                "environment values require docker or a development-only systemd process",
             );
         }
     }
@@ -633,12 +630,12 @@ fn validate_spec(
         if spec.contains_key(key) && !development {
             e.add(
                 format!("spec.{key}"),
-                "is supported only by development-only systemd definitions",
+                "is supported only by development-only systemd processes",
             );
         }
     }
 
-    // A systemd command starts with an absolute path. A development-only definition may name
+    // A systemd command starts with an absolute path. A development-only process may name
     // a program on the container's PATH; the vite preset checks its own command below.
     if systemd && spec.get("preset").and_then(Value::as_str) != Some(VITE) {
         let first = spec
@@ -656,7 +653,7 @@ fn validate_spec(
         }
     }
 
-    // A new definition may name only the vite preset; an edit keeps the preset it has.
+    // A new project process may name only the vite preset; an edit keeps the preset it has.
     let stored_preset = stored.and_then(|s| s.get("preset")).and_then(Value::as_str);
     if spec.contains_key("preset") || stored_preset.is_some() {
         let expected = if stored.is_some() {
@@ -683,9 +680,9 @@ fn validate_spec(
             e.add(
                 "spec.preset",
                 if expected == Some(VITE) {
-                    "a vite definition must be a development-only systemd definition with the canonical vite command"
+                    "a vite process must be a development-only systemd process with the canonical vite command"
                 } else {
-                    "only an existing captured vp-dev definition with its canonical command and preset metadata can be edited"
+                    "only an existing captured vp-dev process with its canonical command and preset metadata can be edited"
                 },
             );
         }
@@ -722,7 +719,7 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-/// Definitions ordered by name, without their commands.
+/// Project processes ordered by name, without their commands.
 async fn list(
     State(state): State<AppState>,
     Path(project): Path<String>,
@@ -732,37 +729,30 @@ async fn list(
     let limit = page_limit(q.limit)?;
     let after = q.cursor.as_deref().map(decode_cursor).transpose()?;
     let p = find_project(&state, &project)?;
-    let mut defs = pdb::list_process_definitions(
-        &state.db.lock().unwrap(),
-        p.id,
-        after.as_deref(),
-        limit + 1,
-    )?;
-    let next = if defs.len() > limit {
-        defs.truncate(limit);
-        defs.last().map(|d| encode_cursor(&d.name))
+    let mut processes =
+        pdb::list_project_processes(&state.db.lock().unwrap(), p.id, after.as_deref(), limit + 1)?;
+    let next = if processes.len() > limit {
+        processes.truncate(limit);
+        processes.last().map(|d| encode_cursor(&d.name))
     } else {
         None
     };
-    let items: Vec<Value> = defs.into_iter().map(|d| view(d, false)).collect();
+    let items: Vec<Value> = processes.into_iter().map(|d| view(d, false)).collect();
     Ok(page(items, next))
 }
 
 async fn show(
     State(state): State<AppState>,
-    Path((project, definition)): Path<(String, String)>,
+    Path((project, process)): Path<(String, String)>,
 ) -> ApiResult {
     let p = find_project(&state, &project)?;
-    Ok(data(view(
-        find_definition(&state, p.id, &definition)?,
-        true,
-    )))
+    Ok(data(view(find_process(&state, p.id, &process)?, true)))
 }
 
 fn name_taken() -> ApiError {
     ApiError::conflict(
-        "process_definition.name_taken",
-        "a process definition of this Project already uses this name",
+        "project_process.name_taken",
+        "a project process of this Project already uses this name",
     )
 }
 
@@ -785,24 +775,24 @@ async fn create(
     let mut spec = spec.take().expect("validated");
     normalize_volumes(&mut spec);
     let conn = state.db.lock().unwrap();
-    if pdb::get_process_definition(&conn, p.id, &name)?.is_some() {
+    if pdb::get_project_process(&conn, p.id, &name)?.is_some() {
         return Err(name_taken());
     }
-    let d = ProcessDefinition {
+    let d = ProjectProcess {
         id: Uuid::new_v4().to_string(),
         project_id: p.id,
         name,
         environments,
         spec,
     };
-    pdb::save_process_definition(&conn, &d, Utc::now())?;
+    pdb::save_project_process(&conn, &d, Utc::now())?;
     Ok((StatusCode::CREATED, data(view(d, true))).into_response())
 }
 
 /// Replaces the name and environments and applies the sent spec members to the stored spec.
 async fn update(
     State(state): State<AppState>,
-    Path((project, definition)): Path<(String, String)>,
+    Path((project, process)): Path<(String, String)>,
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult {
     let Json(StrictValue(body)) = body?;
@@ -812,8 +802,8 @@ async fn update(
     }
     let body = parse_body(body)?;
     let conn = state.db.lock().unwrap();
-    let stored = pdb::get_process_definition(&conn, p.id, &definition)?
-        .ok_or_else(|| ApiError::not_found(format!("process definition {definition} not found")))?;
+    let stored = pdb::get_project_process(&conn, p.id, &process)?
+        .ok_or_else(|| ApiError::not_found(format!("project process {process} not found")))?;
     let spec = body.spec.as_ref().map(|s| merge_spec(&stored.spec, s));
     let (name, environments) = validate(
         &body.name,
@@ -841,27 +831,27 @@ async fn update(
         }
     }
     normalize_volumes(&mut spec);
-    if name != stored.name && pdb::get_process_definition(&conn, p.id, &name)?.is_some() {
+    if name != stored.name && pdb::get_project_process(&conn, p.id, &name)?.is_some() {
         return Err(name_taken());
     }
-    let d = ProcessDefinition {
+    let d = ProjectProcess {
         id: stored.id,
         project_id: p.id,
         name,
         environments,
         spec,
     };
-    pdb::save_process_definition(&conn, &d, Utc::now())?;
+    pdb::save_project_process(&conn, &d, Utc::now())?;
     Ok(data(view(d, true)))
 }
 
 async fn destroy(
     State(state): State<AppState>,
-    Path((project, definition)): Path<(String, String)>,
+    Path((project, process)): Path<(String, String)>,
 ) -> ApiResult {
     let p = find_project(&state, &project)?;
-    let d = find_definition(&state, p.id, &definition)?;
-    pdb::delete_process_definition(&state.db.lock().unwrap(), &d.id)?;
+    let d = find_process(&state, p.id, &process)?;
+    pdb::delete_project_process(&state.db.lock().unwrap(), &d.id)?;
     Ok(data(view(d, true)))
 }
 
