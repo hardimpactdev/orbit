@@ -36,6 +36,34 @@ fn valid_name(name: &str) -> bool {
     (1..=63).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// A server slug as the Gateway admits it: lowercase letters or digits, words joined by single hyphens, at most 63
+/// bytes. It names a Docker volume.
+fn valid_slug(slug: &str) -> bool {
+    (1..=63).contains(&slug.len())
+        && slug.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// A replication login needs `wal_level=logical`; otherwise Orbit's `database.wal_level_not_logical`.
+fn logical_wal(level: &str) -> Result<(), String> {
+    if level == "logical" {
+        return Ok(());
+    }
+    Err(format!(
+        "database.wal_level_not_logical: replication needs wal_level=logical, the server has {level}"
+    ))
+}
+
+/// The admin password goes into an env file, a psql login and a SCRAM verifier: 1 to 1024 printable ASCII characters
+/// without spaces, as the Gateway's hex password always is.
+fn admin_password_ok(password: &str) -> bool {
+    (1..=1024).contains(&password.len()) && password.bytes().all(|b| b.is_ascii_graphic())
+}
+
 fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
     params[key]
         .as_str()
@@ -166,16 +194,21 @@ fn lines(out: &str) -> Vec<&str> {
 
 // ---- database_server.create ----
 
-/// Params `{driver: "pgsql", tag, port, address, password}`: `address` is the node's private IPv4 address, `password`
-/// the admin password the Gateway keeps encrypted. Runs the server as Orbit's `database_server.create` does
-/// ([`database::run_server`]): published on `address` and, when the node has it, the Instance bridge's address; started
-/// once with the password, checked by an admin login over TCP, then made again without it and checked again. The
-/// password reaches the node's tmpfs only while the first container is created. Answers the addresses, never the
-/// password.
+/// Params `{driver: "pgsql", slug, tag, port, address, password}`: `slug` names the server's data volume, `address` is
+/// the node's private IPv4 address, `password` the admin password the Gateway keeps encrypted. Runs the server as
+/// Orbit's `database_server.create` does ([`database::run_server`]): published on `address` and, when the node has it,
+/// the Instance bridge's address. An empty volume is initialized by one start with the password, which then leaves the
+/// container; the admin password is then set over the socket's peer auth, as a SCRAM verifier, so a volume that already
+/// holds data takes it too; an admin login over TCP checks it. The password reaches the node's tmpfs only while the
+/// first container is created. Answers the addresses, never the password.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     if params["driver"].as_str() != Some("pgsql") {
         return Err("params.driver must be pgsql".into());
+    }
+    let slug = str_param(params, "slug")?;
+    if !valid_slug(slug) {
+        return Err("params.slug is not a valid server slug".into());
     }
     let tag = str_param(params, "tag")?;
     if tag != pins::POSTGRES_MAJOR {
@@ -197,13 +230,23 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         .filter(std::net::Ipv4Addr::is_private)
         .ok_or("database.network_unavailable: params.address must be a private IPv4 address")?;
     let password = str_param(params, "password")?;
-    if password.is_empty() || password.contains(['\n', '\r', '\0']) {
-        return Err("params.password must be one line".into());
+    if !admin_password_ok(password) {
+        return Err("params.password must be 1 to 1024 printable ASCII characters".into());
     }
     let bridge = access::bridge_gateway(s)?;
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
-    let server = database::server(s);
+    let server = database::server(s, slug);
+    let set_password = || {
+        let statement = format!(
+            "ALTER ROLE postgres PASSWORD '{}';\n",
+            scram(password, &salt()?)
+        );
+        // psql may echo the statement in its error, so its output stays out of the error.
+        admin(ctx, &statement).map(drop).map_err(|_| {
+            "database.server_password_failed: the admin password could not be set".to_owned()
+        })
+    };
     let check = || {
         let who = as_login(ctx, "postgres", password, "postgres", "SELECT 1;\n")
             .map_err(|e| format!("database.server_login_failed: {e}"))?;
@@ -214,6 +257,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     };
     let changed = database::run_server(
+        &database::Docker,
         &server,
         &binds,
         || {
@@ -222,6 +266,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
                 &database::first_start_env(password),
             )
         },
+        set_password,
         check,
     )?;
     let version = admin(ctx, "SHOW server_version;\n")?;
@@ -241,12 +286,16 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 // ---- database_server.destroy ----
 
-/// Removes the server container and checks it is gone. A container that is already gone counts as removed. The data
-/// volume stays, so a new server on the node finds its data.
+/// Params `{driver: "pgsql", slug}`. Removes the server container and checks it is gone. A container that is already
+/// gone counts as removed. The server's data volume stays, so a server made again under the slug finds its data.
 pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
     if params["driver"].as_str() != Some("pgsql") {
         return Err("params.driver must be pgsql".into());
+    }
+    let slug = str_param(params, "slug")?;
+    if !valid_slug(slug) {
+        return Err("params.slug is not a valid server slug".into());
     }
     let container = database::container(s);
     let inspect = || {
@@ -274,7 +323,7 @@ pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
         ));
     }
     Ok(
-        json!({"container": container, "removed": present, "volume": database::volume(s), "backend": "absent"}),
+        json!({"container": container, "removed": present, "volume": database::volume(s, slug), "backend": "absent"}),
     )
 }
 
@@ -446,13 +495,7 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let password = str_param(params, "password")?;
     if spec.replication {
         // A replication login needs wal_level=logical; Orbit never changes server configuration.
-        let wal = admin(ctx, "SHOW wal_level;\n")?;
-        if wal.trim() != "logical" {
-            return Err(format!(
-                "database.wal_level: replication needs wal_level=logical, the server has {}",
-                wal.trim()
-            ));
-        }
+        logical_wal(admin(ctx, "SHOW wal_level;\n")?.trim())?;
     }
     let stored = admin(
         ctx,
@@ -702,6 +745,132 @@ mod tests {
             server_destroy(&ctx, &json!({"driver": "mysql"})),
             Err("params.driver must be pgsql".into())
         );
+    }
+
+    #[test]
+    fn replication_without_logical_wal_answers_orbits_code() {
+        assert_eq!(logical_wal("logical"), Ok(()));
+        assert!(
+            logical_wal("replica")
+                .unwrap_err()
+                .starts_with("database.wal_level_not_logical: ")
+        );
+    }
+
+    #[test]
+    fn the_admin_password_is_printable_ascii() {
+        assert!(admin_password_ok(&"0f".repeat(24)));
+        for bad in [
+            "",
+            "two words",
+            "line\nbreak",
+            "caf\u{e9}",
+            "nul\0",
+            &"a".repeat(1025),
+        ] {
+            assert!(!admin_password_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn server_actions_take_a_slug_that_can_name_a_volume() {
+        let ctx = crate::executor::tests::ctx();
+        for params in [
+            json!({"driver": "pgsql"}),
+            json!({"driver": "pgsql", "slug": "../x"}),
+        ] {
+            assert!(server_destroy(&ctx, &params).is_err(), "{params}");
+            let mut create = params.clone();
+            create["tag"] = json!(pins::POSTGRES_MAJOR);
+            assert!(
+                server_create(&ctx, &create).unwrap_err().contains("slug"),
+                "{create}"
+            );
+        }
+        assert!(valid_slug("main-pg2"));
+        for bad in ["", "-a", "a-", "a--b", "A", "a_b", &"a".repeat(64)] {
+            assert!(!valid_slug(bad), "{bad:?}");
+        }
+    }
+
+    /// A real run on a throwaway node, as root, against its Docker and PostgreSQL 18:
+    /// `ORBIT_PROOF_ADDRESS=<private IPv4> ORBIT_PROOF_PREFIX=<prefix> ORBIT_PROOF_PORT=<port> <test binary> --ignored
+    /// real_server`. It makes and removes `<prefix>-postgres` and `<prefix>-proof-data`.
+    #[test]
+    #[ignore = "needs root, Docker and a throwaway node"]
+    fn real_server_is_made_again_on_its_data_and_a_retry_scrubs_the_password() {
+        use database::Node as _;
+        let env = |key: &str| std::env::var(key).unwrap_or_else(|_| panic!("{key}"));
+        let address = env("ORBIT_PROOF_ADDRESS");
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.prefix = env("ORBIT_PROOF_PREFIX");
+        ctx.roles.postgres_port = env("ORBIT_PROOF_PORT").parse().unwrap();
+        let container = database::container(&ctx.roles);
+        let create = |password: &str| {
+            server_create(
+                &ctx,
+                &json!({"driver": "pgsql", "slug": "proof", "tag": pins::POSTGRES_MAJOR,
+                    "port": ctx.roles.postgres_port, "address": address, "password": password}),
+            )
+        };
+        let destroy = || server_destroy(&ctx, &json!({"driver": "pgsql", "slug": "proof"}));
+        let carries_password = || {
+            process::run(
+                &[
+                    "docker",
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{json .Config.Env}}",
+                    &container,
+                ],
+                b"",
+                &[],
+            )
+            .unwrap()
+            .contains("POSTGRES_PASSWORD")
+        };
+
+        // A new server on an empty volume.
+        let first = create("first-proof-password").unwrap();
+        eprintln!("new server: {first}");
+        assert!(!carries_password());
+        admin(
+            &ctx,
+            "CREATE TABLE kept (x int); INSERT INTO kept VALUES (7);\n",
+        )
+        .unwrap();
+
+        // Destroyed and made again under its slug with a new password: the data stays, the new password logs in.
+        eprintln!("destroy: {}", destroy().unwrap());
+        let again = create("second-proof-password").unwrap();
+        eprintln!("made again on its data: {again}");
+        assert_eq!(admin(&ctx, "SELECT x FROM kept;\n").unwrap().trim(), "7");
+        assert!(!carries_password());
+
+        // A create that stopped right after it made the first-start container, then its retry.
+        destroy().unwrap();
+        let server = database::server(&ctx.roles, "proof");
+        let ip: std::net::Ipv4Addr = address.parse().unwrap();
+        let file = database::FirstStart::write(
+            &database::first_start_dir(&ctx.roles),
+            &database::first_start_env("third-proof-password"),
+        )
+        .unwrap();
+        database::Docker
+            .run(&server, &[ip], Some(file.path()))
+            .unwrap();
+        drop(file);
+        assert!(carries_password());
+        eprintln!("interrupted create left the password in the container env");
+        let retried = create("third-proof-password").unwrap();
+        eprintln!("retry: {retried}");
+        assert!(!carries_password());
+        assert_eq!(admin(&ctx, "SELECT x FROM kept;\n").unwrap().trim(), "7");
+
+        destroy().unwrap();
+        assert!(database::remove(&container, &ctx.roles.prefix, true).unwrap());
+        eprintln!("removed the container and purged the volume");
     }
 
     #[test]

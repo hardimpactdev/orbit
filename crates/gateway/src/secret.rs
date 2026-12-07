@@ -4,6 +4,14 @@ use std::io::Read;
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
+/// `bytes` random bytes from the kernel's random source as lowercase hex: Orbit's database server admin password
+/// (`hex::encode` of 24 random bytes), plain ASCII for every client and shell.
+pub fn random_hex(bytes: usize) -> std::io::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// `len` random letters and digits from the kernel's random source.
 pub fn random(len: usize) -> std::io::Result<String> {
     let mut out = String::with_capacity(len);

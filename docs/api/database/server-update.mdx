@@ -9,7 +9,7 @@ description: "Require a password for a database server's default user."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body**:
-  - `require_password`: required boolean, must be `true`. Missing or `false` returns `422` (`validation.failed`, `"The request data is invalid."`, with `error.details.require_password`: `"The require_password field must be true."`).
+  - `require_password`: required boolean, must be `true`. Missing or `null` returns `422` (`validation.failed`, `"The request data is invalid."`, with `error.details.require_password`: `"The require password field is required."`); any other value returns it with `"The require_password field must be true."`.
   - Any other field returns `422` (`validation.failed`).
 - **Execution**:
   1. Validates the JSON body before looking up the server.

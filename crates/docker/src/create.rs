@@ -289,6 +289,40 @@ pub fn update(input: &Value) -> Result<Update, Failure> {
 }
 
 /// A label key: 1 to 128 characters of letters, digits, `.`, `-` and `_`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvNamesInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    timeout_seconds: u64,
+}
+
+/// The names of the variables in the environment of the container of exactly that name, in its order, or `None` when
+/// Docker holds no such container. The values never leave this function, so a caller can see that a container still
+/// carries a password variable without reading the password.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.api_failed` for a request Docker refuses or
+/// answers unexpectedly, or an answer for another name; `docker.timeout` past the budget.
+pub fn env_names(input: &Value) -> Result<Option<Vec<String>>, Failure> {
+    let input: EnvNamesInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    Ok(read_spec(&docker, &input.name)?.map(|spec| {
+        spec.env
+            .iter()
+            .map(|pair| {
+                pair.split_once('=')
+                    .map_or(pair.as_str(), |(name, _)| name)
+                    .to_owned()
+            })
+            .collect()
+    }))
+}
+
 fn label_key_ok(key: &str) -> bool {
     (1..=128).contains(&key.len())
         && key

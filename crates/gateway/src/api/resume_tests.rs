@@ -342,6 +342,7 @@ fn database_server_create_resumes_with_the_stored_admin_password() {
             let password = ddb::admin_password(server.id).await.unwrap().unwrap();
             let sent = of(&runs, action::DATABASE_SERVER_CREATE);
             assert_eq!(sent[0]["password"], password.as_str());
+            assert_eq!(sent[0]["slug"], "pg2");
             assert_operations_hold_none_of(&[password.as_str()]).await;
         },
     );
@@ -475,7 +476,7 @@ fn database_server_destroy_resumes_and_removes_the_server() {
             assert!(ddb::get_server("pg2").await.unwrap().is_none());
             assert_eq!(
                 of(&runs, action::DATABASE_SERVER_DESTROY)[0],
-                json!({"driver": "pgsql"})
+                json!({"driver": "pgsql", "slug": "pg2"})
             );
         },
     );

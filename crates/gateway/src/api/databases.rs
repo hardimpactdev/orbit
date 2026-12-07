@@ -258,9 +258,16 @@ async fn server_create(
             "database.server_slug_conflict",
             format!("node {} already has a database server", body.node),
         ),
+        ServerTaken::Port(process) => ApiError::conflict(
+            "database.server_port_in_use",
+            format!(
+                "Process [{process}] on Node [{}] already publishes port {port}.",
+                body.node
+            ),
+        ),
     })?;
     // A retry keeps the password the first start made the data with.
-    ddb::root_password(id, &generated_password()?).await?;
+    ddb::root_password(id, &admin_password()?).await?;
     let input = json!({"slug": body.slug, "node": body.node, "driver": "pgsql", "tag": POSTGRES_TAG,
         "port": port, "address": address.to_string()});
     let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
@@ -269,6 +276,20 @@ async fn server_create(
     })
     .await?;
     Ok(accepted(op))
+}
+
+/// Orbit's admin password: 24 random bytes as 48 lowercase hex characters.
+const ADMIN_PASSWORD_BYTES: usize = 24;
+
+fn admin_password() -> ApiResult<String> {
+    secret::random_hex(ADMIN_PASSWORD_BYTES).map_err(|err| {
+        tracing::error!(%err, "generate database server admin password");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "could not generate a password",
+        )
+    })
 }
 
 fn generated_password() -> ApiResult<String> {
@@ -331,7 +352,7 @@ async fn server_create_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {slug} has no admin password"))?;
-    let params = json!({"driver": server.driver, "tag": server.tag, "port": server.port,
+    let params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password.as_str()});
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
@@ -393,11 +414,14 @@ async fn server_update(
     if let Some(key) = fields.keys().find(|k| *k != "require_password") {
         return Err(ApiError::validation("body", format!("unknown field {key}")));
     }
-    if fields.get("require_password") != Some(&Value::Bool(true)) {
-        return Err(ApiError::validation(
-            "require_password",
-            "The require_password field must be true.",
-        ));
+    // Orbit's `server_close` rules, answered as a field error.
+    let refused = match fields.get("require_password") {
+        None | Some(Value::Null) => Some("The require password field is required."),
+        Some(Value::Bool(true)) => None,
+        Some(_) => Some("The require_password field must be true."),
+    };
+    if let Some(message) = refused {
+        return Err(ApiError::validation("require_password", message));
     }
     let server = find_server(&slug).await?;
     Err(ApiError::new(
@@ -449,7 +473,7 @@ async fn server_destroy_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {slug} was removed"))?;
-    let params = json!({"driver": server.driver});
+    let params = json!({"driver": server.driver, "slug": server.slug});
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_DESTROY, params).await;
     match &res {
         Ok(_) => ddb::delete_server(server.id).await,
@@ -1046,7 +1070,12 @@ mod tests {
         // The Gateway keeps the admin password encrypted; no Operation holds it.
         let id = ddb::get_server("pg").await.unwrap().unwrap().id;
         let password = ddb::root_password(id, "unused").await.unwrap();
-        assert_eq!(password.len(), PASSWORD_LENGTH);
+        assert_eq!(password.len(), 2 * ADMIN_PASSWORD_BYTES);
+        assert!(
+            password
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
         crate::api::tests::assert_operations_hold_none_of(&[password.as_str()]).await;
         let (status, res) = call(&s, Method::POST, "/api/v1/database-servers", Some(body)).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -1285,15 +1314,31 @@ mod tests {
     async fn server_update_and_destroy_follow_orbit(app: Application) {
         let s = state(&app).await;
         let uri = "/api/v1/database-servers/pg";
-        for (body, field) in [
-            (json!({}), "require_password"),
-            (json!({"require_password": false}), "require_password"),
-            (json!({"require_password": true, "port": 1}), "body"),
+        for (body, field, message) in [
+            (
+                json!({}),
+                "require_password",
+                Some("The require password field is required."),
+            ),
+            (
+                json!({"require_password": null}),
+                "require_password",
+                Some("The require password field is required."),
+            ),
+            (
+                json!({"require_password": false}),
+                "require_password",
+                Some("The require_password field must be true."),
+            ),
+            (json!({"require_password": true, "port": 1}), "body", None),
         ] {
             let (status, res) = call(&s, Method::PATCH, uri, Some(body.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
             assert_eq!(res["error"]["code"], "validation.failed", "{body}");
             assert!(res["error"]["details"][field].is_array(), "{body}: {res}");
+            if let Some(message) = message {
+                assert_eq!(res["error"]["details"][field], json!([message]), "{body}");
+            }
         }
         let (status, _) = call(
             &s,

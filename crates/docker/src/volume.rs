@@ -1,6 +1,7 @@
 //! `docker.volume.ensure`: one named Docker volume, present or absent.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +40,8 @@ struct Inspected {
     /// `UsageData.RefCount`. `-1` means Docker did not count containers.
     ref_count: i64,
     labels: BTreeMap<String, String>,
+    /// The whole inspect answer, for [`volume_path`]'s driver, scope, options and mount point.
+    body: Value,
 }
 
 /// Converges one named Docker volume and answers the number of changes. A repeat answers 0.
@@ -67,6 +70,148 @@ pub fn volume_ensure(input: &Value) -> Result<u32, Failure> {
         Presence::Present => present(&docker, &input.name, &input.labels, found),
         Presence::Absent => absent(&docker, &input.name, &input.labels, found),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    /// Labels the volume must carry with these values.
+    labels: BTreeMap<String, String>,
+    timeout_seconds: u64,
+}
+
+/// The node path of a default local volume's data: `<DockerRootDir>/volumes/<name>/_data`. It answers only when Docker
+/// reports that name with the local driver, local scope and no driver options, a `Mountpoint` at exactly that path, and
+/// every label the order names. It changes nothing.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.volume_missing` when Docker holds no volume
+/// of that name; `docker.volume_unrelated` or `docker.volume_label_mismatch` as [`volume_ensure`];
+/// `docker.volume_provenance` when the driver, scope, options or mount point differ; `docker.api_failed` for a request
+/// Docker refuses or answers unexpectedly; `docker.timeout` past the budget.
+pub fn volume_path(input: &Value) -> Result<PathBuf, Failure> {
+    let input: PathInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if !labels_valid(&input.labels) {
+        return Err(invalid("labels"));
+    }
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let Some(found) = inspect(&docker, &input.name)? else {
+        return Err(Failure::new(
+            "docker.volume_missing",
+            format!("{} is missing", input.name),
+        ));
+    };
+    same_volume(&input.name, &input.labels, &found)?;
+    let info = docker.request("GET", "/info")?;
+    let root = match &info {
+        Answer { status: 200, body } => body
+            .get("DockerRootDir")
+            .and_then(Value::as_str)
+            .filter(|root| root.starts_with('/'))
+            .ok_or_else(|| Failure::new(API_FAILED, "/info: no DockerRootDir"))?,
+        other => return Err(unexpected("/info", other)),
+    };
+    let path = Path::new(root)
+        .join("volumes")
+        .join(&input.name)
+        .join("_data");
+    let options_empty = match found.body.get("Options") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(options)) => options.is_empty(),
+        Some(_) => false,
+    };
+    if found.body.get("Driver").and_then(Value::as_str) != Some("local")
+        || found.body.get("Scope").and_then(Value::as_str) != Some("local")
+        || !options_empty
+        || found.body.get("Mountpoint").and_then(Value::as_str) != path.to_str()
+    {
+        return Err(Failure::new(
+            "docker.volume_provenance",
+            format!("{} is not a default local volume", input.name),
+        ));
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamesInput {
+    #[serde(default)]
+    socket: Option<String>,
+    /// Labels each listed volume carries with these values.
+    labels: BTreeMap<String, String>,
+    timeout_seconds: u64,
+}
+
+/// The most volumes one list answers.
+const MAX_LISTED: usize = 64;
+
+/// The names of every volume that carries each of the order's labels with its value, sorted. It changes nothing.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape; `docker.api_failed` for a request Docker refuses or
+/// answers unexpectedly, or more than 64 volumes; `docker.timeout` past the budget.
+pub fn volume_names(input: &Value) -> Result<Vec<String>, Failure> {
+    let input: NamesInput =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if !labels_valid(&input.labels)
+        || input
+            .labels
+            .iter()
+            .any(|(key, value)| key.contains('=') || value.contains(['"', '\\']))
+    {
+        return Err(invalid("labels"));
+    }
+    // A name only the budget and the socket are checked against.
+    target(input.socket.as_deref(), "list", input.timeout_seconds)?;
+    let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let filters = json!({
+        "label": input.labels.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>()
+    });
+    let url = format!("/volumes?filters={}", encode(&filters.to_string()));
+    let answer = docker.request("GET", &url)?;
+    if answer.status != 200 {
+        return Err(unexpected(&url, &answer));
+    }
+    let items = match answer.body.get("Volumes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return Err(Failure::new(
+                API_FAILED,
+                format!("{url}: Volumes is not an array"),
+            ))
+        }
+    };
+    if items.len() > MAX_LISTED {
+        return Err(Failure::new(
+            API_FAILED,
+            format!("{url}: {} volumes", items.len()),
+        ));
+    }
+    let mut names = Vec::with_capacity(items.len());
+    for item in &items {
+        let name = item
+            .get("Name")
+            .and_then(Value::as_str)
+            .filter(|name| crate::container::name_ok(name))
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: an entry without a name")))?;
+        // Docker filters by label; each entry is checked again so a list never names a volume the order does not own.
+        let labels = read_labels(item)
+            .map_err(|detail| Failure::new(API_FAILED, format!("{url}: {detail}")))?;
+        if labels_match(&labels, &input.labels) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// One to [`MAX_LABELS`] entries. Each key and value is non-empty, at most [`MAX_LABEL_BYTES`] bytes, and holds no space
@@ -232,6 +377,7 @@ fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure
         name: reported,
         ref_count,
         labels,
+        body: answer.body,
     }))
 }
 

@@ -48,6 +48,52 @@ fn server_row(r: &AnyRow) -> Result<Server> {
 pub enum ServerTaken {
     Slug,
     Node,
+    /// A docker Process on the node already publishes the port; it carries that Process's name.
+    Port(String),
+}
+
+/// The node port a docker Process port string publishes (`[host_ip:]host_port:container_port[/proto]`), as Orbit's
+/// `server_create::published_port` reads it.
+pub fn published_port(spec: &str) -> Option<u16> {
+    fn port(value: &str) -> Option<u16> {
+        let value = value.trim().trim_start_matches('+');
+        if value.starts_with('0') {
+            return None;
+        }
+        value.parse::<u16>().ok().filter(|n| *n > 0)
+    }
+    let spec = spec.split('/').next()?;
+    let (binding, container) = spec.rsplit_once(':')?;
+    port(container)?;
+    port(binding.rsplit(':').next()?)
+}
+
+/// The node's first docker Process (its own or an Instance's) that publishes `port`, as Orbit's server create guard
+/// finds it.
+async fn port_owner(node: &str, port: i64) -> Result<Option<String>> {
+    let mut after = None;
+    loop {
+        let page = super::processes::list_all(Some(node), after, 200).await?;
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        after = Some(last.id);
+        if let Some(owner) = page.iter().find(|p| {
+            p.runtime == "docker"
+                && p.spec
+                    .get("ports")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|ports| {
+                        ports.iter().any(|spec| {
+                            spec.as_str()
+                                .and_then(published_port)
+                                .is_some_and(|published| i64::from(published) == port)
+                        })
+                    })
+        }) {
+            return Ok(Some(owner.name.clone()));
+        }
+    }
 }
 
 /// Records a pending server, or resets a failed one with the same slug and node for a retry.
@@ -70,6 +116,9 @@ pub async fn upsert_server(
         let taken: bool = sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)")?.bind(node).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
         if taken {
             return Ok(Err(ServerTaken::Node));
+        }
+        if let Some(owner) = port_owner(node, port).await? {
+            return Ok(Err(ServerTaken::Port(owner)));
         }
         let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6) RETURNING id")?.bind(slug).bind(driver).bind(node).bind(tag).bind(port).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -435,6 +484,58 @@ pub async fn upsert_user(connection_id: i64, user: &User) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn published_ports_read_as_orbit_reads_them() {
+        assert_eq!(published_port("10.0.0.7:5432:5432"), Some(5432));
+        assert_eq!(published_port("[::1]:16379:6379/tcp"), Some(16379));
+        assert_eq!(published_port("16379:6379"), Some(16379));
+        assert_eq!(published_port("6379"), None);
+        assert_eq!(published_port("05432:5432"), None);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_port_a_docker_process_publishes_is_refused() {
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let process =
+            |name: &str, runtime: &str, ports: serde_json::Value| db::processes::NewProcess {
+                node: "n1".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: name.into(),
+                runtime: runtime.into(),
+                spec: serde_json::json!({"ports": ports})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: "running".into(),
+            };
+        db::processes::insert_process(
+            &process("cache", "docker", serde_json::json!(["10.0.0.7:6379:6379"])),
+            now,
+        )
+        .await
+        .unwrap();
+        db::processes::insert_process(
+            &process("web", "systemd", serde_json::json!(["5432:5432"])),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            upsert_server("pg", "pgsql", "n1", "18", 6379, now)
+                .await
+                .unwrap(),
+            Err(ServerTaken::Port("cache".into()))
+        );
+        assert!(
+            upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn one_server_per_node_and_failed_servers_retry() {

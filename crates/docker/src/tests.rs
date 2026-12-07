@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::{
-    container_ensure, container_names, container_read, container_restart, container_update,
-    image_ensure, volume_ensure,
+    container_ensure, container_env_names, container_names, container_read, container_restart,
+    container_update, image_ensure, volume_ensure, volume_names, volume_path,
 };
 
 #[derive(Clone)]
@@ -532,6 +532,12 @@ fn answer(
     if path == "/containers/json" {
         return list_containers(state, query);
     }
+    if path == "/info" {
+        return (200, Some(json!({"DockerRootDir": "/var/lib/docker"})));
+    }
+    if path == "/volumes" && method == "GET" {
+        return list_volumes(state, query);
+    }
     if let Some(rest) = path.strip_prefix("/volumes") {
         return volume_route(state, method, rest, content_type, body);
     }
@@ -624,6 +630,27 @@ fn answer(
         }
         _ => (400, None),
     }
+}
+
+/// The volumes that carry every `label` entry of the `filters` query, as Docker's volume list answers them.
+fn list_volumes(state: &State, query: &str) -> (u16, Option<Value>) {
+    let wanted = label_filter(query);
+    let volumes: Vec<Value> = state
+        .named_volumes
+        .keys()
+        .filter(|name| {
+            let labels = state.named_volumes[*name]
+                .labels
+                .clone()
+                .unwrap_or_default();
+            wanted.iter().all(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, value)| labels.get(key).map(String::as_str) == Some(value))
+            })
+        })
+        .map(|name| volume_body(state, name))
+        .collect();
+    (200, Some(json!({"Volumes": volumes, "Warnings": null})))
 }
 
 /// The `label` entries of a container-list `filters` query.
@@ -1016,6 +1043,8 @@ fn volume_body(state: &State, name: &str) -> Value {
         "Name": reported,
         "Driver": "local",
         "Scope": "local",
+        "Mountpoint": format!("/var/lib/docker/volumes/{name}/_data"),
+        "Options": null,
         "Labels": labels.map_or(Value::Null, |labels| json!(labels)),
         "UsageData": {"RefCount": -1, "Size": -1}
     })
@@ -2760,4 +2789,82 @@ fn names_lists_every_container_with_all_the_labels_stopped_ones_included() {
             Err("docker.input_invalid")
         );
     }
+}
+
+#[test]
+fn env_names_answer_the_variable_names_and_never_their_values() {
+    let fake = Fake::new();
+    let order = |name: &str| json!({"socket": fake.socket, "name": name, "timeout_seconds": 5});
+    assert_eq!(container_env_names(&order("db")).unwrap(), None);
+    fake.with("db", &"a".repeat(64), "running");
+    fake.change("db", |c| {
+        c.env = vec!["POSTGRES_PASSWORD=hunter2".into(), "LANG=C".into()];
+    });
+    let names = container_env_names(&order("db")).unwrap().unwrap();
+    assert_eq!(names, ["PATH", "POSTGRES_PASSWORD", "LANG"]);
+    assert!(!format!("{names:?}").contains("hunter2"));
+}
+
+#[test]
+fn volume_path_answers_the_local_data_path_of_exactly_that_owned_volume() {
+    let fake = Fake::new();
+    let labels = json!({"orbit.role": "database", "orbit.database.server": "main"});
+    let order = |name: &str, labels: &Value| json!({"socket": fake.socket, "name": name, "labels": labels, "timeout_seconds": 5});
+    assert_eq!(
+        volume_path(&order("orbit-main-data", &labels))
+            .unwrap_err()
+            .code,
+        "docker.volume_missing"
+    );
+    volume_ensure(
+        &json!({"socket": fake.socket, "name": "orbit-main-data", "state": "present",
+        "labels": labels, "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert_eq!(
+        volume_path(&order("orbit-main-data", &labels)).unwrap(),
+        std::path::Path::new("/var/lib/docker/volumes/orbit-main-data/_data")
+    );
+    let other = json!({"orbit.role": "database", "orbit.database.server": "other"});
+    assert_eq!(
+        volume_path(&order("orbit-main-data", &other))
+            .unwrap_err()
+            .code,
+        "docker.volume_label_mismatch"
+    );
+}
+
+#[test]
+fn volume_names_list_only_volumes_with_every_label() {
+    let fake = Fake::new();
+    let make = |name: &str, labels: Value| {
+        volume_ensure(
+            &json!({"socket": fake.socket, "name": name, "state": "present",
+            "labels": labels, "timeout_seconds": 5}),
+        )
+        .unwrap();
+    };
+    make(
+        "orbit-b-data",
+        json!({"orbit.role": "database", "orbit.prefix": "orbit"}),
+    );
+    make(
+        "orbit-a-data",
+        json!({"orbit.role": "database", "orbit.prefix": "orbit"}),
+    );
+    make(
+        "orbit-omega-a-data",
+        json!({"orbit.role": "database", "orbit.prefix": "orbit-omega"}),
+    );
+    make("other", json!({"owner": "someone"}));
+    let names = volume_names(&json!({"socket": fake.socket, "timeout_seconds": 5,
+        "labels": {"orbit.role": "database", "orbit.prefix": "orbit"}}))
+    .unwrap();
+    assert_eq!(names, ["orbit-a-data", "orbit-b-data"]);
+    assert_eq!(
+        volume_names(&json!({"socket": fake.socket, "timeout_seconds": 5, "labels": {}}))
+            .unwrap_err()
+            .code,
+        "docker.input_invalid"
+    );
 }

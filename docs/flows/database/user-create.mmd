@@ -48,7 +48,7 @@ sequenceDiagram
     opt replication enabled
       A->>PG: Check logical WAL level<br/>SHOW wal_level
       %%> What it does:
-      %%> - checks `wal_level` is `logical`; refuses with `database.wal_level` otherwise without changing server configuration
+      %%> - checks `wal_level` is `logical`; refuses with `database.wal_level_not_logical` otherwise without changing server configuration
     end
     A->>PG: Set role, verifier and exact grants<br/>SCRAM-SHA-256 · schema public
     %%> What it does:
@@ -77,7 +77,7 @@ sequenceDiagram
       end
       A--xG: Failure receipt or timeout<br/>orbit.agent.{node}.receipts
       %%> When:
-      %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level`), the login check fails, or the 30 s order times out
+      %%> - an unmanaged role collides (`database.name_conflict`), `wal_level` is not `logical` (`database.wal_level_not_logical`), the login check fails, or the 30 s order times out
       Note over G: Leave users unchanged and fail<br/>status: failed
       %%> Result:
       %%> - leaves `database_users` unchanged and marks `database_user.create` as `failed`

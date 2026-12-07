@@ -1,10 +1,11 @@
 //! database: Docker, which the node's PostgreSQL server runs in. As in Orbit, the role installs only Docker;
-//! `database:server:create` runs the server ([`run_server`]): image `postgres:18` at a pinned digest, data volume at
-//! `/var/lib/postgresql`, restart `unless-stopped`, peer auth on the socket and SCRAM on TCP, published on the node's
-//! private address and, when the node has it, the Instance bridge's address. The container, image and volume go through
-//! `orbit-docker`.
+//! `database:server:create` runs the server ([`run_server`]): image `postgres:18` at a pinned digest, the server's own
+//! data volume `<prefix>-<slug>-data` at `/var/lib/postgresql`, restart `unless-stopped`, peer auth on the socket and
+//! SCRAM on TCP, published on the node's private address and, when the node has it, the Instance bridge's address. The
+//! container, image and volume go through `orbit-docker`.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,8 +19,10 @@ pub fn container(s: &Settings) -> String {
     format!("{}-postgres", s.prefix)
 }
 
-pub fn volume(s: &Settings) -> String {
-    format!("{}-postgres-data", s.prefix)
+/// Orbit's `DatabaseServerProcess::volume`: each server keeps its data in its own volume, named after its slug. The
+/// volume outlives the server, so a server made again under the same slug finds its data.
+pub fn volume(s: &Settings, slug: &str) -> String {
+    format!("{}-{slug}-data", s.prefix)
 }
 
 /// The folder that holds the first start's password file for the moment the container is created: on the node's
@@ -39,27 +42,40 @@ pub fn install(_s: &Settings) -> Vec<Step> {
     ]
 }
 
-/// The node's PostgreSQL server container.
+/// The node's PostgreSQL server container and its data volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
     pub container: String,
     pub volume: String,
+    /// The node's name prefix, which the volume's labels carry.
+    pub prefix: String,
+    /// The server's slug, which names its volume.
+    pub slug: String,
     pub image: String,
     pub port: u16,
 }
 
-pub fn server(s: &Settings) -> Server {
+pub fn server(s: &Settings, slug: &str) -> Server {
     Server {
         container: container(s),
-        volume: volume(s),
+        volume: volume(s, slug),
+        prefix: s.prefix.clone(),
+        slug: slug.into(),
         image: pins::POSTGRES_IMAGE.into(),
         port: s.postgres_port,
     }
 }
 
-/// The label that marks the data volume as the database server's, so a purge removes only that volume.
-fn volume_labels() -> Value {
-    json!({"orbit.role": "database"})
+/// The labels every data volume of this node's database role carries, so a purge removes only those volumes.
+fn role_labels(prefix: &str) -> Value {
+    json!({"orbit.role": "database", "orbit.prefix": prefix})
+}
+
+/// The role's labels and the server's slug.
+fn volume_labels(server: &Server) -> Value {
+    let mut labels = role_labels(&server.prefix);
+    labels["orbit.database.server"] = json!(server.slug);
+    labels
 }
 
 /// The container order: the pinned image, the data volume, the port on each of `binds` and the restart policy; with
@@ -86,57 +102,151 @@ pub fn first_start_env(password: &str) -> String {
     format!("POSTGRES_PASSWORD={password}\nPOSTGRES_INITDB_ARGS={INITDB_ARGS}\n")
 }
 
+/// Whether `name` is a variable of the first start, as Orbit's `has_startup_env` reads it: the password, its `_FILE`
+/// form, or the initdb arguments. A container that carries one is never left running.
+fn startup_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "POSTGRES_PASSWORD" | "POSTGRES_PASSWORD_FILE" | "POSTGRES_INITDB_ARGS"
+    )
+}
+
+/// Whether the data folder under a volume's `path` holds an initialized cluster: the image's `PGDATA`
+/// (`<major>/docker`) has a non-empty `PG_VERSION` file, as Orbit's `startup_env` checks. A missing file is an empty
+/// volume; anything else there, or a read that fails otherwise, is an error, never a reason to initialize again.
+pub fn initialized(path: &Path) -> Result<bool, String> {
+    let marker = path
+        .join(pins::POSTGRES_MAJOR)
+        .join("docker")
+        .join("PG_VERSION");
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(true),
+        Ok(_) => Err(format!(
+            "database.server_data_invalid: {} is not a version file",
+            marker.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("read {}: {e}", marker.display())),
+    }
+}
+
 fn docker(f: orbit_docker::Failure) -> String {
     format!("{}: {}", f.code, f.detail)
 }
 
-/// Whether the server container exists.
-pub fn present(server: &Server) -> bool {
-    orbit_docker::container_read(&json!({"name": server.container, "timeout_seconds": 30})).is_ok()
+/// What [`run_server`] needs of the node.
+pub trait Node {
+    /// The data volume and the pinned image; answers the number of changes.
+    fn prepare(&self, server: &Server) -> Result<u32, String>;
+    /// The names of the container's environment variables, or `None` when there is no container.
+    fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String>;
+    /// Whether the data volume already holds an initialized cluster.
+    fn initialized(&self, server: &Server) -> Result<bool, String>;
+    /// Converges the running container on `binds`, with the first start's env file when given.
+    fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String>;
+    /// Removes the container; its volume stays.
+    fn remove(&self, server: &Server) -> Result<u32, String>;
+    /// Waits until PostgreSQL answers at `address`.
+    fn ready(&self, address: SocketAddr) -> Result<(), String>;
 }
 
-/// Runs the server, as Orbit's `database_server.create` steps do: the data volume and the pinned image, then the
-/// container on `binds`. A missing container starts once with `first_start` (a 0600 password file that the caller
-/// removes at once), which initializes the data; `check` then logs in, and the container is made again without the file,
-/// so `docker inspect` never shows the password. An existing container is kept and converged to the binds. Answers
-/// whether anything changed.
+/// The node's own Docker Engine.
+pub struct Docker;
+
+impl Node for Docker {
+    fn prepare(&self, server: &Server) -> Result<u32, String> {
+        let mut changes = orbit_docker::volume_ensure(&json!({
+            "name": server.volume, "state": "present", "labels": volume_labels(server), "timeout_seconds": 60,
+        }))
+        .map_err(docker)?;
+        let (name, digest) = server
+            .image
+            .rsplit_once('@')
+            .ok_or("the PostgreSQL image is not pinned")?;
+        changes += orbit_docker::image_ensure(&json!({
+            "name": name, "digest": digest, "state": "present", "timeout_seconds": 600,
+        }))
+        .map_err(docker)?;
+        Ok(changes)
+    }
+
+    fn env_names(&self, server: &Server) -> Result<Option<Vec<String>>, String> {
+        orbit_docker::container_env_names(&json!({"name": server.container, "timeout_seconds": 30}))
+            .map_err(docker)
+    }
+
+    fn initialized(&self, server: &Server) -> Result<bool, String> {
+        let path = orbit_docker::volume_path(&json!({
+            "name": server.volume, "labels": volume_labels(server), "timeout_seconds": 30,
+        }))
+        .map_err(docker)?;
+        initialized(&path)
+    }
+
+    fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
+        orbit_docker::container_ensure(&container_order(server, binds, env)).map_err(docker)
+    }
+
+    fn remove(&self, server: &Server) -> Result<u32, String> {
+        orbit_docker::container_ensure(&json!({
+            "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,
+        }))
+        .map_err(docker)
+    }
+
+    fn ready(&self, address: SocketAddr) -> Result<(), String> {
+        ready(address)
+    }
+}
+
+/// Runs the server, as Orbit's `database_server.create` steps do, and answers whether anything changed:
+///
+/// 1. The server's data volume and the pinned image.
+/// 2. Orbit's scrub: a container that still carries a first-start variable goes, whatever left it there (a failed
+///    start, a failed check, an agent restart), so `docker inspect` never shows the password after this call.
+/// 3. With no container and an empty volume, one first start with `first_start` (a 0600 password file that is removed
+///    at once) initializes the data; `check` logs in, and the container goes again, also when the start or the check
+///    failed.
+/// 4. The container without the file, converged to `binds`. `set_password` then sets the admin password over the
+///    socket's peer auth, so a volume that already held data (a server made again under its slug, or a retry) takes the
+///    Gateway's password, and `check` logs in over TCP.
 pub fn run_server(
+    node: &impl Node,
     server: &Server,
     binds: &[Ipv4Addr],
     first_start: impl FnOnce() -> Result<FirstStart, String>,
+    set_password: impl FnOnce() -> Result<(), String>,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<bool, String> {
-    let at = *binds
-        .first()
-        .ok_or("the server needs an address to publish on")?;
-    let mut changes = orbit_docker::volume_ensure(&json!({
-        "name": server.volume, "state": "present", "labels": volume_labels(), "timeout_seconds": 60,
-    }))
-    .map_err(docker)?;
-    let (name, digest) = server
-        .image
-        .rsplit_once('@')
-        .ok_or("the PostgreSQL image is not pinned")?;
-    changes += orbit_docker::image_ensure(&json!({
-        "name": name, "digest": digest, "state": "present", "timeout_seconds": 600,
-    }))
-    .map_err(docker)?;
-    if !present(server) {
+    let at = SocketAddr::from((
+        *binds
+            .first()
+            .ok_or("the server needs an address to publish on")?,
+        server.port,
+    ));
+    let mut changes = node.prepare(server)?;
+    let present = match node.env_names(server)? {
+        Some(names) if names.iter().any(|name| startup_variable(name)) => {
+            changes += node.remove(server)?;
+            false
+        }
+        found => found.is_some(),
+    };
+    if !present && !node.initialized(server)? {
         let file = first_start()?;
-        let created =
-            orbit_docker::container_ensure(&container_order(server, binds, Some(file.path())));
+        let created = node.run(server, binds, Some(file.path()));
         drop(file);
-        changes += created.map_err(docker)?;
-        ready(SocketAddr::from((at, server.port)))?;
-        check()?;
-        changes += orbit_docker::container_ensure(&json!({
-            "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,
-        }))
-        .map_err(docker)?;
+        let first = created.and_then(|created| {
+            changes += created;
+            node.ready(at)?;
+            check()
+        });
+        changes += node.remove(server)?;
+        first?;
     }
-    changes +=
-        orbit_docker::container_ensure(&container_order(server, binds, None)).map_err(docker)?;
-    ready(SocketAddr::from((at, server.port)))?;
+    changes += node.run(server, binds, None)?;
+    node.ready(at)?;
+    set_password()?;
     check()?;
     Ok(changes > 0)
 }
@@ -180,21 +290,26 @@ impl Drop for FirstStart {
     }
 }
 
-/// Removes the server container. The data volume goes only with `purge`.
-pub fn remove(server: &Server, purge: bool) -> Result<bool, String> {
+/// Removes the server container. With `purge`, every data volume of this node's database role goes too.
+pub fn remove(container: &str, prefix: &str, purge: bool) -> Result<bool, String> {
     // Without Docker there is no server to remove.
-    if !std::path::Path::new("/var/run/docker.sock").exists() {
+    if !Path::new("/var/run/docker.sock").exists() {
         return Ok(false);
     }
     let mut changes = orbit_docker::container_ensure(&json!({
-        "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,
+        "name": container, "state": "absent", "force": true, "timeout_seconds": 60,
     }))
     .map_err(docker)?;
     if purge {
-        changes += orbit_docker::volume_ensure(&json!({
-            "name": server.volume, "state": "absent", "labels": volume_labels(), "timeout_seconds": 60,
-        }))
-        .map_err(docker)?;
+        let labels = role_labels(prefix);
+        let volumes = orbit_docker::volume_names(&json!({"labels": labels, "timeout_seconds": 60}))
+            .map_err(docker)?;
+        for name in volumes {
+            changes += orbit_docker::volume_ensure(&json!({
+                "name": name, "state": "absent", "labels": labels, "timeout_seconds": 60,
+            }))
+            .map_err(docker)?;
+        }
     }
     Ok(changes > 0)
 }
@@ -231,10 +346,11 @@ fn answers(address: &SocketAddr) -> bool {
         && matches!(reply[0], b'S' | b'N')
 }
 
-/// Removes the server container. The data volume stays unless `purge`, so a new server on the node finds its data.
+/// Removes the server container. The data volumes stay unless `purge`, so a server made again finds its data.
 pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
     vec![Step::PostgresRemove {
-        server: server(s),
+        container: container(s),
+        prefix: s.prefix.clone(),
         purge,
     }]
 }
@@ -251,17 +367,175 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0], Step::Packages(vec!["docker.io|docker-ce".into()]));
         assert!(matches!(&steps[1], Step::Service { unit, .. } if unit == "docker.service"));
-        let server = server(&s);
+        let server = server(&s, "main-pg");
         assert_eq!(server.container, "orbit-omega-postgres");
-        assert_eq!(server.volume, "orbit-omega-postgres-data");
         assert!(server.image.starts_with("postgres@sha256:"));
+    }
+
+    #[test]
+    fn each_server_keeps_its_data_in_its_own_volume() {
+        let s = settings("orbit-omega");
+        let one = server(&s, "main-pg");
+        assert_eq!(one.volume, "orbit-omega-main-pg-data");
+        assert_eq!(server(&s, "other").volume, "orbit-omega-other-data");
+        assert_eq!(
+            volume_labels(&one),
+            json!({"orbit.role": "database", "orbit.prefix": "orbit-omega", "orbit.database.server": "main-pg"})
+        );
+    }
+
+    #[test]
+    fn a_volume_counts_as_initialized_only_with_a_pg_version_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(initialized(dir.path()), Ok(false));
+        let data = dir.path().join(pins::POSTGRES_MAJOR).join("docker");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("PG_VERSION"), "").unwrap();
+        assert!(initialized(dir.path()).is_err());
+        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
+        assert_eq!(initialized(dir.path()), Ok(true));
+    }
+
+    /// A node whose Docker holds at most one container, as the calls leave it.
+    #[derive(Default)]
+    struct FakeNode {
+        /// The container's environment variable names, when there is one.
+        container: std::cell::RefCell<Option<Vec<String>>>,
+        /// Whether the volume holds an initialized cluster; a first start that is ready initializes it.
+        data: std::cell::Cell<bool>,
+        /// Whether the next readiness wait fails.
+        fail_ready: std::cell::Cell<bool>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Node for FakeNode {
+        fn prepare(&self, _: &Server) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn env_names(&self, _: &Server) -> Result<Option<Vec<String>>, String> {
+            Ok(self.container.borrow().clone())
+        }
+        fn initialized(&self, _: &Server) -> Result<bool, String> {
+            Ok(self.data.get())
+        }
+        fn run(&self, _: &Server, _: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
+            let names = match env {
+                Some(_) => vec!["POSTGRES_PASSWORD".into(), "POSTGRES_INITDB_ARGS".into()],
+                None => vec!["PATH".into()],
+            };
+            let mut container = self.container.borrow_mut();
+            if container.as_ref() == Some(&names) {
+                return Ok(0);
+            }
+            self.calls
+                .borrow_mut()
+                .push(if env.is_some() { "first start" } else { "run" }.into());
+            *container = Some(names);
+            Ok(1)
+        }
+        fn remove(&self, _: &Server) -> Result<u32, String> {
+            self.calls.borrow_mut().push("remove".into());
+            Ok(u32::from(self.container.borrow_mut().take().is_some()))
+        }
+        fn ready(&self, _: SocketAddr) -> Result<(), String> {
+            if self.fail_ready.replace(false) {
+                return Err("PostgreSQL did not answer".into());
+            }
+            if self
+                .container
+                .borrow()
+                .as_ref()
+                .is_some_and(|n| n[0] == "POSTGRES_PASSWORD")
+            {
+                self.data.set(true);
+            }
+            Ok(())
+        }
+    }
+
+    impl FakeNode {
+        fn create(&self) -> Result<bool, String> {
+            let s = settings("orbit");
+            let binds: [Ipv4Addr; 1] = ["10.0.0.7".parse().unwrap()];
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path().to_str().unwrap().to_owned();
+            run_server(
+                self,
+                &server(&s, "pg"),
+                &binds,
+                || FirstStart::write(&dir, "POSTGRES_PASSWORD=pw\n"),
+                || {
+                    self.calls.borrow_mut().push("set password".into());
+                    Ok(())
+                },
+                || Ok(()),
+            )
+        }
+
+        fn carries_password(&self) -> bool {
+            self.container
+                .borrow()
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|n| startup_variable(n)))
+        }
+    }
+
+    #[test]
+    fn an_empty_volume_starts_once_with_the_password_and_runs_without_it() {
+        let node = FakeNode::default();
+        assert!(node.create().unwrap());
+        assert_eq!(
+            *node.calls.borrow(),
+            ["first start", "remove", "run", "set password"]
+        );
+        assert!(!node.carries_password());
+    }
+
+    #[test]
+    fn a_volume_with_data_runs_without_the_password_and_takes_it_over_the_socket() {
+        let node = FakeNode::default();
+        node.data.set(true);
+        assert!(node.create().unwrap());
+        assert_eq!(*node.calls.borrow(), ["run", "set password"]);
+        assert!(!node.carries_password());
+    }
+
+    #[test]
+    fn a_failed_first_start_never_leaves_the_password_in_a_container() {
+        let node = FakeNode::default();
+        node.fail_ready.set(true);
+        assert!(node.create().is_err());
+        assert!(!node.carries_password());
+    }
+
+    #[test]
+    fn a_retry_scrubs_a_container_that_still_carries_the_password() {
+        // An earlier attempt stopped after creating the first-start container (an agent restart, say).
+        let node = FakeNode::default();
+        *node.container.borrow_mut() = Some(vec![
+            "POSTGRES_PASSWORD".into(),
+            "POSTGRES_INITDB_ARGS".into(),
+        ]);
+        node.data.set(true);
+        assert!(node.create().unwrap());
+        assert_eq!(*node.calls.borrow(), ["remove", "run", "set password"]);
+        assert!(!node.carries_password());
+    }
+
+    #[test]
+    fn a_running_server_is_kept_and_takes_the_password_again() {
+        let node = FakeNode::default();
+        *node.container.borrow_mut() = Some(vec!["PATH".into()]);
+        node.data.set(true);
+        assert!(!node.create().unwrap());
+        assert_eq!(*node.calls.borrow(), ["set password"]);
     }
 
     #[test]
     fn the_container_publishes_on_the_binds_and_takes_the_password_only_first() {
         let s = settings("orbit");
         let binds: [Ipv4Addr; 2] = ["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()];
-        let first = container_order(&server(&s), &binds, Some("/run/orbit/postgres/f.env"));
+        let first = container_order(&server(&s, "pg"), &binds, Some("/run/orbit/postgres/f.env"));
         assert_eq!(first["env"], "/run/orbit/postgres/f.env");
         assert_eq!(
             first["ports"],
@@ -271,8 +545,9 @@ mod tests {
         assert!(!first.to_string().contains("127.0.0.1"));
         assert_eq!(first["restart"], "unless-stopped");
         assert_eq!(first["mounts"][0]["target"], "/var/lib/postgresql");
+        assert_eq!(first["mounts"][0]["source"], "orbit-pg-data");
         assert!(
-            container_order(&server(&s), &binds, None)
+            container_order(&server(&s, "pg"), &binds, None)
                 .get("env")
                 .is_none()
         );

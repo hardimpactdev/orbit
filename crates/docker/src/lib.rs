@@ -28,9 +28,9 @@ pub use api::NodeSystem;
 pub use container::{
     container_ensure, container_names, container_read, container_restart, Container,
 };
-pub use create::{update as container_update, Held, Update};
+pub use create::{env_names as container_env_names, update as container_update, Held, Update};
 pub use image::image_ensure;
-pub use volume::volume_ensure;
+pub use volume::{volume_ensure, volume_names, volume_path};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

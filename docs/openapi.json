@@ -4348,7 +4348,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
