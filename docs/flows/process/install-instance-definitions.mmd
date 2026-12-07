@@ -6,37 +6,35 @@ sequenceDiagram
   %% lane N icon=server pill=target tone=amber
   participant GW as Gateway<br/>orbit-gateway
   participant A as Node agent<br/>orbit-agent
-  participant N as Target node<br/>Instance runtime
-  Note over GW: Match Project processes<br/>development or production
+  participant N as Instance container<br/>systemd units
+  Note over GW: Record the Instance's Processes<br/>one per development Project process
   %%> When:
-  %%> - triggered automatically by the Gateway during `instance:create` for installing an Instance's Project processes
+  %%> - runs as a phase of `instance:create`, after the setup steps and before `instance.start`
   %%> Requirements:
-  %%> - selects the Project's Project processes matching the Instance environment (`development` on `app-dev`, `production` on `app-prod`)
-  %%> - keeps the admitted Instance owner and node for every member
-  GW->>A: Send install action<br/>orbit.agent.{node}.action
+  %%> - selects the Project processes whose environments include `development`, in name order; a Docker one refuses the install before anything changes
+  %%> - records one Process per Project process for the Instance, desired state `stopped`; a rerun keeps the records it made
+  %%> - a Project process without a working directory runs in the application folder
+  GW->>A: Send process.install_instance_definitions<br/>orbit.agent.{node}.action
   %%> Inputs:
-  %%> - matched Project processes, desired states, and sealed environment values over NATS
-  loop each matching Project process
-    A->>N: Install service unit<br/>wire Instance environment
-    %%> What it does:
-    %%> - renders and installs one managed service unit per template inside the Instance container with access to the Instance environment
-    %%> - members converge in sequence on the Instance's node; a stopped template stays stopped
-  end
-  Note over A: Check the members
+  %%> - `instance_id` and each Process's id, name, command, working directory, environment and environment file over NATS
+  A->>N: Remove other Process units<br/>marked units not in the list
   %%> What it does:
-  %%> - confirms every member unit installed and matches its desired state
-  %%> - an empty matched set completes without node work
-  alt all members installed
-    A-->>GW: ActionResult reply<br/>all members installed
-    Note over GW: Record installed Processes<br/>keep desired state
+  %%> - stops and deletes every `orbit-process-*` unit with an Orbit marker that is not in the list, and its environment file, such as a copy's units from its default's seed
+  %%> - leaves units without the marker alone
+  loop each Process
+    A->>N: Install the unit stopped<br/>verify · 0600 env file
+    %%> What it does:
+    %%> - renders the unit for the app account `www-data`, writes values to a root-only `0600` file, checks a candidate with `systemd-analyze verify`, publishes it and leaves it stopped and disabled
+  end
+  alt all Processes installed
+    A-->>GW: ActionResult ok<br/>installed · removed
+    Note over GW: Mark Processes active<br/>desired: stopped
     %%> Result:
-    %%> - records each installed unit as an independent Process owned by the Instance and marks `process.install_instance_definitions` as `succeeded`
-  else a member fails
-    N--xA: Member install failed
+    %%> - each Process is `active`; `instance.start` starts it next and sets its desired state to `running`
+  else a step fails
+    N--xA: Install failed
+    A--xGW: ActionResult error<br/>failed step and error
+    Note over GW: Mark Processes failed<br/>Instance create fails
     %%> Result:
-    %%> - keeps completed node changes so the owner can investigate and rerun
-    A--xGW: ActionResult error<br/>failed member and error
-    Note over GW: Record failed install<br/>status: failed
-    %%> Result:
-    %%> - marks `process.install_instance_definitions` as `failed` with the failing member and error message
+    %%> - every Process the phase recorded is `failed`, and `instance.create` fails
   end

@@ -2326,7 +2326,7 @@
                       "instance",
                       "node"
                     ],
-                    "description": "Owner kind. Only `node` is supported yet; `instance` answers `422 process.target_unsupported`.",
+                    "description": "Owner kind. `node` runs the unit on the node; `instance` runs it in the Instance's container as the app account.",
                     "example": "node"
                   },
                   "target_id": {
@@ -2368,7 +2368,7 @@
                       "type": "string",
                       "maxLength": 4096
                     },
-                    "description": "Command and arguments, starting with an absolute path."
+                    "description": "Command and arguments, starting with an absolute path. For an Instance, the first argument may also be a program name on the container's `PATH`."
                   },
                   "image": {
                     "type": [
@@ -2384,7 +2384,7 @@
                       "null"
                     ],
                     "maxLength": 4096,
-                    "description": "Absolute working directory path without `..` segments."
+                    "description": "Absolute working directory path without `..` segments. Defaults to the account's home on a node and to the application folder in an Instance container."
                   },
                   "environment": {
                     "type": "object",

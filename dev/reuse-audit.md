@@ -110,13 +110,14 @@ Verdicts: **port as is** (copy the code with at most a shim), **adapt** (take th
 
 1. `crates:incus` → `crates/incus`. Replace the `incus` command calls in `executor/instance/{mod,incus}.rs` and `roles/instances.rs`.
 2. `crates:host` (`dotenv`, `file`, `fs`, `unit`, `unit_once`, `package`, `probe`, `postgres`, `lock`) → `crates/host`, with a small `relay`/`seal` shim. Make `roles/runner.rs` steps call it.
-3. Done: `agent:commands/processes.rs` (systemd part), `agent:logs/journalctl.rs` (one-shot read) and `gw:process_admission/node.rs` (`render`) → `agent/src/executor/process/`. `crates:host/src/unit_once.rs` was left out: its at-most-once order journal, Incus `at` and parity reads belong to the signed-order executor that Omega does not have.
-4. `crates:git` (`fetch`, `checkout`) → `crates/git`, used by `executor/instance/mod.rs` and `instance:deploy`.
-5. `crates:docker` → `crates/docker`, used by `roles/database.rs` and `executor/database.rs`.
-6. `crates:host/src/dotenv.rs` → the Instance `.env` writes for `instance:database:add`, `instance:websocket:add` and `env:update`.
-7. `crates:contract/src/redact.rs` and its corpus → a shared redaction crate for Activity, logs and step output.
-8. `gw:mcp.rs` → `gateway/src/api/mcp.rs`, using the route table (slice 4).
-9. `gw:activity_list.rs`, `gw:activity_http.rs` and `gw:read_audit.rs` → `api/activity.rs`, plus Activity recording (slice 3).
-10. `gw:github_app.rs` → `gateway/src/github.rs` (slice 4).
-11. `agent:commands/websocket_runtime.rs` → `roles/websocket.rs` (a release switch that can roll back).
-12. `gw:public_http.rs` envelope and idempotency → `api/mod.rs`.
+3. Done: Instance Processes. The `process.*` actions take an `instance_id` and act in the container through `orbit-incus` exec and `orbit-host` files (`agent/src/executor/processes/container.rs`, behind `Programs` and `Files` traits in `unit.rs`). The container lines of the unit follow Orbit's PHP `SystemdProcessRenderer` and `ContainerProcesses::placed`; `process.install_instance_definitions` takes its purge of other units from `crates:instance/src/prepare.rs` and its install-stopped order from `gw:families/instance/clone/members.rs`. The old agent's `processes.rs` has no Incus code (its containers are Docker), and `crates:instance/src/guest_process.rs` (on `feat/gateway-rust-migration`) runs transient units, so neither was copied. Receipt binding, vault environment copies, presets (vite, vp-dev) and Docker Processes stay out.
+4. Done: `agent:commands/processes.rs` (systemd part), `agent:logs/journalctl.rs` (one-shot read) and `gw:process_admission/node.rs` (`render`) → `agent/src/executor/process/`. `crates:host/src/unit_once.rs` was left out: its at-most-once order journal, Incus `at` and parity reads belong to the signed-order executor that Omega does not have.
+5. `crates:git` (`fetch`, `checkout`) → `crates/git`, used by `executor/instance/mod.rs` and `instance:deploy`.
+6. `crates:docker` → `crates/docker`, used by `roles/database.rs` and `executor/database.rs`.
+7. `crates:host/src/dotenv.rs` → the Instance `.env` writes for `instance:database:add`, `instance:websocket:add` and `env:update`.
+8. `crates:contract/src/redact.rs` and its corpus → a shared redaction crate for Activity, logs and step output.
+9. `gw:mcp.rs` → `gateway/src/api/mcp.rs`, using the route table (slice 4).
+10. `gw:activity_list.rs`, `gw:activity_http.rs` and `gw:read_audit.rs` → `api/activity.rs`, plus Activity recording (slice 3).
+11. `gw:github_app.rs` → `gateway/src/github.rs` (slice 4).
+12. `agent:commands/websocket_runtime.rs` → `roles/websocket.rs` (a release switch that can roll back).
+13. `gw:public_http.rs` envelope and idempotency → `api/mod.rs`.

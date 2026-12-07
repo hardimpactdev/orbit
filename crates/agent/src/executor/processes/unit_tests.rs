@@ -37,6 +37,10 @@ impl Programs for Fake {
             _ => Output::default(),
         }
     }
+
+    fn journalctl(&self) -> std::process::Command {
+        std::process::Command::new("/bin/false")
+    }
 }
 
 struct Sandbox {
@@ -59,6 +63,7 @@ fn sandbox() -> Sandbox {
             units: root.join("units"),
             candidates: root.join("candidates"),
             programs: Fake::default(),
+            files: Local,
         },
         root,
     }

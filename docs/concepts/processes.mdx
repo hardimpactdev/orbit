@@ -45,15 +45,16 @@ Editing or deleting a Project process updates the template for future Instances 
 ## How Project processes are installed on Instances
 
 <Note>
-  **Being built:** `process:*` runs `systemd` Processes on nodes (`target_type: node`). Instance creation installs the development Project processes inside the container without Process records; joining it to `process.install_instance_definitions` and Docker Processes come later.
+  **Being built:** `process:*` runs `systemd` Processes on nodes and in Instance containers. Docker Processes and production Instances come later.
 </Note>
 
 When Orbit creates an Instance on an `app-dev` or `app-prod` node, it reads the Project's process templates and filters them to match the Instance's environment:
 
 1. **Match environment.** Development Instances on `app-dev` receive templates that include `development`; production Instances on `app-prod` receive templates that include `production`.
-2. **Install units.** The Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`), which records one Process per matching template and has `orbit-agent` render, verify, install, and start its systemd unit. A matching Docker template refuses the install before anything changes.
-3. **Wire environment.** Each unit runs inside the Instance with access to the Instance's `.env` configuration (including attached database and websocket keys).
-4. **Track independently.** Every installed unit becomes a Process record owned by that Instance. You can inspect its logs, stop it, or start it individually, and [`instance:destroy`](/api/instance/destroy) removes it when the Instance is deleted.
+2. **Install units.** The Gateway runs installing an Instance's Project processes (`process.install_instance_definitions`), which records one Process per matching template. `orbit-agent` removes any other Process unit in the container, such as a copy's units from its default's seed, then renders, verifies, and installs each unit stopped. A matching Docker template refuses the install before anything changes.
+3. **Start.** `instance.start` starts every Process of the Instance after the web server, and each Process's desired state becomes `running`.
+4. **Wire environment.** Each unit runs inside the Instance's container as the app account `www-data`, with access to the Instance's `.env` configuration (including attached database and websocket keys) when its template names it as `environment_file`.
+5. **Track independently.** Every installed unit is a Process record owned by that Instance, named `orbit-process-<id>-<name>.service` after the record. A copy of an Instance gets its own records with the same names. You can inspect a Process's logs, stop it, or start it individually without touching any other Instance, and [`instance:destroy`](/api/instance/destroy) removes the records when the Instance and its container are deleted.
 
 ## Operating a Process
 

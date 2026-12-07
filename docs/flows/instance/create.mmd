@@ -49,9 +49,16 @@ sequenceDiagram
       A-->>N: ActionResult<br/>step timings
       N-->>G: Deliver ActionResult
     end
-    G->>N: Request instance.start<br/>web server · Project processes
+    G->>D: Record the Instance's Processes<br/>one per development Project process
+    G->>N: Request process.install_instance_definitions<br/>Process specs · stopped
     %%> What it does:
-    %%> - dispatches `instance.start` to configure the web server and run installing an Instance's Project processes (see `instance.start` below)
+    %%> - installs every Process unit in the container stopped and removes other Process units, such as a copy's seed units (see `process.install_instance_definitions`)
+    N->>A: Deliver process.install_instance_definitions
+    A-->>N: ActionResult<br/>installed · removed
+    N-->>G: Deliver ActionResult
+    G->>N: Request instance.start<br/>web server · Process ids
+    %%> What it does:
+    %%> - dispatches `instance.start` to configure the web server and start the Instance's Processes (see `instance.start` below); each Process's desired state becomes `running`
     N->>A: Deliver instance.start
     A-->>N: ActionResult<br/>active units · address
     N-->>G: Deliver ActionResult

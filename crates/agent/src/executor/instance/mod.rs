@@ -5,7 +5,8 @@
 //!   default's seed snapshot for every other Instance; then its branch, fetched into the node's mirror and checked out in
 //!   the workspace, and its `.env`, merged with the values the Gateway rendered.
 //! - `instance.run_steps`: the Project's setup steps in the application folder, as `agent`.
-//! - `instance.start`: FrankenPHP and the development Project processes as units in the container, started.
+//! - `instance.start`: FrankenPHP as a unit in the container, and the Instance's Processes (which
+//!   `process.install_instance_definitions` installed), started.
 //! - `instance.seed`: the default's `seed-<commit>` snapshot, taken with its units stopped; older seeds go.
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
@@ -32,7 +33,7 @@ use super::Context;
 use super::roles::{Settings, instances, runtime::Flavor};
 use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
-use render::{Names, Process, Web};
+use render::{Names, Web};
 
 pub use attach::connection_environment;
 mod power;
@@ -656,18 +657,24 @@ struct StartParams {
     /// FrankenPHP's root and application folder; none for a Project that serves no web.
     #[serde(default)]
     web: Option<Web>,
-    /// The development Project processes. Their environment values are secrets.
+    /// The Instance's Processes, already installed in the container.
     #[serde(default)]
-    processes: Vec<Process>,
+    processes: Vec<ProcessRef>,
 }
 
-/// Installs FrankenPHP and the Process units, removes Process units the Project no longer has, and (re)starts every unit,
-/// then waits until each is active and FrankenPHP answers. Answers `{address, units, web_port}`.
+/// One of the Instance's Processes: its record's id and name make its unit.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessRef {
+    process_id: u64,
+    name: String,
+}
+
+/// Installs and (re)starts FrankenPHP, starts each of the Instance's Processes through `process.start`, then waits until
+/// every unit is active and FrankenPHP answers. Answers `{address, units, processes, web_port}`, where `processes` holds
+/// each Process's `{process_id, unit, state}`.
 pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: StartParams = parse(params)?;
-    for process in &p.processes {
-        process.check()?;
-    }
     if let Some(w) = &p.web
         && (!in_workspace(&w.root) || !in_workspace(&w.application))
     {
@@ -683,7 +690,6 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         path: &path,
         php_bin: &php_bin,
     };
-    let unit_dir = "/etc/systemd/system";
     let mut units = Vec::new();
 
     if let Some(web) = &p.web {
@@ -700,111 +706,46 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
         push_file(
             &project,
             &name,
-            &format!("{unit_dir}/{}", n.web_unit()),
+            &format!("/etc/systemd/system/{}", n.web_unit()),
             0,
             0,
             "0644",
             render::web_unit(&n, web).as_bytes(),
         )?;
-        units.push(n.web_unit());
-    }
-    let mut wanted = Vec::new();
-    for process in &p.processes {
-        let command = resolve(s, &process.command);
-        let unit = n.process_unit(process);
-        if !process.environment.is_empty() {
-            push_file(
-                &project,
-                &name,
-                &n.process_env(process),
-                0,
-                0,
-                "0600",
-                render::process_env(process).as_bytes(),
-            )?;
-        }
-        push_file(
-            &project,
-            &name,
-            &format!("{unit_dir}/{unit}"),
-            0,
-            0,
-            "0644",
-            render::process_unit(&n, process, &command).as_bytes(),
-        )?;
-        wanted.push(unit.clone());
-        units.push(unit);
-    }
-    // A copy holds its seed's units; any the Project no longer defines goes.
-    let listed = exec(
-        &project,
-        &name,
-        30,
-        &[
-            "sh",
-            "-c",
-            "cd /etc/systemd/system && ls -1 -- \"$1\"*.service 2>/dev/null || true",
-            "sh",
-            &n.process_unit_prefix(),
-        ],
-    )?;
-    for stale in listed
-        .lines()
-        .map(str::trim)
-        .filter(|u| !u.is_empty() && !wanted.iter().any(|w| w == u))
-    {
+        let unit = n.web_unit();
+        exec(&project, &name, 60, &["systemctl", "daemon-reload"])?;
         exec(
             &project,
             &name,
             60,
-            &["systemctl", "disable", "--now", "--quiet", "--", stale],
+            &["systemctl", "enable", "--quiet", "--", &unit],
         )?;
-        exec(
-            &project,
-            &name,
-            30,
-            &["rm", "-f", "--", &format!("{unit_dir}/{stale}")],
-        )?;
+        exec(&project, &name, 120, &["systemctl", "restart", "--", &unit])?;
+        units.push(unit);
     }
-    exec(&project, &name, 60, &["systemctl", "daemon-reload"])?;
-    if !units.is_empty() {
-        let mut enable = vec!["systemctl", "enable", "--quiet", "--"];
-        enable.extend(units.iter().map(String::as_str));
-        exec(&project, &name, 60, &enable)?;
-        let mut restart = vec!["systemctl", "restart", "--"];
-        restart.extend(units.iter().map(String::as_str));
-        exec(&project, &name, 120, &restart)?;
+    let mut processes = Vec::new();
+    for process in &p.processes {
+        let out = super::processes::start_action(
+            ctx,
+            &json!({"instance_id": p.instance_id, "process_id": process.process_id, "name": process.name}),
+        )?;
+        let unit = out["unit"].as_str().unwrap_or_default().to_owned();
+        units.push(unit.clone());
+        processes.push(json!({"process_id": process.process_id, "unit": unit}));
     }
     wait_active(&project, &name, &units)?;
+    for process in &mut processes {
+        process["state"] = json!("active");
+    }
     if p.web.is_some() {
         wait_port(&project, &name, render::WEB_PORT)?;
     }
     Ok(json!({
         "address": address(&project, &name)?,
         "units": units,
+        "processes": processes,
         "web_port": p.web.as_ref().map(|_| render::WEB_PORT),
     }))
-}
-
-/// A bare program name resolves to the runtime folder's PHP build or programs, as Orbit's container commands do; any
-/// other name stays for systemd's own search path.
-fn resolve(s: &Settings, command: &[String]) -> Vec<String> {
-    let mut out = command.to_vec();
-    if let Some(first) = out.first_mut()
-        && !first.contains('/')
-    {
-        let candidates = [
-            format!("{}/{first}", instances::php_bin(s, FLAVOR)),
-            format!(
-                "{}/current/bin/{first}",
-                super::roles::runtime::root(s, FLAVOR)
-            ),
-        ];
-        if let Some(found) = candidates.into_iter().find(|c| Path::new(c).exists()) {
-            *first = found;
-        }
-    }
-    out
 }
 
 /// The bridge's own address, the one the node's Caddy reaches containers from.

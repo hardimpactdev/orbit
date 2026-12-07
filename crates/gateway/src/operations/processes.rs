@@ -1,6 +1,8 @@
-//! Process Operations: `process.create`, `process.start`, `process.stop`, `process.restart`,
-//! `process.destroy` and `process.install_instance_definitions`. Each sends the agent one
-//! whole action and records its outcome on the Process.
+//! Process Operations: `process.create`, `process.start`, `process.stop`, `process.restart` and
+//! `process.destroy`, and `process.install_instance_definitions`, which `instance.create` runs as
+//! one of its phases. Each sends the agent one whole action and records its outcome on the
+//! Process. An Instance's Process carries its `instance_id`, so the agent acts in that
+//! Instance's container.
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -24,6 +26,7 @@ pub const SPEC_KEYS: &[&str] = &[
     "restart_policy",
     "required_mount_paths",
     "user",
+    "environment_file",
 ];
 
 pub const RUNNING: &str = "running";
@@ -50,6 +53,9 @@ async fn set_state(
 /// The agent's `process.create` params. They hold environment values: never log them.
 pub fn create_params(p: &Process, start: bool) -> Value {
     let mut params = Map::new();
+    if let Some(i) = p.instance_id {
+        params.insert("instance_id".into(), json!(i));
+    }
     params.insert("process_id".into(), json!(p.id));
     params.insert("name".into(), json!(p.name));
     params.insert("start".into(), json!(start));
@@ -61,8 +67,13 @@ pub fn create_params(p: &Process, start: bool) -> Value {
     Value::Object(params)
 }
 
-fn target(p: &Process) -> Value {
-    json!({"process_id": p.id, "name": p.name})
+/// The agent's params that name the Process's unit: its id and name, and its Instance.
+pub fn target(p: &Process) -> Value {
+    let mut t = json!({"process_id": p.id, "name": p.name});
+    if let Some(i) = p.instance_id {
+        t["instance_id"] = json!(i);
+    }
+    t
 }
 
 /// process.create: the agent installs the unit and starts it when `start` is set. The Process
@@ -125,6 +136,9 @@ pub struct InstanceTarget {
     pub project_id: i64,
     /// `development` or `production`.
     pub environment: String,
+    /// The working directory of a Process whose Project process names none: the application
+    /// folder in the container.
+    pub application: String,
 }
 
 /// One Process to install from a Project process.
@@ -135,10 +149,15 @@ pub struct Planned {
     pub spec: Map<String, Value>,
 }
 
-/// The Project processes an Instance of `environment` gets, as Process specs. Docker
-/// Processes are not built yet, so a matching docker Project process refuses the whole
-/// install before anything changes.
-pub fn plan(definitions: &[ProjectProcess], environment: &str) -> Result<Vec<Planned>, String> {
+/// The Project processes an Instance of `environment` gets, as Process specs placed in its
+/// container: without a working directory they run in `application` (Orbit's
+/// `ContainerProcesses::placed`). Docker Processes are not built yet, so a matching docker
+/// Project process refuses the whole install before anything changes.
+pub fn plan(
+    definitions: &[ProjectProcess],
+    environment: &str,
+    application: &str,
+) -> Result<Vec<Planned>, String> {
     let matching: Vec<&ProjectProcess> = definitions
         .iter()
         .filter(|d| d.environments.iter().any(|e| e == environment))
@@ -156,96 +175,118 @@ pub fn plan(definitions: &[ProjectProcess], environment: &str) -> Result<Vec<Pla
     }
     Ok(matching
         .into_iter()
-        .map(|d| Planned {
-            project_process_id: d.id.clone(),
-            name: d.name.clone(),
-            spec: SPEC_KEYS
+        .map(|d| {
+            let mut spec: Map<String, Value> = SPEC_KEYS
                 .iter()
-                .filter_map(|k| d.spec.get(*k).map(|v| ((*k).to_owned(), v.clone())))
-                .collect(),
+                .filter_map(|k| {
+                    d.spec
+                        .get(*k)
+                        .filter(|v| !v.is_null())
+                        .map(|v| ((*k).to_owned(), v.clone()))
+                })
+                .collect();
+            spec.entry("working_directory")
+                .or_insert_with(|| json!(application));
+            Planned {
+                project_process_id: d.id.clone(),
+                name: d.name.clone(),
+                spec,
+            }
         })
         .collect())
 }
 
-/// Starts process.install_instance_definitions for a new Instance.
-///
-/// Check point: `instance.create` does not call this yet. Its `instance.start` phase installs
-/// the development Project processes inside the container itself, without Process records.
-/// Joining the two needs the agent's `process.*` actions to run inside the container.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "instance.create calls it once process.* runs inside containers"
-    )
-)]
-pub async fn start_install_instance_definitions(
+/// process.install_instance_definitions, a phase of `instance.create`: records one Process per
+/// matching Project process, then has the agent install them all in the Instance's container,
+/// stopped, and remove every other Process unit there (a copy's seed units). `instance.start`
+/// starts them. Each installed Process becomes `active` with desired state `stopped` until then;
+/// on failure every one is `failed`. A rerun keeps the records it made. Answers the records.
+pub async fn install_instance_definitions(
     state: &AppState,
-    target: InstanceTarget,
-) -> crate::db::Result<db::Operation> {
-    // The environment values are secrets: the job gets them, the stored input never holds them.
-    let input = json!({
+    target: &InstanceTarget,
+) -> Result<Vec<Process>, String> {
+    let owner = Owner::Instance(target.instance_id);
+    let definitions =
+        db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
+            .await
+            .map_err(db_err)?;
+    let planned = plan(&definitions, &target.environment, &target.application)?;
+    let mut records = Vec::new();
+    for item in planned {
+        let p = match pdb::find_by_name(&owner, &item.name)
+            .await
+            .map_err(db_err)?
+        {
+            Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => p,
+            Some(_) => {
+                return Err(format!(
+                    "process.name_taken: the Instance already has a Process named {}",
+                    item.name
+                ));
+            }
+            None => pdb::insert_process(
+                &NewProcess {
+                    node: target.node.clone(),
+                    instance_id: Some(target.instance_id),
+                    project_process_id: Some(item.project_process_id),
+                    name: item.name,
+                    runtime: "systemd".into(),
+                    spec: item.spec,
+                    desired_state: STOPPED.into(),
+                },
+                Utc::now(),
+            )
+            .await
+            .map_err(db_err)?,
+        };
+        records.push(p);
+    }
+    let params = json!({
         "instance_id": target.instance_id,
-        "project_id": target.project_id,
+        "processes": records.iter().map(|p| create_params(p, false)).collect::<Vec<_>>(),
     });
-    let node = target.node.clone();
-    super::start(
-        state,
-        &node,
-        super::kind::PROCESS_INSTALL_INSTANCE_DEFINITIONS,
-        input,
-        move |s| install_instance_definitions(s, target),
-    )
-    .await
+    let res = match require_online(&target.node).await {
+        Ok(()) => {
+            send_action(
+                state,
+                &target.node,
+                action::PROCESS_INSTALL_INSTANCE_DEFINITIONS,
+                params,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(out) => {
+            for p in &records {
+                let observed = out["installed"].as_array().and_then(|all| {
+                    all.iter()
+                        .find(|i| i["process_id"].as_i64() == Some(p.id))
+                        .and_then(|i| i["state"].as_str())
+                });
+                set_state(p.id, "active", Some(STOPPED), observed).await?;
+            }
+            Ok(records)
+        }
+        Err(e) => {
+            for p in &records {
+                set_state(p.id, "failed", None, None).await?;
+            }
+            Err(format!("processes: {e}"))
+        }
+    }
 }
 
-/// process.install_instance_definitions: records one Process per matching Project process and
-/// has the agent install and start each, in name order. A rerun installs the Processes an
-/// earlier run left again; the agent's create repeats without change.
-pub async fn install_instance_definitions(state: AppState, target: InstanceTarget) -> JobResult {
-    let planned = {
-        let definitions =
-            db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
-                .await
-                .map_err(db_err)?;
-        plan(&definitions, &target.environment)?
-    };
-    let owner = Owner::Instance(target.instance_id);
-    let mut installed = Vec::new();
-    for item in planned {
-        let p = {
-            match pdb::find_by_name(&owner, &item.name)
-                .await
-                .map_err(db_err)?
-            {
-                Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => p,
-                Some(_) => {
-                    return Err(format!(
-                        "process.name_taken: the Instance already has a Process named {}",
-                        item.name
-                    ));
-                }
-                None => pdb::insert_process(
-                    &NewProcess {
-                        node: target.node.clone(),
-                        instance_id: Some(target.instance_id),
-                        project_process_id: Some(item.project_process_id),
-                        name: item.name,
-                        runtime: "systemd".into(),
-                        spec: item.spec,
-                        desired_state: RUNNING.into(),
-                    },
-                    Utc::now(),
-                )
-                .await
-                .map_err(db_err)?,
-            }
-        };
-        let out = install(&state, &p, true).await?;
-        installed
-            .push(json!({"id": p.id, "name": p.name, "unit": out["unit"], "state": out["state"]}));
+/// After `instance.start` started the Instance's Processes: each one's desired state is
+/// `running` with the state the agent saw.
+pub async fn record_started(started: &Value) -> Result<(), String> {
+    for p in started.as_array().into_iter().flatten() {
+        if let Some(id) = p["process_id"].as_i64() {
+            set_state(id, "active", Some(RUNNING), p["state"].as_str()).await?;
+        }
     }
-    Ok(json!({"processes": installed}))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,13 +306,19 @@ mod tests {
     }
 
     #[test]
-    fn plan_takes_matching_systemd_definitions_and_their_unit_members() {
+    fn plan_takes_matching_systemd_definitions_placed_in_the_container() {
         let defs = [
             definition(
                 "queue",
                 &["development", "production"],
                 json!({"runtime": "systemd", "command": ["php", "artisan", "queue:work"],
-                       "environment": {"A": "x"}, "preset": "vite", "restart_on_deploy": true}),
+                       "environment": {"A": "x"}, "environment_file": "/srv/workspace/.env",
+                       "preset": "vite", "restart_on_deploy": true, "user": null}),
+            ),
+            definition(
+                "reverb",
+                &["development"],
+                json!({"runtime": "systemd", "command": ["php"], "working_directory": "/srv/workspace/x"}),
             ),
             definition(
                 "prod-only",
@@ -279,25 +326,29 @@ mod tests {
                 json!({"runtime": "docker", "image": "r", "command": ["x"]}),
             ),
         ];
-        let planned = plan(&defs, "development").unwrap();
-        assert_eq!(planned.len(), 1);
+        let planned = plan(&defs, "development", "/srv/workspace").unwrap();
+        assert_eq!(planned.len(), 2);
         assert_eq!(planned[0].name, "queue");
         assert_eq!(planned[0].project_process_id, "id-queue");
         assert_eq!(
             Value::Object(planned[0].spec.clone()),
-            json!({"command": ["php", "artisan", "queue:work"], "environment": {"A": "x"}})
+            json!({"command": ["php", "artisan", "queue:work"], "environment": {"A": "x"},
+                   "environment_file": "/srv/workspace/.env", "working_directory": "/srv/workspace"})
         );
-        let err = plan(&defs, "production").unwrap_err();
+        assert_eq!(
+            planned[1].spec["working_directory"],
+            json!("/srv/workspace/x")
+        );
+        let err = plan(&defs, "production", "/srv/workspace").unwrap_err();
         assert!(err.starts_with("process.target_unsupported"), "{err}");
         assert!(err.contains("prod-only"));
     }
 
-    #[test]
-    fn create_params_carry_only_unit_members() {
-        let p = Process {
+    fn process(instance_id: Option<i64>) -> Process {
+        Process {
             id: 3,
             node: "n".into(),
-            instance_id: None,
+            instance_id,
             project_process_id: None,
             name: "web".into(),
             runtime: "systemd".into(),
@@ -310,66 +361,108 @@ mod tests {
             runtime_status: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn params_carry_only_unit_members_and_the_instance() {
         assert_eq!(
-            create_params(&p, true),
+            create_params(&process(None), true),
             json!({"process_id": 3, "name": "web", "start": true, "command": ["/bin/true"]})
+        );
+        assert_eq!(
+            target(&process(None)),
+            json!({"process_id": 3, "name": "web"})
+        );
+        // An Instance's Process names its Instance, so the agent acts in its container.
+        assert_eq!(
+            create_params(&process(Some(9)), false),
+            json!({"instance_id": 9, "process_id": 3, "name": "web", "start": false,
+                   "command": ["/bin/true"]})
+        );
+        assert_eq!(
+            target(&process(Some(9))),
+            json!({"instance_id": 9, "process_id": 3, "name": "web"})
         );
     }
 
     #[laravel::test(app = crate::app::testing)]
     async fn install_records_the_processes_and_fails_them_on_an_offline_node(app: Application) {
         let s = state(&app).await;
-        let project_id = {
-            db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
-            crate::db::sql(
-                "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
-                 VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
-                 INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
-                 VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
-            )
-            .unwrap()
-            .unprepared()
-            .await
-            .unwrap();
-            db::projects::save_project_process(
-                &definition(
-                    "web",
-                    &["development"],
-                    json!({"runtime": "systemd", "command": ["/bin/true"]}),
-                ),
-                Utc::now(),
-            )
-            .await
-            .unwrap();
-            1
-        };
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        crate::db::sql(
+            "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+             VALUES (1, 'A', 'a', 'AAA', 'generic', 'none', 't', 't');
+             INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+             VALUES (9, 1, 'n1', 'default', 'active', 't', 't');",
+        )
+        .unwrap()
+        .unprepared()
+        .await
+        .unwrap();
+        db::projects::save_project_process(
+            &definition(
+                "web",
+                &["development"],
+                json!({"runtime": "systemd", "command": ["/bin/true"]}),
+            ),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let target = InstanceTarget {
             instance_id: 9,
             node: "n1".into(),
-            project_id,
+            project_id: 1,
             environment: "development".into(),
+            application: "/srv/workspace".into(),
         };
-        let op = start_install_instance_definitions(&s, target)
+        let err = install_instance_definitions(&s, &target).await.unwrap_err();
+        assert!(err.contains("offline"), "{err}");
+        // A rerun keeps the record the first run made.
+        install_instance_definitions(&s, &target).await.unwrap_err();
+        let all = pdb::list_processes(&Owner::Instance(9), None, 10)
             .await
             .unwrap();
-        assert_eq!(op.kind, "process.install_instance_definitions");
-        let mut finished = None;
-        for _ in 0..100 {
-            let got = db::get_operation(op.id).await.unwrap().unwrap();
-            if got.status != db::Status::Running {
-                finished = Some(got);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let finished = finished.expect("operation finished");
-        assert!(finished.error.unwrap().contains("offline"));
-        let p = pdb::find_by_name(&Owner::Instance(9), "web")
-            .await
-            .unwrap()
-            .unwrap();
+        assert_eq!(all.len(), 1);
+        let p = &all[0];
         assert_eq!(p.status, "failed");
+        assert_eq!(p.instance_id, Some(9));
+        assert_eq!(p.desired_state, STOPPED);
         assert_eq!(p.project_process_id.as_deref(), Some("id-web"));
+        assert_eq!(p.spec["working_directory"], json!("/srv/workspace"));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn started_processes_become_running(app: Application) {
+        let _s = state(&app).await;
+        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
+        let id = pdb::insert_process(
+            &NewProcess {
+                node: "n1".into(),
+                instance_id: None,
+                project_process_id: None,
+                name: "web".into(),
+                runtime: "systemd".into(),
+                spec: Map::new(),
+                desired_state: STOPPED.into(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .id;
+        record_started(&json!([{"process_id": id, "unit": "u", "state": "active"}]))
+            .await
+            .unwrap();
+        let p = pdb::get_process(id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                p.status.as_str(),
+                p.desired_state.as_str(),
+                p.runtime_status.as_deref()
+            ),
+            ("active", RUNNING, Some("active"))
+        );
     }
 }

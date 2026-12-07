@@ -257,6 +257,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // instance.destroy deletes the Instance record, which takes its Processes along.
+        crate::db::instances::delete(4).await.unwrap();
+        assert!(get_process(i.id).await.unwrap().is_none());
+        assert!(get_process(p.id).await.unwrap().is_some());
     }
 
     #[laravel::test(app = crate::app::testing)]

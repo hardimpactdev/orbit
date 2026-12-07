@@ -3,7 +3,9 @@
 //! Ported from the old Orbit Rust Gateway, `apps/gateway-rust/src/process_admission/node.rs`
 //! (`render`, `valid_user`, `valid_mount`, `environment_key`, `directive_path`,
 //! `quote_argument`). In Orbit the agent renders, because it carries out the whole
-//! `process.create` action.
+//! `process.create` action. A unit in an Instance container gets the lines of Orbit's
+//! `SystemdProcessRenderer` for a container target: the app account's group and umask, its
+//! home, the container's `PATH`, and the application's `.env` as an optional environment file.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -23,6 +25,21 @@ pub struct Spec {
     pub environment: BTreeMap<String, String>,
     pub required_mount_paths: Vec<String>,
     pub restart_policy: String,
+    /// A file systemd reads values from when it exists, such as the application's `.env`.
+    pub environment_file: Option<String>,
+    pub placement: Placement,
+}
+
+/// Where the unit runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Placement {
+    Node,
+    /// An Instance container: the unit runs in the app account's group with umask 0007, its
+    /// `HOME` and the container's `PATH`, as FrankenPHP does.
+    Container {
+        home: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,6 +86,18 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     {
         return bad("the working directory is an absolute path");
     }
+    if spec
+        .environment_file
+        .as_deref()
+        .is_some_and(|f| !valid_mount(f))
+    {
+        return bad("the environment file is an absolute path");
+    }
+    if let Placement::Container { home, path } = &spec.placement
+        && (!valid_mount(home) || path.contains(['\0', '\r', '\n', '"', '%', '$']))
+    {
+        return bad("the container's home and PATH fit a unit line");
+    }
     let restart = match spec.restart_policy.as_str() {
         "never" => "no",
         "on-failure" => "on-failure",
@@ -94,9 +123,13 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
     };
 
     let mut content = format!(
-        "[Unit]\nDescription=Orbit process {}\nX-Orbit-Process-ID={}\nAfter=network-online.target\nWants=network-online.target\n",
+        "[Unit]\nDescription=Orbit process {}\nX-Orbit-Process-ID={}\n",
         spec.name, spec.id
     );
+    content.push_str(match spec.placement {
+        Placement::Node => "After=network-online.target\nWants=network-online.target\n",
+        Placement::Container { .. } => "After=network.target\n",
+    });
     if !spec.required_mount_paths.is_empty() {
         let mounts = spec
             .required_mount_paths
@@ -110,11 +143,21 @@ pub fn render(spec: &Spec, prefix: &str, environment_dir: &str) -> Result<Files,
         .working_directory
         .as_deref()
         .map_or_else(|| "~".to_owned(), directive_path);
-    let _ = write!(
-        content,
-        "\n[Service]\nType=simple\nUser={}\nWorkingDirectory={directory}\n",
-        spec.user
-    );
+    let _ = write!(content, "\n[Service]\nType=simple\nUser={}\n", spec.user);
+    if let Placement::Container { .. } = spec.placement {
+        let _ = write!(content, "Group={}\nUMask=0007\n", spec.user);
+    }
+    let _ = writeln!(content, "WorkingDirectory={directory}");
+    if let Placement::Container { home, path } = &spec.placement {
+        let _ = write!(
+            content,
+            "Environment=HOME={}\nEnvironment=PATH={path}\nEnvironment=NODE_USE_SYSTEM_CA=1\n",
+            directive_path(home)
+        );
+    }
+    if let Some(file) = &spec.environment_file {
+        let _ = writeln!(content, "EnvironmentFile=-{}", directive_path(file));
+    }
     if let Some((path, _)) = &environment {
         let _ = writeln!(content, "EnvironmentFile={}", directive_path(path));
     }
@@ -212,6 +255,8 @@ mod tests {
             environment: BTreeMap::from([("DATA".into(), r#"a"b\c"#.into())]),
             required_mount_paths: vec!["/srv/work directory".into()],
             restart_policy: "unless-stopped".into(),
+            environment_file: None,
+            placement: Placement::Node,
         }
     }
 
@@ -253,6 +298,45 @@ mod tests {
         assert!(!files.content.contains("EnvironmentFile"));
     }
 
+    /// Orbit's container lines (`SystemdProcessRenderer` with a container target).
+    #[test]
+    fn renders_a_container_unit_with_the_app_account_and_the_dotenv() {
+        let mut s = spec();
+        s.user = "www-data".into();
+        s.working_directory = Some("/srv/workspace".into());
+        s.required_mount_paths.clear();
+        s.restart_policy = "always".into();
+        s.command = vec![
+            "/opt/php/bin/php".into(),
+            "artisan".into(),
+            "queue:work".into(),
+        ];
+        s.environment_file = Some("/srv/workspace/.env".into());
+        s.placement = Placement::Container {
+            home: "/var/www".into(),
+            path: "/opt/php/bin:/usr/bin:/bin".into(),
+        };
+        let files = render(&s, "orbit", "/etc/orbit/processes").unwrap();
+        assert_eq!(
+            files.content,
+            "[Unit]\nDescription=Orbit process test-worker\nX-Orbit-Process-ID=8\n\
+             After=network.target\n\n\
+             [Service]\nType=simple\nUser=www-data\nGroup=www-data\nUMask=0007\n\
+             WorkingDirectory=/srv/workspace\n\
+             Environment=HOME=/var/www\nEnvironment=PATH=/opt/php/bin:/usr/bin:/bin\n\
+             Environment=NODE_USE_SYSTEM_CA=1\n\
+             EnvironmentFile=-/srv/workspace/.env\n\
+             EnvironmentFile=/etc/orbit/processes/8.env\n\
+             ExecStart=\"/opt/php/bin/php\" \"artisan\" \"queue:work\"\nRestart=always\nRestartSec=2\n\n\
+             [Install]\nWantedBy=multi-user.target\n"
+        );
+        // The values stay in the root-only file, as on the node.
+        let (path, env) = files.environment.unwrap();
+        assert_eq!(path, "/etc/orbit/processes/8.env");
+        assert!(env.contains("DATA="));
+        assert!(!files.content.contains("a\"b"));
+    }
+
     #[test]
     fn refuses_input_that_could_change_the_unit() {
         let cases: Vec<Change> = vec![
@@ -273,6 +357,13 @@ mod tests {
             Box::new(|s| s.required_mount_paths = vec!["/a".into(), "/a".into()]),
             Box::new(|s| s.working_directory = Some("relative".into())),
             Box::new(|s| s.name = "Bad".into()),
+            Box::new(|s| s.environment_file = Some("../.env".into())),
+            Box::new(|s| {
+                s.placement = Placement::Container {
+                    home: "/var/www".into(),
+                    path: "/bin\nUser=root".into(),
+                }
+            }),
         ];
         for (i, change) in cases.iter().enumerate() {
             let mut s = spec();

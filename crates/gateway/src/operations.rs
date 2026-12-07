@@ -45,7 +45,8 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_RUN_STEPS
         | action::INSTANCE_START
         | action::INSTANCE_SEED
-        | action::INSTANCE_DESTROY => INSTANCE_ACTION_TIMEOUT,
+        | action::INSTANCE_DESTROY
+        | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS => INSTANCE_ACTION_TIMEOUT,
         action::PROCESS_CREATE
         | action::PROCESS_START
         | action::PROCESS_STOP
@@ -72,7 +73,6 @@ pub mod kind {
     pub const PROCESS_STOP: &str = "process.stop";
     pub const PROCESS_RESTART: &str = "process.restart";
     pub const PROCESS_DESTROY: &str = "process.destroy";
-    pub const PROCESS_INSTALL_INSTANCE_DEFINITIONS: &str = "process.install_instance_definitions";
 }
 
 pub type JobResult = Result<Value, String>;

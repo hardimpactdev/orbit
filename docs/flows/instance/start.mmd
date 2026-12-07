@@ -11,28 +11,27 @@ sequenceDiagram
   participant I as Instance container<br/>systemd units
   G->>N: Request instance.start<br/>orbit.agent.{node}.action
   %%> Inputs:
-  %%> - `instance_id`, optional `web` (`root` and `application` paths), and the Project's matching `processes`
+  %%> - `instance_id`, optional `web` (`root` and `application` paths), and the Instance's `processes` (Process record ids and names)
   N->>A: Deliver instance.start
-  Note over A: Validate web and process inputs<br/>workspace paths · unit specs
+  Note over A: Validate web inputs<br/>workspace paths
   %%> Checks:
-  %%> - verifies `web` paths are inside `/srv/workspace` and checks every Project process specification
+  %%> - verifies `web` paths are inside `/srv/workspace`
   opt Project serves web
     A->>I: Write web config and unit<br/>web server · port 8080
     %%> What it does:
     %%> - writes the container's web server configuration and systemd unit targeting the configured web root
   end
-  A->>I: Install Project processes<br/>units · 0600 env files · prune stale
+  A->>I: Start the Instance's Processes<br/>process.start · marker checked
   %%> What it does:
-  %%> - performs installing an Instance's Project processes: writes each matching process unit and any `0600` environment file
-  %%> - disables and removes any stale process units copied from an older seed that the Project no longer defines
-  A->>I: Reload, enable, and start units<br/>wait active · check web port
+  %%> - starts and enables each Process unit that `process.install_instance_definitions` installed, only when it carries the Process's marker
+  A->>I: Wait for units<br/>wait active · check web port
   %%> What it does:
-  %%> - reloads systemd, enables and starts all configured units, waits until every unit is active, and checks the web port when serving web
+  %%> - waits until the web server and every Process unit is active, and checks the web port when serving web
   I-->>A: Units active
   alt all units ready
-    A-->>N: ActionResult ok<br/>address · units · web_port
+    A-->>N: ActionResult ok<br/>address · units · processes · web_port
     %%> Returns:
-    %%> - reports the container `address`, active `units`, and `web_port` (when serving web)
+    %%> - reports the container `address`, active `units`, each Process's unit and state, and `web_port` (when serving web)
     N-->>G: Deliver ActionResult
   else a unit or port check fails
     A--xN: ActionResult error<br/>failed unit or timeout

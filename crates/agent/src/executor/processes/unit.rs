@@ -1,5 +1,9 @@
-//! A Process's systemd unit on its node. Each call acts only on a unit that carries the
-//! Process's own marker, the line `X-Orbit-Process-ID=<id>`.
+//! A Process's systemd unit on its node or in an Instance container. Each call acts only on a
+//! unit that carries the Process's own marker, the line `X-Orbit-Process-ID=<id>`.
+//!
+//! The calls reach their system through two traits: [`Programs`] runs `systemctl`,
+//! `systemd-analyze` and `journalctl`, and [`Files`] reads and writes the unit files. [`System`]
+//! and [`Local`] are the node itself; `container.rs` is an Instance container through Incus.
 //!
 //! A unit change writes a candidate that `systemd-analyze verify` accepts ([`stage`]), then
 //! publishes it with a backup of the unit it replaces, reloads systemd, sets the desired state,
@@ -12,7 +16,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command as Process, Stdio},
+    process::{Command, Stdio},
 };
 
 /// What a program printed. A failed step keeps it in its error.
@@ -52,6 +56,8 @@ pub enum ProcessError {
     NotFound {
         step: String,
     },
+    /// The Instance named has no container on this node.
+    TargetUnavailable {},
     StartFailed {
         step: String,
         restored: bool,
@@ -110,6 +116,7 @@ impl ProcessError {
             Self::Invalid { .. } => "process.invalid",
             Self::NameCollision { .. } => "process.name_collision",
             Self::NotFound { .. } => "process.not_found",
+            Self::TargetUnavailable {} => "process.target_unavailable",
             Self::StartFailed { .. } => "process.start_failed",
             Self::StopFailed { .. } => "process.stop_failed",
             Self::RestartFailed { .. } => "process.restart_failed",
@@ -129,6 +136,7 @@ impl ProcessError {
             Self::Invalid { .. } => "the Process request does not pass its checks",
             Self::NameCollision { .. } => "a unit with the Process's name is not the Process's own",
             Self::NotFound { .. } => "the Process has no unit",
+            Self::TargetUnavailable {} => "the Instance has no container on this node",
             Self::StartFailed { .. } => "the Process did not start",
             Self::StopFailed { .. } => "the Process did not stop",
             Self::RestartFailed { .. } => "the Process did not restart",
@@ -155,6 +163,7 @@ impl fmt::Display for ProcessError {
                 return write!(f, " (step {step}, {artifact})");
             }
             Self::NotFound { step } => return write!(f, " (step {step})"),
+            Self::TargetUnavailable {} => return Ok(()),
             Self::StartFailed {
                 step,
                 restored,
@@ -243,9 +252,30 @@ fn recovery_required(step: String, output: Output) -> ProcessError {
     ProcessError::RecoveryRequired { step, output }
 }
 
-/// The programs a call runs: `systemctl` and `systemd-analyze`. Tests answer for them.
+/// The programs a call runs: `systemctl`, `systemd-analyze`, `getent` and `journalctl`. Tests
+/// answer for them.
 pub trait Programs {
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output;
+    /// The command that starts `journalctl`; the read adds its own arguments.
+    fn journalctl(&self) -> Command;
+}
+
+/// The files a call reads and writes: units, candidates, backups and environment files. Every
+/// file and folder it makes belongs to root.
+pub trait Files {
+    /// The file's text, or `None` when it does not exist.
+    fn read(&mut self, path: &Path) -> io::Result<Option<String>>;
+    /// Writes the file with `mode`, replacing its content.
+    fn write_root(&mut self, path: &Path, content: &str, mode: u32) -> io::Result<()>;
+    /// Makes the folder and its parents, and sets the folder's `mode`.
+    fn make_dir(&mut self, path: &Path, mode: u32) -> io::Result<()>;
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Removes a file; answers whether it existed.
+    fn remove(&mut self, path: &Path) -> io::Result<bool>;
+    /// `cp --preserve=mode,ownership,timestamps`.
+    fn copy_preserving(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// The names in a folder; none when the folder does not exist.
+    fn list(&mut self, path: &Path) -> io::Result<Vec<String>>;
 }
 
 /// The most of each stream a failed step keeps.
@@ -259,7 +289,7 @@ pub struct System;
 
 impl Programs for System {
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output {
-        match Process::new(program)
+        match Command::new(program)
             .args(arguments)
             .stdin(Stdio::null())
             .output()
@@ -276,16 +306,73 @@ impl Programs for System {
             },
         }
     }
+
+    fn journalctl(&self) -> Command {
+        let mut command = Command::new(super::journal::JOURNALCTL);
+        command.env_clear();
+        command
+    }
+}
+
+/// The node's own files.
+pub struct Local;
+
+impl Files for Local {
+    fn read(&mut self, path: &Path) -> io::Result<Option<String>> {
+        match fs::read_to_string(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    fn write_root(&mut self, path: &Path, content: &str, mode: u32) -> io::Result<()> {
+        write_root_file(path, content, mode)
+    }
+
+    fn make_dir(&mut self, path: &Path, mode: u32) -> io::Result<()> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(mode)
+            .create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<bool> {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            other => other.map(|()| true),
+        }
+    }
+
+    fn copy_preserving(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        copy_preserving(from, to)
+    }
+
+    fn list(&mut self, path: &Path) -> io::Result<Vec<String>> {
+        let entries = match fs::read_dir(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            other => other?,
+        };
+        entries
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect()
+    }
 }
 
 /// Where the calls find units and candidates, how unit names start, and how they run
-/// programs. Tests point the folders at a sandbox.
-pub struct Node<P> {
+/// programs and reach files: on the node, or in an Instance container. Tests point the folders
+/// at a sandbox.
+pub struct Node<P, F = Local> {
     /// The name prefix (`ORBIT_NAME_PREFIX`): units are `<prefix>-process-<id>-<name>.service`.
     pub prefix: String,
     pub units: PathBuf,
     pub candidates: PathBuf,
     pub programs: P,
+    pub files: F,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -325,7 +412,7 @@ pub fn unit_name(prefix: &str, process_id: u64, name: &str) -> Result<String, Pr
     Ok(format!("{prefix}-process-{process_id}-{name}.service"))
 }
 
-impl<P: Programs> Node<P> {
+impl<P: Programs, F: Files> Node<P, F> {
     fn run(&mut self, program: &str, arguments: &[&str]) -> Output {
         self.programs.run(program, arguments)
     }
@@ -347,18 +434,18 @@ impl<P: Programs> Node<P> {
 
     /// The unit's text when it is the Process's own, `None` when it is absent.
     fn owned_unit(
-        &self,
+        &mut self,
         process_id: u64,
         unit: &str,
         step: &str,
         fail: Fail,
     ) -> Result<Option<String>, ProcessError> {
         let path = self.units.join(unit);
-        match fs::read_to_string(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        match self.files.read(&path) {
+            Ok(None) => Ok(None),
             Err(error) => Err(fail(step.into(), Output::io(&error))),
-            Ok(text) if marked(&text, process_id) => Ok(Some(text)),
-            Ok(_) => Err(ProcessError::NameCollision {
+            Ok(Some(text)) if marked(&text, process_id) => Ok(Some(text)),
+            Ok(Some(_)) => Err(ProcessError::NameCollision {
                 step: step.into(),
                 artifact: path.display().to_string(),
             }),
@@ -406,7 +493,7 @@ impl<P: Programs> Node<P> {
 
     /// Whether the unit exists and is the Process's own; an error when it exists and is not.
     pub fn owns_unit(
-        &self,
+        &mut self,
         process_id: u64,
         unit: &str,
         step: &str,
@@ -417,8 +504,8 @@ impl<P: Programs> Node<P> {
 }
 
 /// The unit's state.
-pub fn status<P: Programs>(
-    node: &mut Node<P>,
+pub fn status<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     process_id: u64,
     unit: &str,
 ) -> Result<String, ProcessError> {
@@ -433,8 +520,8 @@ pub enum Control {
 }
 
 /// Starts (and enables), stops (and disables) or restarts the Process's unit.
-pub fn control<P: Programs>(
-    node: &mut Node<P>,
+pub fn control<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     control: Control,
     process_id: u64,
     unit: &str,
@@ -460,8 +547,8 @@ pub fn control<P: Programs>(
 
 /// Stops, disables and deletes the Process's unit. A Process without a unit is already gone.
 /// Returns whether a unit was removed.
-pub fn remove<P: Programs>(
-    node: &mut Node<P>,
+pub fn remove<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     process_id: u64,
     unit: &str,
 ) -> Result<bool, ProcessError> {
@@ -477,12 +564,10 @@ pub fn remove<P: Programs>(
         "stop",
         remove_failed,
     )?;
-    match fs::remove_file(node.units.join(unit)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            return Err(remove_failed("remove-unit".into(), Output::io(&error)));
-        }
-        _ => {}
-    }
+    let path = node.units.join(unit);
+    node.files
+        .remove(&path)
+        .map_err(|error| remove_failed("remove-unit".into(), Output::io(&error)))?;
     node.must(
         "systemctl",
         &["daemon-reload"],
@@ -502,11 +587,11 @@ pub struct Staged {
     pub previous: bool,
 }
 
-fn candidate_path<P>(node: &Node<P>, unit: &str) -> PathBuf {
+fn candidate_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(unit)
 }
 
-fn backup_path<P>(node: &Node<P>, unit: &str) -> PathBuf {
+fn backup_path<P, F>(node: &Node<P, F>, unit: &str) -> PathBuf {
     node.candidates.join(format!(".{unit}.backup"))
 }
 
@@ -525,8 +610,8 @@ pub fn write_root_file(path: &Path, content: &str, mode: u32) -> io::Result<()> 
 
 /// Writes a candidate unit that `systemd-analyze verify` accepts, unless the Process's unit
 /// already has `content`.
-pub fn stage<P: Programs>(
-    node: &mut Node<P>,
+pub fn stage<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     process_id: u64,
     unit: &str,
     content: &str,
@@ -539,18 +624,18 @@ pub fn stage<P: Programs>(
         });
     }
     let io_fail = |step: &str, error: io::Error| converge_failed(step.into(), Output::io(&error));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(&node.candidates)
-        .and_then(|()| fs::set_permissions(&node.candidates, fs::Permissions::from_mode(0o755)))
+    let candidates = node.candidates.clone();
+    node.files
+        .make_dir(&candidates, 0o755)
         .map_err(|error| io_fail("prepare-unit-candidate", error))?;
     let candidate = candidate_path(node, unit);
-    write_root_file(&candidate, content, 0o644).map_err(|error| io_fail("stage-unit", error))?;
+    node.files
+        .write_root(&candidate, content, 0o644)
+        .map_err(|error| io_fail("stage-unit", error))?;
     let candidate_text = candidate.display().to_string();
     let verified = node.run("systemd-analyze", &["verify", &candidate_text]);
     if !verified.ok() {
-        let _ = fs::remove_file(&candidate);
+        let _ = node.files.remove(&candidate);
         return Err(ProcessError::CandidateInvalid {
             step: "verify-unit".into(),
             artifact: unit.into(),
@@ -603,16 +688,16 @@ fn copy_preserving(from: &Path, to: &Path) -> io::Result<()> {
     )
 }
 
-impl<P: Programs> Node<P> {
+impl<P: Programs, F: Files> Node<P, F> {
     /// Puts back what a publication replaced: the backup over the unit, or no unit.
     fn restore_unit(&mut self, unit: &str, change: Change) -> Result<(), ProcessError> {
         let path = self.units.join(unit);
         let restored = match change {
-            Change::Replace => fs::rename(backup_path(self, unit), &path),
-            _ => match fs::remove_file(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
+            Change::Replace => {
+                let backup = backup_path(self, unit);
+                self.files.rename(&backup, &path)
+            }
+            _ => self.files.remove(&path).map(|_| ()),
         };
         restored.map_err(|error| rollback_failed("restore-unit".into(), Output::io(&error)))?;
         let reload = self.daemon_reload();
@@ -636,8 +721,8 @@ impl<P: Programs> Node<P> {
 
 /// Publishes the staged candidate (or reloads), sets the desired state, and puts the previous
 /// unit and state back when that fails.
-pub fn activate<P: Programs>(
-    node: &mut Node<P>,
+pub fn activate<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     unit: &str,
     change: Change,
     desired: Desired,
@@ -654,10 +739,14 @@ pub fn activate<P: Programs>(
         }
         Change::Replace | Change::Create => {
             if change == Change::Replace {
-                copy_preserving(&path, &backup_path(node, unit))
+                let backup = backup_path(node, unit);
+                node.files
+                    .copy_preserving(&path, &backup)
                     .map_err(|error| converge_failed("backup-unit".into(), Output::io(&error)))?;
             }
-            fs::rename(candidate_path(node, unit), &path)
+            let candidate = candidate_path(node, unit);
+            node.files
+                .rename(&candidate, &path)
                 .map_err(|error| converge_failed("activate-unit".into(), Output::io(&error)))?;
             let reload = node.daemon_reload();
             if !reload.ok() {
@@ -700,11 +789,8 @@ pub fn activate<P: Programs>(
             },
         });
     }
-    let backup_left = change == Change::Replace
-        && match fs::remove_file(backup_path(node, unit)) {
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
-            Ok(()) => false,
-        };
+    let backup = backup_path(node, unit);
+    let backup_left = change == Change::Replace && node.files.remove(&backup).is_err();
     Ok(Activated { backup_left })
 }
 

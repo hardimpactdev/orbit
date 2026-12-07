@@ -2,10 +2,11 @@
 //! sends one order per phase:
 //!
 //! - `instance.create`: `instance.create` (the container and its checkout), `instance.run_steps` (the Project's setup
-//!   steps), `instance.start` (FrankenPHP and the Project processes), the Instance's Route (`route.caddy_converge`) and,
-//!   for the Project's default, `instance.seed`. A failed create withdraws the Route.
+//!   steps), `process.install_instance_definitions` (one Process record per development Project process, installed
+//!   stopped in the container), `instance.start` (FrankenPHP and the Instance's Processes), the Instance's Route
+//!   (`route.caddy_converge`) and, for the Project's default, `instance.seed`. A failed create withdraws the Route.
 //! - `instance.destroy`: the Instance's Routes go from the node's Caddy (`route.caddy_converge`), then `instance.destroy`,
-//!   then the records go; its attachments go with it.
+//!   then the records go; its Processes and attachments go with it.
 //!
 //! A failed Operation leaves the Instance `failed`, to destroy and create again.
 
@@ -19,6 +20,7 @@ use super::{JobResult, db_err, require_online, send_action};
 use std::collections::BTreeSet;
 
 use super::attach;
+use super::processes as jobs;
 use crate::{
     AppState,
     db::{
@@ -85,26 +87,14 @@ async fn project_by_id(id: i64) -> Result<Project, String> {
         .ok_or_else(|| format!("project {id} was removed"))
 }
 
-/// The development Project processes as `instance.start` takes them. Environment values are secrets.
-pub async fn processes(i: &Instance, p: &Project) -> crate::db::Result<Vec<Value>> {
-    let all = pdb::list_project_processes(p.id, None, 10_000).await?;
-    Ok(all
-        .into_iter()
-        .filter(|d| d.environments.iter().any(|e| e == DEVELOPMENT))
-        .map(|d| {
-            let spec = &d.spec;
-            json!({
-                "id": d.id,
-                "name": d.name,
-                "command": spec.get("command").cloned().unwrap_or(json!([])),
-                "working_directory": spec.get("working_directory").and_then(Value::as_str)
-                    .map_or_else(|| application(i, p), str::to_owned),
-                "environment": spec.get("environment").cloned().unwrap_or(json!({})),
-                "environment_file": spec.get("environment_file").cloned().unwrap_or(Value::Null),
-                "restart_policy": spec.get("restart_policy").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect())
+/// The application folder of Instance `id` in its container, where its Processes run by default.
+pub async fn application_of(id: i64) -> crate::db::Result<Option<String>> {
+    let Some(i) = idb::get(id).await? else {
+        return Ok(None);
+    };
+    Ok(pdb::get_project_by_id(i.project_id)
+        .await?
+        .map(|p| application(&i, &p)))
 }
 
 /// The `.env` lines of the rendered values, quoted as phpdotenv reads them. The values are secrets.
@@ -322,12 +312,7 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         .await
         .map_err(db_err)?;
 
-    let (steps, processes) = {
-        (
-            idb::setup_steps(p.id).await.map_err(db_err)?,
-            processes(&i, &p).await.map_err(db_err)?,
-        )
-    };
+    let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
     if !steps.is_empty() {
         let t = Instant::now();
         let params =
@@ -338,6 +323,22 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         phases.insert("run_steps".into(), json!(secs(t)));
     }
 
+    // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
+    let t = Instant::now();
+    let target = jobs::InstanceTarget {
+        instance_id: i.id,
+        node: i.node.clone(),
+        project_id: p.id,
+        environment: DEVELOPMENT.into(),
+        application: app.clone(),
+    };
+    let installed = jobs::install_instance_definitions(state, &target).await?;
+    phases.insert("processes".into(), json!(secs(t)));
+    let refs: Vec<Value> = installed
+        .iter()
+        .map(|p| json!({"process_id": p.id, "name": p.name}))
+        .collect();
+
     let t = Instant::now();
     let web = (serves_web(&p))
         .then(|| web_root(&i, &p))
@@ -347,10 +348,11 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         state,
         &i.node,
         action::INSTANCE_START,
-        json!({"instance_id": i.id, "web": web, "processes": processes}),
+        json!({"instance_id": i.id, "web": web, "processes": refs}),
     )
     .await
     .map_err(|e| format!("start: {e}"))?;
+    jobs::record_started(&started_units["processes"]).await?;
     phases.insert("start".into(), json!(secs(t)));
 
     // The Instance's own Route, reserved at admission, goes live now that FrankenPHP answers.
@@ -387,6 +389,7 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         "from": made["from"],
         "seed": seed,
         "units": started_units["units"],
+        "processes": started_units["processes"],
         "route": route,
         "phases": phases,
         "node_seconds": made["seconds"],

@@ -92,14 +92,16 @@ pub mod action {
     pub const INSTANCE_CREATE: &str = "instance.create";
     /// Params `{"instance_id", "instance_name", "directory", "steps"}`. Runs the Project's setup steps in the container.
     pub const INSTANCE_RUN_STEPS: &str = "instance.run_steps";
-    /// Params `{"instance_id", "web", "processes"}`. Installs and starts FrankenPHP and the Project processes.
+    /// Params `{"instance_id", "web", "processes": [{"process_id", "name"}]}`. Installs and starts FrankenPHP and starts
+    /// the Instance's Processes, which `process.install_instance_definitions` installed.
     pub const INSTANCE_START: &str = "instance.start";
     /// Params `{"instance_id", "snapshot"}`. Takes the seed snapshot of a Project's default Instance.
     pub const INSTANCE_SEED: &str = "instance.seed";
     /// Params `{"instance_id"}`. Deletes the Instance's container and the node's mirror of its repository.
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
-    /// a Process's systemd unit, then starts it or leaves it stopped.
+    /// a Process's systemd unit, then starts it or leaves it stopped. Every `process.*` action
+    /// takes an optional `instance_id`: the unit is then in that Instance's container.
     pub const PROCESS_CREATE: &str = "process.create";
     /// Params `{"instance_id"}`. Puts a running development Instance to sleep: its asleep marker first (Caddy then sends
     /// a visit to the Gateway's activation endpoint), then an Incus freeze with memory pushed to swap; a container whose
@@ -133,6 +135,9 @@ pub mod action {
     pub const PROCESS_DESTROY: &str = "process.destroy";
     /// Params `{"process_id", "name", "lines"}`. The unit's newest journal entries.
     pub const PROCESS_LOGS: &str = "process.logs";
+    /// Params `{"instance_id", "processes": [<process.create params>]}`. Installs an Instance's
+    /// Processes in its container and removes every other Process unit the container holds.
+    pub const PROCESS_INSTALL_INSTANCE_DEFINITIONS: &str = "process.install_instance_definitions";
     /// Params `{"instance_id", "schedule_id", "working_directory", "calendar", "command",
     /// "timeout_seconds", "desired"}`. Writes a Schedule's script, service and timer in the
     /// Instance's container and sets the timer to `desired` (`enabled` or `disabled`).
@@ -450,6 +455,14 @@ mod tests {
         for bad in ["", "a.b", "a*", ">", "a b"] {
             assert!(!is_subject_token(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn process_install_kind() {
+        assert_eq!(
+            action::PROCESS_INSTALL_INSTANCE_DEFINITIONS,
+            "process.install_instance_definitions"
+        );
     }
 
     #[test]

@@ -1,39 +1,79 @@
-//! `process.*`: a Process's systemd unit on this node.
+//! `process.*`: a Process's systemd unit on this node or in one of its Instance containers.
 //!
 //! Each action is whole: `process.create` renders the unit, writes its environment file,
 //! stages and verifies a candidate, publishes it and sets the desired state. Every call acts
 //! only on a unit that carries the Process's marker (see [`unit`]).
+//!
+//! A call with `instance_id` acts in that Instance's container through Incus ([`container`]),
+//! with the same unit lifecycle, rendering and root-only environment file as on the node. The
+//! unit runs as the app account with the container's `PATH` (Orbit's `ContainerProcesses`).
+//! `process.install_instance_definitions` installs a new Instance's Processes and removes every
+//! other Process unit its container holds, such as the ones a copy brings from its seed.
 
+pub mod container;
 pub mod journal;
 pub mod render;
 pub mod unit;
 
-use std::{collections::BTreeMap, fs, io, os::unix::fs::DirBuilderExt, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Context;
-use render::{DEFAULT_RESTART_POLICY, Spec};
+use super::instance::{self, incus, render::APP_HOME, render::APP_USER};
+use super::roles::{instances, runtime};
+use container::Container;
+use render::{DEFAULT_RESTART_POLICY, Placement, Spec};
 use unit::{
-    Change, Control, Desired, Node, Output, ProcessError, Programs, System, converge_failed,
-    invalid, logs_failed, unit_name,
+    Change, Control, Desired, Files, Local, Node, Output, ProcessError, Programs, System,
+    converge_failed, invalid, logs_failed, marked, unit_name, valid_process_name,
 };
 
-/// Where systemd reads units the agent writes.
+/// Where systemd reads units the agent writes, on the node and in a container.
 const UNITS: &str = "/etc/systemd/system";
 
 /// The most lines and bytes one `process.logs` read returns.
 pub const MAX_LOG_LINES: u32 = 1000;
 pub const MAX_LOG_BYTES: usize = 1024 * 1024;
 
-fn system(ctx: &Context) -> Node<System> {
+/// The same folders on the node and in a container: units, candidates under `/etc/<prefix>`.
+fn node_with<P, F>(ctx: &Context, programs: P, files: F) -> Node<P, F> {
     Node {
         prefix: ctx.roles.prefix.clone(),
         units: UNITS.into(),
         candidates: format!("{}/systemd-candidates", ctx.roles.etc()).into(),
-        programs: System,
+        programs,
+        files,
     }
+}
+
+/// The Instance's container, which must exist.
+fn in_container(ctx: &Context, instance_id: u64) -> Result<Node<Container, Container>, String> {
+    let project = instance::project(&ctx.roles);
+    let name = instance::container_name(instance_id);
+    if !incus::exists(&project, &name)? {
+        return Err(ProcessError::TargetUnavailable {}.to_string());
+    }
+    let c = Container { project, name };
+    Ok(node_with(ctx, c.clone(), c))
+}
+
+/// Runs `$body` with `$node` bound to the node itself, or to the Instance's container when
+/// `$instance` is set.
+macro_rules! on_target {
+    ($ctx:expr, $instance:expr, $node:ident => $body:expr) => {
+        match $instance {
+            None => {
+                let mut $node = node_with($ctx, System, Local);
+                $body
+            }
+            Some(id) => {
+                let mut $node = in_container($ctx, id)?;
+                $body
+            }
+        }
+    };
 }
 
 /// `/etc/<prefix>/processes`: one root-only environment file per Process.
@@ -45,10 +85,13 @@ fn parse<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, String> {
     T::deserialize(params).map_err(|e| format!("process.invalid: invalid params: {e}"))
 }
 
-/// Names the Process: its id and name make its unit name.
+/// Names the Process: its id and name make its unit name. `instance_id` names the Instance whose
+/// container holds it; without it the unit is on the node.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
+    #[serde(default)]
+    pub instance_id: Option<u64>,
     pub process_id: u64,
     pub name: String,
 }
@@ -56,9 +99,12 @@ pub struct Target {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInput {
+    #[serde(default)]
+    pub instance_id: Option<u64>,
     pub process_id: u64,
     pub name: String,
-    /// The account the unit runs as; the agent user when absent.
+    /// The account the unit runs as; the agent user when absent. An Instance's Process always
+    /// runs as the app account and names none.
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -66,6 +112,9 @@ pub struct CreateInput {
     pub command: Vec<String>,
     #[serde(default)]
     pub environment: BTreeMap<String, String>,
+    /// A file systemd reads values from when it exists, such as the application's `.env`.
+    #[serde(default)]
+    pub environment_file: Option<String>,
     #[serde(default)]
     pub required_mount_paths: Vec<String>,
     #[serde(default)]
@@ -78,51 +127,111 @@ pub struct CreateInput {
 /// same content changes nothing but the state.
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: CreateInput = parse(params)?;
-    let user = input
-        .user
-        .clone()
-        .unwrap_or_else(|| ctx.roles.user().to_owned());
-    if render::valid_user(&user) && !account_exists(&user) {
-        return Err(invalid(&format!("no account {user} on the node")).to_string());
-    }
-    create(&mut system(ctx), &environment_dir(ctx), user, input).map_err(|e| e.to_string())
+    let placed = place(ctx, input)?;
+    on_target!(ctx, placed.instance_id, node => create(&mut node, &environment_dir(ctx), placed.spec, placed.start)
+        .map_err(|e| e.to_string()))
 }
 
-fn create<P: Programs>(
-    node: &mut Node<P>,
-    environment_dir: &str,
-    user: String,
-    input: CreateInput,
-) -> Result<Value, ProcessError> {
-    let spec = Spec {
-        id: input.process_id,
-        name: input.name,
-        user,
-        working_directory: input.working_directory,
-        command: input.command,
-        environment: input.environment,
-        required_mount_paths: input.required_mount_paths,
-        restart_policy: input
-            .restart_policy
-            .unwrap_or_else(|| DEFAULT_RESTART_POLICY.into()),
+/// A create input placed on its system: the unit's spec and whether to start it.
+struct Placed {
+    instance_id: Option<u64>,
+    spec: Spec,
+    start: bool,
+}
+
+/// The spec of `input` where it runs. On the node the unit runs as the named account or the
+/// agent user. In a container it runs as the app account with the container's `PATH`, and a
+/// bare program name resolves to the runtime folder's build (Orbit's `ContainerProcessCommands`).
+fn place(ctx: &Context, input: CreateInput) -> Result<Placed, String> {
+    let s = &ctx.roles;
+    let (user, command, placement) = match input.instance_id {
+        None => (
+            input.user.unwrap_or_else(|| s.user().to_owned()),
+            input.command,
+            Placement::Node,
+        ),
+        Some(_) => {
+            if input.user.is_some() {
+                return Err(invalid("an Instance's Process runs as the app account").to_string());
+            }
+            (
+                APP_USER.to_owned(),
+                resolve(ctx, input.command),
+                Placement::Container {
+                    home: APP_HOME.into(),
+                    path: instances::path(s, instance::FLAVOR),
+                },
+            )
+        }
     };
+    Ok(Placed {
+        instance_id: input.instance_id,
+        start: input.start,
+        spec: Spec {
+            id: input.process_id,
+            name: input.name,
+            user,
+            working_directory: input.working_directory,
+            command,
+            environment: input.environment,
+            required_mount_paths: input.required_mount_paths,
+            restart_policy: input
+                .restart_policy
+                .unwrap_or_else(|| DEFAULT_RESTART_POLICY.into()),
+            environment_file: input.environment_file,
+            placement,
+        },
+    })
+}
+
+/// A bare program name resolves to the runtime folder's PHP build or programs, which every
+/// Instance container mounts at the same path; any other name stays for systemd's search path.
+fn resolve(ctx: &Context, mut command: Vec<String>) -> Vec<String> {
+    if let Some(first) = command.first_mut()
+        && !first.contains('/')
+    {
+        let s = &ctx.roles;
+        let candidates = [
+            format!("{}/{first}", instances::php_bin(s, instance::FLAVOR)),
+            format!("{}/current/bin/{first}", runtime::root(s, instance::FLAVOR)),
+        ];
+        if let Some(found) = candidates.into_iter().find(|c| Path::new(c).exists()) {
+            *first = found;
+        }
+    }
+    command
+}
+
+fn create<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    environment_dir: &str,
+    spec: Spec,
+    start: bool,
+) -> Result<Value, ProcessError> {
     let files = render::render(&spec, &node.prefix, environment_dir)?;
+    if !account_exists(node, &spec.user)? {
+        return Err(invalid(&format!("no account {} on the system", spec.user)));
+    }
     let env_path = format!("{environment_dir}/{}.env", spec.id);
-    let io_fail = |step: &str, error: io::Error| converge_failed(step.into(), Output::io(&error));
+    let io_fail =
+        |step: &str, error: std::io::Error| converge_failed(step.into(), Output::io(&error));
     match &files.environment {
         Some((path, content)) => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(environment_dir)
+            node.files
+                .make_dir(Path::new(environment_dir), 0o700)
                 .map_err(|e| io_fail("prepare-environment", e))?;
-            unit::write_root_file(Path::new(path), content, 0o600)
+            node.files
+                .write_root(Path::new(path), content, 0o600)
                 .map_err(|e| io_fail("write-environment", e))?;
         }
-        None => remove_if_present(&env_path).map_err(|e| io_fail("remove-environment", e))?,
+        None => {
+            node.files
+                .remove(Path::new(&env_path))
+                .map_err(|e| io_fail("remove-environment", e))?;
+        }
     }
     let staged = unit::stage(node, spec.id, &files.unit, &files.content)?;
-    let desired = if input.start {
+    let desired = if start {
         Desired::Running
     } else {
         Desired::Stopped
@@ -135,6 +244,16 @@ fn create<P: Programs>(
         "state": state,
         "backup_left": activated.backup_left,
     }))
+}
+
+/// Whether the system has an account named `user`: `getent passwd` exits 2 for none.
+fn account_exists<P: Programs, F>(node: &mut Node<P, F>, user: &str) -> Result<bool, ProcessError> {
+    let out = node.programs.run("getent", &["passwd", "--", user]);
+    match out.exit_code {
+        0 => Ok(true),
+        2 => Ok(false),
+        _ => Err(converge_failed("check-account".into(), out)),
+    }
 }
 
 /// Params [`Target`]. Starts and enables the unit.
@@ -154,11 +273,11 @@ pub fn restart_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 
 fn control_action(ctx: &Context, params: &Value, control: Control) -> Result<Value, String> {
     let target: Target = parse(params)?;
-    control_on(&mut system(ctx), &target, control).map_err(|e| e.to_string())
+    on_target!(ctx, target.instance_id, node => control_on(&mut node, &target, control).map_err(|e| e.to_string()))
 }
 
-fn control_on<P: Programs>(
-    node: &mut Node<P>,
+fn control_on<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     target: &Target,
     control: Control,
 ) -> Result<Value, ProcessError> {
@@ -171,24 +290,38 @@ fn control_on<P: Programs>(
 /// Params [`Target`]. Stops, disables and deletes the unit and its environment file.
 pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let target: Target = parse(params)?;
-    destroy(&mut system(ctx), &environment_dir(ctx), &target).map_err(|e| e.to_string())
+    on_target!(ctx, target.instance_id, node => destroy(&mut node, &environment_dir(ctx), &target).map_err(|e| e.to_string()))
 }
 
-fn destroy<P: Programs>(
-    node: &mut Node<P>,
+fn destroy<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     environment_dir: &str,
     target: &Target,
 ) -> Result<Value, ProcessError> {
     let unit = unit_name(&node.prefix, target.process_id, &target.name)?;
-    let removed = unit::remove(node, target.process_id, &unit)?;
-    remove_if_present(&format!("{environment_dir}/{}.env", target.process_id))
-        .map_err(|e| converge_failed("remove-environment".into(), Output::io(&e)))?;
+    let removed = remove_with_environment(node, environment_dir, target.process_id, &unit)?;
     Ok(json!({"unit": unit, "removed": removed}))
+}
+
+/// Removes the Process's unit and its environment file; answers whether it had a unit.
+fn remove_with_environment<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    environment_dir: &str,
+    process_id: u64,
+    unit: &str,
+) -> Result<bool, ProcessError> {
+    let removed = unit::remove(node, process_id, unit)?;
+    node.files
+        .remove(Path::new(&format!("{environment_dir}/{process_id}.env")))
+        .map_err(|e| converge_failed("remove-environment".into(), Output::io(&e)))?;
+    Ok(removed)
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogsInput {
+    #[serde(default)]
+    pub instance_id: Option<u64>,
     pub process_id: u64,
     pub name: String,
     pub lines: u32,
@@ -198,12 +331,11 @@ pub struct LogsInput {
 /// [`MAX_LOG_BYTES`].
 pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: LogsInput = parse(params)?;
-    logs(&mut system(ctx), Path::new(journal::JOURNALCTL), &input).map_err(|e| e.to_string())
+    on_target!(ctx, input.instance_id, node => logs(&mut node, &input).map_err(|e| e.to_string()))
 }
 
-fn logs<P: Programs>(
-    node: &mut Node<P>,
-    journalctl: &Path,
+fn logs<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
     input: &LogsInput,
 ) -> Result<Value, ProcessError> {
     let unit = unit_name(&node.prefix, input.process_id, &input.name)?;
@@ -215,7 +347,8 @@ fn logs<P: Programs>(
             step: "logs".into(),
         });
     }
-    let bytes = journal::read_newest(journalctl, &unit, input.lines as usize, MAX_LOG_BYTES)
+    let command = node.programs.journalctl();
+    let bytes = journal::read_newest_with(command, &unit, input.lines as usize, MAX_LOG_BYTES)
         .map_err(|e| logs_failed("logs".into(), Output::io(&e)))?;
     Ok(json!({"unit": unit, "output": String::from_utf8_lossy(&bytes)}))
 }
@@ -223,7 +356,7 @@ fn logs<P: Programs>(
 /// The journal unit of Process `process_id` named `name`, when this node has it and it carries the Process's marker:
 /// the one unit a live stream of the Process may follow.
 pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, String> {
-    let node = system(ctx);
+    let mut node = node_with(ctx, System, Local);
     let unit = unit_name(&node.prefix, process_id, name).map_err(|e| e.to_string())?;
     if !node
         .owns_unit(process_id, &unit, "logs", logs_failed)
@@ -237,32 +370,108 @@ pub fn owned_unit(ctx: &Context, process_id: u64, name: &str) -> Result<String, 
     Ok(unit)
 }
 
-fn remove_if_present(path: &str) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefinitionsInput {
+    instance_id: u64,
+    /// The Instance's Processes, each a [`CreateInput`] without `instance_id`.
+    processes: Vec<CreateInput>,
 }
 
-/// Whether the system has an account named `name`.
-fn account_exists(name: &str) -> bool {
-    let Ok(c) = std::ffi::CString::new(name) else {
-        return false;
-    };
-    // SAFETY: `c` is a valid NUL-terminated string; getpwnam only reads it, and the returned
-    // pointer is checked for null and not kept.
-    !unsafe { libc::getpwnam(c.as_ptr()) }.is_null()
+/// Params `{instance_id, processes}`. Removes every Process unit in the Instance's container
+/// that is not in the list, with its environment file, then creates each listed Process in
+/// order. Answers `{installed: [{process_id, unit, state}], removed: [unit]}`.
+pub fn install_instance_definitions_action(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let input: DefinitionsInput = parse(params)?;
+    let mut placed = Vec::new();
+    for mut p in input.processes {
+        if p.instance_id.is_some_and(|i| i != input.instance_id) {
+            return Err(invalid("each Process belongs to the Instance").to_string());
+        }
+        p.instance_id = Some(input.instance_id);
+        placed.push(place(ctx, p)?);
+    }
+    let mut node = in_container(ctx, input.instance_id)?;
+    install_definitions(&mut node, &environment_dir(ctx), placed).map_err(|e| e.to_string())
+}
+
+fn install_definitions<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+    environment_dir: &str,
+    placed: Vec<Placed>,
+) -> Result<Value, ProcessError> {
+    let mut wanted = Vec::new();
+    for p in &placed {
+        let unit = unit_name(&node.prefix, p.spec.id, &p.spec.name)?;
+        if placed.iter().filter(|o| o.spec.id == p.spec.id).count() > 1 {
+            return Err(invalid("each Process id appears once"));
+        }
+        wanted.push(unit);
+    }
+    let mut removed = Vec::new();
+    for (id, unit) in installed_units(node)? {
+        if !wanted.contains(&unit) && remove_with_environment(node, environment_dir, id, &unit)? {
+            removed.push(unit);
+        }
+    }
+    let mut installed = Vec::new();
+    for p in placed {
+        let id = p.spec.id;
+        let out = create(node, environment_dir, p.spec, p.start)?;
+        installed.push(json!({"process_id": id, "unit": out["unit"], "state": out["state"]}));
+    }
+    Ok(json!({"installed": installed, "removed": removed}))
+}
+
+/// The Process units the system holds, with the id their marker names. A unit without a marker
+/// that matches its name is not Orbit's and stays.
+fn installed_units<P: Programs, F: Files>(
+    node: &mut Node<P, F>,
+) -> Result<Vec<(u64, String)>, ProcessError> {
+    let units = node.units.clone();
+    let prefix = format!("{}-process-", node.prefix);
+    let names = node
+        .files
+        .list(&units)
+        .map_err(|e| converge_failed("list-units".into(), Output::io(&e)))?;
+    let mut found = Vec::new();
+    for name in names {
+        let Some((id, process_name)) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        let Some(id) = id.parse::<u64>().ok().filter(|id| *id > 0) else {
+            continue;
+        };
+        if !valid_process_name(process_name) {
+            continue;
+        }
+        let text = node
+            .files
+            .read(&units.join(&name))
+            .map_err(|e| converge_failed("inspect-unit".into(), Output::io(&e)))?;
+        if text.is_some_and(|t| marked(&t, id)) {
+            found.push((id, name));
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     #[derive(Default)]
     struct Fake {
         calls: Vec<String>,
+        /// Accounts `getent passwd` does not know.
+        missing: Vec<String>,
     }
 
     impl Programs for Fake {
@@ -275,8 +484,18 @@ mod tests {
                     stdout: "active\n".into(),
                     stderr: String::new(),
                 },
+                ("getent", ["passwd", "--", user]) if self.missing.iter().any(|m| m == user) => {
+                    Output {
+                        exit_code: 2,
+                        ..Output::default()
+                    }
+                }
                 _ => Output::default(),
             }
+        }
+
+        fn journalctl(&self) -> std::process::Command {
+            std::process::Command::new("/bin/false")
         }
     }
 
@@ -301,14 +520,24 @@ mod tests {
                 units: root.join("units"),
                 candidates: root.join("candidates"),
                 programs: Fake::default(),
+                files: Local,
             },
             env: root.join("env").display().to_string(),
             root,
         }
     }
 
-    fn input(params: Value) -> CreateInput {
-        serde_json::from_value(params).unwrap()
+    fn placed(params: Value) -> Placed {
+        place(
+            &crate::executor::tests::ctx(),
+            serde_json::from_value(params).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn create_with(s: &mut Sandbox, params: Value) -> Result<Value, ProcessError> {
+        let p = placed(params);
+        create(&mut s.node, &s.env, p.spec, p.start)
     }
 
     #[test]
@@ -318,12 +547,13 @@ mod tests {
             "process_id": 3, "name": "web", "command": ["/usr/bin/sleep", "infinity"],
             "environment": {"SECRET": "hunter22"}, "start": true
         });
-        let out = create(&mut s.node, &s.env, "orbit".into(), input(params.clone())).unwrap();
+        let out = create_with(&mut s, params.clone()).unwrap();
         assert_eq!(out["unit"], "orbit-process-3-web.service");
         assert_eq!(out["changed"], true);
         assert_eq!(out["state"], "active");
         let unit = fs::read_to_string(s.node.units.join("orbit-process-3-web.service")).unwrap();
         assert!(unit.contains("X-Orbit-Process-ID=3\n"));
+        assert!(unit.contains("User=orbit\n"));
         assert!(!unit.contains("hunter22"));
         let env = format!("{}/3.env", s.env);
         assert!(
@@ -343,9 +573,10 @@ mod tests {
         );
 
         // A repeat changes nothing but the state, and the destroy takes both files.
-        let out = create(&mut s.node, &s.env, "orbit".into(), input(params)).unwrap();
+        let out = create_with(&mut s, params).unwrap();
         assert_eq!(out["changed"], false);
         let target = Target {
+            instance_id: None,
             process_id: 3,
             name: "web".into(),
         };
@@ -360,7 +591,7 @@ mod tests {
         let mut s = sandbox();
         let params =
             json!({"process_id": 4, "name": "queue", "command": ["/bin/true"], "start": false});
-        create(&mut s.node, &s.env, "orbit".into(), input(params)).unwrap();
+        create_with(&mut s, params).unwrap();
         assert!(
             s.node
                 .programs
@@ -371,12 +602,107 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_an_account_the_system_does_not_have() {
+        let mut s = sandbox();
+        s.node.programs.missing.push("ghost".into());
+        let params = json!({"process_id": 4, "name": "queue", "user": "ghost",
+                            "command": ["/bin/true"], "start": false});
+        let err = create_with(&mut s, params).unwrap_err();
+        assert!(matches!(err, ProcessError::Invalid { .. }), "{err}");
+        assert!(!s.node.units.join("orbit-process-4-queue.service").exists());
+    }
+
+    #[test]
+    fn an_instance_process_runs_as_the_app_account_with_the_container_path() {
+        let ctx = crate::executor::tests::ctx();
+        let p = placed(json!({
+            "instance_id": 9, "process_id": 5, "name": "queue",
+            "command": ["/usr/bin/php", "artisan", "queue:work"],
+            "working_directory": "/srv/workspace", "environment_file": "/srv/workspace/.env",
+            "start": false
+        }));
+        assert_eq!(p.instance_id, Some(9));
+        assert_eq!(p.spec.user, APP_USER);
+        assert_eq!(
+            p.spec.placement,
+            Placement::Container {
+                home: APP_HOME.into(),
+                path: instances::path(&ctx.roles, instance::FLAVOR),
+            }
+        );
+        let input: CreateInput = serde_json::from_value(json!({
+            "instance_id": 9, "process_id": 5, "name": "queue", "user": "root",
+            "command": ["/bin/true"], "start": false
+        }))
+        .unwrap();
+        let err = place(&ctx, input).err().unwrap();
+        assert!(err.starts_with("process.invalid"), "{err}");
+    }
+
+    #[test]
+    fn install_removes_other_process_units_and_installs_the_list_stopped() {
+        let mut s = sandbox();
+        // A copy's seed units: one Orbit Process unit, one unit Orbit did not write.
+        fs::write(
+            s.node.units.join("orbit-process-1-queue.service"),
+            "[Unit]\nX-Orbit-Process-ID=1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&s.env).unwrap();
+        fs::write(format!("{}/1.env", s.env), "A=1\n").unwrap();
+        fs::write(s.node.units.join("orbit-process-2-web.service"), "[Unit]\n").unwrap();
+        fs::write(s.node.units.join("orbit-frankenphp.service"), "[Unit]\n").unwrap();
+        let list = vec![placed(json!({
+            "instance_id": 9, "process_id": 7, "name": "queue",
+            "command": ["/bin/true"], "environment": {"S": "x"}, "start": false
+        }))];
+        let out = install_definitions(&mut s.node, &s.env, list).unwrap();
+        assert_eq!(out["removed"], json!(["orbit-process-1-queue.service"]));
+        assert_eq!(out["installed"][0]["process_id"], 7);
+        assert_eq!(out["installed"][0]["unit"], "orbit-process-7-queue.service");
+        assert!(!s.node.units.join("orbit-process-1-queue.service").exists());
+        assert!(!Path::new(&format!("{}/1.env", s.env)).exists());
+        assert!(s.node.units.join("orbit-process-2-web.service").exists());
+        assert!(s.node.units.join("orbit-frankenphp.service").exists());
+        let unit = fs::read_to_string(s.node.units.join("orbit-process-7-queue.service")).unwrap();
+        assert!(
+            unit.contains("User=www-data\nGroup=www-data\nUMask=0007\n"),
+            "{unit}"
+        );
+        assert!(
+            s.node
+                .programs
+                .calls
+                .contains(&"systemctl disable --now orbit-process-7-queue.service".to_string())
+        );
+
+        // The same id twice is refused before anything changes.
+        let twice = vec![
+            placed(
+                json!({"instance_id": 9, "process_id": 8, "name": "a", "command": ["/bin/true"], "start": false}),
+            ),
+            placed(
+                json!({"instance_id": 9, "process_id": 8, "name": "b", "command": ["/bin/true"], "start": false}),
+            ),
+        ];
+        assert!(matches!(
+            install_definitions(&mut s.node, &s.env, twice),
+            Err(ProcessError::Invalid { .. })
+        ));
+        assert!(s.node.units.join("orbit-process-7-queue.service").exists());
+    }
+
+    #[test]
     fn params_refuse_unknown_fields_and_bad_targets() {
         let err =
             parse::<Target>(&json!({"process_id": 1, "name": "web", "extra": 1})).unwrap_err();
         assert!(err.starts_with("process.invalid"), "{err}");
+        let t =
+            parse::<Target>(&json!({"instance_id": 4, "process_id": 1, "name": "web"})).unwrap();
+        assert_eq!(t.instance_id, Some(4));
         let mut s = sandbox();
         let bad = Target {
+            instance_id: None,
             process_id: 0,
             name: "web".into(),
         };
@@ -385,6 +711,7 @@ mod tests {
             Err(ProcessError::Invalid { .. })
         ));
         let missing = Target {
+            instance_id: None,
             process_id: 9,
             name: "web".into(),
         };
@@ -397,22 +724,22 @@ mod tests {
     #[test]
     fn logs_check_the_line_count_and_the_unit() {
         let mut s = sandbox();
-        let journalctl = Path::new("/bin/false");
         let read = |lines| LogsInput {
+            instance_id: None,
             process_id: 5,
             name: "web".into(),
             lines,
         };
         assert!(matches!(
-            logs(&mut s.node, journalctl, &read(0)),
+            logs(&mut s.node, &read(0)),
             Err(ProcessError::Invalid { .. })
         ));
         assert!(matches!(
-            logs(&mut s.node, journalctl, &read(1001)),
+            logs(&mut s.node, &read(1001)),
             Err(ProcessError::Invalid { .. })
         ));
         assert!(matches!(
-            logs(&mut s.node, journalctl, &read(10)),
+            logs(&mut s.node, &read(10)),
             Err(ProcessError::NotFound { .. })
         ));
         fs::write(
@@ -420,13 +747,14 @@ mod tests {
             "X-Orbit-Process-ID=5\n",
         )
         .unwrap();
-        let out = logs(&mut s.node, journalctl, &read(10)).unwrap();
+        let out = logs(&mut s.node, &read(10)).unwrap();
         assert_eq!(out["output"], "");
     }
 
     #[test]
-    fn root_and_missing_accounts() {
-        assert!(account_exists("root"));
-        assert!(!account_exists("orbit-no-such-account"));
+    fn the_node_answers_for_root_and_missing_accounts() {
+        let mut node = node_with(&crate::executor::tests::ctx(), System, Local);
+        assert!(account_exists(&mut node, "root").unwrap());
+        assert!(!account_exists(&mut node, "orbit-no-such-account").unwrap());
     }
 }

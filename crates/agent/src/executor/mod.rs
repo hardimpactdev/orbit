@@ -94,6 +94,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::PROCESS_RESTART => processes::restart_action(ctx, &req.params),
         action::PROCESS_DESTROY => processes::destroy_action(ctx, &req.params),
         action::PROCESS_LOGS => processes::logs_action(ctx, &req.params),
+        action::PROCESS_INSTALL_INSTANCE_DEFINITIONS => {
+            processes::install_instance_definitions_action(ctx, &req.params)
+        }
         action::SCHEDULE_CREATE => schedules::create_action(ctx, &req.params),
         action::SCHEDULE_ENABLE => schedules::enable_action(ctx, &req.params),
         action::SCHEDULE_DISABLE => schedules::disable_action(ctx, &req.params),

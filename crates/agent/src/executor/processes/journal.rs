@@ -5,7 +5,7 @@
 //! `newest_cut`, `next_line`, `EntryCut`). The live follow in `executor/logs/journal.rs` shares
 //! [`EntryCut`].
 
-use std::{io::BufRead, path::Path, process::Stdio};
+use std::{io::BufRead, process::Stdio};
 
 /// systemd's `journalctl`, present on every supported Ubuntu node.
 pub const JOURNALCTL: &str = "/usr/bin/journalctl";
@@ -20,21 +20,10 @@ pub const MAX_LINE_READ: usize = 2 * MAX_ENTRY_TEXT_BYTES;
 const READ_BUFFER: usize = 64 * 1024;
 
 /// The unit's newest `lines` entries, newest first, each cut by [`EntryCut`], and stopped after
-/// `max_bytes` bytes. `journalctl` is stopped there, so the node does bounded work however long
-/// an entry is. Its exit status does not count: a read that stopped early killed it.
-pub fn read_newest(
-    program: &Path,
-    unit: &str,
-    lines: usize,
-    max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut command = std::process::Command::new(program);
-    command.env_clear();
-    read_newest_with(command, unit, lines, max_bytes)
-}
-
-/// [`read_newest`] through `command`, which starts `journalctl` (on the node, or in a container
-/// through `incus exec`); this adds the read's own arguments.
+/// `max_bytes` bytes. `command` starts `journalctl` (on the node, or in a container through
+/// `incus exec`); this adds the read's own arguments. `journalctl` is stopped at the limit, so
+/// the node does bounded work however long an entry is. Its exit status does not count: a read
+/// that stopped early killed it.
 pub fn read_newest_with(
     mut command: std::process::Command,
     unit: &str,

@@ -1,4 +1,7 @@
-//! Process routes: running units on a node, owned by an Instance or by the node itself.
+//! Process routes: running units on a node, owned by an Instance or by the node itself. An
+//! Instance's Process runs in its container as the app account, as Orbit's container Processes
+//! do: it names no `user`, its command may start with a program on the container's `PATH`, and
+//! without a working directory it runs in the application folder.
 //!
 //! State changes answer 202 with an Operation; process:list reads only the Gateway's records
 //! and process:logs asks the agent directly. Environment values are secrets: answers show them
@@ -245,15 +248,7 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
             e.add(*key, "is allowed only for docker");
         }
     }
-    // instance.start installs an Instance's units inside its container from the Project
-    // processes; a single Process inside a container is not built yet.
-    if matches!(owner, Some(Owner::Instance(_))) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "process.target_unsupported",
-            "a Process inside an Instance container is not built yet; use target_type node",
-        ));
-    }
+    let in_instance = matches!(owner, Some(Owner::Instance(_)));
     match body.get("command").and_then(Value::as_array) {
         Some(c) if (1..=64).contains(&c.len()) => {
             if !c.iter().all(|a| {
@@ -265,8 +260,19 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
                     "each argument must be a string of at most 4096 characters without line breaks",
                 );
             }
-            if !c[0].as_str().is_some_and(|first| first.starts_with('/')) {
-                e.add("command.0", "the executable must be an absolute path");
+            // In a container, a bare program name resolves on the container's PATH.
+            let first = c[0].as_str().unwrap_or_default();
+            if !(first.starts_with('/')
+                || (in_instance && !first.is_empty() && !first.contains('/')))
+            {
+                e.add(
+                    "command.0",
+                    if in_instance {
+                        "the executable must be an absolute path or a program name"
+                    } else {
+                        "the executable must be an absolute path"
+                    },
+                );
             }
         }
         _ => e.add("command", "is required: a list of 1 to 64 arguments"),
@@ -314,7 +320,12 @@ fn validate_create(body: Value) -> ApiResult<CreateBody> {
     if let Some(v) = body.get("required_mount_paths") {
         check_mount_paths(&mut e, "required_mount_paths", v);
     }
-    if let Some(u) = body.get("user").filter(|v| !v.is_null())
+    if in_instance && body.get("user").is_some_and(|v| !v.is_null()) {
+        e.add(
+            "user",
+            "is not allowed: an Instance's Process runs as the app account",
+        );
+    } else if let Some(u) = body.get("user").filter(|v| !v.is_null())
         && !u.as_str().is_some_and(valid_user)
     {
         e.add(
@@ -365,11 +376,19 @@ async fn create(
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
-    let body = validate_create(body)?;
+    let mut body = validate_create(body)?;
     let start = body.start;
     // The name check, the Process and its Operation are one transaction.
     let (p, op) = super::transaction(async move || {
         let node = owner_node(&body.owner).await?;
+        if let Owner::Instance(i) = body.owner
+            && !body.spec.contains_key("working_directory")
+        {
+            let app = operations::instances::application_of(i)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("instance {i} not found")))?;
+            body.spec.insert("working_directory".into(), json!(app));
+        }
         if pdb::find_by_name(&body.owner, &body.name).await?.is_some() {
             return Err(ApiError::conflict(
                 "process.name_taken",
@@ -528,12 +547,11 @@ async fn logs(
     operations::require_online(&p.node)
         .await
         .map_err(unavailable)?;
-    let out = operations::send_action(
-        &state,
-        &p.node,
-        action::PROCESS_LOGS,
-        json!({"process_id": p.id, "name": p.name, "lines": lines}),
-    )
+    let out = operations::send_action(&state, &p.node, action::PROCESS_LOGS, {
+        let mut params = jobs::target(&p);
+        params["lines"] = json!(lines);
+        params
+    })
     .await
     .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, "process.logs_failed", m))?;
     let values = redact::values(p.spec.get("environment").and_then(Value::as_object));

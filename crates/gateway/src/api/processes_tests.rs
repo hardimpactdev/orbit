@@ -131,13 +131,12 @@ async fn create_validates_the_body_and_target(app: Application) {
         call(&s, Method::POST, P, Some(other)).await.0,
         StatusCode::NOT_FOUND
     );
-    // A Process inside an Instance container is not built yet.
+    // An unknown Instance is 404.
     let mut instance = body();
     instance["target_type"] = json!("instance");
     instance["target_id"] = json!(4);
     let (status, res) = call(&s, Method::POST, P, Some(instance)).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert_eq!(code(&res), "process.target_unsupported");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
     let (status, _) = call(
         &s,
         Method::GET,
@@ -277,4 +276,53 @@ async fn logs_check_lines_and_need_an_online_node(app: Application) {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+/// Instance 5 on node n1, of a Laravel Project whose web root is `public`.
+async fn with_instance() {
+    crate::db::sql(
+        "INSERT INTO projects (id, name, slug, code, type, source_access, root, created_at, updated_at)
+         VALUES (1, 'A', 'a', 'AAA', 'laravel-app', 'none', 'public',
+                 '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');
+         INSERT INTO instances (id, project_id, node, name, status, created_at, updated_at)
+         VALUES (5, 1, 'n1', 'default', 'active', '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z');",
+    )
+    .unwrap()
+    .unprepared()
+    .await
+    .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_instance_process_is_recorded_for_its_container(app: Application) {
+    let s = with_node(&app).await;
+    with_instance().await;
+    let mut b = body();
+    b["target_type"] = json!("instance");
+    b["target_id"] = json!(5);
+    b["name"] = json!("queue");
+    b["command"] = json!(["php", "artisan", "queue:work"]);
+    let (status, res) = call(&s, Method::POST, P, Some(b.clone())).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["target_type"], "instance");
+    wait(&s, res["data"]["id"].as_str().unwrap()).await;
+    let (_, list) = call(
+        &s,
+        Method::GET,
+        &format!("{P}?target_type=instance&target_id=5"),
+        None,
+    )
+    .await;
+    let p = &list["data"][0];
+    assert_eq!(p["instance_id"], 5);
+    assert_eq!(p["node"], "n1");
+    // Without a working directory it runs in the application folder.
+    assert_eq!(p["runtime_config"]["working_directory"], "/srv/workspace");
+
+    // It runs as the app account and names none.
+    b["name"] = json!("other");
+    b["user"] = json!("deploy");
+    let (status, res) = call(&s, Method::POST, P, Some(b)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert!(res["error"]["message"].as_str().unwrap().contains("user"));
 }
