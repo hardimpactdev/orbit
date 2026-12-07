@@ -396,7 +396,7 @@ impl Machine for Container<'_> {
             .status
             != "Running";
         // A copy and an adopted seed are still another container's machine: before the first start each gets its own
-        // machine id and starts none of the default's units at boot.
+        // machine id, starts none of the default's units at boot and keeps none of its credentials.
         if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
             copy::disable_boot_units(
                 &mut copy::Container {
@@ -404,6 +404,14 @@ impl Machine for Container<'_> {
                     name: &self.name,
                 },
                 &self.ctx.roles.prefix,
+            )?;
+            copy::remove_credentials(
+                &mut copy::Container {
+                    project: &self.project,
+                    name: &self.name,
+                },
+                &super::github::token_path(&self.ctx.roles),
+                self.id,
             )?;
             own_machine_id(&self.project, &self.name)?;
             // The seed holds its default's unit and proxy port; the copy starts with its own.

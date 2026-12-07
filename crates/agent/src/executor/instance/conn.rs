@@ -42,13 +42,26 @@ const REVOKER_SCOPES: [&str; 2] = ["access:read", "access:write"];
 /// The longest answer read from the server.
 const MAX_ANSWER: u64 = 1024 * 1024;
 
+/// The folder that holds each Instance's state folder and project mark.
+pub(super) const STATE_PARENT: &str = "/home/agent/.conn";
+
 /// The Instance's own state folder: a copy starts with an empty one, so it gets its own environment id.
 fn state_dir(id: u64) -> String {
-    format!("{HOME}/.conn/instance-{id}")
+    format!("{STATE_PARENT}/instance-{id}")
 }
 
 fn project_mark(id: u64) -> String {
-    format!("{HOME}/.conn/instance-{id}.project")
+    format!("{STATE_PARENT}/instance-{id}.project")
+}
+
+/// Whether `name` in [`STATE_PARENT`] is the state folder or project mark of an Instance other than `id`. Another
+/// Instance's state holds the sessions its server issued.
+pub(super) fn foreign_state(name: &str, id: u64) -> bool {
+    name.strip_prefix("instance-")
+        .map(|rest| rest.strip_suffix(".project").unwrap_or(rest))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n != id)
 }
 
 /// What the Gateway sends for the Instance's server.
