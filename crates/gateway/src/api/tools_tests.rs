@@ -35,6 +35,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             roles: BTreeMap::new(),
             tools: map,
             settings: "s".into(),
+            role_settings: None,
             reserved: [
                 ("caddy", "tool.package_role_owned"),
                 ("openssh-server", "tool.package_protected"),

@@ -11,6 +11,7 @@ mod app_prod;
 pub mod caddy;
 pub mod check;
 pub mod database;
+pub mod egress;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;
@@ -21,7 +22,8 @@ pub mod websocket;
 
 pub use runner::{Run, run};
 
-/// Node settings the role steps need (from the agent's environment).
+/// Node settings the role steps need (from the agent's environment, overlaid with any Gateway
+/// [`orbit_proto::RoleSettings`] persisted under `<state>/role-settings.json`).
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
@@ -40,8 +42,23 @@ pub struct Settings {
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
     pub state: String,
     /// The HTTP proxy every process in an Instance container reaches the internet through
-    /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy.
+    /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy. On a nested
+    /// fleet node this serves as the parent proxy of the node's own Squid egress proxy.
     pub instance_proxy: Option<String>,
+    /// Per-node Incus project for development Instances (`ORBIT_INSTANCE_PROJECT` or Gateway
+    /// `instance_project`), overriding `<prefix>-instances`.
+    pub instance_project: Option<String>,
+    /// Per-node Incus storage pool for development Instances (`ORBIT_INSTANCE_POOL` or Gateway
+    /// `instance_pool`), overriding `instance_project` / `<prefix>-instances`.
+    pub instance_pool: Option<String>,
+    /// Parent ZFS dataset on which a real node creates `<parent>/<pool>` (`ORBIT_ZFS_PARENT_DATASET`
+    /// or Gateway `zfs_parent_dataset`).
+    pub zfs_parent_dataset: Option<String>,
+    /// Explicit ZFS ARC maximum in bytes (`ORBIT_ZFS_ARC_MAX` or Gateway `zfs_arc_max`). When
+    /// `None`, Orbit's default applies on ZFS pools.
+    pub zfs_arc_max: Option<u64>,
+    /// The Gateway [`orbit_proto::RoleSettings`] last persisted on this node, if any.
+    pub role_settings: Option<orbit_proto::RoleSettings>,
     /// The running agent binary, normally `<agent folder>/<version>/bin/orbit-agent`.
     pub agent: AgentBinary,
 }
@@ -93,11 +110,95 @@ impl Settings {
     pub fn role_marks(&self) -> String {
         format!("{}/roles", self.state)
     }
+
+    /// Where the agent persists Gateway-delivered [`orbit_proto::RoleSettings`] across restarts.
+    pub fn role_settings_path(&self) -> String {
+        format!("{}/role-settings.json", self.state)
+    }
+
+    /// Applies `rs` onto a clone of these settings. Fields set in `rs` override the environment
+    /// defaults; omitted fields keep the base values.
+    pub fn with_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Self {
+        let mut out = self.clone();
+        if let Some(p) = rs.caddy_http_port {
+            out.http_port = p;
+        }
+        if let Some(p) = rs.caddy_https_port {
+            out.https_port = p;
+        }
+        if let Some(p) = &rs.instance_project {
+            out.instance_project = Some(p.clone());
+        }
+        if let Some(p) = &rs.instance_pool {
+            out.instance_pool = Some(p.clone());
+        }
+        if let Some(ds) = &rs.zfs_parent_dataset {
+            out.zfs_parent_dataset = Some(ds.clone());
+        }
+        if let Some(cap) = rs.zfs_arc_max {
+            out.zfs_arc_max = Some(cap);
+        }
+        if let Some(p) = rs.mailpit_smtp_port {
+            out.mailpit_smtp_port = p;
+        }
+        if let Some(p) = rs.mailpit_ui_port {
+            out.mailpit_ui_port = p;
+        }
+        out.role_settings = Some(rs.clone());
+        out
+    }
+
+    /// Loads `<state>/role-settings.json` if present and overlays it onto these settings. If
+    /// `self.role_settings` is already populated (for example from [`Self::with_role_settings`]),
+    /// returns `self.clone()` directly.
+    pub fn effective(&self) -> Self {
+        if self.role_settings.is_some() {
+            return self.clone();
+        }
+        let Ok(bytes) = std::fs::read(self.role_settings_path()) else {
+            return self.clone();
+        };
+        let Ok(rs) = serde_json::from_slice::<orbit_proto::RoleSettings>(&bytes) else {
+            return self.clone();
+        };
+        self.with_role_settings(&rs)
+    }
+
+    /// Persists `rs` atomically (mode 0600) to `<state>/role-settings.json`.
+    pub fn save_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(&self.state).map_err(|e| format!("create {}: {e}", self.state))?;
+        let path = self.role_settings_path();
+        let tmp = format!("{path}.new");
+        let bytes = serde_json::to_vec(rs).map_err(|e| format!("encode role settings: {e}"))?;
+        let res = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        res.map_err(|e| format!("record {path}: {e}"))
+    }
+
+    /// Canonical SHA-256 digest of the effective [`orbit_proto::RoleSettings`] active on this node.
+    pub fn role_settings_digest(&self) -> Option<String> {
+        self.role_settings
+            .as_ref()
+            .map(orbit_proto::RoleSettings::digest)
+    }
 }
 
 /// One idempotent change on the node. Each step reports whether it changed anything.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Verifies `/etc/os-release` names Ubuntu on one of `releases` before any host mutation
+    /// (ported from Orbit's `role.install-prerequisites`, failing with `role.os_unsupported`).
+    OsRelease {
+        releases: Vec<String>,
+    },
     /// Installs the apt packages dpkg does not list as installed. An entry `a|b` is met by
     /// either package and installs `a`.
     Packages(Vec<String>),
@@ -143,8 +244,11 @@ pub enum Step {
         restart_when: Vec<String>,
         reload_when: Vec<String>,
     },
-    /// The Incus side of a container host: pool, bridge, project and default profile ([`instances::converge`]).
-    InstanceHost(instances::Host),
+    /// The Incus side of a container host: pool, ZFS ARC cap, bridge, egress proxy, guard ACL,
+    /// project and default profile ([`instances::converge`]).
+    InstanceHost(Box<instances::Host>),
+    /// Builds the Instance image using the bridge's egress proxy ([`instances::build_image`]).
+    InstanceImage(Box<instances::ImageBuild>),
     /// Removes every database server container under `prefix`, and with `purge` every data volume the role made
     /// ([`database::remove_all`]).
     DatabaseRemove {
@@ -226,6 +330,8 @@ pub enum Part {
     InstanceHost,
     /// The production container host: Incus, the bridge, the release project and its image.
     ReleaseHost,
+    /// The Instance egress proxy (Squid + nftables table on the Instance bridge).
+    EgressProxy,
     /// Mailpit, the development mail catcher.
     Mailpit,
 }
@@ -234,16 +340,18 @@ pub enum Part {
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
         // The container host goes first on removal: its containers mount the runtime folder.
-        // Mailpit listens on the container bridge, so it goes before the container host; the
-        // host's busy check runs before both ([`uninstall`]).
+        // Mailpit and the egress proxy listen on the container bridge, so they go before the
+        // container host; the host's busy check runs before all of them ([`uninstall`]).
         "app-dev" => &[
             Part::Mailpit,
+            Part::EgressProxy,
             Part::InstanceHost,
             Part::Caddy,
             Part::Runtime,
             Part::RuntimeCache,
         ],
         "app-prod" => &[
+            Part::EgressProxy,
             Part::ReleaseHost,
             Part::Caddy,
             Part::ProductionRuntime,
@@ -256,9 +364,10 @@ pub fn parts(role: &str) -> &'static [Part] {
     }
 }
 
-/// The steps that install `role`.
+/// The steps that install `role`. Every host-mutating role starts with an `/etc/os-release` check
+/// so an unsupported distribution or Ubuntu release refuses before touching the host.
 pub fn install(role: &str, s: &Settings) -> Vec<Step> {
-    match role {
+    let body = match role {
         "app-dev" => app_dev::install(s),
         "app-prod" => app_prod::install(s),
         "database" => database::install(s),
@@ -267,8 +376,16 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone.
         "vpn" => vec![Step::Packages(vec!["wireguard-tools".into()])],
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
-        _ => Vec::new(),
-    }
+        _ => return Vec::new(),
+    };
+    let mut steps = vec![Step::OsRelease {
+        releases: crate::executor::node_setup::DEFAULT_RELEASES
+            .iter()
+            .map(|r| (*r).to_owned())
+            .collect(),
+    }];
+    steps.extend(body);
+    steps
 }
 
 /// The apt packages the steps of `role` install: every alternative of a [`Step::Packages`] entry and the package of each
@@ -321,6 +438,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::RuntimeCache => runtime::uninstall_cache(s),
             Part::InstanceHost => instances::uninstall(s, runtime::Flavor::Development),
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
+            Part::EgressProxy => egress::uninstall(s),
             Part::Mailpit => mailpit::uninstall(s),
         });
     }
@@ -336,6 +454,7 @@ fn refusal(part: Part, s: &Settings) -> Option<Step> {
         | Part::Runtime
         | Part::ProductionRuntime
         | Part::RuntimeCache
+        | Part::EgressProxy
         | Part::Mailpit => None,
     }
 }
@@ -387,6 +506,11 @@ pub(crate) mod tests {
             mailpit_ui_port: 8025,
             state: format!("/var/lib/{prefix}/agent"),
             instance_proxy: None,
+            instance_project: None,
+            instance_pool: None,
+            zfs_parent_dataset: None,
+            zfs_arc_max: None,
+            role_settings: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
             },
@@ -396,7 +520,7 @@ pub(crate) mod tests {
     /// Every name a step creates or removes on the node.
     fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
-            Step::Packages(_) | Step::WaitHttp { .. } => vec![],
+            Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::User { name, home } => vec![name.clone(), home.clone()],
             Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
                 vec![o.path.clone()]
@@ -409,9 +533,19 @@ pub(crate) mod tests {
                 .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
-            Step::InstanceHost(h) => {
-                vec![h.project.clone(), h.pool.clone(), h.nested_source.clone()]
-            }
+            Step::InstanceHost(h) => vec![
+                h.project.clone(),
+                h.pool.clone(),
+                h.nested_source.clone(),
+                h.zfs_arc_conf.clone(),
+                h.egress.directory.clone(),
+                h.egress.config_path.clone(),
+                h.egress.unit.clone(),
+                h.egress.table_unit.clone(),
+                h.egress.user.clone(),
+                h.guard_acl.clone(),
+            ],
+            Step::InstanceImage(i) => vec![i.project.clone(), i.image.clone(), i.vp_home.clone()],
             Step::DatabaseRemove { prefix, .. } => {
                 vec![format!("{prefix}-db-*"), format!("{prefix}-*-data")]
             }
@@ -530,10 +664,11 @@ pub(crate) mod tests {
             path: "/var/cache/orbit/runtime-parts".into()
         }));
 
-        // websocket shares Caddy and the runtime folder, not Mailpit or the container host; Mailpit goes first.
+        // websocket shares Caddy and the runtime folder, not Mailpit, the egress proxy or the container host; Mailpit goes first.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
         let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
         expected.extend(mailpit::uninstall(&s));
+        expected.extend(egress::uninstall(&s));
         expected.extend(instances::uninstall(&s, runtime::Flavor::Development));
         assert_eq!(with_ws, expected);
     }
@@ -586,6 +721,8 @@ pub(crate) mod tests {
             "git",
             "zstd",
             "curl",
+            "squid",
+            "nftables",
         ] {
             assert!(dev.contains(p), "app-dev owns {p}");
         }

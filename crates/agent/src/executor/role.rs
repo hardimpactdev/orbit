@@ -21,15 +21,45 @@ use super::{
     roles::{self, Settings, Step, check},
 };
 
-/// Params `{"role": ...}`. Installs and starts what the role needs.
+/// Parses optional `params.settings` as validated [`orbit_proto::RoleSettings`].
+pub(crate) fn parse_settings(params: &Value) -> Result<Option<orbit_proto::RoleSettings>, String> {
+    match params.get("settings") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => {
+            let rs: orbit_proto::RoleSettings = serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid settings: {e}"))?;
+            rs.validate()
+                .map_err(|e| format!("invalid settings: {e}"))?;
+            Ok(Some(rs))
+        }
+    }
+}
+
+/// Applies optional Gateway `settings` onto `base` and persists them under `<state>/role-settings.json`
+/// while the caller holds the role lock. When `settings` is absent, loads the persisted overlay.
+pub(crate) fn resolve_settings(
+    base: &Settings,
+    settings: Option<orbit_proto::RoleSettings>,
+) -> Result<Settings, String> {
+    match settings {
+        Some(rs) => {
+            base.save_role_settings(&rs)?;
+            Ok(base.with_role_settings(&rs))
+        }
+        None => Ok(base.effective()),
+    }
+}
+
+/// Params `{"role": ..., "settings"?: {...}}`. Installs and starts what the role needs.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
-    let s = &ctx.roles;
-    let _lock = lock(s)?;
+    let requested = parse_settings(params)?;
+    let _lock = lock(&ctx.roles)?;
+    let s = resolve_settings(&ctx.roles, requested)?;
     let steps = apply(
-        s,
+        &s,
         role,
-        &roles::install(role, s),
+        &roles::install(role, &s),
         &mut roles::Run::default(),
     )?;
     Ok(report(role, "installed", steps))
@@ -86,8 +116,8 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         Value::Bool(b) => *b,
         _ => return Err("params.purge must be a boolean".into()),
     };
-    let s = &ctx.roles;
-    let _lock = lock(s)?;
+    let _lock = lock(&ctx.roles)?;
+    let s = &ctx.roles.effective();
     let remaining = installed_roles(&s.role_marks())
         .into_iter()
         .filter(|r| r != role)
@@ -213,5 +243,42 @@ mod tests {
         assert_eq!(applied(&s, "websocket"), None);
         assert_eq!(installed_roles(&s.role_marks()), ["websocket"]);
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn resolve_settings_persists_role_settings_and_overlays_effective_settings() {
+        let mut base = roles::tests::settings("orbit-omega");
+        base.state = std::env::temp_dir()
+            .join(format!("orbit-role-settings-{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .into_owned();
+        let rs = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8444),
+            instance_project: Some("omega-instances".into()),
+            instance_pool: Some("omega-instances".into()),
+            zfs_parent_dataset: Some("fast".into()),
+            zfs_arc_max: Some(4 * 1024 * 1024 * 1024),
+            mailpit_smtp_port: Some(1125),
+            mailpit_ui_port: Some(8125),
+        };
+        let eff = resolve_settings(&base, Some(rs.clone())).unwrap();
+        assert_eq!(eff.http_port, 8480);
+        assert_eq!(eff.https_port, 8444);
+        assert_eq!(
+            roles::instances::project(&base, roles::runtime::Flavor::Development),
+            "omega-instances"
+        );
+        assert_eq!(
+            roles::instances::pool(&base, roles::runtime::Flavor::Development),
+            "omega-instances"
+        );
+        // Reloading from disk via base.effective() sees the exact same values.
+        let reloaded = base.effective();
+        assert_eq!(reloaded.http_port, 8480);
+        assert_eq!(reloaded.zfs_parent_dataset.as_deref(), Some("fast"));
+        assert_eq!(reloaded.zfs_arc_max, Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(reloaded.role_settings_digest(), Some(rs.digest()));
+        fs::remove_dir_all(&base.state).unwrap();
     }
 }

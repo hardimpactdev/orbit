@@ -147,18 +147,19 @@ impl Default for NodePorts {
 impl NodePorts {
     /// The ports in a `node.add` Operation's input; each one it lacks keeps its default.
     pub fn from_node_add(input: &Value) -> Self {
-        let port = |key: &str, default: u16| {
-            input[key]
-                .as_u64()
+        let port = |key: &str, settings_key: Option<&str>, default: u16| {
+            settings_key
+                .and_then(|sk| input["settings"][sk].as_u64())
+                .or_else(|| input[key].as_u64())
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|p| *p > 0)
                 .unwrap_or(default)
         };
         let d = Self::default();
         Self {
-            ssh: port("ssh_port", d.ssh),
-            http: port("http_port", d.http),
-            https: port("https_port", d.https),
+            ssh: port("ssh_port", None, d.ssh),
+            http: port("http_port", Some("caddy_http_port"), d.http),
+            https: port("https_port", Some("caddy_https_port"), d.https),
         }
     }
 }

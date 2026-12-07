@@ -258,6 +258,7 @@ mod tests {
                 roles,
                 tools: BTreeMap::new(),
                 settings: "s".into(),
+                role_settings: None,
                 reserved: BTreeMap::new(),
             },
             Utc::now(),

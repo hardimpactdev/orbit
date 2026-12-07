@@ -660,7 +660,7 @@ fn mail_path(
         &mail::Target {
             prefix: &s.prefix,
             host: &host,
-            smtp_port: s.mailpit_smtp_port,
+            smtp_port: s.effective().mailpit_smtp_port,
             state: &s.state,
             instance_id: id,
         },

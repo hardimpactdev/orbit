@@ -60,13 +60,42 @@ pub fn pool_read(raw: &serde_json::Value) -> Result<PoolRead, Failure> {
     Ok(PoolRead { driver, config })
 }
 
+fn default_driver() -> String {
+    "btrfs".to_owned()
+}
+
+/// Whether `source` is a ZFS child dataset (`<pool>/<dataset>...`), never a bare root zpool.
+fn valid_zfs_child_dataset(source: &str) -> bool {
+    let mut segments = source.split('/');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let Some(second) = segments.next() else {
+        return false;
+    };
+    let ok = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg.as_bytes()[0].is_ascii_alphanumeric()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    };
+    (3..=200).contains(&source.len()) && ok(first) && ok(second) && segments.all(ok)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnsureInput {
     #[serde(default)]
     socket: Option<String>,
     pool: String,
-    /// The new folder a missing pool's btrfs subvolumes go in, on a btrfs filesystem.
+    /// The storage driver to create when the pool is missing: `btrfs` (default) or `zfs`.
+    #[serde(default = "default_driver")]
+    driver: String,
+    /// For `btrfs`, the new absolute folder a missing pool's subvolumes go in; for `zfs`, the
+    /// child ZFS dataset (`<parent>/<name>`) Incus creates the pool on.
     source: String,
     /// `user.*` keys a new pool carries, such as the owner key of the role that made it.
     #[serde(default)]
@@ -74,24 +103,42 @@ struct EnsureInput {
     timeout_ms: u64,
 }
 
-/// Makes a missing storage pool with the `btrfs` driver in the folder `source`, which Incus creates, with the `user.*` keys
-/// of `config`, and answers 1. A pool
-/// that is there answers 0 when its driver is `zfs` or `btrfs`, the two drivers that copy by clone; its source is not
-/// compared, as an operator may have made it.
+/// Makes a missing storage pool with `driver` (`btrfs` or `zfs`) at `source`, with the `user.*`
+/// keys of `config`, and answers 1. A pool that is there answers 0 when its driver is `zfs` or
+/// `btrfs`, the two drivers that copy by clone; its source is not compared, as an operator may
+/// have made it.
 ///
 /// # Errors
 ///
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.pool_driver_unsupported` for a pool that is there
 /// with another driver; `incus.api_failed` for a request Incus refuses or answers unexpectedly; `incus.operation_timeout`
-/// past the deadline; `incus.readback_mismatch` when the new pool does not read back as `btrfs`.
+/// past the deadline; `incus.readback_mismatch` when the new pool does not read back with `driver`.
 pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
     let input: EnsureInput = input(raw)?;
     resources(&[&input.pool])?;
-    if !crate::plain_path(&input.source) {
-        return Err(Failure::new(
-            "incus.input_invalid",
-            "source is not a plain absolute path",
-        ));
+    match input.driver.as_str() {
+        "btrfs" => {
+            if !crate::plain_path(&input.source) {
+                return Err(Failure::new(
+                    "incus.input_invalid",
+                    "source is not a plain absolute path",
+                ));
+            }
+        }
+        "zfs" => {
+            if !valid_zfs_child_dataset(&input.source) {
+                return Err(Failure::new(
+                    "incus.input_invalid",
+                    "source is not a child ZFS dataset (<parent>/<dataset>)",
+                ));
+            }
+        }
+        other => {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                format!("driver {other:?} must be btrfs or zfs"),
+            ));
+        }
     }
     if input.config.keys().any(|key| !key.starts_with("user.")) {
         return Err(Failure::new(
@@ -113,10 +160,10 @@ pub fn pool_ensure(raw: &serde_json::Value) -> Result<u32, Failure> {
     }
     let mut config = input.config;
     config.insert("source".to_owned(), input.source);
-    let body = serde_json::json!({"name": input.pool, "driver": "btrfs", "config": config});
+    let body = serde_json::json!({"name": input.pool, "driver": input.driver, "config": config});
     client.change("POST", "/1.0/storage-pools", Some(&body), None)?;
     match client.get(&url)? {
-        Some((pool, _)) if driver(&pool).as_deref() == Some("btrfs") => Ok(1),
+        Some((pool, _)) if driver(&pool).as_deref() == Some(input.driver.as_str()) => Ok(1),
         _ => Err(crate::not_converged(&url)),
     }
 }
@@ -174,6 +221,54 @@ mod ensure_tests {
             pool_ensure(&order(&fake)).map_err(|failure| failure.code),
             Err("incus.pool_driver_unsupported")
         );
+    }
+
+    #[test]
+    fn a_missing_zfs_pool_is_made_on_a_child_dataset_with_its_owner_key() {
+        let fake = Fake::new();
+        let input = json!({
+            "socket": fake.socket(),
+            "pool": "omega-instances",
+            "driver": "zfs",
+            "source": "fast/omega-instances",
+            "config": {"user.orbit-omega.instance-host": "true"},
+            "timeout_ms": 5000,
+        });
+        assert_eq!(pool_ensure(&input), Ok(1));
+        let doc = fake
+            .doc("/1.0/storage-pools/omega-instances")
+            .expect("the zfs pool");
+        assert_eq!(doc["driver"], "zfs");
+        assert_eq!(doc["config"]["source"], "fast/omega-instances");
+        assert_eq!(doc["config"]["user.orbit-omega.instance-host"], "true");
+        assert_eq!(pool_ensure(&input), Ok(0));
+    }
+
+    #[test]
+    fn zfs_pool_refuses_bare_zpool_and_bad_dataset_names() {
+        let fake = Fake::new();
+        for source in [
+            "fast",
+            "/fast/omega-instances",
+            "fast/",
+            "fast//omega",
+            "fast/../other",
+            "fast/a b",
+        ] {
+            let input = json!({
+                "socket": fake.socket(),
+                "pool": "omega-instances",
+                "driver": "zfs",
+                "source": source,
+                "timeout_ms": 5000,
+            });
+            assert_eq!(
+                pool_ensure(&input).map_err(|failure| failure.code),
+                Err("incus.input_invalid"),
+                "source {source:?}"
+            );
+        }
+        assert_eq!(fake.calls().len(), 0, "no request");
     }
 
     #[test]

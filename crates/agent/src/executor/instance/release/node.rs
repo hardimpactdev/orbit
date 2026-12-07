@@ -664,7 +664,7 @@ fi"#;
     fn public(&self, r: &super::RouteSpec) -> String {
         let p = self.plan.map(|p| p.health_path.as_str()).unwrap_or("/");
         let s = self.s();
-        let port = s.https_port;
+        let port = s.effective().https_port;
         let resolve = format!("{}:{port}:127.0.0.1", r.domain);
         let url = format!("https://{}:{port}{p}", r.domain);
         // The serving Caddy's local authority signs private Routes. When its Caddyfile cannot be read, the Route has no

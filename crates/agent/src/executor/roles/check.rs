@@ -281,10 +281,12 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
                     && fs::symlink_metadata(conf_dir).is_err()
             }
         },
-        // Container hosts, the PostgreSQL server's removal, scripts and waits are not read: the
-        // plan digest of the last apply covers them.
-        Step::Script { .. }
+        // OS check, container hosts, image build, bridge firewall, database removal, scripts and waits
+        // are not read: the plan digest of the last apply covers them.
+        Step::OsRelease { .. }
+        | Step::Script { .. }
         | Step::InstanceHost(_)
+        | Step::InstanceImage(_)
         | Step::BridgeFirewall(_)
         | Step::DatabaseRemove { .. }
         | Step::WaitHttp { .. } => true,

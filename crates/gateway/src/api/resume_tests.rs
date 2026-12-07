@@ -1015,6 +1015,7 @@ fn report(state: &TestState, installed: &[&str]) {
             )]
             .into(),
             settings: "s".into(),
+            role_settings: None,
             reserved: Default::default(),
         },
         Utc::now(),

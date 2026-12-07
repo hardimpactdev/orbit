@@ -277,9 +277,9 @@ async fn check_singleton_roles(node: &str, roles: &[(String, String)]) -> Result
 
 async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepared, String> {
     let started = Instant::now();
-    if db::get_node(&target.node).await.map_err(db_err)?.is_none() {
+    let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
-    }
+    };
     check_singleton_roles(&target.node, &target.roles).await?;
     let tools = if target.tools {
         db::tools::list(&target.node).await.map_err(db_err)?
@@ -292,6 +292,7 @@ async fn prepare(state: &AppState, target: &Target, full: bool) -> Result<Prepar
             .iter()
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
+        role_settings: (!node.settings.is_empty()).then(|| node.settings.digest()),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     Ok(Prepared {
@@ -340,11 +341,17 @@ async fn apply(
         out["status"] = json!("converged");
     }
     if !work.roles.is_empty() {
+        let mut params = json!({"roles": work.roles, "full": full});
+        if let Some(node) = db::get_node(&target.node).await.map_err(db_err)?
+            && !node.settings.is_empty()
+        {
+            params["settings"] = json!(node.settings);
+        }
         let res = send_order(
             state,
             &target.node,
             action::NODE_CONVERGE,
-            json!({"roles": work.roles, "full": full}),
+            params,
             orders.roles,
         )
         .await?;

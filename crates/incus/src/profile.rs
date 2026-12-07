@@ -233,12 +233,14 @@ fn folder_disk(device: &BTreeMap<String, String>, sources: &[String]) -> bool {
 }
 
 fn nic(name: &str, device: &BTreeMap<String, String>) -> bool {
-    const ALLOWED: [&str; 7] = [
+    const ALLOWED: [&str; 9] = [
         "type",
         "name",
         "network",
         "security.acls",
         "security.port_isolation",
+        "security.ipv4_filtering",
+        "security.mac_filtering",
         "security.acls.default.egress.action",
         "security.acls.default.ingress.action",
     ];
@@ -252,6 +254,12 @@ fn nic(name: &str, device: &BTreeMap<String, String>) -> bool {
             .is_none_or(|list| !list.is_empty() && list.split(',').all(|item| NAME.is_match(item)))
         && device
             .get("security.port_isolation")
+            .is_none_or(|value| value == "true")
+        && device
+            .get("security.ipv4_filtering")
+            .is_none_or(|value| value == "true")
+        && device
+            .get("security.mac_filtering")
             .is_none_or(|value| value == "true")
         && device
             .get("security.acls.default.egress.action")
@@ -604,15 +612,25 @@ mod tests {
                 &json!({ "devices": { "eth0": device } }),
             )
         };
-        assert_eq!(profile_ensure(&nic(json!({}))), Ok(1));
+        assert_eq!(
+            profile_ensure(&nic(json!({
+                "security.ipv4_filtering": "true",
+                "security.mac_filtering": "true",
+            }))),
+            Ok(1)
+        );
         let doc = fake
             .doc("/1.0/profiles/default?project=proj")
             .expect("stored");
         assert!(doc["devices"]["eth0"].get("security.acls").is_none());
+        assert_eq!(doc["devices"]["eth0"]["security.ipv4_filtering"], "true");
+        assert_eq!(doc["devices"]["eth0"]["security.mac_filtering"], "true");
         for refused in [
             json!({"security.acls": ""}),
             json!({"security.acls": "a/b"}),
             json!({"security.port_isolation": "false"}),
+            json!({"security.ipv4_filtering": "false"}),
+            json!({"security.mac_filtering": "false"}),
         ] {
             assert_eq!(
                 profile_ensure(&nic(refused.clone())).map_err(|failure| failure.code),

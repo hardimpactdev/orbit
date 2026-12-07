@@ -1,12 +1,14 @@
-# Removes a container host's Incus project (its images and profile with it), and the bridge once no other project's
-# container or profile uses it, with the ufw rules instance-host.sh made for it (comment `<bridge>-<what>`). The pool goes
-# when it carries the role's owner key (`<owner>=true`). Without the pool, `<folder>/pool` goes, and the folder unless it is
-# a mount. An operator's pool, its folder and the Incus packages stay, as apt packages do with every role.
-# instance-host-check.sh refuses a busy host before any part of the role goes; Incus itself refuses to delete a project or
-# pool still in use.
-# Args: project bridge pool owner folder. Prints `changed` or `unchanged`.
+# Removes a container host's Incus project (its images and profile with it), its guard ACL once
+# nothing uses it, and the bridge once no other project's container or profile uses it, with the
+# ufw rules the role made for it (comment `<bridge>-<what>`). The pool goes when it carries the
+# role's owner key (`<owner>=true`). For a btrfs nested pool without the pool, `<folder>/pool`
+# goes, and `<folder>` unless it is a mount. An operator's pool, its folder and the Incus packages
+# stay, as apt packages do with every role.
+# instance-host-check.sh refuses a busy host before any part of the role goes; Incus itself refuses
+# to delete a project or pool still in use.
+# Args: project bridge pool owner folder guard_acl. Prints `changed` or `unchanged`.
 set -eu
-project=$1 bridge=$2 pool=$3 owner=$4 folder=$5
+project=$1 bridge=$2 pool=$3 owner=$4 folder=$5 guard_acl=${6:-}
 changed=unchanged
 if ! command -v incus >/dev/null 2>&1; then
 	echo unchanged
@@ -36,6 +38,11 @@ if ! incus storage show "$pool" >/dev/null 2>&1; then
 		rmdir "$folder"
 		changed=changed
 	fi
+fi
+if [ -n "$guard_acl" ] && incus network acl show "$guard_acl" --project default >/dev/null 2>&1 \
+	&& incus network acl show "$guard_acl" --project default | grep -qx 'used_by: \[\]'; then
+	incus network acl delete "$guard_acl" --project default
+	changed=changed
 fi
 if incus network show "$bridge" >/dev/null 2>&1 && incus network show "$bridge" | grep -qx 'used_by: \[\]'; then
 	incus network delete "$bridge"

@@ -24,7 +24,7 @@ pub async fn run(client: async_nats::Client, prefix: String, node: String, setti
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let read = settings.clone();
+        let read = settings.effective();
         let ended = match tokio::task::spawn_blocking(move || runs::collect(&read)).await {
             Ok(Ok(ended)) => ended,
             // A node without Instances has no Incus project to list.
@@ -39,7 +39,7 @@ pub async fn run(client: async_nats::Client, prefix: String, node: String, setti
         };
         for e in ended {
             if report(&client, &subject, &e).await {
-                let s = settings.clone();
+                let s = settings.effective();
                 let id = e.run.schedule_id.clone();
                 match tokio::task::spawn_blocking(move || runs::acknowledge(&s, &e)).await {
                     Ok(Ok(())) => {}

@@ -60,6 +60,9 @@ pub struct Target {
     /// `http://10.253.0.1:3128`. Orbit's containers have no DNS and use the node's egress proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_proxy: Option<String>,
+    /// Per-node role settings persisted on the node and written into `agent.env`.
+    #[serde(default, skip_serializing_if = "orbit_proto::RoleSettings::is_empty")]
+    pub settings: orbit_proto::RoleSettings,
     #[serde(default)]
     pub roles: Vec<String>,
 }
@@ -343,6 +346,24 @@ pub fn script(s: &Script) -> String {
     if let Some(proxy) = &s.target.instance_proxy {
         env.push_str(&format!("\nORBIT_INSTANCE_PROXY={proxy}"));
     }
+    if let Some(project) = &s.target.settings.instance_project {
+        env.push_str(&format!("\nORBIT_INSTANCE_PROJECT={project}"));
+    }
+    if let Some(pool) = &s.target.settings.instance_pool {
+        env.push_str(&format!("\nORBIT_INSTANCE_POOL={pool}"));
+    }
+    if let Some(parent) = &s.target.settings.zfs_parent_dataset {
+        env.push_str(&format!("\nORBIT_ZFS_PARENT_DATASET={parent}"));
+    }
+    if let Some(cap) = s.target.settings.zfs_arc_max {
+        env.push_str(&format!("\nORBIT_ZFS_ARC_MAX={cap}"));
+    }
+    if let Some(port) = s.target.settings.mailpit_smtp_port {
+        env.push_str(&format!("\nORBIT_MAILPIT_SMTP_PORT={port}"));
+    }
+    if let Some(port) = s.target.settings.mailpit_ui_port {
+        env.push_str(&format!("\nORBIT_MAILPIT_UI_PORT={port}"));
+    }
     let unit = format!(
         "# Managed by Orbit (node:add).
 [Unit]
@@ -547,6 +568,7 @@ mod tests {
             harden_ssh: true,
             instance_proxy: None,
             roles: vec![],
+            settings: Default::default(),
         }
     }
 

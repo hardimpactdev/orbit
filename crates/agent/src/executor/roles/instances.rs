@@ -1,20 +1,27 @@
-//! The Instance container host: Incus, its pool, bridge, project and profile, and the Instance image, as Orbit's app-dev
-//! convergence prepares a Node (`instance-host.yml`, `task-container-host-prepare.yml`, `instance-image.yml`).
+//! The Instance container host: Incus, its pool (ZFS dataset on a real node, btrfs on a nested
+//! node), ZFS ARC cap, bridge, egress proxy (Squid + nftables), guard NIC ACL, project, default
+//! profile, and the Instance image, as Orbit's app-dev convergence prepares a Node
+//! (`instance-host.yml`, `instance-pool-create.yml`, `instance-egress.yml`,
+//! `task-container-host-system.yml`, `task-container-host-prepare.yml`, `instance-image.yml`).
 //!
-//! Incus comes from Orbit's pinned packages and is never upgraded in place. A node inside a container (a nested node) gets
-//! a btrfs pool in [`nested_pool_source`], which the role makes on the node's btrfs root and removes with the role; every
-//! other node must hold its ZFS pool already. Containers get the shared development runtime folder read-only at the same
-//! path.
+//! Incus comes from Orbit's pinned packages and is never upgraded in place. A node with
+//! `zfs_parent_dataset` configured makes `<zfs_parent_dataset>/<pool>` as a ZFS Incus pool tagged
+//! with [`pool_owner`], and caps the ZFS ARC (`zfs_arc_max`). A nested node without
+//! `zfs_parent_dataset` gets a btrfs pool in [`nested_pool_source`], which the role makes on the
+//! node's btrfs root and removes with the role. Containers get the shared development runtime
+//! folder read-only at the same path and reach the internet only through the node's Squid egress
+//! proxy on the bridge's gateway address.
 //!
-//! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build and the removal stay
-//! scripts: `orbit-incus` has no image primitives.
+//! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build
+//! and the removal stay scripts: `orbit-incus` has no image primitives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
 
 use serde_json::json;
 
-use super::{Settings, Step, access, fetch, pins, render, runtime, script};
+use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime, script};
 use runtime::Flavor;
 
 const INSTALL: &str = include_str!("../../../../../node/scripts/incus-install.sh");
@@ -29,6 +36,9 @@ pub const STOCK_IMAGE: &str = "images:ubuntu/26.04";
 /// The workspace inside every Instance container, owned by `agent` (Orbit's `InstanceHostIntent::Workspace`).
 pub const WORKSPACE: &str = "/srv/workspace";
 
+/// Orbit's minimum default ZFS ARC cap: 1 GiB (`task-container-host-system.yml`).
+pub const MIN_DEFAULT_ARC_MAX: u64 = 1_073_741_824;
+
 /// `instances` for development Instances, `releases` for production release containers (Orbit's `orbit-instances` and
 /// `orbit-releases`).
 fn kind(flavor: Flavor) -> &'static str {
@@ -38,14 +48,35 @@ fn kind(flavor: Flavor) -> &'static str {
     }
 }
 
-/// The Incus project of the flavor's containers.
+/// The Incus project of the flavor's containers. For development Instances, honors the node's
+/// `instance_project` setting (for example `omega-instances` on Beast) when set.
 pub fn project(s: &Settings, flavor: Flavor) -> String {
-    format!("{}-{}", s.prefix, kind(flavor))
+    let s = s.effective();
+    match flavor {
+        Flavor::Development => s
+            .instance_project
+            .unwrap_or_else(|| format!("{}-{}", s.prefix, kind(flavor))),
+        Flavor::Production => format!("{}-{}", s.prefix, kind(flavor)),
+    }
 }
 
-/// The Incus storage pool the flavor's containers and their snapshots live on.
+/// The Incus storage pool the flavor's containers and their snapshots live on. For development
+/// Instances, honors `instance_pool`, else `instance_project`, else `<prefix>-instances`.
 pub fn pool(s: &Settings, flavor: Flavor) -> String {
-    format!("{}-{}", s.prefix, kind(flavor))
+    let s = s.effective();
+    match flavor {
+        Flavor::Development => s
+            .instance_pool
+            .or(s.instance_project)
+            .unwrap_or_else(|| format!("{}-{}", s.prefix, kind(flavor))),
+        Flavor::Production => format!("{}-{}", s.prefix, kind(flavor)),
+    }
+}
+
+/// The modprobe.d file keeping the ZFS ARC cap across reboots (prefixed so a shared node never
+/// overwrites another Orbit's `/etc/modprobe.d/orbit-instances-zfs.conf`).
+pub fn zfs_arc_conf(s: &Settings) -> String {
+    format!("/etc/modprobe.d/{}-instances-zfs.conf", s.prefix)
 }
 
 /// The bridge every container of the node joins: the prefix without hyphens, cut to fit Linux's 15-character interface
@@ -156,41 +187,114 @@ fn assignments(path: &str, env: &[(&str, String)]) -> String {
     parts.join(" ")
 }
 
-/// The image's prepare script, with the node's names filled in.
-pub fn prepare(s: &Settings, flavor: Flavor) -> String {
-    let vp_home = vp_home(s);
-    let shared_vp_home = format!("{}/current/vite-plus-home", runtime::root(s, flavor));
-    let env = environment(&vp_home, s.instance_proxy.as_deref());
-    let shell_path = format!(
-        "{}:{}/current/bin:$PATH",
-        php_bin(s, flavor),
-        runtime::root(s, flavor)
-    );
-    let apt_proxy = match container_proxy(s.instance_proxy.as_deref()) {
+/// Renders the image prepare script for explicit container egress `proxy` (`http://<gateway>:3128`).
+fn render_prepare_script(
+    prefix: &str,
+    runtime: &str,
+    php_bin: &str,
+    path: &str,
+    vp_home: &str,
+    apt_egress_conf: &str,
+    proxy: Option<&str>,
+) -> String {
+    let shared_vp_home = format!("{runtime}/current/vite-plus-home");
+    let env = environment(vp_home, proxy);
+    let shell_path = format!("{php_bin}:{runtime}/current/bin:$PATH");
+    let apt_proxy = match container_proxy(proxy) {
         Some(proxy) => format!(
-            "printf '// Managed by Orbit.\\nAcquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '{proxy}' '{proxy}' > {conf}\nchmod 0644 {conf}\n",
-            conf = apt_egress_conf(s),
+            "printf '// Managed by Orbit.\\nAcquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '{proxy}' '{proxy}' > {apt_egress_conf}\nchmod 0644 {apt_egress_conf}\n",
         ),
         None => String::new(),
     };
     render(
         PREPARE,
         &[
-            ("prefix", &s.prefix),
+            ("prefix", prefix),
             ("workspace", WORKSPACE),
-            ("vp_home", &vp_home),
+            ("vp_home", vp_home),
             ("shared_vp_home", &shared_vp_home),
             ("apt_proxy", &apt_proxy),
-            ("systemd_environment", &assignments(&path(s, flavor), &env)),
+            ("systemd_environment", &assignments(path, &env)),
             ("shell_environment", &assignments(&shell_path, &env)),
         ],
+    )
+}
+
+#[cfg(test)]
+pub fn prepare(s: &Settings, flavor: Flavor) -> String {
+    ImageBuild::from_settings(s, flavor).render_prepare(s.instance_proxy.as_deref().unwrap_or(""))
+}
+
+/// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
+/// therefore the node's egress proxy address `http://<gateway>:3128`) exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBuild {
+    pub project: String,
+    pub bridge: String,
+    pub image: String,
+    pub stock: String,
+    pub prefix: String,
+    pub flavor: Flavor,
+    pub runtime: String,
+    pub php_bin: String,
+    pub path: String,
+    pub vp_home: String,
+    pub apt_egress_conf: String,
+}
+
+impl ImageBuild {
+    pub fn from_settings(s: &Settings, flavor: Flavor) -> Self {
+        Self {
+            project: project(s, flavor),
+            bridge: bridge(s),
+            image: image(s),
+            stock: STOCK_IMAGE.to_owned(),
+            prefix: s.prefix.clone(),
+            flavor,
+            runtime: runtime::root(s, flavor),
+            php_bin: php_bin(s, flavor),
+            path: path(s, flavor),
+            vp_home: vp_home(s),
+            apt_egress_conf: apt_egress_conf(s),
+        }
+    }
+
+    /// Renders the image prepare script with `proxy` (`http://<gateway>:3128`).
+    pub fn render_prepare(&self, proxy: &str) -> String {
+        render_prepare_script(
+            &self.prefix,
+            &self.runtime,
+            &self.php_bin,
+            &self.path,
+            &self.vp_home,
+            &self.apt_egress_conf,
+            Some(proxy),
+        )
+    }
+}
+
+/// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`).
+pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
+    let gateway = crate::executor::instance::incus::bridge_address(&build.bridge)?
+        .ok_or_else(|| format!("bridge {} has no IPv4 address", build.bridge))?;
+    let proxy = egress::origin(&gateway);
+    let prepare = build.render_prepare(&proxy);
+    runner::run_script(
+        IMAGE,
+        &[
+            build.project.clone(),
+            build.image.clone(),
+            build.stock.clone(),
+            prepare,
+        ],
+        None,
     )
 }
 
 pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
     let base = incus_deb(s, "incus-base");
     let client = incus_deb(s, "incus-client");
-    vec![
+    let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::INCUS_BASE_DEB, base.clone()),
         fetch(&pins::INCUS_CLIENT_DEB, client.clone()),
@@ -198,33 +302,31 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         // The Incus btrfs driver needs the btrfs tools; a ZFS node has its own. Git keeps each Instance's mirror on the node.
         // Incus runs `zstd` to pack and unpack an Instance transfer's export.
         Step::Packages(vec!["btrfs-progs".into(), "git".into(), "zstd".into()]),
-        Step::InstanceHost(Host {
-            project: project(s, flavor),
-            bridge: bridge(s),
-            pool: pool(s, flavor),
-            pool_owner: pool_owner(s),
-            nested_source: nested_pool_source(s, flavor),
-            runtime: runtime::root(s, flavor),
-            path: path(s, flavor),
-            vp_home: vp_home(s),
-            proxy: s.instance_proxy.clone(),
-            guard_acl: access::guard_acl(s),
-            guarded_ports: access::guarded_ports(s),
-            isolated: flavor == Flavor::Development,
-            role_marks: s.role_marks(),
-            postgres_port: s.postgres_port,
-        }),
-        script(
-            "instance-image",
-            IMAGE,
-            vec![
-                project(s, flavor),
-                image(s),
-                STOCK_IMAGE.into(),
-                prepare(s, flavor),
-            ],
-        ),
-    ]
+    ];
+    steps.extend(egress::prerequisites(s));
+    steps.push(Step::InstanceHost(Box::new(Host {
+        project: project(s, flavor),
+        bridge: bridge(s),
+        pool: pool(s, flavor),
+        pool_owner: pool_owner(s),
+        nested_source: nested_pool_source(s, flavor),
+        zfs_parent_dataset: s.zfs_parent_dataset.clone(),
+        zfs_arc_max: s.zfs_arc_max,
+        zfs_arc_conf: zfs_arc_conf(s),
+        runtime: runtime::root(s, flavor),
+        path: path(s, flavor),
+        vp_home: vp_home(s),
+        egress: egress::Config::from_settings(s),
+        guard_acl: access::guard_acl(s),
+        allowed_bridge_ports: access::bridge_ports(s, flavor),
+        isolated: flavor == Flavor::Development,
+        role_marks: s.role_marks(),
+        postgres_port: s.postgres_port,
+    })));
+    steps.push(Step::InstanceImage(Box::new(ImageBuild::from_settings(
+        s, flavor,
+    ))));
+    steps
 }
 
 /// Removes the flavor's project once it holds no container, the bridge once no project uses it, and the pool and its
@@ -239,10 +341,14 @@ pub fn removal_check(s: &Settings, flavor: Flavor) -> Step {
     )
 }
 
-/// Removes the container host. The check runs again right before it, so the host is still free when it goes.
+/// Removes the container host and its ZFS ARC modprobe file. The check runs again right before
+/// removal, so the host is still free when it goes.
 pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
     vec![
         removal_check(s, flavor),
+        Step::Remove {
+            path: zfs_arc_conf(s),
+        },
         script(
             "instance-host-remove",
             REMOVE,
@@ -252,12 +358,14 @@ pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 pool(s, flavor),
                 pool_owner(s),
                 nested_pool_source(s, flavor),
+                access::guard_acl(s),
             ],
         ),
     ]
 }
 
-/// The Incus side of a container host, as Orbit's `instance-host.yml` and `task-container-host-prepare.yml` prepare it.
+/// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
+/// `task-container-host-system.yml`, and `task-container-host-prepare.yml` prepare it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     pub project: String,
@@ -267,18 +375,24 @@ pub struct Host {
     pub pool_owner: String,
     /// The folder on the node's btrfs root a nested node's pool lives in.
     pub nested_source: String,
+    /// Parent ZFS dataset from the Gateway on which a missing pool creates `<parent>/<pool>`.
+    pub zfs_parent_dataset: Option<String>,
+    /// Explicit ZFS ARC cap in bytes; when `None`, Orbit's default applies on ZFS pools.
+    pub zfs_arc_max: Option<u64>,
+    /// `/etc/modprobe.d/<prefix>-instances-zfs.conf`.
+    pub zfs_arc_conf: String,
     /// The runtime folder every container mounts read-only at its own path.
     pub runtime: String,
     /// The `PATH` of every process a container session starts.
     pub path: String,
     /// The writable Vite+ home inside every container ([`vp_home`]).
     pub vp_home: String,
-    /// The HTTP proxy containers reach the internet through.
-    pub proxy: Option<String>,
+    /// The node's Squid egress proxy and nftables table configuration.
+    pub egress: egress::Config,
     /// The guard ACL every container NIC carries ([`access`]).
     pub guard_acl: String,
-    /// The ports the guard closes on the node's addresses.
-    pub guarded_ports: std::collections::BTreeSet<u16>,
+    /// The bridge gateway TCP ports the guard ACL admits (egress proxy + Mailpit on app-dev).
+    pub allowed_bridge_ports: BTreeSet<u16>,
     /// Admit only containers with an isolated ID map (development). Release containers share the default unprivileged
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
@@ -336,13 +450,14 @@ pub fn project_config(host: &Host) -> BTreeMap<String, String> {
     .collect()
 }
 
-/// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the other ports behind the
-/// guard ACL ([`access`]), and the
-/// runtime folder read-only at its own path, idmapped unless the node is nested (an idmapped mount fails below the host).
-/// Every session gets the runtime folder's `PATH` and, with a proxy, the proxy variables.
-pub fn profile(host: &Host, nested: bool) -> serde_json::Value {
+/// The project's default profile: the root disk on the pool, `eth0` on the bridge isolated from the
+/// other ports behind the guard ACL ([`access`]) with IPv4/MAC filtering, and the runtime folder
+/// read-only at its own path, idmapped unless the node is nested (an idmapped mount fails below
+/// the host). Every session gets the runtime folder's `PATH`, Vite+ home, and `proxy`
+/// (`http://<gateway>:3128`) as its egress proxy.
+pub fn profile(host: &Host, proxy: Option<&str>, nested: bool) -> serde_json::Value {
     let mut config = BTreeMap::from([("environment.PATH".to_owned(), host.path.clone())]);
-    for (key, value) in environment(&host.vp_home, host.proxy.as_deref()) {
+    for (key, value) in environment(&host.vp_home, proxy) {
         config.insert(format!("environment.{key}"), value);
     }
     json!({
@@ -365,7 +480,106 @@ pub fn free_subnet(used: &str) -> Option<String> {
         .find(|subnet| !used.contains(&format!("{subnet}.")))
 }
 
-/// Converges the pool ([`pool_order`]), the bridge, the project and its default profile. Answers whether anything changed.
+/// Computes the network CIDR of an IPv4 interface address (for example `10.253.2.1/24` ->
+/// `10.253.2.0/24`), for Squid's `acl bridge src`.
+pub fn network_cidr(address: &str) -> Result<String, String> {
+    let (ip_str, prefix_str) = address
+        .split_once('/')
+        .ok_or_else(|| format!("the bridge address {address} has no prefix length"))?;
+    let ip: std::net::Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
+    let prefix: u32 = prefix_str
+        .parse()
+        .ok()
+        .filter(|p| *p <= 32)
+        .ok_or_else(|| format!("the bridge address {address} has an invalid prefix length"))?;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let net = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Ok(format!("{net}/{prefix}"))
+}
+
+/// Sizes the ZFS ARC maximum in bytes (`task-container-host-system.yml`):
+/// - When the node sets an explicit `override_bytes`, uses it verbatim.
+/// - Otherwise: one eighth of host RAM (`MemTotal` from `/proc/meminfo`), at least 1 GiB, and
+///   never above a non-zero `running` ARC cap already configured on the host.
+pub fn size_arc_cap(
+    meminfo: &str,
+    running: Option<u64>,
+    override_bytes: Option<u64>,
+) -> Result<u64, String> {
+    if let Some(cap) = override_bytes {
+        return Ok(cap);
+    }
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| "cannot read MemTotal from /proc/meminfo".to_owned())?;
+    let budget = MIN_DEFAULT_ARC_MAX.max(kib.saturating_mul(1024) / 8);
+    Ok(match running {
+        Some(r) if r > 0 => budget.min(r),
+        _ => budget,
+    })
+}
+
+/// Writes the ZFS ARC cap modprobe file (`conf_path`) and updates the live kernel parameter
+/// (`sys_path`) when present.
+pub fn converge_zfs_arc(
+    conf_path: &str,
+    sys_path: &Path,
+    meminfo_path: &Path,
+    override_bytes: Option<u64>,
+    nested: bool,
+) -> Result<bool, String> {
+    let meminfo = std::fs::read_to_string(meminfo_path)
+        .map_err(|e| format!("read {}: {e}", meminfo_path.display()))?;
+    let running = std::fs::read_to_string(sys_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let cap = size_arc_cap(&meminfo, running, override_bytes)?;
+    let content = format!(
+        "# Orbit Instance container host: reserve RAM for host services.\n\
+         options zfs zfs_arc_max={cap}\n"
+    );
+    let mut changed = runner::write_file(
+        &super::Owned::root(conf_path, 0o644),
+        content.as_bytes(),
+        None,
+    )?;
+    if sys_path.exists() && running != Some(cap) {
+        match std::fs::write(sys_path, format!("{cap}\n")) {
+            Ok(()) => changed = true,
+            Err(e)
+                if nested
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+            {
+                tracing::warn!(
+                    path = %sys_path.display(),
+                    cap,
+                    error = %e,
+                    "cannot write live zfs_arc_max inside nested container; modprobe file written"
+                );
+            }
+            Err(e) => {
+                return Err(format!("write {}: {e}", sys_path.display()));
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Converges the pool ([`pool_order`]), the ZFS ARC cap (on ZFS pools), the bridge, the egress
+/// proxy, the guard ACL, the project, and its default profile. Answers whether anything changed.
 pub fn converge(host: &Host) -> Result<bool, String> {
     let incus = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let nested = std::process::Command::new("systemd-detect-virt")
@@ -379,7 +593,7 @@ pub fn converge(host: &Host) -> Result<bool, String> {
         Err(f) if f.code == "incus.pool_missing" => true,
         Err(f) => return Err(incus(f)),
     };
-    let order = pool_order(host, missing, nested, filesystem)?;
+    let order = pool_order(host, missing, nested, filesystem, zfs_dataset_exists)?;
     changes += orbit_incus::pool_ensure(&order).map_err(|f| match f.code {
         "incus.pool_driver_unsupported" => format!(
             "instance.pool_driver_unsupported: pool {} must use zfs or btrfs",
@@ -387,6 +601,20 @@ pub fn converge(host: &Host) -> Result<bool, String> {
         ),
         _ => incus(f),
     })?;
+
+    let pool_now =
+        orbit_incus::pool_read(&json!({"pool": host.pool, "timeout_ms": 30_000})).map_err(incus)?;
+    if pool_now.driver == "zfs"
+        && converge_zfs_arc(
+            &host.zfs_arc_conf,
+            Path::new("/sys/module/zfs/parameters/zfs_arc_max"),
+            Path::new("/proc/meminfo"),
+            host.zfs_arc_max,
+            nested,
+        )?
+    {
+        changes += 1;
+    }
 
     let node = orbit_incus::Inner::node(None).map_err(incus)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -425,6 +653,7 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     }))
     .map_err(incus)?;
     let gateway = address.split('/').next().unwrap_or_default();
+    let cidr = network_cidr(&address)?;
     if admit_bridge(&host.bridge, gateway, "ufw")? {
         changes += 1;
     }
@@ -433,42 +662,80 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     if !extra.is_empty() && admit(&host.bridge, extra, "ufw")? {
         changes += 1;
     }
+    if egress::converge(&host.egress, &host.bridge, gateway, &cidr)? {
+        changes += 1;
+    }
     let gateway_ip = gateway
         .parse()
         .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
     // The profile's NICs name the guard ACL, so it exists first.
-    changes += access::guard_ensure(&host.guard_acl, &host.guarded_ports, gateway_ip)?;
+    changes += access::guard_ensure(&host.guard_acl, &host.allowed_bridge_ports, gateway_ip)?;
 
     changes += orbit_incus::project_ensure(&json!({
         "name": host.project, "state": "present", "timeout_ms": 60_000, "config": project_config(host),
     }))
     .map_err(incus)?;
-    changes += orbit_incus::profile_ensure(&profile(host, nested)).map_err(incus)?;
+    let proxy = egress::origin(gateway);
+    changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy), nested)).map_err(incus)?;
     Ok(changes > 0)
 }
 
-/// The `incus.pool.ensure` order for the host's pool. A pool that is there needs nothing made. A missing pool on a nested
-/// node goes in [`Host::nested_source`], which this makes (root only, others may pass through, as Incus's own pool folder)
-/// and which must lie on btrfs; `filesystem` names a path's filesystem type. As Orbit's inner pool, Incus makes the pool's
-/// subvolume in a new folder inside it and never lists the root's other subvolumes, which an unprivileged nested node may
-/// not. A missing pool on any other node refuses: its ZFS dataset comes from the Gateway, and this is where its order will
-/// attach.
+/// The `incus.pool.ensure` order for the host's pool:
+/// - A pool that is there needs nothing made (`pool_ensure` only checks its driver is `zfs` or `btrfs`).
+/// - A missing pool on a node with [`Host::zfs_parent_dataset`] creates a ZFS Incus pool on
+///   `<parent>/<pool>` tagged with [`Host::pool_owner`], after checking that `<parent>` exists.
+/// - A missing pool on a nested node without `zfs_parent_dataset` goes in [`Host::nested_source`]
+///   with the `btrfs` driver (root only, others may pass through, as Incus's own pool folder),
+///   which must lie on btrfs (`8cdd193`).
+/// - A missing pool on a real node without `zfs_parent_dataset` refuses with
+///   `instance.host_unavailable`.
 pub fn pool_order(
     host: &Host,
     missing: bool,
     nested: bool,
     filesystem: impl Fn(&str) -> Option<String>,
+    zfs_exists: impl Fn(&str) -> bool,
 ) -> Result<serde_json::Value, String> {
-    let order = json!({
-        "pool": host.pool, "source": format!("{}/pool", host.nested_source),
-        "config": {host.pool_owner.as_str(): "true"}, "timeout_ms": 60_000,
-    });
+    let btrfs_order = || {
+        json!({
+            "pool": host.pool,
+            "driver": "btrfs",
+            "source": format!("{}/pool", host.nested_source),
+            "config": {host.pool_owner.as_str(): "true"},
+            "timeout_ms": 60_000,
+        })
+    };
     if !missing {
-        return Ok(order);
+        return Ok(match &host.zfs_parent_dataset {
+            Some(parent) => json!({
+                "pool": host.pool,
+                "driver": "zfs",
+                "source": format!("{parent}/{}", host.pool),
+                "config": {host.pool_owner.as_str(): "true"},
+                "timeout_ms": 60_000,
+            }),
+            None => btrfs_order(),
+        });
+    }
+    if let Some(parent) = &host.zfs_parent_dataset {
+        if !zfs_exists(parent) {
+            return Err(format!(
+                "instance.host_unavailable: ZFS parent dataset {parent} does not exist for pool {}",
+                host.pool
+            ));
+        }
+        return Ok(json!({
+            "pool": host.pool,
+            "driver": "zfs",
+            "source": format!("{parent}/{}", host.pool),
+            "config": {host.pool_owner.as_str(): "true"},
+            "timeout_ms": 60_000,
+        }));
     }
     if !nested {
         return Err(format!(
-            "instance.host_unavailable: the node has no Incus pool {}; create it on its own ZFS dataset first: \
+            "instance.host_unavailable: the node has no Incus pool {} and no zfs_parent_dataset setting; \
+             set zfs_parent_dataset on the node or create the pool on its own ZFS dataset first: \
              incus storage create {} zfs source=<zpool>/{}",
             host.pool, host.pool, host.pool
         ));
@@ -484,7 +751,7 @@ pub fn pool_order(
             )
         })?;
     match filesystem(&host.nested_source).as_deref() {
-        Some("btrfs") => Ok(order),
+        Some("btrfs") => Ok(btrfs_order()),
         other => Err(format!(
             "instance.host_unavailable: the pool folder {} must lie on btrfs, not {}",
             host.nested_source,
@@ -493,9 +760,22 @@ pub fn pool_order(
     }
 }
 
-/// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them: DHCP and DNS from
-/// the bridge, and forwarding of the bridge's traffic. Each is `(what, arguments)`; its comment is `<bridge>-<what>`.
-pub fn ufw_rules(bridge: &str, gateway: &str) -> Vec<(&'static str, Vec<String>)> {
+/// Whether `dataset` exists according to `zfs list -H -o name -- <dataset>`.
+fn zfs_dataset_exists(dataset: &str) -> bool {
+    std::process::Command::new("zfs")
+        .args(["list", "-H", "-o", "name", "--", dataset])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The ufw rules a container bridge needs, as Orbit's `task-container-host-prepare.yml` adds them
+/// for an Instance host (`container_dns: false`): DHCP from the bridge, and forwarding of the
+/// bridge's traffic. Containers get no DNS; the egress proxy resolves names (`egress::ufw_rule`
+/// adds `<bridge>-egress`). Each is `(what, arguments)`; its comment is `<bridge>-<what>`.
+pub fn ufw_rules(bridge: &str, _gateway: &str) -> Vec<(&'static str, Vec<String>)> {
     let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     vec![
         (
@@ -503,18 +783,6 @@ pub fn ufw_rules(bridge: &str, gateway: &str) -> Vec<(&'static str, Vec<String>)
             args(&[
                 "allow", "in", "on", bridge, "proto", "udp", "from", "any", "port", "68", "to",
                 "any", "port", "67",
-            ]),
-        ),
-        (
-            "dns-udp",
-            args(&[
-                "allow", "in", "on", bridge, "to", gateway, "port", "53", "proto", "udp",
-            ]),
-        ),
-        (
-            "dns-tcp",
-            args(&[
-                "allow", "in", "on", bridge, "to", gateway, "port", "53", "proto", "tcp",
             ]),
         ),
         ("forward", args(&["route", "allow", "in", "on", bridge])),
@@ -921,8 +1189,6 @@ esac
             added,
             [
                 "ufw allow in on omegainst0 proto udp from any port 68 to any port 67 comment omegainst0-dhcp",
-                "ufw allow in on omegainst0 to 10.253.9.1 port 53 proto udp comment omegainst0-dns-udp",
-                "ufw allow in on omegainst0 to 10.253.9.1 port 53 proto tcp comment omegainst0-dns-tcp",
                 "ufw route allow in on omegainst0 comment omegainst0-forward",
             ]
         );
@@ -1306,21 +1572,41 @@ esac
                 _ => None,
             })
             .collect();
-        assert_eq!(names, ["fetch", "fetch", "incus-install", "instance-image"]);
+        assert_eq!(names, ["fetch", "fetch", "incus-install", "squid-mask"]);
         assert!(steps.contains(&Step::Packages(vec![
             "btrfs-progs".into(),
             "git".into(),
             "zstd".into()
         ])));
-        let Some(Step::Script { args, .. }) = steps.last() else {
+        assert!(steps.contains(&Step::Packages(vec!["squid".into(), "nftables".into()])));
+        let Some(Step::InstanceImage(img)) = steps.last() else {
             panic!("{steps:?}")
         };
-        assert_eq!(args[..3], ["orbit-releases", "orbit-instance", STOCK_IMAGE]);
+        assert_eq!(img.project, "orbit-releases");
+        assert_eq!(img.image, "orbit-instance");
+        assert_eq!(img.stock, STOCK_IMAGE);
+        let rendered = img.render_prepare("http://10.253.2.1:3128");
+        assert!(rendered.contains("http://10.253.2.1:3128"));
+        assert!(rendered.contains("/etc/apt/apt.conf.d/90orbit-egress"));
         let Some(Step::InstanceHost(host)) = steps.get(steps.len() - 2) else {
             panic!("{steps:?}")
         };
         assert_eq!(host.project, "orbit-releases");
         assert_eq!(host.runtime, "/opt/orbit-production-runtime");
+    }
+
+    #[test]
+    fn custom_project_and_pool_override_dev_names_without_touching_prod() {
+        let mut s = settings("orbit-omega");
+        s.instance_project = Some("omega-instances".into());
+        assert_eq!(project(&s, Flavor::Development), "omega-instances");
+        assert_eq!(pool(&s, Flavor::Development), "omega-instances");
+        assert_eq!(project(&s, Flavor::Production), "orbit-omega-releases");
+        assert_eq!(pool(&s, Flavor::Production), "orbit-omega-releases");
+
+        s.instance_pool = Some("omega-fast".into());
+        assert_eq!(project(&s, Flavor::Development), "omega-instances");
+        assert_eq!(pool(&s, Flavor::Development), "omega-fast");
     }
 
     #[test]
@@ -1359,23 +1645,28 @@ esac
             pool: "orbit-instances".into(),
             pool_owner: "user.orbit.instance-host".into(),
             nested_source: "/var/lib/orbit/instance-pool".into(),
+            zfs_parent_dataset: None,
+            zfs_arc_max: None,
+            zfs_arc_conf: zfs_arc_conf(&s),
             runtime: "/opt/orbit-runtime".into(),
             path: path(&s, Flavor::Development),
             vp_home: vp_home(&s),
-            proxy: Some("http://10.253.0.1:3128".into()),
+            egress: egress::Config::from_settings(&s),
             guard_acl: "orbit-instances".into(),
-            guarded_ports: [5432, 8443].into(),
+            allowed_bridge_ports: [1025, 3128].into(),
             isolated: true,
             role_marks: s.role_marks(),
             postgres_port: s.postgres_port,
         };
-        let real = profile(&host, false);
-        // Every container sits behind the guard ACL and rejects what no rule allows.
+        let real = profile(&host, Some("http://10.253.0.1:3128"), false);
+        // Every container sits behind the guard ACL with IPv4/MAC filtering and rejects what no rule allows.
         assert_eq!(real["devices"]["eth0"]["security.acls"], "orbit-instances");
         assert_eq!(
             real["devices"]["eth0"]["security.acls.default.egress.action"],
             "reject"
         );
+        assert_eq!(real["devices"]["eth0"]["security.ipv4_filtering"], "true");
+        assert_eq!(real["devices"]["eth0"]["security.mac_filtering"], "true");
         assert_eq!(real["devices"]["runtime"]["shift"], "true");
         assert_eq!(real["devices"]["runtime"]["readonly"], "true");
         assert_eq!(real["devices"]["eth0"]["security.port_isolation"], "true");
@@ -1395,14 +1686,11 @@ esac
         );
         assert_eq!(real["config"]["environment.VP_NO_UPDATE_CHECK"], "1");
         assert_eq!(real["config"]["environment.NODE_USE_ENV_PROXY"], "1");
-        assert_eq!(profile(&host, true)["devices"]["runtime"]["shift"], "false");
-        let plain = profile(
-            &Host {
-                proxy: None,
-                ..host
-            },
-            false,
+        assert_eq!(
+            profile(&host, Some("http://10.253.0.1:3128"), true)["devices"]["runtime"]["shift"],
+            "false"
         );
+        let plain = profile(&host, None, false);
         assert!(plain["config"].get("environment.http_proxy").is_none());
         assert!(
             plain["config"]
@@ -1424,7 +1712,7 @@ esac
             panic!("no host step")
         };
         host.nested_source = dir.join("instance-pool").display().to_string();
-        host
+        *host
     }
 
     #[test]
@@ -1433,18 +1721,52 @@ esac
         let host = nested_host(&dir);
         assert_eq!(host.pool, "orbit-omega-instances");
         let btrfs = |_: &str| Some("btrfs".to_owned());
-        let order = pool_order(&host, true, true, btrfs).expect("the pool order");
+        let no_zfs = |_: &str| false;
+        let order = pool_order(&host, true, true, btrfs, no_zfs).expect("the pool order");
         let folder = std::fs::metadata(&host.nested_source).expect("the pool folder");
         assert!(folder.is_dir());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(folder.permissions().mode() & 0o777, 0o711);
         assert_eq!(order["pool"], "orbit-omega-instances");
+        assert_eq!(order["driver"], "btrfs");
         assert_eq!(order["source"], format!("{}/pool", host.nested_source));
         assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
         // A second run finds the folder and makes the same order; with the pool there, `pool_ensure` answers 0.
-        assert_eq!(pool_order(&host, true, true, btrfs), Ok(order.clone()));
-        assert_eq!(pool_order(&host, false, true, btrfs), Ok(order));
+        assert_eq!(
+            pool_order(&host, true, true, btrfs, no_zfs),
+            Ok(order.clone())
+        );
+        assert_eq!(pool_order(&host, false, true, btrfs, no_zfs), Ok(order));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_real_node_with_zfs_parent_dataset_creates_a_tagged_zfs_pool() {
+        let dir = std::env::temp_dir().join(format!("orbit-zfs-pool-{}", uuid::Uuid::new_v4()));
+        let mut s = settings("orbit-omega");
+        s.instance_project = Some("omega-instances".into());
+        s.zfs_parent_dataset = Some("fast".into());
+        let Some(Step::InstanceHost(host)) = install(&s, Flavor::Development)
+            .into_iter()
+            .find(|st| matches!(st, Step::InstanceHost(_)))
+        else {
+            panic!("no host step")
+        };
+        let order = pool_order(&host, true, false, |_| None, |ds| ds == "fast")
+            .expect("the zfs pool order");
+        assert_eq!(order["pool"], "omega-instances");
+        assert_eq!(order["driver"], "zfs");
+        assert_eq!(order["source"], "fast/omega-instances");
+        assert_eq!(order["config"]["user.orbit-omega.instance-host"], "true");
+
+        // Missing parent dataset refuses before any Incus call.
+        let err = pool_order(&host, true, false, |_| None, |_| false).unwrap_err();
+        assert!(err.starts_with("instance.host_unavailable:"), "{err}");
+        assert!(
+            err.contains("ZFS parent dataset fast does not exist"),
+            "{err}"
+        );
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -1452,7 +1774,8 @@ esac
         let dir = std::env::temp_dir().join(format!("orbit-pool-{}", uuid::Uuid::new_v4()));
         let host = nested_host(&dir);
         let ext4 = |_: &str| Some("ext2/ext3".to_owned());
-        let refused = pool_order(&host, true, true, ext4).unwrap_err();
+        let no_zfs = |_: &str| false;
+        let refused = pool_order(&host, true, true, ext4, no_zfs).unwrap_err();
         assert!(
             refused.starts_with("instance.host_unavailable:"),
             "{refused}"
@@ -1462,16 +1785,68 @@ esac
         let blocked = nested_host(&dir.join("blocked"));
         std::fs::create_dir_all(dir.join("blocked")).unwrap();
         std::fs::write(&blocked.nested_source, "").unwrap();
-        let refused = pool_order(&blocked, true, true, |_: &str| Some("btrfs".into())).unwrap_err();
+        let refused =
+            pool_order(&blocked, true, true, |_: &str| Some("btrfs".into()), no_zfs).unwrap_err();
         assert!(refused.contains("cannot make the pool folder"), "{refused}");
-        // A real node never gets a btrfs pool: its ZFS dataset is not this role's to make.
-        let real = pool_order(&nested_host(&dir.join("real")), true, false, |_: &str| {
-            Some("btrfs".into())
-        })
+        // A real node without zfs_parent_dataset refuses and creates no folder.
+        let real = pool_order(
+            &nested_host(&dir.join("real")),
+            true,
+            false,
+            |_: &str| Some("btrfs".into()),
+            no_zfs,
+        )
         .unwrap_err();
         assert!(real.starts_with("instance.host_unavailable:"), "{real}");
+        assert!(real.contains("zfs_parent_dataset"), "{real}");
         assert!(!dir.join("real").exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zfs_arc_cap_uses_orbit_default_never_raises_and_honors_override() {
+        // 32 GiB host: 1/8 = 4 GiB.
+        let mem32 = "MemTotal:       33554432 kB\nMemFree:        1000000 kB\n";
+        assert_eq!(size_arc_cap(mem32, None, None), Ok(4 * 1024 * 1024 * 1024));
+        assert_eq!(
+            size_arc_cap(mem32, Some(0), None),
+            Ok(4 * 1024 * 1024 * 1024)
+        );
+        // Never raises a lower running cap (e.g. 2 GiB on a loop pool).
+        assert_eq!(
+            size_arc_cap(mem32, Some(2 * 1024 * 1024 * 1024), None),
+            Ok(2 * 1024 * 1024 * 1024)
+        );
+        // Lowers a higher running cap (e.g. 8 GiB -> 4 GiB).
+        assert_eq!(
+            size_arc_cap(mem32, Some(8 * 1024 * 1024 * 1024), None),
+            Ok(4 * 1024 * 1024 * 1024)
+        );
+        // 4 GiB host: 1/8 = 512 MiB -> clamped to 1 GiB minimum.
+        let mem4 = "MemTotal:        4194304 kB\n";
+        assert_eq!(size_arc_cap(mem4, None, None), Ok(MIN_DEFAULT_ARC_MAX));
+        // Explicit role setting overrides default.
+        assert_eq!(
+            size_arc_cap(
+                mem32,
+                Some(2 * 1024 * 1024 * 1024),
+                Some(6 * 1024 * 1024 * 1024)
+            ),
+            Ok(6 * 1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn network_cidr_masks_host_bits() {
+        assert_eq!(
+            network_cidr("10.253.2.1/24"),
+            Ok("10.253.2.0/24".to_owned())
+        );
+        assert_eq!(
+            network_cidr("10.253.15.254/24"),
+            Ok("10.253.15.0/24".to_owned())
+        );
+        assert!(network_cidr("10.253.2.1").is_err());
     }
 
     /// Runs the Incus install script with stub `systemd-detect-virt` (nested when `<dir>/nested` exists), `dpkg-query`

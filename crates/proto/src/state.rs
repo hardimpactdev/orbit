@@ -31,6 +31,9 @@ pub struct NodeState {
     /// [`ROLE_OWNED`] for a package a role's steps install, [`PROTECTED`] for one the host needs.
     #[serde(default)]
     pub reserved: BTreeMap<String, String>,
+    /// Canonical SHA-256 digest of the Gateway [`crate::RoleSettings`] active on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_settings: Option<String>,
 }
 
 /// The refusal of a Tool write to a package a node role installs.
@@ -102,6 +105,7 @@ mod tests {
             )]),
             settings: "s".into(),
             reserved: BTreeMap::new(),
+            role_settings: None,
         }
     }
 

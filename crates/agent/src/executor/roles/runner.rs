@@ -26,6 +26,7 @@ pub fn run(steps: &[Step]) -> Result<Vec<Value>, String> {
 /// A short, secret-free description of a step.
 pub(super) fn describe(step: &Step) -> String {
     match step {
+        Step::OsRelease { .. } => "os release check".into(),
         Step::Packages(p) => format!("packages {}", p.join(" ")),
         Step::User { name, .. } => format!("user {name}"),
         Step::Dir(o) => format!("dir {}", o.path),
@@ -35,6 +36,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
+        Step::InstanceImage(i) => format!("instance image {}/{}", i.project, i.image),
         Step::DatabaseRemove { prefix, .. } => format!("remove database servers under {prefix}"),
         Step::WaitHttp { url, .. } => format!("wait for {url}"),
         Step::Release {
@@ -107,6 +109,10 @@ impl Run {
 
     fn step(&mut self, step: &Step) -> Result<bool, String> {
         match step {
+            Step::OsRelease { releases } => {
+                check_os_release(Path::new("/etc/os-release"), releases)?;
+                Ok(false)
+            }
             Step::Packages(names) => self.packages(names),
             Step::User { name, home } => user(name, home),
             Step::Dir(o) => ensure(
@@ -154,6 +160,7 @@ impl Run {
                 reload_when,
             } => self.service(unit, restart_when, reload_when),
             Step::InstanceHost(host) => super::instances::converge(host),
+            Step::InstanceImage(img) => super::instances::build_image(img),
             Step::DatabaseRemove { prefix, purge } => super::database::remove_all(prefix, *purge),
             Step::WaitHttp { url, secs } => wait_http(url, *secs).map(|()| false),
             Step::Release {
@@ -451,7 +458,7 @@ impl crate::executor::tools::Checks for NoProcesses {
 }
 
 /// systemd has loaded the unit files on disk (`daemon-reload` once when a unit needs it).
-fn manager() -> Result<(), String> {
+pub(super) fn manager() -> Result<(), String> {
     orbit_host::manager_ensure(
         &orbit_host::NodeSystem::new(),
         &json!({"reloaded": true, "budget_ms": 60_000}),
@@ -495,7 +502,11 @@ pub(super) fn uid(name: &str) -> Result<u32, String> {
 
 /// Writes `content` with its owner and mode when any of them differs. `check` runs first on a staged copy beside the
 /// file (`{}` is its path), with the same owner and mode, and a failed check leaves the file as it was.
-fn write_file(o: &Owned, content: &[u8], check: Option<&[String]>) -> Result<bool, String> {
+pub(super) fn write_file(
+    o: &Owned,
+    content: &[u8],
+    check: Option<&[String]>,
+) -> Result<bool, String> {
     if let Some(check) = check {
         let staged = format!("{}.new", o.path);
         ensure(
@@ -528,6 +539,30 @@ fn secret() -> Result<String, String> {
         .and_then(|mut f| f.read_exact(&mut buf))
         .map_err(|e| format!("read /dev/urandom: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Verifies `path` (`/etc/os-release`) names Ubuntu on one of `releases` without sourcing shell
+/// content (ported from `apps/agent/src/commands/role_prerequisites.rs`, failing with
+/// `role.os_unsupported`).
+pub(super) fn check_os_release(path: &Path, releases: &[String]) -> Result<(), String> {
+    let release = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| crate::executor::node_setup::os_release::parse(&text).ok());
+    match release {
+        Some(r) if r.id == "ubuntu" && releases.contains(&r.codename) => Ok(()),
+        Some(r) => Err(format!(
+            "role.os_unsupported: Node operating system [{}/{}] is not supported.",
+            r.id, r.codename
+        )),
+        None => Err(
+            "role.os_unsupported: Node operating system [unknown/unknown] is not supported."
+                .to_owned(),
+        ),
+    }
+}
+
+pub(super) fn run_script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
+    script(body, args, user)
 }
 
 fn script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
@@ -585,7 +620,7 @@ fn succeeds(argv: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn command(argv: &[&str]) -> Result<String, String> {
+pub(super) fn command(argv: &[&str]) -> Result<String, String> {
     command_env(argv, &[])
 }
 
@@ -756,6 +791,42 @@ exit 1
         let mut alone = Run::default();
         alone.steps(&[flip("unchanged")]).unwrap();
         assert_eq!(alone.action(&reverb, &[], || false), None);
+    }
+
+    #[test]
+    fn os_release_check_admits_supported_ubuntu_and_refuses_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("os-release");
+        let releases = vec!["resolute".to_owned()];
+
+        // Missing file -> role.os_unsupported
+        let err = check_os_release(&file, &releases).unwrap_err();
+        assert!(err.starts_with("role.os_unsupported:"), "{err}");
+
+        // Supported Ubuntu resolute -> Ok
+        fs::write(&file, "ID=ubuntu\nVERSION_CODENAME=resolute\n").unwrap();
+        assert_eq!(check_os_release(&file, &releases), Ok(()));
+
+        // Unsupported Ubuntu release -> role.os_unsupported
+        fs::write(&file, "ID=ubuntu\nVERSION_CODENAME=noble\n").unwrap();
+        let err = check_os_release(&file, &releases).unwrap_err();
+        assert_eq!(
+            err,
+            "role.os_unsupported: Node operating system [ubuntu/noble] is not supported."
+        );
+
+        // Non-Ubuntu distribution -> role.os_unsupported
+        fs::write(&file, "ID=debian\nVERSION_CODENAME=resolute\n").unwrap();
+        let err = check_os_release(&file, &releases).unwrap_err();
+        assert_eq!(
+            err,
+            "role.os_unsupported: Node operating system [debian/resolute] is not supported."
+        );
+
+        // Malformed / shell injection -> role.os_unsupported
+        fs::write(&file, "ID=ubuntu\nVERSION_CODENAME=$(id)\n").unwrap();
+        let err = check_os_release(&file, &releases).unwrap_err();
+        assert!(err.starts_with("role.os_unsupported:"), "{err}");
     }
 
     #[test]

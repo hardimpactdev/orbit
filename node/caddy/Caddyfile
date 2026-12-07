@@ -4,7 +4,7 @@
 	admin unix//run/{{prefix}}-caddy/admin.sock
 	http_port {{http_port}}
 	https_port {{https_port}}
-	storage file_system /var/lib/{{prefix}}/caddy
+	storage file_system /var/lib/{{prefix}}/caddy{{extra_options}}
 }
 
 import /etc/{{prefix}}/caddy/sites/*.caddy

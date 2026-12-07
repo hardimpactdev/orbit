@@ -74,17 +74,151 @@ pub fn canonical_key(key: &str) -> bool {
         .is_ok_and(|bytes| bytes.len() == 32 && STANDARD.encode(&bytes) == key)
 }
 
+/// Known fields inside `PATCH /nodes/{node}` / `POST /nodes/{node}/roles` `settings`.
+const SETTINGS_KEYS: &[&str] = &[
+    "caddy_http_port",
+    "caddy_https_port",
+    "instance_project",
+    "instance_pool",
+    "zfs_parent_dataset",
+    "zfs_arc_max",
+    "mailpit_smtp_port",
+    "mailpit_ui_port",
+];
+
+fn opt_u16(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u16>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .map(|p| Some(Some(p)))
+            .ok_or_else(|| {
+                ApiError::validation(key, format!("The {key} field must be a port number."))
+            }),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be a port number or null."),
+        )),
+    }
+}
+
+fn opt_u64(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<u64>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Number(n)) => n.as_u64().map(|v| Some(Some(v))).ok_or_else(|| {
+            ApiError::validation(
+                key,
+                format!("The {key} field must be a non-negative integer."),
+            )
+        }),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be an integer or null."),
+        )),
+    }
+}
+
+fn opt_string(map: &Map<String, Value>, key: &str) -> ApiResult<Option<Option<String>>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(ApiError::validation(
+            key,
+            format!("The {key} field must be a string or null."),
+        )),
+    }
+}
+
+/// Validates and merges a JSON `settings` patch into `current.settings`.
+///
+/// Refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while the node
+/// already holds an `active`, `pending`, or `removing` `app-dev` role (`409 node.role_active`),
+/// because changing the project, pool, or ZFS dataset underneath an active container host would
+/// orphan existing containers.
+pub(super) fn apply_settings_patch(
+    current: &db::Node,
+    raw: &Value,
+) -> ApiResult<orbit_proto::RoleSettings> {
+    let Value::Object(map) = raw else {
+        return Err(ApiError::validation(
+            "settings",
+            "The settings field must be a JSON object.",
+        ));
+    };
+    if let Some(key) = map.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
+        return Err(ApiError::validation(
+            "settings",
+            format!(
+                "unknown setting {key}; settings are {}",
+                SETTINGS_KEYS.join(", ")
+            ),
+        ));
+    }
+    let mut next = current.settings.clone();
+    if let Some(v) = opt_u16(map, "caddy_http_port")? {
+        next.caddy_http_port = v;
+    }
+    if let Some(v) = opt_u16(map, "caddy_https_port")? {
+        next.caddy_https_port = v;
+    }
+    if let Some(v) = opt_string(map, "instance_project")? {
+        next.instance_project = v;
+    }
+    if let Some(v) = opt_string(map, "instance_pool")? {
+        next.instance_pool = v;
+    }
+    if let Some(v) = opt_string(map, "zfs_parent_dataset")? {
+        next.zfs_parent_dataset = v;
+    }
+    if let Some(v) = opt_u64(map, "zfs_arc_max")? {
+        next.zfs_arc_max = v;
+    }
+    if let Some(v) = opt_u16(map, "mailpit_smtp_port")? {
+        next.mailpit_smtp_port = v;
+    }
+    if let Some(v) = opt_u16(map, "mailpit_ui_port")? {
+        next.mailpit_ui_port = v;
+    }
+    if let Err(err) = next.validate() {
+        return Err(ApiError::validation(err.field, err.message));
+    }
+    let storage_changed = next.instance_project != current.settings.instance_project
+        || next.instance_pool != current.settings.instance_pool
+        || next.zfs_parent_dataset != current.settings.zfs_parent_dataset;
+    if storage_changed
+        && current.roles.iter().any(|r| {
+            r.role == "app-dev" && matches!(r.status.as_str(), "active" | "pending" | "removing")
+        })
+    {
+        return Err(ApiError::conflict(
+            "node.role_active",
+            format!(
+                "remove app-dev on node {} before changing instance_project, instance_pool, or zfs_parent_dataset",
+                current.name
+            ),
+        ));
+    }
+    Ok(next)
+}
+
 async fn update(
     state: Inject<AppState>,
     Path(node): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let current = find_node(&node).await?;
-    let body = object(&body, &["name", "platform", "wireguard_public_key"])?;
+    let body = object(
+        &body,
+        &["name", "platform", "wireguard_public_key", "settings"],
+    )?;
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, or wireguard_public_key.",
+            "The request body must contain at least one of name, platform, wireguard_public_key, or settings.",
         ));
     }
     // A value equal to the stored one is no change.
@@ -92,6 +226,13 @@ async fn update(
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
+    let settings = match body.get("settings") {
+        None => None,
+        Some(raw) => {
+            let next = apply_settings_patch(&current, raw)?;
+            (next != current.settings).then_some(next)
+        }
+    };
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -188,7 +329,8 @@ async fn update(
         }
         None => None,
     };
-    let unchanged = name.is_none() && platform.is_none() && key.is_none();
+    let unchanged = name.is_none() && platform.is_none() && key.is_none() && settings.is_none();
+    let settings_changed = settings.is_some();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if let Some(p) = platform {
@@ -206,12 +348,22 @@ async fn update(
         if let Some(k) = key {
             sdb::set_wireguard_key(&current.name, k).await?;
         }
+        if let Some(raw) = body.get("settings")
+            && settings.is_some()
+        {
+            let fresh = find_node(&current.name).await?;
+            let next = apply_settings_patch(&fresh, raw)?;
+            sdb::set_settings(&current.name, &next).await?;
+        }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;
         }
         Ok(())
     })
     .await?;
+    if settings_changed {
+        state.node_states.forget(&renamed);
+    }
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let mut reply = json!({"data": view(&state, n, &tools, false)});

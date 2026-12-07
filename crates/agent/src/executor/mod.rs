@@ -210,6 +210,11 @@ pub(crate) mod tests {
                 mailpit_ui_port: 8025,
                 state: state.clone(),
                 instance_proxy: None,
+                instance_project: None,
+                instance_pool: None,
+                zfs_parent_dataset: None,
+                zfs_arc_max: None,
+                role_settings: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),
                 },

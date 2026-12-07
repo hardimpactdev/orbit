@@ -459,3 +459,122 @@ async fn relocate_refuses_non_linux_source_or_target_with_kind_unavailable(app: 
             .is_empty()
     );
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: Application) {
+    let state = state(&app).await;
+    node("beast", &[]).await;
+
+    // Setting Beast's role settings succeeds before app-dev is added.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({
+            "settings": {
+                "caddy_http_port": 8480,
+                "caddy_https_port": 8444,
+                "instance_project": "omega-instances",
+                "instance_pool": "omega-instances",
+                "zfs_parent_dataset": "fast",
+                "zfs_arc_max": 16_466_888_192_u64,
+                "mailpit_smtp_port": 1125,
+                "mailpit_ui_port": 8125
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"]["caddy_http_port"], 8480);
+    assert_eq!(res["data"]["settings"]["caddy_https_port"], 8444);
+    assert_eq!(
+        res["data"]["settings"]["instance_project"],
+        "omega-instances"
+    );
+    assert_eq!(res["data"]["settings"]["zfs_parent_dataset"], "fast");
+    assert_eq!(res["data"]["settings"]["zfs_arc_max"], 16_466_888_192_u64);
+
+    // Repeating the same values reports unchanged.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"caddy_http_port": 8480}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["meta"]["skipped"], "node.unchanged");
+
+    // Invalid fields are refused with 422.
+    for bad in [
+        json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"caddy_http_port": 8444}}),
+        json!({"settings": {"instance_project": "default"}}),
+        json!({"settings": {"zfs_parent_dataset": "/fast"}}),
+        json!({"settings": {"zfs_arc_max": 100}}),
+    ] {
+        let (status, res) = patch(&state, "beast", bad.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+    }
+
+    // Once app-dev is active, changing project/pool/zfs_parent_dataset refuses with 409 node.role_active.
+    db::set_role("beast", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    for locked in [
+        json!({"settings": {"instance_project": "other-instances"}}),
+        json!({"settings": {"instance_pool": "other-pool"}}),
+        json!({"settings": {"zfs_parent_dataset": "tank"}}),
+    ] {
+        let (status, res) = patch(&state, "beast", locked.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{locked}: {res}");
+        assert_eq!(res["error"]["code"], "node.role_active");
+    }
+
+    // Live-tunable settings (Caddy ports, ZFS ARC cap, null to clear) still update while app-dev is active.
+    let (status, res) = patch(
+        &state,
+        "beast",
+        json!({"settings": {"caddy_http_port": 8481, "zfs_arc_max": null}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["settings"]["caddy_http_port"], 8481);
+    assert!(res["data"]["settings"].get("zfs_arc_max").is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn converge_plan_detects_changed_role_settings(app: Application) {
+    let _ = app;
+    let rs = orbit_proto::RoleSettings {
+        caddy_http_port: Some(8480),
+        ..Default::default()
+    };
+    let desired = crate::converge::Desired {
+        roles: vec!["app-dev".into()],
+        tools: vec![],
+        role_settings: Some(rs.digest()),
+    };
+    let mut observed = orbit_proto::state::NodeState {
+        node: "beast".into(),
+        observed_at: Utc::now(),
+        roles: std::collections::BTreeMap::from([(
+            "app-dev".into(),
+            orbit_proto::state::RoleState {
+                planned: "a".into(),
+                applied: Some("a".into()),
+                drift: vec![],
+            },
+        )]),
+        tools: std::collections::BTreeMap::new(),
+        settings: "s".into(),
+        reserved: std::collections::BTreeMap::new(),
+        role_settings: None,
+    };
+    // Observed node has not yet applied the new role settings -> converge plans app-dev.
+    let p = crate::converge::plan(&desired, Some(&observed), false);
+    assert_eq!(p.roles, vec!["app-dev"]);
+    // Once observed reports the matching digest -> unchanged.
+    observed.role_settings = Some(rs.digest());
+    let p = crate::converge::plan(&desired, Some(&observed), false);
+    assert!(p.roles.is_empty());
+    assert_eq!(p.unchanged, vec!["role:app-dev"]);
+}

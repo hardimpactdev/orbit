@@ -135,6 +135,9 @@ pub struct Desired {
     pub roles: Vec<String>,
     /// Tools with the input the Tool family's `tool.converge` takes for each.
     pub tools: Vec<(DesiredTool, Value)>,
+    /// Canonical SHA-256 digest of the node's non-empty [`orbit_proto::RoleSettings`], when set.
+    /// A node whose reported `role_settings` digest differs needs its roles converged.
+    pub role_settings: Option<String>,
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
@@ -152,6 +155,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool]) -> Desired {
             .iter()
             .filter_map(|t| desired_tool(t).map(|d| (d, json!({"id": t.id, "manager": t.manager}))))
             .collect(),
+        role_settings: (!node.settings.is_empty()).then(|| node.settings.digest()),
     }
 }
 
@@ -194,6 +198,10 @@ pub struct Item {
 /// reports but should not have is an item that expects it `absent`.
 pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
     let mut out = Vec::new();
+    let settings_match = |s: &NodeState| match &desired.role_settings {
+        None => true,
+        Some(want) => s.role_settings.as_deref() == Some(want.as_str()),
+    };
     for role in ROLES {
         let wanted = desired.roles.iter().any(|d| d == role);
         let reported = observed.and_then(|s| s.roles.get(*role));
@@ -203,9 +211,12 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
         let seen = match (observed, reported) {
             (None, _) => None,
             (Some(_), None) => Some("absent"),
-            (Some(_), Some(r)) if r.in_sync() => Some("in_sync"),
+            (Some(s), Some(r)) if r.in_sync() && (!wanted || settings_match(s)) => Some("in_sync"),
             (Some(_), Some(r)) if r.applied.is_none() => Some("not_applied"),
-            (Some(_), Some(r)) if r.applied.as_deref() != Some(r.planned.as_str()) => {
+            (Some(s), Some(r))
+                if r.applied.as_deref() != Some(r.planned.as_str())
+                    || (wanted && !settings_match(s)) =>
+            {
                 Some("changed")
             }
             (Some(_), Some(_)) => Some("drifted"),
@@ -280,11 +291,16 @@ impl Plan {
 pub fn plan(desired: &Desired, observed: Option<&NodeState>, full: bool) -> Plan {
     let observed = observed.filter(|_| !full);
     let mut out = Plan::default();
+    let settings_match = |s: &NodeState| match &desired.role_settings {
+        None => true,
+        Some(want) => s.role_settings.as_deref() == Some(want.as_str()),
+    };
     for role in ROLES
         .iter()
         .filter(|r| desired.roles.iter().any(|d| d == *r))
     {
         let in_sync = observed
+            .filter(|s| settings_match(s))
             .and_then(|s| s.roles.get(*role))
             .is_some_and(|r| r.in_sync());
         if in_sync {
@@ -329,6 +345,7 @@ mod tests {
             ]),
             tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
             settings: "s".into(),
+            role_settings: None,
             reserved: BTreeMap::new(),
         }
     }
@@ -349,6 +366,7 @@ mod tests {
         Desired {
             roles: vec!["websocket".into(), "database".into(), "app-dev".into()],
             tools: vec![tool("jq", Some("1.7")), tool("ripgrep", None)],
+            role_settings: None,
         }
     }
 
@@ -366,6 +384,7 @@ mod tests {
         let desired = Desired {
             roles: vec!["websocket".into()],
             tools: vec![tool("jq", None)],
+            role_settings: None,
         };
         let p = plan(&desired, Some(&observed()), false);
         assert!(p.is_empty());
@@ -405,6 +424,7 @@ mod tests {
         let desired = Desired {
             roles: vec!["websocket".into(), "database".into(), "app-dev".into()],
             tools: vec![tool("jq", Some("1.8")), tool("ripgrep", None)],
+            role_settings: None,
         };
         let items = items(&desired, Some(&state));
         let view: Vec<(&str, &str, &str, Option<&str>, bool)> = items
@@ -451,6 +471,7 @@ mod tests {
         let desired = Desired {
             roles: vec!["websocket".into()],
             tools: vec![tool("jq", None)],
+            role_settings: None,
         };
         let none = items(&desired, None);
         assert!(
@@ -469,6 +490,7 @@ mod tests {
         let desired = Desired {
             roles: vec!["websocket".into()],
             tools: vec![tool("jq", None)],
+            role_settings: None,
         };
         let partial = items(&desired, Some(&state));
         assert!(partial[0].matches, "{partial:?}");
@@ -482,6 +504,7 @@ mod tests {
             &Desired {
                 roles: vec!["websocket".into()],
                 tools: vec![],
+                role_settings: None,
             },
             Some(&observed()),
         );
@@ -496,6 +519,7 @@ mod tests {
             &Desired {
                 roles: vec!["websocket".into()],
                 tools: vec![],
+                role_settings: None,
             },
             Some(&only_ws),
         );

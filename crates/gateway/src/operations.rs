@@ -747,14 +747,21 @@ pub async fn role_add(state: AppState, node: String, role: String) -> JobResult 
     apply_role(&state, &node, &role).await
 }
 
-/// Sends `role.add` (and for `websocket`, applies the current app registry so Reverb serves existing apps at once),
-/// then records the role `active` on success or `failed` if any step fails.
+/// Sends `role.add` (with the node's [`orbit_proto::RoleSettings`] when non-empty; for `websocket`,
+/// also applies the current app registry so Reverb serves existing apps at once), then records the
+/// role `active` on success or `failed` if any step fails.
 async fn apply_role(state: &AppState, node: &str, role: &str) -> JobResult {
     let outcome = async {
         require_online(state, node)
             .await
             .map_err(|e| format!("role {role}: {e}"))?;
-        let mut out = send_step(state, node, action::ROLE_ADD, role, json!({"role": role}))
+        let mut params = json!({"role": role});
+        if let Some(n) = load_node(node).await?
+            && !n.settings.is_empty()
+        {
+            params["settings"] = json!(n.settings);
+        }
+        let mut out = send_step(state, node, action::ROLE_ADD, role, params)
             .await
             .map_err(|e| format!("role {role}: {e}"))?;
         if role == "websocket" {

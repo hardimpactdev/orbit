@@ -21,7 +21,7 @@
 //!    (`PermitRootLogin no`) under `sshd.lock`, rolling back on validation or reload failure.
 
 mod account;
-mod os_release;
+pub(crate) mod os_release;
 mod packages;
 mod sshd;
 

@@ -63,6 +63,7 @@ pub(super) fn view(
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
+        "settings": n.settings,
     });
     if detail {
         out["drift"] = json!({
@@ -257,15 +258,19 @@ struct AddBody {
     ssh_host_fingerprint: String,
     #[serde(default = "default_login_user")]
     login_user: String,
-    #[serde(default = "default_http_port")]
-    http_port: u16,
-    #[serde(default = "default_https_port")]
-    https_port: u16,
+    #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
+    https_port: Option<u16>,
     #[serde(default = "default_harden_ssh")]
     harden_ssh: bool,
     /// The HTTP proxy the node's Instance containers use: `http://<host>:<port>`.
     #[serde(default)]
     instance_proxy: Option<String>,
+    /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
+    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `mailpit_smtp_port`, `mailpit_ui_port`).
+    #[serde(default)]
+    settings: orbit_proto::RoleSettings,
     #[serde(default)]
     roles: Vec<String>,
 }
@@ -284,14 +289,6 @@ fn default_ssh_key() -> String {
 
 fn default_login_user() -> String {
     bootstrap::LOGIN_USER.into()
-}
-
-fn default_http_port() -> u16 {
-    80
-}
-
-fn default_https_port() -> u16 {
-    443
 }
 
 fn default_harden_ssh() -> bool {
@@ -347,11 +344,52 @@ async fn add(
             "login_user must be a Linux user name other than root",
         ));
     }
-    if body.http_port == 0 || body.https_port == 0 || body.http_port == body.https_port {
+    if let (Some(top), Some(in_settings)) = (body.http_port, body.settings.caddy_http_port)
+        && top != in_settings
+    {
+        return Err(ApiError::validation(
+            "http_port",
+            "http_port and settings.caddy_http_port must match when both are provided",
+        ));
+    }
+    if let (Some(top), Some(in_settings)) = (body.https_port, body.settings.caddy_https_port)
+        && top != in_settings
+    {
+        return Err(ApiError::validation(
+            "https_port",
+            "https_port and settings.caddy_https_port must match when both are provided",
+        ));
+    }
+    if body.http_port == Some(0) || body.https_port == Some(0) {
         return Err(ApiError::validation(
             "http_port",
             "http_port and https_port must be two different ports",
         ));
+    }
+    let http_port = body
+        .settings
+        .caddy_http_port
+        .or(body.http_port)
+        .unwrap_or(orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT);
+    let https_port = body
+        .settings
+        .caddy_https_port
+        .or(body.https_port)
+        .unwrap_or(orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT);
+    if http_port == 0 || https_port == 0 || http_port == https_port {
+        return Err(ApiError::validation(
+            "http_port",
+            "http_port and https_port must be two different ports",
+        ));
+    }
+    if http_port != orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT {
+        body.settings.caddy_http_port = Some(http_port);
+    }
+    if https_port != orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT {
+        body.settings.caddy_https_port = Some(https_port);
+    }
+    if let Err(err) = body.settings.validate() {
+        return Err(ApiError::validation(err.field, err.message));
     }
     if let Some(proxy) = &body.instance_proxy
         && !valid_proxy(proxy)
@@ -378,10 +416,11 @@ async fn add(
         ssh_key: body.ssh_key,
         ssh_host_fingerprint: body.ssh_host_fingerprint,
         login_user: body.login_user,
-        http_port: body.http_port,
-        https_port: body.https_port,
+        http_port,
+        https_port,
         harden_ssh: body.harden_ssh,
         instance_proxy: body.instance_proxy,
+        settings: body.settings,
         roles: body.roles,
     };
     // A struct of strings, numbers and booleans always serializes.
@@ -404,8 +443,11 @@ async fn add(
         }
         check_requested_roles_singleton(&name, &target.roles).await?;
         if existing.is_some() {
-            db::reenroll_node(&name, host, &target.roles, now).await?;
-        } else if !db::insert_node(&name, host, &target.roles, now).await? {
+            db::reenroll_node_with_settings(&name, host, &target.roles, &target.settings, now)
+                .await?;
+        } else if !db::insert_node_with_settings(&name, host, &target.roles, &target.settings, now)
+            .await?
+        {
             return Err(ApiError::conflict(
                 "node.exists",
                 format!("node {name} already exists"),
@@ -583,8 +625,11 @@ async fn role_list(Path(node): Path<String>) -> ApiResult {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RoleBody {
     role: String,
+    #[serde(default)]
+    settings: Option<Value>,
 }
 
 async fn role_add(
@@ -600,6 +645,10 @@ async fn role_add(
     check_managed_node_eligible(&n, "Role work requires its exact managed Node worker.")?;
     check_role_add_singleton(&node, &role).await?;
     check_role_add_conflict(&role, &n.roles)?;
+    let merged_settings = match &body.settings {
+        Some(patch) => Some(super::node_settings::apply_settings_patch(&n, patch)?),
+        None => None,
+    };
     if n.roles
         .iter()
         .any(|r| r.role == role && r.status == "active")
@@ -621,10 +670,19 @@ async fn role_add(
         )?;
         check_role_add_singleton(&node, &role).await?;
         check_role_add_state(&node, &role, &current_node.roles)?;
+        if let Some(patch) = &body.settings {
+            let next = super::node_settings::apply_settings_patch(&current_node, patch)?;
+            db::node_settings::set_settings(&node, &next).await?;
+        } else if let Some(next) = &merged_settings {
+            db::node_settings::set_settings(&node, next).await?;
+        }
         db::set_role(&node, &role, "pending", Utc::now()).await?;
         Ok(operations::record(&node, kind::ROLE_ADD, json!({"role": role})).await?)
     })
     .await?;
+    if merged_settings.is_some() {
+        state.node_states.forget(&node);
+    }
     let (n2, r2) = (node.clone(), role.clone());
     operations::run(&state, op.clone(), move |s| async move {
         let res = operations::role_add(s, n2, r2).await;

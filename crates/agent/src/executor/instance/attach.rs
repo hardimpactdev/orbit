@@ -278,8 +278,16 @@ fn converge_acl(
     let gateway = access::bridge_gateway(s)?
         .ok_or("instance.host_unavailable: the node has no Instance bridge")?;
     let guard = access::guard_acl(s);
-    // The node's addresses may have changed since the role ran; the guard follows them.
-    let mut changes = access::guard_ensure(&guard, &access::guarded_ports(s), gateway)?;
+    let flavor = if project
+        == crate::executor::roles::instances::project(
+            s,
+            crate::executor::roles::runtime::Flavor::Production,
+        ) {
+        crate::executor::roles::runtime::Flavor::Production
+    } else {
+        crate::executor::roles::runtime::Flavor::Development
+    };
+    let mut changes = access::guard_ensure(&guard, &access::bridge_ports(s, flavor), gateway)?;
     changes += own_acl(s, instance_id, endpoints)?;
     changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
         .map_err(incus::incus_error)?;

@@ -200,7 +200,22 @@ pub fn file_name(domain: &str) -> String {
 /// `hibernation` is the folder of the asleep markers and access logs.
 /// `certificates` is the folder of the Gateway-signed pairs ([`tls::certificates`]).
 /// `production` is the folder of the production Instances' release files ([`production`]).
+#[cfg(test)]
 pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &str) -> String {
+    render_for(site, hibernation, certificates, production, false)
+}
+
+/// Renders one site file. When `local_http` is true (Caddy serves a non-80 `http_port` behind a
+/// front Caddy on the same host), a private site without an Orbit Router certificate also gets a
+/// loopback-only `http://<domain>` block so the front Caddy can terminate TLS and forward over
+/// `127.0.0.1:<http_port>` without triggering an HTTP->HTTPS redirect loop.
+pub fn render_for(
+    site: &Site,
+    hibernation: &str,
+    certificates: &str,
+    production: &str,
+    local_http: bool,
+) -> String {
     let (address, tls) = if site.public {
         (site.domain.clone(), "tls force_automate".to_string())
     } else if site.orbit_certificate {
@@ -231,11 +246,20 @@ pub fn render(site: &Site, hibernation: &str, certificates: &str, production: &s
             sources = site.router_sources.join(" "),
         );
     }
-    format!(
+    let mut out = format!(
         "# Managed by Orbit: route {id}. route.caddy_converge rewrites this file.\n\
          {address} {{\n    {tls}\n    {handlers}\n}}\n",
         id = site.id,
-    )
+    );
+    if local_http && !site.public && !site.orbit_certificate {
+        out.push_str(&format!(
+            "\nhttp://{domain} {{\n    @orbit_not_local not remote_ip 127.0.0.1 ::1\n    \
+             handle @orbit_not_local {{\n        redir https://{{host}}{{uri}} permanent\n    }}\n    \
+             {handlers}\n}}\n",
+            domain = site.domain,
+        ));
+    }
+    out
 }
 
 /// The streaming proxy to `upstream` every site uses, and a production release's `upstream.caddy` holds. Upstreams are
@@ -301,17 +325,19 @@ fn parse_guard(v: &Value) -> Result<Option<String>, String> {
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let certificates = tls::parse_certificates(&params["certificates"])?;
     let guard = parse_guard(&params["guard"])?;
-    let s = &ctx.roles;
+    let effective = ctx.roles.effective();
+    let s = &effective;
     let hibernation = caddy::hibernation(s);
     let folder = tls::certificates(s);
     let production = production(s);
     let (sites, skipped) = ready(parse(params)?, &production);
+    let local_http = s.http_port != 80;
     let mut desired = BTreeMap::new();
     for site in &sites {
         if desired
             .insert(
                 file_name(&site.domain),
-                render(site, &hibernation, &folder, &production),
+                render_for(site, &hibernation, &folder, &production, local_http),
             )
             .is_some()
         {
@@ -724,6 +750,42 @@ mod tests {
         );
         assert!(parse_guard(&json!({"sha256": "short"})).is_err());
         assert!(parse_guard(&json!("nope")).is_err());
+    }
+
+    #[test]
+    fn private_site_serves_loopback_http_when_caddy_runs_on_a_local_http_port() {
+        let site = Site {
+            id: 42,
+            domain: "nckrtl.omega".into(),
+            public: false,
+            upstream: Upstream::Url("http://10.253.2.15:8080".into()),
+            wake: None,
+            orbit_certificate: false,
+            router_sources: vec![],
+        };
+        let plain = render_for(&site, "/h", "/c", "/p", false);
+        assert!(plain.contains("https://nckrtl.omega {"));
+        assert!(!plain.contains("http://nckrtl.omega {"));
+
+        let local = render_for(&site, "/h", "/c", "/p", true);
+        assert!(local.contains("https://nckrtl.omega {"));
+        assert!(local.contains("http://nckrtl.omega {"));
+        assert!(local.contains("@orbit_not_local not remote_ip 127.0.0.1 ::1"));
+        assert!(local.contains("redir https://{host}{uri} permanent"));
+        assert_eq!(
+            local
+                .matches("reverse_proxy http://10.253.2.15:8080")
+                .count(),
+            2
+        );
+
+        // Public sites do not get a duplicate http:// block.
+        let public = Site {
+            public: true,
+            ..site
+        };
+        let pub_rendered = render_for(&public, "/h", "/c", "/p", true);
+        assert!(!pub_rendered.contains("http://nckrtl.omega {"));
     }
 
     mod lock_tests {

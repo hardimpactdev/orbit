@@ -23,17 +23,23 @@ struct Params {
     roles: Vec<String>,
     #[serde(default)]
     full: bool,
+    #[serde(default)]
+    settings: Option<orbit_proto::RoleSettings>,
 }
 
-/// Params `{"roles": [...], "full": bool}`.
+/// Params `{"roles": [...], "full": bool, "settings"?: {...}}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
         return Err(format!("unknown role: {bad}"));
     }
-    let s = &ctx.roles;
-    let _lock = role::lock(s)?;
-    let before = observe(s, &ctx.node, &ctx.session_key);
+    if let Some(rs) = &p.settings {
+        rs.validate()
+            .map_err(|e| format!("invalid settings: {e}"))?;
+    }
+    let _lock = role::lock(&ctx.roles)?;
+    let s = role::resolve_settings(&ctx.roles, p.settings)?;
+    let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     // One run for every role: a path one role changes restarts the services of the roles after it.
     let mut run = roles::Run::default();
@@ -43,7 +49,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             continue;
         }
         let started = Instant::now();
-        let outcome = match role::apply(s, name, &roles::install(name, s), &mut run) {
+        let outcome = match role::apply(&s, name, &roles::install(name, &s), &mut run) {
             Ok(steps) => {
                 let changed: Vec<&Value> = steps
                     .iter()
@@ -69,7 +75,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
             break;
         }
     }
-    let state = observe(s, &ctx.node, &ctx.session_key);
+    let state = observe(&s, &ctx.node, &ctx.session_key);
     Ok(json!({"roles": outcomes, "state": state}))
 }
 

@@ -106,6 +106,8 @@ pub struct Node {
     pub platform: String,
     /// The node's WireGuard public key (canonical base64 of 32 bytes), unique across nodes.
     pub wireguard_public_key: Option<String>,
+    /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
+    pub settings: orbit_proto::RoleSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -135,19 +137,42 @@ impl Node {
 }
 
 /// Records a new node with its roles as `pending` and its agent Tool. Returns false when the name is taken.
+#[cfg(test)]
 pub async fn insert_node(
     name: &str,
     host: &str,
     roles: &[String],
     now: DateTime<Utc>,
 ) -> Result<bool> {
+    insert_node_with_settings(
+        name,
+        host,
+        roles,
+        &orbit_proto::RoleSettings::default(),
+        now,
+    )
+    .await
+}
+
+/// Records a new node with explicit [`orbit_proto::RoleSettings`], its roles as `pending`, and its
+/// agent Tool. Returns false when the name is taken.
+pub async fn insert_node_with_settings(
+    name: &str,
+    host: &str,
+    roles: &[String],
+    settings: &orbit_proto::RoleSettings,
+    now: DateTime<Utc>,
+) -> Result<bool> {
     let now = ts(now);
+    let settings_json = serde_json::to_string(settings)
+        .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     laravel::db::transaction(async |_| {
         let added = sql(
-            "INSERT INTO nodes (name, host, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            "INSERT INTO nodes (name, host, settings, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
         )?
         .bind(name)
         .bind(host)
+        .bind(&settings_json)
         .bind(&now)
         .update()
         .await?;
@@ -174,19 +199,22 @@ pub async fn insert_node(
     .await
 }
 
-/// Re-enrolls an existing node that has never checked in: updates its host, replaces its non-active
-/// role records with `roles` as `pending`, and ensures its agent Tool record exists.
-pub async fn reenroll_node(
+/// Re-enrolls an existing node that has never checked in with explicit [`orbit_proto::RoleSettings`].
+pub async fn reenroll_node_with_settings(
     name: &str,
     host: &str,
     roles: &[String],
+    settings: &orbit_proto::RoleSettings,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let now = ts(now);
+    let settings_json = serde_json::to_string(settings)
+        .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
     laravel::db::transaction(async |_| {
-        sql("UPDATE nodes SET host = ?2, nats_key = NULL WHERE name = ?1")?
+        sql("UPDATE nodes SET host = ?2, nats_key = NULL, settings = ?3 WHERE name = ?1")?
             .bind(name)
             .bind(host)
+            .bind(&settings_json)
             .update()
             .await?;
         sql("DELETE FROM node_roles WHERE node = ?1")?
@@ -265,11 +293,12 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         seal_key: r.try_get(6)?,
         platform: r.try_get(7)?,
         wireguard_public_key: r.try_get(8)?,
+        settings: json(r, 9)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -286,7 +315,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes
+        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, settings FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

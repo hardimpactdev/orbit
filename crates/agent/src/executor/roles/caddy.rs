@@ -457,14 +457,22 @@ fn deb(s: &Settings) -> String {
     )
 }
 
-/// The base Caddyfile: global options and the import of the sites folder.
+/// The base Caddyfile: global options and the import of the sites folder. When `http_port` is
+/// not 80 (Omega behind a front Caddy on the same host), loopback is trusted for forwarded
+/// headers so upstreams see the front Caddy's `X-Forwarded-Proto: https`.
 pub fn caddyfile(s: &Settings) -> String {
+    let extra_options = if s.http_port != 80 {
+        "\n\tservers {\n\t\ttrusted_proxies static 127.0.0.1/32 ::1/128\n\t}"
+    } else {
+        ""
+    };
     render(
         CADDYFILE,
         &[
             ("prefix", &s.prefix),
             ("http_port", &s.http_port.to_string()),
             ("https_port", &s.https_port.to_string()),
+            ("extra_options", extra_options),
         ],
     )
 }
@@ -587,7 +595,10 @@ mod tests {
         assert!(file.contains("admin unix//run/orbit-omega-caddy/admin.sock"));
         assert!(file.contains("http_port 8081"));
         assert!(file.contains("https_port 8444"));
+        assert!(file.contains("trusted_proxies static 127.0.0.1/32 ::1/128"));
         assert!(file.contains("import /etc/orbit-omega/caddy/sites/*.caddy"));
+        let default = caddyfile(&settings("orbit"));
+        assert!(!default.contains("trusted_proxies"));
     }
 
     #[test]

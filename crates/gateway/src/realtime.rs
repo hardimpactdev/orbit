@@ -228,6 +228,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 seal_key: None,
                 platform: n.platform.clone(),
                 wireguard_public_key: None,
+                settings: Default::default(),
             };
             let fresh = state
                 .node_states

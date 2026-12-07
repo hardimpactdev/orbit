@@ -30,6 +30,17 @@ pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {
+    let raw = serde_json::to_string(settings)
+        .map_err(|e| laravel::Error::msg(format!("serialize node settings: {e}")))?;
+    sql("UPDATE nodes SET settings = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(&raw)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Whether any Operation on the node is still running.
 pub async fn has_running_operation(node: &str) -> Result<bool> {
     Ok(

@@ -54,6 +54,8 @@ impl SessionKey {
 /// Reads the node's state. Every read is local and starts at most one program
 /// (`systemctl show`, for the units the installed roles run).
 pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
+    let effective = s.effective();
+    let s = &effective;
     let packages = super::packages::installed();
     let plans: Vec<(String, Vec<roles::Step>)> = role::installed_roles(&s.role_marks())
         .into_iter()
@@ -87,6 +89,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             .into_iter()
             .map(|(package, code)| (package, code.to_owned()))
             .collect(),
+        role_settings: s.role_settings_digest(),
     }
 }
 
@@ -142,12 +145,17 @@ fn content(state: &NodeState) -> String {
 /// or link an installed role writes is edited, moved or gets another owner or mode: the status
 /// change time (`ctime`) of each, read without opening the file.
 fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
+    let effective = s.effective();
+    let s = &effective;
     let changed = |p: &str| {
         std::fs::symlink_metadata(p)
             .ok()
             .map(|m| (m.ctime(), m.ctime_nsec()))
     };
-    let mut paths = vec![super::packages::DPKG_STATUS.to_string()];
+    let mut paths = vec![
+        super::packages::DPKG_STATUS.to_string(),
+        s.role_settings_path(),
+    ];
     for r in role::installed_roles(&s.role_marks()) {
         paths.push(format!("{}/{r}", s.role_marks()));
         paths.extend(check::watched_paths(&roles::install(&r, s)));
