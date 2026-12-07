@@ -286,8 +286,16 @@ fn main() -> ExitCode {
     }
     // `orbit-gateway ca:import <certificate.pem> < root.key` loads the Orbit root CA; it needs only the database.
     if std::env::args().nth(1).as_deref() == Some("ca:import") {
-        return app::console(&std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into()))
-            .run();
+        return match ca_import() {
+            Ok(sha256) => {
+                println!("stored the Orbit root CA (SHA-256 {sha256})");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     // `orbit-gateway import-project-instructions <url>` copies each Project's agent instructions
     // from the Orbit Gateway at <url> (read calls only) into ORBIT_DB, and prints one JSON line
@@ -315,6 +323,20 @@ fn main() -> ExitCode {
         );
     }
     app::serve(config).run()
+}
+
+fn ca_import() -> anyhow::Result<String> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let db_path = std::env::var("ORBIT_DB").unwrap_or_else(|_| "orbit.db".into());
+    let app = app::tool(&db_path);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(app.scope(async || {
+            app::check_key()?;
+            ca::import(&args).await.map_err(laravel::Error::msg)
+        }))
+        .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 fn import_project_instructions() -> anyhow::Result<()> {

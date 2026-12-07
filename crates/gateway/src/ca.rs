@@ -8,12 +8,11 @@
 //! `<orbit home>/ca/root.key`; here it lives in the `certificate_authority` table and reaches `openssl` only on its
 //! standard input, never in an argument, a file or a log line.
 //!
-//! `orbit-gateway ca:import <certificate.pem>` loads the pair once, with the key on standard input.
+//! `orbit-gateway ca:import <certificate.pem> < <key.pem>` loads the pair once, with the key on standard input.
 
 use std::{io::Read as _, path::PathBuf, process::Stdio, time::Duration};
 
 use chrono::{DateTime, Utc};
-use laravel::console::{Console, command};
 use tokio::io::AsyncWriteExt;
 
 use crate::db::{self, Encrypted};
@@ -279,34 +278,27 @@ pub async fn sign(authority: &Authority, domain: &str, request: &str) -> Result<
     })
 }
 
-/// Loads the Orbit root CA: the certificate from `certificate`, the private key from standard input, so the key is
-/// never in an argument or a log. The key is stored encrypted with `APP_KEY`.
-#[command("ca:import")]
-pub async fn import(
-    /// The root certificate (PEM).
-    certificate: PathBuf,
-    /// Replace a different root that is already stored.
-    #[arg(long)]
-    replace: bool,
-    console: &mut Console,
-) -> laravel::Result<u8> {
-    crate::app::check_key()?;
-    crate::app::migrate().await?;
-    let pem = std::fs::read_to_string(&certificate)
-        .map_err(|e| laravel::Error::msg(format!("read {}: {e}", certificate.display())))?;
-    let mut key = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin().take(PEM_LIMIT as u64), &mut key)
-        .map_err(|e| laravel::Error::msg(format!("read the key from standard input: {e}")))?;
-    match store(&pem, &key, replace).await {
-        Ok(sha256) => {
-            console.success(format!("Stored the Orbit root CA (SHA-256 {sha256})."));
-            Ok(0)
-        }
-        Err(err) => {
-            console.error(err);
-            Ok(1)
+/// `orbit-gateway ca:import <certificate.pem> [--replace]`: loads the Orbit root CA, the certificate from the file and the
+/// private key from standard input, so the key is never in an argument or a log. The key is stored encrypted with
+/// `APP_KEY`. Answers the certificate's SHA-256 fingerprint.
+pub async fn import(args: &[String]) -> Result<String, String> {
+    let usage = "usage: orbit-gateway ca:import <certificate.pem> [--replace] < <key.pem>";
+    let (mut path, mut replace) = (None, false);
+    for a in args {
+        match a.as_str() {
+            "--replace" => replace = true,
+            a if a.starts_with('-') || path.is_some() => return Err(usage.into()),
+            a => path = Some(PathBuf::from(a)),
         }
     }
+    let path = path.ok_or(usage)?;
+    let pem = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut key = String::new();
+    std::io::stdin()
+        .take(PEM_LIMIT as u64)
+        .read_to_string(&mut key)
+        .map_err(|e| format!("read the key from standard input: {e}"))?;
+    store(&pem, &key, replace).await
 }
 
 #[cfg(test)]
@@ -362,6 +354,13 @@ mod tests {
         assert!(!one_block(&format!("{block}{block}"), &["CERTIFICATE REQUEST"]));
         assert!(!one_block("-----BEGIN CERTIFICATE REQUEST-----\nQU$D\n-----END CERTIFICATE REQUEST-----", &["CERTIFICATE REQUEST"]));
         assert!(!one_block(block, &["CERTIFICATE"]));
+    }
+
+    #[tokio::test]
+    async fn import_takes_one_certificate_path_and_never_a_key_argument() {
+        for args in [&[][..], &["a.pem".to_owned(), "b.pem".to_owned()], &["--key=x".to_owned()]] {
+            assert!(import(args).await.unwrap_err().starts_with("usage:"), "{args:?}");
+        }
     }
 
     #[test]

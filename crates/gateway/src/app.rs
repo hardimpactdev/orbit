@@ -130,12 +130,6 @@ fn passed_through_env() -> Env {
     )
 }
 
-/// The application for a console command (`ca:import`): the database and `APP_KEY`, without NATS, the listeners or
-/// resumed Operations. The command migrates the database itself.
-pub fn console(db_path: &str) -> ApplicationBuilder {
-    configure("127.0.0.1:8080", passed_through_env(), sqlite(db_path))
-}
-
 /// The serving Gateway: the application, the state it shares, migrations, resumed Operations and
 /// the heartbeat listener.
 pub fn serve(config: Config) -> ApplicationBuilder {
