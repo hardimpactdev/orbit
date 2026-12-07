@@ -8,8 +8,10 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
 ## Before you start
 
 - A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
-- A Linux machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Gateway's key folder (`"gateway"` by default).
+- An **Ubuntu 26.04 (`resolute`)** machine reachable over key-only SSH as `root` (or as an existing `login_user`), using a key in the Gateway's key folder (`"gateway"` by default). Orbit checks `/etc/os-release` for Ubuntu 26.04 (`resolute`) before changing anything on the host.
 - The machine's SSH host key fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it).
+- If `login_user` (`orbit` by default) already exists on the machine, it must not have `uid 0`, its home must not be `/`, and its SSH and sudoers paths must be real files and directories—Orbit writes no file through a symlink.
+- Optional `instance_proxy` (`http://<host>:<port>`) on [`node:add`](/api/node/add) if Instance containers need an egress proxy.
 - Nothing else on the machine: the bootstrap copies the Gateway's agent into `/opt/orbit-agent/current/bin/orbit-agent` when it is not there.
 
 <Steps>
@@ -67,12 +69,12 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   <Step title="What node.add runs on the machine" titleSize="h2">
     While `node.add` runs in the background, the Gateway performs these idempotent steps automatically:
 
-    1. **Pinned SSH bootstrap.** Connects over key-only SSH after verifying `ssh_host_fingerprint`, creates or reuses `login_user` (`orbit` by default) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, installs the NATS nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env`, and starts `orbit-agent.service`.
+    1. **Pinned SSH bootstrap.** Connects over key-only SSH after verifying `ssh_host_fingerprint`, verifies `/etc/os-release` names **Ubuntu 26.04 (`resolute`)** before changing anything on the machine, creates or reuses `login_user` (`orbit` by default; refuses `uid 0`, home `/`, or any symlink path) with passwordless sudo and the Gateway's public key, copies `orbit-agent` into `/opt/orbit-agent/current/bin/orbit-agent` if absent, installs the NATS nkey seed at `/etc/orbit/nats.nkey` (`root`, mode `0600`), writes `/etc/orbit/agent.env` (including `ORBIT_INSTANCE_PROXY` when `instance_proxy` is set), and starts `orbit-agent.service`.
     2. **First heartbeat and seal key.** Waits for `orbit-agent` to connect with its nkey, generate its X25519 seal key, and publish its first heartbeat (up to 600 seconds by default). The first heartbeat records `version`, `last_seen`, and `seal_key`.
-    3. **Sealed `node.setup`.** Sends a sealed `node.setup` order over NATS JetStream so the agent installs `gnupg` and, when `harden_ssh` is `true`, verifies `login_user` key access and disables root SSH login (`PermitRootLogin no`) with automatic rollback checks.
+    3. **Sealed `node.setup`.** Sends a sealed `node.setup` order over NATS JetStream (up to **30 minutes** on a new machine). The agent re-checks Ubuntu 26.04 (`resolute`) and account/sudoers path safety (no `uid 0`, home not `/`, no symlinks), installs Orbit's base packages (`ca-certificates`, `curl`, `gnupg`, `libnss-resolve`, `openssh-client`, `sudo`, `ufw`, `wireguard`), ensures `login_user`'s SSH access and sudoers rule, and when `harden_ssh` is `true` (default), verifies `login_user` key access and closes root SSH login (`PermitRootLogin no`) afterwards with automatic rollback checks.
     4. **Initial roles.** Sends a sealed `role.add` order for each requested role in sorted order and marks each applied role `active`.
 
-    After check-in, `orbit-agent` owns all ongoing node work over NATS.
+    See [`node:add`](/api/node/add) for the `node.bootstrap_*` error codes (`node.bootstrap_os_unsupported`, `node.bootstrap_unsafe`, `node.bootstrap_failed`, `node.bootstrap_invalid`, `node.bootstrap_dns_refused`, `node.bootstrap_dns_recovery_failed`). After check-in, `orbit-agent` owns all ongoing node work over NATS.
   </Step>
 
   <Step title="Follow the node.add Operation" titleSize="h2">
@@ -120,7 +122,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
     }
     ```
 
-    If `status` is `failed`, read `data.error` for the reason (for example, an SSH error or no heartbeat within 600 seconds). Every role `node.add` did not apply is then `failed`; retry it with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
+    If `status` is `failed`, read `data.error` for the reason (for example, an SSH error, a `node.bootstrap_*` error—see [`node:add`](/api/node/add)—or no heartbeat within 600 seconds; `node.setup` itself can take up to 30 minutes on a new machine). Every role `node.add` did not apply is then `failed`; retry it with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
   </Step>
 
   <Step title="Check node health and drift" titleSize="h2">
@@ -180,7 +182,7 @@ Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign 
   </Step>
 
   <Step title="Add or remove roles later" titleSize="h2">
-    You can change a node's roles at any time while it is online.
+    You can change a node's roles at any time while it is online, subject to Orbit's [role compatibility and admission rules](/concepts/nodes-and-roles#role-compatibility-and-admission) (conflicting roles and already-held singleton roles `gateway`, `vpn`, and `websocket` are refused, and `vpn` is protected after enrollment).
 
     To add a role, call [`node:role:add`](/api/node/role-add) (MCP tool: `node-role-add`):
 
