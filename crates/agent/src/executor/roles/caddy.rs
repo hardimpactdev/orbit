@@ -56,6 +56,30 @@ impl Server {
         format!("{}/{name}.conf", self.dropin_dir())
     }
 
+    /// Caddy's storage folder: `<lib>/caddy` for `<prefix>-caddy` (its Caddyfile names it), and for an adopted Caddy the
+    /// folder its Caddyfile's global options name, else Caddy's default under its user's home.
+    pub fn storage(&self) -> Result<String, String> {
+        if !self.adopted {
+            return Ok(self.home.clone());
+        }
+        let text = std::fs::read_to_string(&self.caddyfile)
+            .map_err(|e| format!("read {}: {e}", self.caddyfile))?;
+        let parsed = crate::executor::adopt::caddyfile::parse(&text)
+            .map_err(|e| format!("{}: {e}", self.caddyfile))?;
+        Ok(crate::executor::adopt::storage(
+            &parsed.preamble,
+            &self.home,
+        ))
+    }
+
+    /// The root certificate of Caddy's local authority, which signs its `tls internal` sites.
+    pub fn authority_root(&self) -> Result<String, String> {
+        Ok(format!(
+            "{}/pki/authorities/local/root.crt",
+            self.storage()?
+        ))
+    }
+
     /// The unit's drop-in folder. Other drop-ins may live in it, so a role never removes it.
     pub fn dropin_dir(&self) -> String {
         format!("/etc/systemd/system/{}.d", self.unit)
@@ -243,6 +267,44 @@ mod tests {
         assert!(file.contains("http_port 8081"));
         assert!(file.contains("https_port 8444"));
         assert!(file.contains("import /etc/orbit-omega/caddy/sites/*.caddy"));
+    }
+
+    #[test]
+    fn the_local_authority_lives_in_the_serving_caddys_storage() {
+        let s = settings("orbit");
+        assert_eq!(
+            server(&s).authority_root().unwrap(),
+            "/var/lib/orbit/caddy/pki/authorities/local/root.crt"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let caddyfile = dir.path().join("Caddyfile");
+        let adopted = |preamble: &str| {
+            std::fs::write(
+                &caddyfile,
+                format!("{preamble}import /etc/orbit/caddy/sites/*.caddy\n"),
+            )
+            .unwrap();
+            Server {
+                unit: "caddy.service".into(),
+                caddyfile: caddyfile.to_string_lossy().into_owned(),
+                user: "caddy".into(),
+                group: "caddy".into(),
+                binary: "/usr/bin/caddy".into(),
+                home: "/var/lib/caddy".into(),
+                adopted: true,
+            }
+            .authority_root()
+            .unwrap()
+        };
+        // Caddy's default storage under its user's home, or the folder the global options name.
+        assert_eq!(
+            adopted(""),
+            "/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"
+        );
+        assert_eq!(
+            adopted("{\n\tstorage file_system /srv/caddy\n}\n\n"),
+            "/srv/caddy/pki/authorities/local/root.crt"
+        );
     }
 
     #[test]

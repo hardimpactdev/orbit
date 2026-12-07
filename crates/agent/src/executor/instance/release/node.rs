@@ -654,7 +654,11 @@ fi"#;
         let port = s.https_port;
         let resolve = format!("{}:{port}:127.0.0.1", r.domain);
         let url = format!("https://{}:{port}{p}", r.domain);
-        let root = format!("{}/caddy/pki/authorities/local/root.crt", s.lib());
+        // The serving Caddy's local authority signs private Routes. When its Caddyfile cannot be read, the Route has no
+        // answer: `000`, as when curl gets none.
+        let Ok(root) = crate::executor::roles::caddy::server(s).authority_root() else {
+            return "000".into();
+        };
         let mut args = vec!["--resolve", resolve.as_str()];
         if r.publication == "private" {
             args.extend(["--cacert", root.as_str()]);

@@ -260,11 +260,6 @@ pub fn listener_site(hostname: &str, binds: &[Ipv4Addr], upstream: u16) -> Strin
     )
 }
 
-/// Caddy's local authority root, which signs the listener's certificate.
-fn authority_root(s: &super::roles::Settings) -> String {
-    format!("{}/caddy/pki/authorities/local/root.crt", s.lib())
-}
-
 /// Publishes the listener site and answers its addresses and the root certificate attached Instances trust.
 fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String> {
     let s = &ctx.roles;
@@ -287,7 +282,7 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
         route::publish(s, websocket::LISTENER_FILE, &desired, gid)?
     };
     // Caddy makes its local authority when it first serves a `tls internal` site.
-    let root = authority_root(s);
+    let root = caddy::server(s).authority_root()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let certificate = loop {
         match fs::read_to_string(&root) {
