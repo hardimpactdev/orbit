@@ -1093,6 +1093,86 @@ mod tests {
         crate::api::tests::assert_operations_hold_none_of(&[rotated.secret.as_str()]).await;
     }
 
+    /// An agent whose Reverb is stuck on an earlier revision: app create and destroy checks fail
+    /// (including stale-404 destroys), while a subsequent sync confirms once Reverb catches up.
+    fn stuck_reverb() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| {
+                if kind == action::WEBSOCKET_REGISTRY_APPLY && !params["check"].is_null() {
+                    if params["check"]["present"] == true {
+                        Err("Reverb did not serve app x (Reverb answered 404) within 25s".into())
+                    } else {
+                        Err("Reverb did not drop app x: Reverb did not report revision 4 within 25s"
+                            .into())
+                    }
+                } else {
+                    registry_answer(kind, params)
+                }
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    /// A failed create followed by an unconfirmed destroy must not advance `websocket_nodes.revision`:
+    /// the node stays in `owing()` for catch-up and the failed-create app stays unattachable until
+    /// a confirmed sync runs.
+    #[laravel::test(app = stuck_reverb)]
+    async fn unconfirmed_destroy_keeps_node_owing_and_failed_create_unattachable(app: Application) {
+        let s = state(&app).await;
+        websocket_node(&s, "ws", "10.0.0.7", true).await;
+        let v1 = wdb::version().await.unwrap();
+        wdb::record_node(&wdb::NodeRecord {
+            node: "ws".into(),
+            epoch: v1.epoch.clone(),
+            revision: v1.revision,
+            address: "10.0.0.7".into(),
+            bridge_address: None,
+            certificate: "PEM".into(),
+            applied_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+        // Create chat (rev 2) and temp (rev 3): both fail on the stuck Reverb.
+        for name in ["chat", "temp"] {
+            let done = run(
+                &s,
+                Method::POST,
+                "/api/v1/websocket-apps",
+                Some(json!({"name": name})),
+            )
+            .await;
+            assert_eq!(done["status"], "failed", "{name}: {done}");
+        }
+        // Destroy temp (rev 4): agent refuses stale 404, so ws stays at rev 1 and remains owing.
+        let done = run(&s, Method::DELETE, "/api/v1/websocket-apps/temp", None).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(wdb::node_records().await.unwrap()[0].revision, v1.revision);
+        assert_eq!(wdb::owing().await.unwrap(), ["ws"]);
+
+        let instance = crate::api::instances::tests::instance_on(
+            "ws",
+            "shop",
+            "laravel-app",
+            crate::db::instances::status::ACTIVE,
+        )
+        .await;
+        let uri = format!("/api/v1/instances/{instance}/websocket-apps/chat");
+        let (status, res) = call(&s, Method::PUT, &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "websocket.registry_pending");
+
+        // Catch-up sync confirms rev 4, clears owing(), and allows attaching chat.
+        let op = catch_up_once(&s).await.unwrap().expect("catch-up sync");
+        let done = finished(&s, &op.id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(wdb::owing().await.unwrap().is_empty());
+        let (status, res) = call(&s, Method::PUT, &uri, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    }
+
     /// A create no node served leaves an app no Instance can attach until a node confirms it.
     #[laravel::test(app = failing_create)]
     async fn a_failed_create_is_not_attachable(app: Application) {

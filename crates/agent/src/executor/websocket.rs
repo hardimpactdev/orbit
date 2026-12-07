@@ -8,9 +8,11 @@
 //! The agent writes the snapshot where the node's Caddy serves it as Reverb's registry
 //! endpoint, sends Reverb Orbit's revision hint (`/internal/orbit/registry-changed`) so it pulls
 //! at once, and checks the change over Pusher's HTTP API: a signed request for the app answers
-//! 200 once Reverb serves it, and stops answering 200 once Reverb dropped it. A snapshot of the
-//! same epoch with a lower revision than the node holds is refused (`websocket.registry_superseded`),
-//! so a late resend never rolls the registry back.
+//! 200 once Reverb serves it; when dropping an app (`present: false`), Reverb must both report
+//! serving the snapshot's epoch at that revision or later
+//! ([`crate::observer::websocket_runtime::Runtime::confirms`]) and answer 404 to the signed
+//! request. A snapshot of the same epoch with a lower revision than the node holds is refused
+//! (`websocket.registry_superseded`), so a late resend never rolls the registry back.
 //!
 //! `websocket.registry_apply` also keeps Reverb's listener for Instances (Orbit's `reverb.orbit:8443`): a Caddy site for
 //! the Gateway's host name on [`access::INSTANCE_REVERB_PORT`], bound to the node's private address and, when the node
@@ -188,14 +190,47 @@ fn refuse_superseded(path: &str, snapshot: &Value) -> Result<(), String> {
     }
 }
 
-/// Writes the snapshot, hints Reverb, and waits until `done` holds for Reverb's answers; `done` gets the status of a
-/// request signed with the check's secret and answers what is still missing, or `None`. The registry lock is held
-/// throughout, so another apply neither writes nor checks between this one's write and its check.
+/// Hints Reverb and polls `done` until it returns `None` or `wait` elapses.
+fn poll_applied(
+    port: u16,
+    bearer: &str,
+    hint: &str,
+    wait: Duration,
+    poll: Duration,
+    mut done: impl FnMut() -> Option<String>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        // Reverb may be restarting (a new epoch restarts it); keep hinting until it serves.
+        let _ = http(
+            port,
+            "POST",
+            "/internal/orbit/registry-changed",
+            &[
+                ("Authorization", bearer),
+                ("Content-Type", "application/json"),
+            ],
+            hint,
+        );
+        let last = match done() {
+            None => return Ok(()),
+            Some(missing) => missing,
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("{last} within {}s", wait.as_secs()));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Writes the snapshot, hints Reverb, and waits until `done` holds for Reverb's answers; `done`
+/// answers what is still missing, or `None`. The registry lock is held throughout, so another
+/// apply neither writes nor checks between this one's write and its check.
 fn apply(
     ctx: &Context,
     snapshot: &Value,
-    mut done: impl FnMut(u16) -> Option<String>,
-) -> Result<u16, String> {
+    done: impl FnMut() -> Option<String>,
+) -> Result<(), String> {
     let s = &ctx.roles;
     check_snapshot(snapshot)?;
     let path = websocket::snapshot_path(s);
@@ -209,29 +244,14 @@ fn apply(
     let token = notification_token(&websocket::notification_env(s))?;
     let bearer = format!("Bearer {token}");
     let hint = json!({"epoch": snapshot["epoch"], "revision": snapshot["revision"]}).to_string();
-    let port = s.websocket_port;
-    let deadline = Instant::now() + APPLY_WAIT;
-    loop {
-        // Reverb may be restarting (a new epoch restarts it); keep hinting until it serves.
-        let _ = http(
-            port,
-            "POST",
-            "/internal/orbit/registry-changed",
-            &[
-                ("Authorization", &bearer),
-                ("Content-Type", "application/json"),
-            ],
-            &hint,
-        );
-        let last = match done(0) {
-            None => return Ok(0),
-            Some(missing) => missing,
-        };
-        if Instant::now() >= deadline {
-            return Err(format!("{last} within {}s", APPLY_WAIT.as_secs()));
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    poll_applied(
+        s.websocket_port,
+        &bearer,
+        &hint,
+        APPLY_WAIT,
+        Duration::from_millis(500),
+        done,
+    )
 }
 
 fn answer(result: std::io::Result<u16>) -> Result<u16, String> {
@@ -310,6 +330,59 @@ fn converge_listener(ctx: &Context, listener: &Listener) -> Result<Value, String
     }))
 }
 
+/// Why Reverb has not reported `epoch` at `revision` or later.
+fn revision_pending(
+    runtime: &crate::observer::websocket_runtime::Runtime,
+    revision: i64,
+) -> String {
+    format!(
+        "Reverb did not report revision {revision} (last report: {} at revision {})",
+        runtime.state.as_deref().unwrap_or("none"),
+        runtime.applied_revision.unwrap_or_default()
+    )
+}
+
+/// Checks one poll of `websocket.registry_apply` for an app check (`present: true` or
+/// `present: false`).
+///
+/// For `present: true`, Reverb must answer `200` to the signed Pusher request.
+/// For `present: false`, Reverb must both report serving `epoch` at `revision` or later
+/// ([`crate::observer::websocket_runtime::Runtime::confirms`]) and answer `404` to the signed
+/// request: a `404` from an older revision or any other status (`401`, `403`, `500`, `503`) is
+/// not a confirmation.
+fn check_app_confirmed(
+    present: bool,
+    app_id: &str,
+    epoch: &str,
+    revision: i64,
+    runtime: &crate::observer::websocket_runtime::Runtime,
+    now: chrono::DateTime<chrono::Utc>,
+    status: impl FnOnce() -> Result<u16, String>,
+) -> Result<u16, String> {
+    if present {
+        return match status() {
+            Ok(200) => Ok(200),
+            Ok(code) => Err(format!(
+                "Reverb did not serve app {app_id} (Reverb answered {code})"
+            )),
+            Err(e) => Err(format!("Reverb did not serve app {app_id} ({e})")),
+        };
+    }
+    if !runtime.confirms(epoch, revision, now) {
+        return Err(format!(
+            "Reverb did not drop app {app_id}: {}",
+            revision_pending(runtime, revision)
+        ));
+    }
+    match status() {
+        Ok(404) => Ok(404),
+        Ok(code) => Err(format!(
+            "Reverb did not drop app {app_id} (Reverb answered {code}, expected 404)"
+        )),
+        Err(e) => Err(format!("Reverb did not drop app {app_id} ({e})")),
+    }
+}
+
 pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     let snapshot = &params["snapshot"];
     let check_value = &params["check"];
@@ -318,24 +391,31 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
     if check_value.is_null() {
         return confirm_revision(ctx, snapshot, &listener);
     }
+    check_snapshot(snapshot)?;
+    let epoch = snapshot["epoch"].as_str().unwrap_or_default();
+    let revision = snapshot["revision"].as_i64().unwrap_or_default();
     let check = check_param(check_value)?;
     let present = check_value["present"]
         .as_bool()
         .ok_or("params.check.present must be a boolean")?;
     let port = ctx.roles.websocket_port;
     let mut status = 0;
-    apply(ctx, snapshot, |_| {
-        let want = if present { "serve" } else { "drop" };
-        match answer(signed_status(port, &check, check.secret)) {
-            Ok(code) if (code == 200) == present => {
+    apply(ctx, snapshot, || {
+        let runtime = crate::observer::websocket_runtime::load(&ctx.roles);
+        match check_app_confirmed(
+            present,
+            check.app_id,
+            epoch,
+            revision,
+            &runtime,
+            chrono::Utc::now(),
+            || answer(signed_status(port, &check, check.secret)),
+        ) {
+            Ok(code) => {
                 status = code;
                 None
             }
-            Ok(code) => Some(format!(
-                "Reverb did not {want} app {} (Reverb answered {code})",
-                check.app_id
-            )),
-            Err(e) => Some(format!("Reverb did not {want} app {} ({e})", check.app_id)),
+            Err(missing) => Some(missing),
         }
     })?;
     let listener = converge_listener(ctx, &listener)?;
@@ -354,15 +434,10 @@ fn confirm_revision(ctx: &Context, snapshot: &Value, listener: &Listener) -> Res
     check_snapshot(snapshot)?;
     let epoch = snapshot["epoch"].as_str().unwrap_or_default();
     let revision = snapshot["revision"].as_i64().unwrap_or_default();
-    apply(ctx, snapshot, |_| {
+    apply(ctx, snapshot, || {
         let runtime = crate::observer::websocket_runtime::load(&ctx.roles);
-        (!runtime.confirms(epoch, revision, chrono::Utc::now())).then(|| {
-            format!(
-                "Reverb did not report revision {revision} (last report: {} at revision {})",
-                runtime.state.as_deref().unwrap_or("none"),
-                runtime.applied_revision.unwrap_or_default()
-            )
-        })
+        (!runtime.confirms(epoch, revision, chrono::Utc::now()))
+            .then(|| revision_pending(&runtime, revision))
     })?;
     let listener = converge_listener(ctx, listener)?;
     Ok(json!({
@@ -402,7 +477,7 @@ pub fn app_rotate(ctx: &Context, params: &Value) -> Result<Value, String> {
     }
     let port = ctx.roles.websocket_port;
     let mut statuses = (0, 0);
-    apply(ctx, snapshot, |_| {
+    apply(ctx, snapshot, || {
         let new = match answer(signed_status(port, &check, check.secret)) {
             Ok(code) => code,
             Err(e) => {
@@ -632,5 +707,189 @@ mod tests {
         fs::write(&path, "X=1\n").unwrap();
         assert!(notification_token(path.to_str().unwrap()).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn destroy_requires_confirmed_runtime_revision_and_404() {
+        use crate::observer::websocket_runtime::{REPORT_FRESH_SECS, Runtime};
+        let now = chrono::Utc::now();
+        let serving = |epoch: &str, rev: i64, age_secs: i64| Runtime {
+            epoch: Some(epoch.into()),
+            applied_revision: Some(rev),
+            state: Some("serving".into()),
+            reported_at: Some((now - chrono::TimeDelta::seconds(age_secs)).to_rfc3339()),
+            ..Runtime::default()
+        };
+
+        // Stale-404 destroy: Reverb is still on rev 2, answers 404 for temp-app at rev 5 -> NOT confirmed.
+        let stale = serving("e1", 2, 0);
+        assert!(
+            check_app_confirmed(false, "temp", "e1", 5, &stale, now, || Ok(404)).is_err(),
+            "a 404 from an older revision must not confirm destroy"
+        );
+
+        // Unreported, wrong-epoch, starting, or stale-timestamp runtime -> NOT confirmed even on 404.
+        for (label, rt) in [
+            ("none", Runtime::default()),
+            ("wrong epoch", serving("e0", 5, 0)),
+            ("stale report", serving("e1", 5, REPORT_FRESH_SECS)),
+            (
+                "starting",
+                Runtime {
+                    state: Some("starting".into()),
+                    ..serving("e1", 5, 0)
+                },
+            ),
+        ] {
+            assert!(
+                check_app_confirmed(false, "temp", "e1", 5, &rt, now, || Ok(404)).is_err(),
+                "{label} runtime must not confirm destroy"
+            );
+        }
+
+        // Confirmed runtime at rev 5: any non-404 status (200, 401, 403, 500, 503) or network error is NOT confirmed.
+        let fresh = serving("e1", 5, 0);
+        for code in [200, 401, 403, 500, 503] {
+            assert!(
+                check_app_confirmed(false, "temp", "e1", 5, &fresh, now, || Ok(code)).is_err(),
+                "status {code} must not confirm destroy"
+            );
+        }
+        assert!(
+            check_app_confirmed(false, "temp", "e1", 5, &fresh, now, || Err("down".into()))
+                .is_err()
+        );
+
+        // Confirmed runtime at rev 5 (or newer) + 404 -> confirmed.
+        assert_eq!(
+            check_app_confirmed(false, "temp", "e1", 5, &fresh, now, || Ok(404)),
+            Ok(404)
+        );
+        let newer = serving("e1", 6, 0);
+        assert_eq!(
+            check_app_confirmed(false, "temp", "e1", 5, &newer, now, || Ok(404)),
+            Ok(404)
+        );
+
+        // Create (`present: true`): only 200 confirms; any other status fails.
+        assert_eq!(
+            check_app_confirmed(true, "app", "e1", 4, &stale, now, || Ok(200)),
+            Ok(200)
+        );
+        for code in [401, 403, 404, 500, 503] {
+            assert!(
+                check_app_confirmed(true, "app", "e1", 4, &fresh, now, || Ok(code)).is_err(),
+                "status {code} must not confirm create"
+            );
+        }
+    }
+
+    #[test]
+    fn destroy_poll_rejects_stale_404_until_runtime_confirms_revision() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+
+        use crate::observer::websocket_runtime::{Runtime, state_path};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let code = Arc::new(AtomicU16::new(404));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let code = Arc::clone(&code);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            let status = if buf.starts_with(b"POST ") {
+                                200
+                            } else {
+                                code.load(Ordering::Relaxed)
+                            };
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.websocket_port = port;
+        fs::create_dir_all(&ctx.roles.state).unwrap();
+        let write_runtime = |rev: i64| {
+            let rt = Runtime {
+                epoch: Some("e1".into()),
+                applied_revision: Some(rev),
+                state: Some("serving".into()),
+                reported_at: Some(chrono::Utc::now().to_rfc3339()),
+                ..Runtime::default()
+            };
+            fs::write(state_path(&ctx.roles), serde_json::to_vec(&rt).unwrap()).unwrap();
+        };
+        let check = Check {
+            app_id: "temp1",
+            key: "k1",
+            secret: "s1",
+        };
+        let run_poll = |wait: Duration| -> Result<u16, String> {
+            let mut got = 0;
+            poll_applied(
+                port,
+                "Bearer tok",
+                r#"{"epoch":"e1","revision":5}"#,
+                wait,
+                Duration::from_millis(20),
+                || {
+                    let rt = crate::observer::websocket_runtime::load(&ctx.roles);
+                    match check_app_confirmed(
+                        false,
+                        check.app_id,
+                        "e1",
+                        5,
+                        &rt,
+                        chrono::Utc::now(),
+                        || answer(signed_status(port, &check, check.secret)),
+                    ) {
+                        Ok(c) => {
+                            got = c;
+                            None
+                        }
+                        Err(missing) => Some(missing),
+                    }
+                },
+            )?;
+            Ok(got)
+        };
+
+        // Reverb still on rev 2 returning 404 -> poll times out without confirming rev 5.
+        write_runtime(2);
+        let err = run_poll(Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("Reverb did not report revision 5"), "{err}");
+
+        // Reverb reports rev 5, but returns 503 -> still not confirmed.
+        write_runtime(5);
+        code.store(503, Ordering::Relaxed);
+        let err = run_poll(Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("Reverb answered 503, expected 404"), "{err}");
+
+        // Reverb reports rev 5 and returns 404 -> confirmed.
+        code.store(404, Ordering::Relaxed);
+        assert_eq!(run_poll(Duration::from_millis(200)), Ok(404));
+
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&ctx.roles.state);
     }
 }
