@@ -38,8 +38,8 @@ etc/                  # mode 0700, every file 0600
   gateway.token       # the bearer token (hex, 32 random bytes); source of ORBIT_TOKEN
   app.key             # APP_KEY (base64:, 32 random bytes) for the laravel-rust encrypted columns
 runtime/
-  current -> ed9bcf9
-  ed9bcf9/
+  current -> 0d83c11
+  0d83c11/
     VERSION           # commit, build time, NATS version
     bin/orbit-gateway
     bin/orbit-agent
@@ -58,7 +58,8 @@ Read the token on Beast with `cat ~/omega-standing/etc/gateway.token`; never pri
 read `APP_KEY` yet; it is in the env file so the laravel-rust move (`dev/laravel-rust-move.md`) finds it. Keep `app.key` with every
 backup: encrypted columns cannot be read without it. Never rotate it without re-encrypting.
 
-Current version: `ed9bcf9` (origin/main `ed9bcf922c4dde23b519939d4bce0496078610ab`), built 2026-12-07.
+Current version: `0d83c11` (origin/main `0d83c11`), built and swapped in 2026-12-07 12:08 UTC. `ed9bcf9` and `10230fb` stay in
+`runtime/` for rollback.
 
 ## Update
 
@@ -112,3 +113,44 @@ Gateway log at start:
 INFO async_nats::connector: connected successfully server=4252 max_payload=1048576
 INFO orbit_gateway: orbit-gateway started listen=10.44.0.7:8452 db=/home/nckrtl/omega-standing/data/gateway.db nats=nats://10.44.0.7:4252 subjects=omega
 ```
+
+## Sabre and Shark (2026-12-07 12:26 UTC): prepared, agents stopped
+
+Sabre (`10.44.0.10`) and Shark (`10.44.0.11`) were enrolled at 12:06 to 12:12 UTC, got app-dev and passed the Instance proof
+below. Their agents were then stopped and disabled (`systemctl disable --now orbit-omega-agent.service`), because Omega's NATS
+must require per-node credentials before they join (Recall `orbit-omega-nats-auth`, move step 4). The Gateway still has both
+node records with app-dev `active`; they show offline. Start the agents again only once NATS auth is live (see "When NATS auth
+lands" below).
+
+- Bootstrapped with `swamp workflow run node-bootstrap` from `swamp/` on Beast: `ssh_user` and `login_user` `nckrtl` (the
+  running Orbit's login user there), `ssh_identity_file` Beast's `~/.ssh/id_ed25519`, `name_prefix` `orbit-omega`,
+  `subject_prefix` `omega`, `http_port` 8480, `https_port` 8443, `harden_ssh` false. Root login stays as it was:
+  `prohibit-password`, with the running Orbit's keys in root's `authorized_keys`.
+- Agent unit `orbit-omega-agent.service`; `/etc/orbit-omega/agent.env` has `ORBIT_NAME_PREFIX=orbit-omega`.
+- `/opt/orbit-omega-runtime`: the agent build (`<sha>/bin/orbit-agent`) and app-dev's version
+  (`<php>-<composer>-<agent digest>`, with PHP, Composer and a copy of the agent), `current` on the latter.
+- Incus pool `orbit-omega-instances` on ZFS `orbit-tasks/orbit-omega-instances` (Sabre) and `data/orbit-omega-instances`
+  (Shark); project `orbit-omega-instances`; bridge `orbitomegainst0` (10.253.0.1/24) with ufw rules commented
+  `orbitomegainst0-*`.
+- Proof: a default Instance and a copy were created and destroyed on each node (Projects `enroll-proof-*`, since removed).
+
+To roll a new agent out: `~/omega-standing/bin/stage`, then copy `runtime/<sha>/bin/orbit-agent` to
+`/opt/orbit-omega-runtime/<sha>/bin/` on each node, flip `current` to it, restart `orbit-omega-agent.service`, and at once
+call role add app-dev again: it builds a new app-dev version carrying the new agent and flips `current` back to a folder
+with PHP. Until it does, Instances see no PHP in the runtime folder. Open: let the agent update path build the full version
+itself, so there is no such gap.
+
+### When NATS auth lands
+
+1. The agent reads a credentials file (for example `ORBIT_NATS_CREDENTIALS=/etc/<p>/nats.creds`) and connects with it. Its
+   subscriptions and publishes must fit its permissions: `omega.<node>` orders in, its own receipts, acks and heartbeats out.
+2. node-bootstrap gets an input naming the credentials file on the machine that runs Swamp, a `@swamp/cfgmgmt/copy_file` step
+   that installs it as `/etc/<p>/nats.creds` (root, 0600; Swamp records only its path and SHA-256), the
+   `ORBIT_NATS_CREDENTIALS` line in agent.env, and the file in the restart condition.
+3. The order: the Gateway issues the node's credentials at node add, and node add waits up to `ORBIT_NODE_ADD_TIMEOUT_SECS`
+   (600) for the first heartbeat, so the operator must get the file in that window (or the issue moves before the wait).
+   Sabre and Shark already have Gateway records without credentials: remove and add them again, or give an existing node
+   its credentials.
+4. Stage the new main, run `~/omega-standing/bin/update`, copy the new agent to both nodes (the "To roll a new agent out" steps above, without
+   the restart), run node-bootstrap with the credentials file, then call role add app-dev again on both so `current` gets a
+   PHP version carrying the new agent. Check `GET /api/v1/nodes` (online, app-dev active) and repeat the Instance proof.
