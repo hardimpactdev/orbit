@@ -1,0 +1,246 @@
+---
+title: "Follow an Operation"
+description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect results and error codes, and find unfinished Operations with operation:list."
+---
+
+Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Gateway's schedule, read the final outcome, and list unfinished work if you ever lose track of an ID.
+
+## Before you start
+
+- A running Orbit Gateway (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
+
+<Steps>
+  <Step title="Read the 202 Accepted reply" titleSize="h2">
+    When you call a mutating fleet endpoint—such as [`node:add`](/api/node/add), [`node:role:add`](/api/node/role-add), [`node:remove`](/api/node/remove), or [`instance:create`](/api/instance/create)—the Gateway validates your request first, records the Operation, and returns HTTP `202 Accepted` right away.
+
+    For example, adding a role with [`node:role:add`](/api/node/role-add) (MCP tool: `node-role-add`):
+
+    ```bash
+    curl -sS -i -X POST "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"role": "database"}'
+    ```
+
+    Response (`202 Accepted`):
+
+    ```json
+    {
+      "data": {
+        "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
+        "node": "app-dev",
+        "kind": "node.role_add",
+        "input": {
+          "role": "database"
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:05:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+    ```
+
+    Save two fields from `data`:
+    - `id`: the Operation UUID you will pass to `operation:show`.
+    - `poll_after_seconds`: how many seconds to wait before checking again.
+
+    Closing the HTTP connection never cancels the Operation. The Gateway finishes the work in the background and saves the outcome.
+  </Step>
+
+  <Step title="Wait poll_after_seconds and poll operation:show" titleSize="h2">
+    Sleep for `poll_after_seconds` (2 seconds while `running`), then call [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID.
+
+    ```bash
+    curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    Repeat the wait-and-poll cycle while `data.status` is `"running"`. Always honor `data.poll_after_seconds` from the latest response instead of polling in a tight loop.
+
+    ```bash
+    OP_ID="4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04"
+    while true; do
+      RESP=$(curl -sS "https://gateway.orbit/api/v1/operations/$OP_ID" \
+        -H "Authorization: Bearer $ORBIT_TOKEN")
+      STATUS=$(printf '%s' "$RESP" | jq -r '.data.status')
+      WAIT=$(printf '%s' "$RESP" | jq -r '.data.poll_after_seconds // 0')
+      if [ "$STATUS" != "running" ]; then
+        printf '%s\n' "$RESP"
+        break
+      fi
+      sleep "$WAIT"
+    done
+    ```
+  </Step>
+
+  <Step title="Check the end state" titleSize="h2">
+    Every Operation stays in `running` until it reaches one of two end states:
+
+    | Status | `finished_at` | `poll_after_seconds` | What to do |
+    | --- | --- | --- | --- |
+    | `running` | `null` | `2` | Wait `poll_after_seconds` and call `operation:show` again. |
+    | `succeeded` | UTC timestamp | `null` | Stop polling and read `data.result`. |
+    | `failed` | UTC timestamp | `null` | Stop polling and read `data.error`. |
+
+    Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
+
+    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record: `node.add` Operations resume waiting up to their original deadline, and other interrupted Operations end as `failed` so nothing stays stuck in `running`.
+  </Step>
+
+  <Step title="Read result on success" titleSize="h2">
+    When `status` is `succeeded`, `data.result` holds structured JSON output specific to the Operation `kind` (or `null` if the action produces no payload).
+
+    Example `node.add` success:
+
+    ```json
+    {
+      "data": {
+        "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+        "node": "app-dev",
+        "kind": "node.add",
+        "input": {
+          "name": "app-dev",
+          "host": "10.0.0.2",
+          "roles": ["app-dev"]
+        },
+        "status": "succeeded",
+        "result": {
+          "version": "0.1.0",
+          "roles_added": ["app-dev"]
+        },
+        "error": null,
+        "created_at": "2026-12-07T09:00:00Z",
+        "finished_at": "2026-12-07T09:00:08Z",
+        "poll_after_seconds": null
+      }
+    }
+    ```
+
+    Example `node.role_add` success:
+
+    ```json
+    {
+      "data": {
+        "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
+        "node": "app-dev",
+        "kind": "node.role_add",
+        "input": {
+          "role": "database"
+        },
+        "status": "succeeded",
+        "result": {
+          "role": "database",
+          "installed": true,
+          "changed": 3,
+          "steps": [
+            { "name": "install-docker", "changed": true }
+          ]
+        },
+        "error": null,
+        "created_at": "2026-12-07T09:05:00Z",
+        "finished_at": "2026-12-07T09:05:24Z",
+        "poll_after_seconds": null
+      }
+    }
+    ```
+  </Step>
+
+  <Step title="Read errors and error codes" titleSize="h2">
+    Errors appear in two places depending on whether the request failed before admission or during execution.
+
+    **Execution failure (`200 OK` from `operation:show` with `status: "failed"`):** The Gateway admitted the Operation, then the node or timeout reported an error. Read `data.error`:
+
+    ```json
+    {
+      "data": {
+        "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
+        "node": "app-dev",
+        "kind": "node.role_add",
+        "input": {
+          "role": "database"
+        },
+        "status": "failed",
+        "result": null,
+        "error": "role database: node app-dev is offline",
+        "created_at": "2026-12-07T09:05:00Z",
+        "finished_at": "2026-12-07T09:05:01Z",
+        "poll_after_seconds": null
+      }
+    }
+    ```
+
+    **Request or polling error (HTTP `4xx` or `5xx`):** The Gateway rejected the call and returned the standard error envelope with `error.code` and `error.message`:
+
+    ```json
+    {
+      "error": {
+        "code": "role.busy",
+        "message": "role database on node app-dev is pending"
+      }
+    }
+    ```
+
+    Common error codes:
+
+    | Status | Code | Meaning |
+    | --- | --- | --- |
+    | `401` | `unauthorized` | Missing or invalid bearer token. |
+    | `404` | `not_found` | Resource does not exist, or the Operation UUID is invalid. |
+    | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `role.exists`, or `role.busy`). |
+    | `422` | `validation_failed` | Invalid field, filter, limit, or cursor. |
+    | `500` | `internal` | Internal Gateway error. |
+
+    Fix the underlying cause before retrying rather than sending duplicate requests.
+  </Step>
+
+  <Step title="Find unfinished Operations with operation:list" titleSize="h2">
+    If a session disconnects or a coding agent loses an Operation ID, list all running Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
+
+    ```bash
+    curl -sS "https://gateway.orbit/api/v1/operations?status=running" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    Response (`200 OK`, newest first):
+
+    ```json
+    {
+      "data": [
+        {
+          "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
+          "node": "app-dev",
+          "kind": "node.role_add",
+          "input": {
+            "role": "database"
+          },
+          "status": "running",
+          "result": null,
+          "error": null,
+          "created_at": "2026-12-07T09:05:00Z",
+          "finished_at": null,
+          "poll_after_seconds": 2
+        }
+      ],
+      "meta": {
+        "next_cursor": null
+      }
+    }
+    ```
+
+    Narrow the list with optional query parameters:
+
+    - `status`: `running`, `succeeded`, or `failed`.
+    - `node`: show Operations for one node (for example `node=app-dev`).
+    - `kind`: filter to one Operation kind (for example `kind=node.add`).
+    - `limit` (1 to 200, default 50) and `cursor`: pass `meta.next_cursor` as `cursor` to read the next page until `meta.next_cursor` is `null`.
+  </Step>
+</Steps>
+
+## Next steps
+
+- Put this loop to use in [Add a node](/guides/add-a-node) and [First project and instance](/guides/first-project-and-instance).
+- Read [Operations](/concepts/operations) for the full Operation lifecycle and list of Operation kinds.
+- Review envelopes and error conventions in [Using the API](/api/overview).

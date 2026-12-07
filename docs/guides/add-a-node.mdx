@@ -1,0 +1,250 @@
+---
+title: "Add a node"
+description: "Prepare a Linux machine, register it with the Gateway, follow its enrollment Operation, verify liveness, and manage its roles."
+---
+
+Enrolling a Linux machine adds it to your Orbit fleet so the Gateway can assign roles and run workloads on it. You prepare the machine once over SSH so `orbit-agent` connects to your fleet, then register the node and manage its roles through the Gateway API or MCP server.
+
+## Before you start
+
+- A running Orbit Gateway reachable at a URL (examples below use `https://gateway.orbit`) and your bearer token exported as `ORBIT_TOKEN`, or a coding agent connected to Orbit's MCP server.
+- A Linux machine reachable over SSH (as `root` on a new machine, or as an existing sudo user).
+- The `orbit-agent` binary installed in `/opt/orbit-runtime/<version>/bin/orbit-agent` on the machine, with `/opt/orbit-runtime/current` symlinked to `<version>`.
+- An SSH key pair: the private key on the machine running Swamp, and the matching public key line ready for the `orbit` login user.
+
+<Steps>
+  <Step title="Prepare the machine with node-bootstrap" titleSize="h2">
+    Run the `node-bootstrap` Swamp workflow from the `swamp/` directory to prepare the Linux machine and start `orbit-agent`.
+
+    Write the node's bootstrap inputs to a JSON file and pass it to Swamp:
+
+    ```bash
+    cat > /tmp/app-dev.json <<'EOF'
+    {
+      "host": "10.0.0.2",
+      "ssh_identity_file": "/home/me/.ssh/id_ed25519",
+      "public_key": "ssh-ed25519 AAAA... orbit",
+      "node": "app-dev",
+      "nats_url": "nats://10.0.0.1:4222"
+    }
+    EOF
+    swamp workflow run node-bootstrap --stdin < /tmp/app-dev.json
+    ```
+
+    What `node-bootstrap` does on the machine:
+
+    1. Connects as `ssh_user` (defaults to `root` on a new machine; pass `"ssh_user": "orbit"` on later runs).
+    2. Creates the `orbit` login user, installs `public_key` into its `authorized_keys`, grants validated passwordless sudo (`/etc/sudoers.d/orbit-orbit`), and verifies key login plus `sudo -n true`.
+    3. Confirms `/opt/orbit-runtime/current/bin/orbit-agent` exists, writes `/etc/orbit/agent.env` with mode `0600`, and enables and starts `orbit-agent.service`.
+    4. Checks that `orbit-agent.service` stays active without crashing.
+    5. Disables root SSH login (`/etc/ssh/sshd_config.d/01-orbit.conf`) only after the `orbit` login check passes and `sshd -t` / `sshd -T` confirm key login still works. If any check fails, it restores the previous SSH state and stops.
+
+    Every step is idempotent. Once `orbit-agent` is running, it publishes heartbeats every 5 seconds. The Gateway ignores heartbeats from unregistered nodes until you register the machine in the next step.
+  </Step>
+
+  <Step title="Register the node with initial roles" titleSize="h2">
+    Register the machine in the Gateway with [`node:add`](/api/node/add) (MCP tool: `node-add`). Pass the same node `name` used during bootstrap, its `host`, and the initial `roles` you want applied.
+
+    Available roles are `gateway`, `app-dev`, `app-prod`, `database`, and `websocket`. See [Nodes and roles](/concepts/nodes-and-roles#roles) for what each role owns.
+
+    ```bash
+    curl -sS -X POST "https://gateway.orbit/api/v1/nodes" \
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "name": "app-dev",
+        "host": "10.0.0.2",
+        "roles": ["app-dev"]
+      }'
+    ```
+
+    The Gateway records the node with each requested role set to `pending`, starts a `node.add` Operation, and returns HTTP `202 Accepted`:
+
+    ```json
+    {
+      "data": {
+        "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+        "node": "app-dev",
+        "kind": "node.add",
+        "input": {
+          "name": "app-dev",
+          "host": "10.0.0.2",
+          "roles": ["app-dev"]
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:00:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+    ```
+
+    Save `data.id`. While `node.add` runs, the Gateway waits for the node's first heartbeat (up to 600 seconds by default), then applies each initial role on the node.
+  </Step>
+
+  <Step title="Follow the node.add Operation" titleSize="h2">
+    Wait `poll_after_seconds` (2 seconds), then poll [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID until `status` is `succeeded` or `failed`.
+
+    ```bash
+    curl -sS "https://gateway.orbit/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    When the node checks in and its roles finish applying, `status` becomes `succeeded`, `poll_after_seconds` becomes `null`, and `result` reports the agent version and added roles:
+
+    ```json
+    {
+      "data": {
+        "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+        "node": "app-dev",
+        "kind": "node.add",
+        "input": {
+          "name": "app-dev",
+          "host": "10.0.0.2",
+          "roles": ["app-dev"]
+        },
+        "status": "succeeded",
+        "result": {
+          "version": "0.1.0",
+          "roles_added": ["app-dev"]
+        },
+        "error": null,
+        "created_at": "2026-12-07T09:00:00Z",
+        "finished_at": "2026-12-07T09:00:08Z",
+        "poll_after_seconds": null
+      }
+    }
+    ```
+
+    If `status` is `failed`, read `data.error` for the reason (for example, no heartbeat arrived within 600 seconds). See [Follow an Operation](/guides/follow-an-operation) for the complete polling and error-handling flow.
+  </Step>
+
+  <Step title="Check the node" titleSize="h2">
+    Inspect the enrolled node with [`node:show`](/api/node/show) (MCP tool: `node-show`) to confirm it is online and its roles are active.
+
+    ```bash
+    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    Response (`200 OK`):
+
+    ```json
+    {
+      "data": {
+        "name": "app-dev",
+        "host": "10.0.0.2",
+        "roles": [
+          {
+            "role": "app-dev",
+            "status": "active",
+            "created_at": "2026-12-07T09:00:00Z"
+          }
+        ],
+        "online": true,
+        "last_seen": "2026-12-07T09:00:10Z",
+        "version": "0.1.0",
+        "created_at": "2026-12-07T09:00:00Z"
+      }
+    }
+    ```
+
+    Confirm that `online` is `true` (last heartbeat arrived within 15 seconds) and every requested role reports `"status": "active"`.
+  </Step>
+
+  <Step title="Add or remove roles later" titleSize="h2">
+    You can change a node's roles at any time while it is online.
+
+    To add a role, call [`node:role:add`](/api/node/role-add) (MCP tool: `node-role-add`):
+
+    ```bash
+    curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"role": "database"}'
+    ```
+
+    This returns HTTP `202 Accepted` with a `node.role_add` Operation:
+
+    ```json
+    {
+      "data": {
+        "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
+        "node": "app-dev",
+        "kind": "node.role_add",
+        "input": {
+          "role": "database"
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:05:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+    ```
+
+    Poll `operation:show` until it finishes. If applying a role fails, its status becomes `failed` and you can retry by calling `node:role:add` again.
+
+    To remove an `active` or `failed` role, call [`node:role:remove`](/api/node/role-remove) (MCP tool: `node-role-remove`), which returns a `node.role_remove` Operation:
+
+    ```bash
+    curl -sS -X DELETE "https://gateway.orbit/api/v1/nodes/app-dev/roles/database" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+
+    To list only a node's current roles and statuses without starting an Operation, call [`node:role:list`](/api/node/role-list) (MCP tool: `node-role-list`):
+
+    ```bash
+    curl -sS "https://gateway.orbit/api/v1/nodes/app-dev/roles" \
+      -H "Authorization: Bearer $ORBIT_TOKEN"
+    ```
+  </Step>
+
+  <Step title="Converge node state" titleSize="h2">
+    <Note>
+      [`node:converge`](/api/node/converge) is still being built.
+    </Note>
+
+    When you want to re-apply a node's base setup and assigned roles so the machine matches expected state, call [`node:converge`](/api/node/converge) (MCP tool: `node-converge`).
+
+    ```bash
+    curl -sS -X POST "https://gateway.orbit/api/v1/nodes/app-dev/converge" \
+      -H "Authorization: Bearer $ORBIT_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{}'
+    ```
+
+    Pass an empty body to converge the whole node, `{"base": true}` for Orbit-owned base files only, `{"roles": ["app-dev"]}` to limit convergence to specific assigned roles, or add `"full": true` to run every phase even when inputs have not changed.
+
+    Response (`202 Accepted`):
+
+    ```json
+    {
+      "data": {
+        "id": "b1c9d3e4-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+        "node": "app-dev",
+        "kind": "node.converge",
+        "input": {},
+        "status": "running",
+        "result": null,
+        "error": null,
+        "created_at": "2026-12-07T09:10:00Z",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+    ```
+
+    Poll `operation:show` until `status` is `succeeded` or `failed`.
+  </Step>
+</Steps>
+
+## Next steps
+
+- Put your new `app-dev` node to work in [First project and instance](/guides/first-project-and-instance).
+- Learn how to handle polling, errors, and unfinished jobs in [Follow an Operation](/guides/follow-an-operation).
+- Read [Nodes and roles](/concepts/nodes-and-roles) for role lifecycle rules and node removal.

@@ -76,6 +76,14 @@
               "concepts/websockets",
               "concepts/operations"
             ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/add-a-node",
+              "guides/first-project-and-instance",
+              "guides/follow-an-operation"
+            ]
           }
         ]
       },
