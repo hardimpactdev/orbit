@@ -328,18 +328,33 @@ async fn server_create_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {slug} has no admin password"))?;
-    let params = json!({"driver": server.driver, "tag": server.tag, "port": server.port,
+    let lan_ip = db::get_node(&node)
+        .await
+        .map_err(db_err)?
+        .and_then(|n| n.lan_ip);
+    let mut params = json!({"driver": server.driver, "tag": server.tag, "port": server.port,
         "address": address, "password": password.as_str()});
+    if let Some(lan) = &lan_ip {
+        params["lan_address"] = json!(lan);
+    }
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
     match &res {
         Ok(out) => {
             let address = out["addresses"][0].as_str().unwrap_or_default();
-            ddb::set_server_active(server.id, address, out["bridge_address"].as_str(), now).await
+            ddb::set_server_active(server.id, address, out["bridge_address"].as_str(), now)
+                .await
+                .map_err(db_err)?;
+            ddb::set_server_lan_address(server.id, out["lan_address"].as_str(), now)
+                .await
+                .map_err(db_err)?;
         }
-        Err(_) => ddb::set_server_status(server.id, "failed", None, now).await,
+        Err(_) => {
+            ddb::set_server_status(server.id, "failed", None, now)
+                .await
+                .map_err(db_err)?;
+        }
     }
-    .map_err(db_err)?;
     res
 }
 
@@ -411,6 +426,14 @@ async fn server_update(
 /// Orbit's `database:server:destroy`: removes an unused server's container; its data volume stays on the node.
 async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let server = find_server(&slug).await?;
+    if server.adopted {
+        return Err(ApiError::conflict(
+            "database.server_adopted",
+            format!(
+                "database server {slug} was adopted in place; roll back the node's data adoption to forget it without stopping the server"
+            ),
+        ));
+    }
     database_node(&server.node).await?;
     let previous = ddb::begin_server_removal(server.id, Utc::now())
         .await?
@@ -585,8 +608,12 @@ async fn create(
 /// The owner's password comes from the database's encrypted column.
 async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
     let d = load(&slug).await?;
-    let params = json!({"database": d.database, "username": d.username,
+    let server = ddb::get_server_by_id(d.server_id).await.map_err(db_err)?;
+    let mut params = json!({"database": d.database, "username": d.username,
         "password": d.password.as_str(), "locale": d.locale});
+    if let Some(container) = server.as_ref().and_then(|s| s.container_name.as_deref()) {
+        params["container"] = json!(container);
+    }
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
     ddb::set_database_status(d.id, status, Utc::now())
@@ -738,7 +765,19 @@ async fn settled(_state: &AppState, d: &Database) -> ApiResult<Server> {
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
-    database_node(&server.node).await?;
+    if server.adopted {
+        let n = db::get_node(&server.node)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node {} not found", server.node)))?;
+        if !is_online(n.last_seen, Utc::now()) {
+            return Err(ApiError::conflict(
+                "database.node_offline",
+                format!("node {} is offline", server.node),
+            ));
+        }
+    } else {
+        database_node(&server.node).await?;
+    }
     Ok(server)
 }
 
@@ -778,7 +817,11 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 /// On failure the database gets back the status it had before.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
-    let params = json!({"database": d.database, "users": logins(&d).await.map_err(db_err)?});
+    let server = ddb::get_server_by_id(d.server_id).await.map_err(db_err)?;
+    let mut params = json!({"database": d.database, "users": logins(&d).await.map_err(db_err)?});
+    if let Some(container) = server.as_ref().and_then(|s| s.container_name.as_deref()) {
+        params["container"] = json!(container);
+    }
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
     match &res {
         Ok(_) => ddb::delete_database(d.id).await,

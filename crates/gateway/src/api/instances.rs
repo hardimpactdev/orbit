@@ -12,6 +12,7 @@ mod deployment_source;
 mod deployments;
 mod environment;
 mod logs;
+pub(crate) mod node_services;
 pub(crate) mod power;
 mod production;
 mod rename;
@@ -65,6 +66,7 @@ pub fn routes(route: &mut Router) {
     setup_steps::routes(route);
     teardown_steps::routes(route);
     attachments::routes(route);
+    node_services::routes(route);
     power::routes(route);
     transfer::routes(route);
     rename::routes(route);

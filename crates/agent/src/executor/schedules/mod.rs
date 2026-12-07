@@ -20,6 +20,7 @@
 //! every Schedule of a seed from its copy.
 
 mod guest;
+pub mod host;
 pub mod runs;
 pub mod spec;
 
@@ -587,9 +588,12 @@ pub struct Definition {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateParams {
-    instance_id: u64,
+    #[serde(default)]
+    instance_id: Option<u64>,
     schedule_id: String,
     working_directory: String,
+    #[serde(default)]
+    user: Option<String>,
     calendar: String,
     command: String,
     timeout_seconds: u32,
@@ -599,14 +603,16 @@ struct CreateParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TargetParams {
-    instance_id: u64,
+    #[serde(default)]
+    instance_id: Option<u64>,
     schedule_id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DestroyParams {
-    instance_id: u64,
+    #[serde(default)]
+    instance_id: Option<u64>,
     schedule_id: String,
     /// Remove the Schedule while a run is active (the Instance goes too).
     #[serde(default)]
@@ -616,7 +622,8 @@ struct DestroyParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LogsParams {
-    instance_id: u64,
+    #[serde(default)]
+    instance_id: Option<u64>,
     schedule_id: String,
     lines: u32,
 }
@@ -690,27 +697,63 @@ fn create<G: Guest>(t: &mut Target<G>, path: &str, d: &Definition) -> Result<Val
 /// Params [`CreateParams`]. Answers `{service, timer, enabled, active}`.
 pub fn create_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: CreateParams = parse(params)?;
-    let d = Definition {
-        schedule_id: p.schedule_id,
-        working_directory: p.working_directory,
-        calendar: p.calendar,
-        command: p.command,
-        timeout_seconds: p.timeout_seconds,
-        desired: p.desired,
-    };
-    let mut t = container(ctx, p.instance_id)?;
-    create(&mut t, &container_path(ctx), &d).map_err(|e| e.to_string())
+    match p.instance_id {
+        Some(iid) => {
+            let d = Definition {
+                schedule_id: p.schedule_id,
+                working_directory: p.working_directory,
+                calendar: p.calendar,
+                command: p.command,
+                timeout_seconds: p.timeout_seconds,
+                desired: p.desired,
+            };
+            let mut t = container(ctx, iid)?;
+            create(&mut t, &container_path(ctx), &d).map_err(|e| e.to_string())
+        }
+        None => {
+            let mut t = host::target(ctx);
+            let intent = host::intent(
+                ctx,
+                &host::HostSchedule {
+                    schedule_id: &p.schedule_id,
+                    working_directory: &p.working_directory,
+                    user: p.user.as_deref(),
+                    calendar: &p.calendar,
+                    command: &p.command,
+                    timeout_seconds: p.timeout_seconds,
+                    desired: p.desired,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            t.install(&intent).map_err(|e| e.to_string())?;
+            let paths = t.paths(&p.schedule_id).map_err(|e| e.to_string())?;
+            Ok(timer_state(&mut t, &paths))
+        }
+    }
 }
 
 fn set_enabled_action(ctx: &Context, params: &Value, enabled: bool) -> Result<Value, String> {
     let p: TargetParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
-    let run = |t: &mut Target<Container>| -> Result<Value, ScheduleError> {
-        t.set_enabled(&p.schedule_id, enabled)?;
-        let paths = t.paths(&p.schedule_id)?;
-        Ok(timer_state(t, &paths))
-    };
-    run(&mut t).map_err(|e| e.to_string())
+    match p.instance_id {
+        Some(iid) => {
+            let mut t = container(ctx, iid)?;
+            t.set_enabled(&p.schedule_id, enabled)
+                .and_then(|()| {
+                    let paths = t.paths(&p.schedule_id)?;
+                    Ok(timer_state(&mut t, &paths))
+                })
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let mut t = host::target(ctx);
+            t.set_enabled(&p.schedule_id, enabled)
+                .and_then(|()| {
+                    let paths = t.paths(&p.schedule_id)?;
+                    Ok(timer_state(&mut t, &paths))
+                })
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Params [`TargetParams`]. Enables and starts the timer. Answers `{service, timer, enabled, active}`.
@@ -726,30 +769,75 @@ pub fn disable_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// Params [`TargetParams`]. Starts one run now. Answers `{service}`.
 pub fn run_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: TargetParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
-    t.run(&p.schedule_id, APP_USER)
-        .and_then(|()| t.paths(&p.schedule_id))
-        .map(|paths| json!({"service": paths.service_unit}))
-        .map_err(|e| e.to_string())
+    match p.instance_id {
+        Some(iid) => {
+            let mut t = container(ctx, iid)?;
+            t.run(&p.schedule_id, APP_USER)
+                .and_then(|()| t.paths(&p.schedule_id))
+                .map(|paths| json!({"service": paths.service_unit}))
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let mut t = host::target(ctx);
+            let paths = t.paths(&p.schedule_id).map_err(|e| e.to_string())?;
+            let script = t
+                .guest
+                .read(&paths.script)
+                .map_err(|_| ScheduleError::NotFound {}.to_string())?;
+            let (context, _) =
+                spec::execution(&script, &p.schedule_id).map_err(|e| e.to_string())?;
+            t.run(&p.schedule_id, &context.group)
+                .map(|()| json!({"service": paths.service_unit}))
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Params [`DestroyParams`]. Answers `{removed}`: whether the Schedule had files.
 pub fn destroy_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: DestroyParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
-    t.remove(&p.schedule_id, APP_USER, p.cascade)
-        .map(|removed| json!({"removed": removed}))
-        .map_err(|e| e.to_string())
+    match p.instance_id {
+        Some(iid) => {
+            let mut t = container(ctx, iid)?;
+            t.remove(&p.schedule_id, APP_USER, p.cascade)
+                .map(|removed| json!({"removed": removed}))
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let mut t = host::target(ctx);
+            let paths = t.paths(&p.schedule_id).map_err(|e| e.to_string())?;
+            let group = t
+                .guest
+                .read(&paths.script)
+                .ok()
+                .and_then(|s| spec::execution(&s, &p.schedule_id).ok())
+                .map(|(c, _)| c.group)
+                .unwrap_or_else(|| ctx.roles.user().to_owned());
+            t.remove(&p.schedule_id, &group, p.cascade)
+                .map(|removed| json!({"removed": removed}))
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Params [`LogsParams`]. Answers `{unit, output, truncated}`: the newest `lines` entries, newest first, at
 /// most [`MAX_LOG_BYTES`]; `truncated` when a limit left out older entries.
 pub fn logs_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: LogsParams = parse(params)?;
-    let mut t = container(ctx, p.instance_id)?;
-    t.logs(&p.schedule_id, p.lines)
-        .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
-        .map_err(|e| e.to_string())
+    match p.instance_id {
+        Some(iid) => {
+            let mut t = container(ctx, iid)?;
+            t.logs(&p.schedule_id, p.lines)
+                .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let mut t = host::target(ctx);
+            t.logs(&p.schedule_id, p.lines)
+                .map(|l| json!({"unit": l.unit, "output": l.output, "truncated": l.truncated}))
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn install_definitions<G: Guest>(

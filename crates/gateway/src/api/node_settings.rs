@@ -76,10 +76,13 @@ async fn update(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let current = find_node(&node).await?;
-    let body = object(&body, &["name", "platform", "wireguard_public_key"])?;
+    let body = object(
+        &body,
+        &["name", "platform", "wireguard_public_key", "lan_ip"],
+    )?;
     if body.is_empty() {
         return Err(ApiError::validation(
-            "The request body must contain at least one of name, platform, or wireguard_public_key.",
+            "The request body must contain at least one of name, platform, wireguard_public_key, or lan_ip.",
         ));
     }
     // A value equal to the stored one is no change.
@@ -87,6 +90,28 @@ async fn update(
     let platform = string(&body, "platform")?.filter(|p| *p != current.platform);
     let key = string(&body, "wireguard_public_key")?
         .filter(|k| current.wireguard_public_key.as_deref() != Some(*k));
+    let lan_ip_change: Option<Option<String>> = match body.get("lan_ip") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(Value::String(s)) => {
+            let parsed: std::net::Ipv4Addr = s
+                .trim()
+                .parse()
+                .ok()
+                .filter(std::net::Ipv4Addr::is_private)
+                .ok_or_else(|| {
+                    ApiError::validation("The lan_ip field must be a private IPv4 address.")
+                })?;
+            Some(Some(parsed.to_string()))
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                "The lan_ip field must be a private IPv4 address string or null.",
+            ));
+        }
+    }
+    .filter(|next| *next != current.lan_ip);
     if let Some(n) = name
         && !valid_name(n)
     {
@@ -177,7 +202,8 @@ async fn update(
         }
         None => None,
     };
-    let unchanged = name.is_none() && platform.is_none() && key.is_none();
+    let unchanged =
+        name.is_none() && platform.is_none() && key.is_none() && lan_ip_change.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if let Some(p) = platform {
@@ -185,6 +211,9 @@ async fn update(
         }
         if let Some(k) = key {
             sdb::set_wireguard_key(&current.name, k).await?;
+        }
+        if let Some(lan) = &lan_ip_change {
+            sdb::set_lan_ip(&current.name, lan.as_deref()).await?;
         }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;

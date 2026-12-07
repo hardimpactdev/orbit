@@ -26,7 +26,8 @@ mod tests;
 
 pub use api::NodeSystem;
 pub use container::{
-    container_ensure, container_names, container_read, container_restart, Container,
+    container_ensure, container_inspect_adopted, container_list_all, container_names,
+    container_read, container_restart, AdoptedContainer, AdoptedMount, Container, PublishedPort,
 };
 pub use create::{update as container_update, Held, Update};
 pub use image::image_ensure;

@@ -64,6 +64,7 @@ pub(super) fn view(
         "seal_key": n.seal_key,
         "platform": n.platform,
         "wireguard_public_key": n.wireguard_public_key,
+        "lan_ip": n.lan_ip,
     });
     if detail {
         out["drift"] = json!({
@@ -133,6 +134,9 @@ struct AddBody {
     https_port: u16,
     #[serde(default = "default_harden_ssh")]
     harden_ssh: bool,
+    /// Optional private IPv4 LAN address for same-data-centre traffic.
+    #[serde(default)]
+    lan_ip: Option<String>,
     /// The HTTP proxy the node's Instance containers use: `http://<host>:<port>`.
     #[serde(default)]
     instance_proxy: Option<String>,
@@ -217,6 +221,22 @@ async fn add(
             "http_port and https_port must be two different ports",
         ));
     }
+    let lan_ip = match body
+        .lan_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(ip) => match ip.parse::<std::net::Ipv4Addr>() {
+            Ok(parsed) if parsed.is_private() => Some(parsed.to_string()),
+            _ => {
+                return Err(ApiError::validation(
+                    "lan_ip must be a private IPv4 address",
+                ));
+            }
+        },
+    };
     if let Some(proxy) = &body.instance_proxy
         && !valid_proxy(proxy)
     {
@@ -237,6 +257,9 @@ async fn add(
             "node.exists",
             format!("node {} already exists", body.name),
         ));
+    }
+    if let Some(lan) = &lan_ip {
+        db::node_settings::set_lan_ip(&body.name, Some(lan)).await?;
     }
     let deadline = now + state.node_add_timeout;
     let target = Target {

@@ -35,6 +35,7 @@ pub const MAX_COMMAND_BYTES: usize = 4096;
 pub const DEFAULT_LOG_LINES: u32 = 100;
 pub const MAX_LOG_LINES: u32 = 1000;
 const INSTANCE: &str = "instance";
+const NODE: &str = "node";
 
 pub fn routes(route: &mut Router) {
     route.get("/schedules", list);
@@ -72,6 +73,57 @@ fn looks_like_cron(calendar: &str) -> bool {
             f.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"*/,-?#".contains(&b))
         })
+}
+
+/// Converts a 5-field cron expression (`min hour dom month dow`) into a systemd `OnCalendar` string when possible.
+/// Used by in-place adoption so existing Orbit cron schedules become systemd timers.
+pub fn cron_to_systemd(calendar: &str) -> Option<String> {
+    let fields: Vec<&str> = calendar.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let [min, hour, dom, month, dow] = [fields[0], fields[1], fields[2], fields[3], fields[4]];
+    let conv_part = |s: &str, max: u32, pad: bool| -> Option<String> {
+        if s == "*" {
+            return Some("*".into());
+        }
+        if let Some(step) = s.strip_prefix("*/") {
+            let n: u32 = step.parse().ok()?;
+            if n == 0 || n > max {
+                return None;
+            }
+            return Some(format!("0/{n}"));
+        }
+        let n: u32 = s.parse().ok()?;
+        if n > max {
+            return None;
+        }
+        Some(if pad {
+            format!("{n:02}")
+        } else {
+            n.to_string()
+        })
+    };
+    let m = conv_part(min, 59, true)?;
+    let h = conv_part(hour, 23, true)?;
+    let d = conv_part(dom, 31, true)?;
+    let mo = conv_part(month, 12, true)?;
+    let prefix = if dow == "*" {
+        String::new()
+    } else {
+        let day = match dow {
+            "0" | "7" => "Sun",
+            "1" => "Mon",
+            "2" => "Tue",
+            "3" => "Wed",
+            "4" => "Thu",
+            "5" => "Fri",
+            "6" => "Sat",
+            _ => return None,
+        };
+        format!("{day} ")
+    };
+    Some(format!("{prefix}*-{mo}-{d} {h}:{m}:00"))
 }
 
 /// Orbit's `ScheduleSpecificationValidator`, plus the refusal of cron expressions. Answers the code and message of the
@@ -119,11 +171,16 @@ pub fn check_spec(
 }
 
 /// The Schedule as the API shows it; `with_command: false` leaves the command out (lists), as Orbit's `ScheduleData`.
-fn view(s: &Schedule, with_command: bool) -> Value {
+pub(crate) fn view(s: &Schedule, with_command: bool) -> Value {
+    let (target_type, target_id) = match (s.instance_id, &s.node) {
+        (Some(iid), _) => (INSTANCE, json!(iid)),
+        (None, Some(node)) => (NODE, json!(node)),
+        (None, None) => (INSTANCE, Value::Null),
+    };
     let mut v = json!({
         "id": s.id,
-        "target_type": INSTANCE,
-        "target_id": s.instance_id,
+        "target_type": target_type,
+        "target_id": target_id,
         "project_schedule_id": s.project_schedule_id,
         "name": s.name,
         "calendar": s.calendar,
@@ -132,6 +189,9 @@ fn view(s: &Schedule, with_command: bool) -> Value {
         "status": s.status,
         "failed_step": s.failed_step,
         "error_code": s.error_code,
+        "working_directory": s.working_directory,
+        "user": s.user,
+        "replaced_timer": s.replaced_timer,
         "last_run_at": s.last_run.last_run_at,
         "last_run_status": s.last_run.last_run_status,
         "last_run_exit_code": s.last_run.last_run_exit_code,
@@ -168,7 +228,7 @@ fn busy(s: &Schedule) -> ApiError {
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     target_type: Option<String>,
-    target_id: Option<i64>,
+    target_id: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
@@ -177,12 +237,28 @@ struct ListQuery {
 async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     let Query(q) = query?;
     let limit = page_limit(q.limit)?;
-    if q.target_type.as_deref().is_some_and(|t| t != INSTANCE) {
-        return Err(invalid(
-            "schedule.target_invalid",
-            "The Schedule target is invalid.",
-        ));
-    }
+    let (instance_id, node) = match (q.target_type.as_deref(), q.target_id.as_deref()) {
+        (None, None) => (None, None),
+        (None | Some(INSTANCE), Some(raw)) => {
+            let id = raw
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| {
+                    invalid("schedule.target_invalid", "The Schedule target is invalid.")
+                })?;
+            (Some(id), None)
+        }
+        (Some(INSTANCE), None) => (None, None),
+        (Some(NODE), Some(name)) if !name.is_empty() => (None, Some(name.to_owned())),
+        (Some(NODE), None) => (None, None),
+        _ => {
+            return Err(invalid(
+                "schedule.target_invalid",
+                "The Schedule target is invalid.",
+            ));
+        }
+    };
     let after = match q.cursor.as_deref().map(decode_cursor).transpose()? {
         None => None,
         Some(c) => Some(
@@ -192,7 +268,8 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
         ),
     };
     let filter = sdb::Filter {
-        instance_id: q.target_id,
+        instance_id,
+        node,
         after,
     };
     let mut rows = sdb::list(&filter, limit + 1).await?;
@@ -219,47 +296,100 @@ async fn show(Path(id): Path<String>) -> ApiResult {
 #[serde(deny_unknown_fields)]
 struct CreateBody {
     target_type: String,
-    target_id: i64,
+    target_id: Value,
     name: String,
     calendar: String,
     command: String,
     timeout_seconds: Option<i64>,
     start: Option<bool>,
+    working_directory: Option<String>,
+    user: Option<String>,
 }
 
-/// Starts schedule.create. Sending the same Schedule again (same Instance, name and values) starts its install again;
+enum TargetOwner {
+    Instance(i64),
+    Node(String),
+}
+
+async fn schedule_node(s: &Schedule) -> ApiResult<String> {
+    if let Some(iid) = s.instance_id {
+        let i = idb::get(iid)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("instance {iid} not found")))?;
+        Ok(i.node)
+    } else if let Some(node) = &s.node {
+        crate::db::get_node(node)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
+        Ok(node.clone())
+    } else {
+        Err(ApiError::not_found(format!(
+            "schedule {} has no target",
+            s.id
+        )))
+    }
+}
+
+/// Starts schedule.create. Sending the same Schedule again (same target, name and values) starts its install again;
 /// other values under a taken name refuse `schedule.retry_conflict`, as in Orbit.
 async fn create(
     state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(b) = body?;
-    if b.target_type != INSTANCE {
-        return Err(invalid(
-            "schedule.target_invalid",
-            "The Schedule target is invalid: Schedules run in an Instance.",
-        ));
-    }
-    if b.target_id < 1 {
-        return Err(invalid(
-            "schedule.target_invalid",
-            "The Schedule target is invalid.",
-        ));
-    }
+    let owner = match b.target_type.as_str() {
+        INSTANCE => match b.target_id.as_i64().filter(|id| *id >= 1) {
+            Some(id) => TargetOwner::Instance(id),
+            None => {
+                return Err(invalid(
+                    "schedule.target_invalid",
+                    "The Schedule target is invalid.",
+                ));
+            }
+        },
+        NODE => match b.target_id.as_str().filter(|n| !n.is_empty()) {
+            Some(n) => TargetOwner::Node(n.to_owned()),
+            None => {
+                return Err(invalid(
+                    "schedule.target_invalid",
+                    "The Schedule target is invalid: a node target takes the node name.",
+                ));
+            }
+        },
+        _ => {
+            return Err(invalid(
+                "schedule.target_invalid",
+                "The Schedule target is invalid: use instance or node.",
+            ));
+        }
+    };
     let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
     check_spec(&b.name, &b.calendar, &b.command, timeout).map_err(|(c, m)| invalid(c, m))?;
     let (s, node) = super::transaction(async || {
-        let i = idb::get(b.target_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", b.target_id)))?;
-        if i.status != instance_status::ACTIVE {
-            return Err(ApiError::conflict(
-                "schedule.target_unavailable",
-                format!("instance {} is {}", i.id, i.status),
-            ));
-        }
+        let (instance_id, owner_node, node, existing) = match &owner {
+            TargetOwner::Instance(iid) => {
+                let i = idb::get(*iid)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("instance {iid} not found")))?;
+                if i.status != instance_status::ACTIVE {
+                    return Err(ApiError::conflict(
+                        "schedule.target_unavailable",
+                        format!("instance {} is {}", i.id, i.status),
+                    ));
+                }
+                let ex = sdb::by_name(i.id, &b.name).await?;
+                (Some(i.id), None, i.node, ex)
+            }
+            TargetOwner::Node(n) => {
+                crate::db::get_node(n)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("node {n} not found")))?;
+                let ex = sdb::by_node_name(n, &b.name).await?;
+                (None, Some(n.clone()), n.clone(), ex)
+            }
+        };
         let now = Utc::now();
-        let s = match sdb::by_name(i.id, &b.name).await? {
+        let s = match existing {
             Some(s) => {
                 let same = s.calendar == b.calendar
                     && s.command == b.command
@@ -286,7 +416,8 @@ async fn create(
             }
             None => Schedule {
                 id: uuid::Uuid::new_v4().to_string(),
-                instance_id: i.id,
+                instance_id,
+                node: owner_node,
                 project_schedule_id: None,
                 name: b.name.clone(),
                 calendar: b.calendar.clone(),
@@ -301,13 +432,16 @@ async fn create(
                 status: status::PROVISIONING.into(),
                 failed_step: None,
                 error_code: None,
+                working_directory: b.working_directory.clone(),
+                user: b.user.clone(),
+                replaced_timer: None,
                 last_run: Default::default(),
                 created_at: now,
                 updated_at: now,
             },
         };
         sdb::save(&s).await?;
-        Ok((s, i.node))
+        Ok((s, node))
     })
     .await?;
     start(&state, &node, ops::CREATE, &s).await
@@ -315,14 +449,18 @@ async fn create(
 
 /// Records and starts the Schedule Operation `kind`. Its input names the Schedule only, never the command.
 async fn start(state: &AppState, node: &str, kind: &str, s: &Schedule) -> ApiResult<Response> {
-    let input = json!({"schedule_id": s.id, "instance_id": s.instance_id});
+    let input = match (s.instance_id, &s.node) {
+        (Some(iid), _) => json!({"schedule_id": s.id, "instance_id": iid}),
+        (None, Some(n)) => json!({"schedule_id": s.id, "node": n}),
+        (None, None) => json!({"schedule_id": s.id}),
+    };
     let op = operations::record(node, kind, input).await?;
     let job = ops::job(state.clone(), kind, s.id.clone()).expect("a Schedule Operation kind");
     operations::run(state, op.clone(), |_| job);
     Ok(accepted(op))
 }
 
-/// Admits a change of an `active` Schedule that no other Operation holds; answers it and its Instance's node.
+/// Admits a change of an `active` Schedule that no other Operation holds; answers it and its host node.
 async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> {
     super::transaction(async || {
         let s = find(id).await?;
@@ -332,10 +470,8 @@ async fn admit_active(id: &str, refusal: &str) -> ApiResult<(Schedule, String)> 
         if sdb::busy(&s.id).await? {
             return Err(busy(&s));
         }
-        let i = idb::get(s.instance_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-        Ok((s, i.node))
+        let node = schedule_node(&s).await?;
+        Ok((s, node))
     })
     .await
 }
@@ -366,11 +502,9 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         if s.status == status::REMOVING || sdb::busy(&s.id).await? {
             return Err(busy(&s));
         }
-        let i = idb::get(s.instance_id)
-            .await?
-            .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
+        let node = schedule_node(&s).await?;
         sdb::set_state(&s.id, status::REMOVING, None, Utc::now()).await?;
-        Ok((s, i.node))
+        Ok((s, node))
     })
     .await?;
     start(&state, &node, ops::DESTROY, &s).await
@@ -402,10 +536,18 @@ async fn logs(
             "The Schedule logs are unavailable in its current state.",
         ));
     }
-    let i = idb::get(s.instance_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found(format!("instance {} not found", s.instance_id)))?;
-    operations::require_online(&state, &i.node)
+    let (node, env, params) = if let Some(iid) = s.instance_id {
+        let i = idb::get(iid)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("instance {iid} not found")))?;
+        let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
+        (i.node, i.environment, params)
+    } else {
+        let node = schedule_node(&s).await?;
+        let params = json!({"schedule_id": s.id, "lines": lines});
+        (node, serde_json::Map::new(), params)
+    };
+    operations::require_online(&state, &node)
         .await
         .map_err(|m| {
             ApiError::new(
@@ -414,14 +556,13 @@ async fn logs(
                 m,
             )
         })?;
-    let params = json!({"instance_id": i.id, "schedule_id": s.id, "lines": lines});
-    let out = operations::send_action(&state, &i.node, action::SCHEDULE_LOGS, params)
+    let out = operations::send_action(&state, &node, action::SCHEDULE_LOGS, params)
         .await
         .map_err(|m| {
             let (_, code) = ops::failure(&m, "logs", "schedule.logs_failed");
             ApiError::new(StatusCode::BAD_GATEWAY, code_static(code), m)
         })?;
-    Ok(data(logs_answer(&s, &i.environment, lines, &out)?))
+    Ok(data(logs_answer(&s, &env, lines, &out)?))
 }
 
 /// The logs answer from the agent's `{unit, output, truncated}`: the output with the Instance's `.env` values and the

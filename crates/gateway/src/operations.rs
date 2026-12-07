@@ -103,7 +103,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_DISABLE
         | action::SCHEDULE_DESTROY
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => PROCESS_ACTION_TIMEOUT,
-        action::PROCESS_UPDATE => PROCESS_ACTION_TIMEOUT,
+        action::PROCESS_UPDATE | action::DATA_ADOPT | action::DATA_ADOPT_ROLLBACK => {
+            PROCESS_ACTION_TIMEOUT
+        }
         action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT | action::INSTANCE_SYNC_ENVIRONMENT => {

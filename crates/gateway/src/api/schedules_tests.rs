@@ -440,7 +440,8 @@ async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Appli
     let now = Utc::now();
     let sch = sdb::Schedule {
         id: uuid::Uuid::new_v4().to_string(),
-        instance_id: i,
+        instance_id: Some(i),
+        node: None,
         project_schedule_id: None,
         name: "scheduler".into(),
         calendar: "minutely".into(),
@@ -450,6 +451,9 @@ async fn logs_carry_the_agents_truncated_flag_and_redact_the_command(_app: Appli
         status: status::ACTIVE.into(),
         failed_step: None,
         error_code: None,
+        working_directory: None,
+        user: None,
+        replaced_timer: None,
         created_at: now,
         updated_at: now,
         last_run: sdb::LastRun::default(),

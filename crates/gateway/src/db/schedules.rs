@@ -25,9 +25,12 @@ pub mod desired {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Schedule {
-    /// A lower-case UUID; it names the units in the container.
+    /// A lower-case UUID; it names the units in the container or on the node.
     pub id: String,
-    pub instance_id: i64,
+    /// Owning Instance, or `None` for a Node Schedule.
+    pub instance_id: Option<i64>,
+    /// Owning Node for a Node Schedule, or `None` for an Instance Schedule.
+    pub node: Option<String>,
     /// The Project schedule this Schedule was recorded from at `instance:create`.
     pub project_schedule_id: Option<String>,
     pub name: String,
@@ -40,6 +43,12 @@ pub struct Schedule {
     pub status: String,
     pub failed_step: Option<String>,
     pub error_code: Option<String>,
+    /// Optional working directory for a Node Schedule (defaults to `/`).
+    pub working_directory: Option<String>,
+    /// Optional run user for a Node Schedule.
+    pub user: Option<String>,
+    /// Old systemd timer disabled when this Schedule was adopted in place, for rollback.
+    pub replaced_timer: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// The last run the node reported. [`save`] never writes it; [`record_run`] does.
@@ -63,9 +72,9 @@ pub struct LastRun {
 macro_rules! select {
     ($rest:literal) => {
         concat!(
-            "SELECT id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds, ",
-            "desired_timer_state, status, failed_step, error_code, created_at, updated_at, ",
-            "last_run_at, last_run_status, last_run_exit_code, timer_state FROM schedules ",
+            "SELECT id, instance_id, node, project_schedule_id, name, calendar, command, timeout_seconds, ",
+            "desired_timer_state, status, failed_step, error_code, working_directory, user, replaced_timer, ",
+            "created_at, updated_at, last_run_at, last_run_status, last_run_exit_code, timer_state FROM schedules ",
             $rest
         )
     };
@@ -75,22 +84,26 @@ fn row(r: &AnyRow) -> Result<Schedule> {
     Ok(Schedule {
         id: r.try_get(0)?,
         instance_id: r.try_get(1)?,
-        project_schedule_id: r.try_get(2)?,
-        name: r.try_get(3)?,
-        calendar: r.try_get(4)?,
-        command: r.try_get::<Encrypted<String>>(5)?.into_inner(),
-        timeout_seconds: r.try_get(6)?,
-        desired_timer_state: r.try_get(7)?,
-        status: r.try_get(8)?,
-        failed_step: r.try_get(9)?,
-        error_code: r.try_get(10)?,
-        created_at: time(r, 11)?,
-        updated_at: time(r, 12)?,
+        node: r.try_get(2)?,
+        project_schedule_id: r.try_get(3)?,
+        name: r.try_get(4)?,
+        calendar: r.try_get(5)?,
+        command: r.try_get::<Encrypted<String>>(6)?.into_inner(),
+        timeout_seconds: r.try_get(7)?,
+        desired_timer_state: r.try_get(8)?,
+        status: r.try_get(9)?,
+        failed_step: r.try_get(10)?,
+        error_code: r.try_get(11)?,
+        working_directory: r.try_get(12)?,
+        user: r.try_get(13)?,
+        replaced_timer: r.try_get(14)?,
+        created_at: time(r, 15)?,
+        updated_at: time(r, 16)?,
         last_run: LastRun {
-            last_run_at: opt_time(r, 13)?,
-            last_run_status: r.try_get(14)?,
-            last_run_exit_code: r.try_get(15)?,
-            timer_state: r.try_get(16)?,
+            last_run_at: opt_time(r, 17)?,
+            last_run_status: r.try_get(18)?,
+            last_run_exit_code: r.try_get(19)?,
+            timer_state: r.try_get(20)?,
         },
     })
 }
@@ -127,9 +140,43 @@ pub async fn for_instance(instance_id: i64) -> Result<Vec<Schedule>> {
         .collect()
 }
 
+pub async fn by_node_name(node: &str, name: &str) -> Result<Option<Schedule>> {
+    sql(select!(
+        "WHERE instance_id IS NULL AND node = ?1 AND name = ?2"
+    ))?
+    .bind(node)
+    .bind(name)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(row)
+    .transpose()
+}
+
+/// Adopted Node Schedules on `node` (those that replaced an existing timer).
+pub async fn list_adopted_on_node(node: &str) -> Result<Vec<Schedule>> {
+    sql(select!(
+        "WHERE instance_id IS NULL AND node = ?1 AND replaced_timer IS NOT NULL ORDER BY name"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(row)
+    .collect()
+}
+
+pub async fn delete_adopted_on_node(node: &str) -> Result<u64> {
+    sql("DELETE FROM schedules WHERE instance_id IS NULL AND node = ?1 AND replaced_timer IS NOT NULL")?
+        .bind(node)
+        .delete()
+        .await
+}
+
 #[derive(Debug, Default)]
 pub struct Filter {
     pub instance_id: Option<i64>,
+    pub node: Option<String>,
     /// Only Schedules after this `(name, id)` (the list cursor).
     pub after: Option<(String, String)>,
 }
@@ -138,10 +185,13 @@ pub struct Filter {
 pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
     let (name, id) = f.after.clone().unzip();
     sql(select!(
-        "WHERE (?1 IS NULL OR instance_id = ?1) AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
-         ORDER BY name, id LIMIT ?4"
+        "WHERE (?1 IS NULL OR instance_id = ?1)
+           AND (?2 IS NULL OR (instance_id IS NULL AND node = ?2))
+           AND (?3 IS NULL OR name > ?3 OR (name = ?3 AND id > ?4))
+         ORDER BY name, id LIMIT ?5"
     ))?
     .bind(f.instance_id)
+    .bind(&f.node)
     .bind(name)
     .bind(id)
     .bind(limit as i64)
@@ -155,16 +205,20 @@ pub async fn list(f: &Filter, limit: usize) -> Result<Vec<Schedule>> {
 /// Inserts the Schedule or replaces every column of the one with its id.
 pub async fn save(s: &Schedule) -> Result<()> {
     sql(
-        "INSERT INTO schedules (id, instance_id, project_schedule_id, name, calendar, command, timeout_seconds,
-             desired_timer_state, status, failed_step, error_code, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        "INSERT INTO schedules (id, instance_id, node, project_schedule_id, name, calendar, command, timeout_seconds,
+             desired_timer_state, status, failed_step, error_code, working_directory, user, replaced_timer,
+             created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT (id) DO UPDATE SET project_schedule_id = excluded.project_schedule_id, calendar = excluded.calendar,
              command = excluded.command, timeout_seconds = excluded.timeout_seconds,
              desired_timer_state = excluded.desired_timer_state, status = excluded.status,
-             failed_step = excluded.failed_step, error_code = excluded.error_code, updated_at = excluded.updated_at",
+             failed_step = excluded.failed_step, error_code = excluded.error_code,
+             working_directory = excluded.working_directory, user = excluded.user,
+             replaced_timer = excluded.replaced_timer, updated_at = excluded.updated_at",
     )?
     .bind(&s.id)
     .bind(s.instance_id)
+    .bind(&s.node)
     .bind(&s.project_schedule_id)
     .bind(&s.name)
     .bind(&s.calendar)
@@ -174,6 +228,9 @@ pub async fn save(s: &Schedule) -> Result<()> {
     .bind(&s.status)
     .bind(&s.failed_step)
     .bind(&s.error_code)
+    .bind(&s.working_directory)
+    .bind(&s.user)
+    .bind(&s.replaced_timer)
     .bind(ts(s.created_at))
     .bind(ts(s.updated_at))
     .statement()
@@ -391,7 +448,8 @@ pub(crate) mod tests {
     fn schedule(instance_id: i64, name: &str) -> Schedule {
         Schedule {
             id: uuid::Uuid::new_v4().to_string(),
-            instance_id,
+            instance_id: Some(instance_id),
+            node: None,
             project_schedule_id: None,
             name: name.into(),
             calendar: "minutely".into(),
@@ -401,6 +459,9 @@ pub(crate) mod tests {
             status: status::PROVISIONING.into(),
             failed_step: None,
             error_code: None,
+            working_directory: None,
+            user: None,
+            replaced_timer: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             last_run: LastRun::default(),
@@ -474,6 +535,7 @@ pub(crate) mod tests {
         let after = list(
             &Filter {
                 instance_id: Some(i),
+                node: None,
                 after: Some((a.name.clone(), a.id.clone())),
             },
             10,

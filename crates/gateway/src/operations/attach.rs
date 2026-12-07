@@ -106,14 +106,81 @@ pub fn server_address(
     pick.parse().ok()
 }
 
-/// A PostgreSQL database's keys under `prefix` (Orbit's projection for pgsql), with the server at `host`. The password
-/// is a secret.
+/// Same-data-centre LAN-aware server address selection:
+/// - Same node with bridge -> `bridge_address`.
+/// - Explicit `network == Some("lan")` -> `lan_address` (if present).
+/// - Explicit `network == Some("wireguard")` -> `address`.
+/// - Default (`network == None`) -> `lan_address` when `instance_lan_ip` and `lan_address` share a `/24` LAN subnet,
+///   else `address`.
+pub fn server_address_for_network(
+    instance_node: &str,
+    instance_lan_ip: Option<&str>,
+    server: &Server,
+    network: Option<&str>,
+) -> Option<Ipv4Addr> {
+    let lan = server
+        .lan_address
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(Ipv4Addr::is_private);
+    let wg = server
+        .address
+        .as_deref()
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(Ipv4Addr::is_private);
+    match network {
+        Some("lan") => lan,
+        Some("wireguard") => wg,
+        _ => {
+            if instance_node == server.node
+                && let Some(bridge) = server.bridge_address.as_deref()
+            {
+                return bridge.parse().ok();
+            }
+            if let (Some(i_lan), Some(s_lan)) = (
+                instance_lan_ip.and_then(|s| s.parse::<Ipv4Addr>().ok()),
+                lan,
+            ) && crate::db::same_lan_subnet(i_lan, s_lan)
+            {
+                return Some(s_lan);
+            }
+            wg
+        }
+    }
+}
+
+/// A database's keys under `prefix` (Orbit's projection for pgsql and redis), with the server at `host`. The password is
+/// a secret.
 pub fn database_values(
     prefix: &str,
     d: &Database,
     server: &Server,
     host: Ipv4Addr,
 ) -> Map<String, Value> {
+    if d.driver == "redis" {
+        let mut out = Map::new();
+        out.insert(format!("{prefix}_HOST"), Value::from(host.to_string()));
+        out.insert(
+            format!("{prefix}_PORT"),
+            Value::from(server.port.to_string()),
+        );
+        if !d.username.is_empty() {
+            out.insert(
+                format!("{prefix}_USERNAME"),
+                Value::from(d.username.clone()),
+            );
+        }
+        if !d.password.is_empty() {
+            out.insert(
+                format!("{prefix}_PASSWORD"),
+                Value::from(d.password.as_str().to_owned()),
+            );
+        }
+        if !d.database.is_empty() {
+            out.insert(format!("{prefix}_DB"), Value::from(d.database.clone()));
+        }
+        return out;
+    }
     let values = [
         ("CONNECTION", d.driver.clone()),
         ("HOST", host.to_string()),
@@ -185,8 +252,18 @@ pub fn access(
     json!({"endpoints": endpoints, "hosts": hosts, "trust": trust})
 }
 
-/// The Instance's whole access from what it has attached now ([`access`]): what each of its release containers gets.
+/// The Instance's whole access from what it has attached now ([`access`]): databases, websocket and Node service
+/// targets.
 pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Value> {
+    current_access_excluding(i, suffix, None).await
+}
+
+/// [`current_access`] optionally excluding one Node service target id (used while detaching that target).
+pub async fn current_access_excluding(
+    i: &Instance,
+    suffix: &str,
+    exclude_node_service_id: Option<i64>,
+) -> crate::db::Result<Value> {
     let prefixes: Vec<String> = ddb::targets(i.id)
         .await?
         .into_iter()
@@ -196,13 +273,37 @@ pub async fn current_access(i: &Instance, suffix: &str) -> crate::db::Result<Val
         Some(app) => wdb::confirmed(app.revision).await?,
         None => Vec::new(),
     };
-    Ok(access(
+    let mut out = access(
         &i.node,
         &prefixes,
         &i.environment,
         listener_for(&i.node, &records),
         suffix,
-    ))
+    );
+    let targets = crate::db::node_services::list_for_instance(i.id).await?;
+    if !targets.is_empty()
+        && let Some(inst_node) = crate::db::get_node(&i.node).await?
+        && let Some(endpoints) = out["endpoints"].as_array_mut()
+    {
+        for t in targets {
+            if Some(t.id) == exclude_node_service_id {
+                continue;
+            }
+            if let (Some(svc_node), Some(proc)) = (
+                crate::db::get_node(&t.node).await?,
+                crate::db::processes::get_process(t.process_id).await?,
+            ) && let Some(port) = u16::try_from(t.port).ok()
+                && let Some(addr) = crate::api::instances::node_services::target_endpoint_address(
+                    &inst_node, &svc_node, &proc, port,
+                )
+            {
+                endpoints.push(json!({"address": addr.to_string(), "port": port}));
+            }
+        }
+        endpoints.sort_by_key(Value::to_string);
+        endpoints.dedup();
+    }
+    Ok(out)
 }
 
 /// The websocket app's keys (Orbit's projection without `--public`): Reverb's private listener `reverb.<suffix>:8443`
@@ -360,6 +461,9 @@ mod tests {
                 username: "shop_dev".into(),
                 password: crate::db::encrypt("pw".to_owned()).await.unwrap(),
                 status: "active".into(),
+                lan_host: None,
+                acl_rules: None,
+                adopted: false,
                 created_at: now,
                 updated_at: now,
             },
@@ -373,6 +477,10 @@ mod tests {
                 status: "active".into(),
                 address: Some("10.0.0.7".into()),
                 bridge_address: Some("10.253.0.1".into()),
+                lan_address: None,
+                container_name: None,
+                adopted: false,
+                default_open: false,
                 created_at: now,
                 updated_at: now,
             },

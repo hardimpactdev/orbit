@@ -1043,3 +1043,337 @@ pub fn container_names(input: &Value) -> Result<Vec<String>, Failure> {
     names.sort();
     Ok(names)
 }
+
+/// One TCP or UDP port binding read from a live container's `HostConfig.PortBindings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublishedPort {
+    /// Bound host IPv4/IPv6 address, or empty when Docker binds all interfaces (`0.0.0.0`).
+    pub host_ip: String,
+    /// Published host port.
+    pub host_port: u16,
+    /// Target container port.
+    pub container_port: u16,
+    /// Protocol (`tcp` or `udp`).
+    pub protocol: String,
+}
+
+/// One mount read from a live container's `Mounts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdoptedMount {
+    /// `bind`, `volume`, `tmpfs`, etc.
+    pub kind: String,
+    /// Named volume or host path.
+    pub source: String,
+    /// Target path inside the container.
+    pub target: String,
+    /// Whether the mount is read-only.
+    pub read_only: bool,
+}
+
+/// Read-only inspection of an existing Docker container for in-place adoption.
+///
+/// Explicitly omits `Config.Env` so container environment secrets never enter inspection output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdoptedContainer {
+    /// Full container ID.
+    pub id: String,
+    /// Container name without the leading slash.
+    pub name: String,
+    /// Container state (`running`, `exited`, ...).
+    pub status: String,
+    /// Main process PID (`0` when stopped).
+    pub pid: i64,
+    /// `State.StartedAt` timestamp.
+    pub started_at: String,
+    /// `Config.Image`.
+    pub image: String,
+    /// `HostConfig.RestartPolicy.Name`.
+    pub restart_policy: String,
+    /// Published host port bindings, sorted.
+    pub ports: Vec<PublishedPort>,
+    /// Container mounts, sorted by target.
+    pub mounts: Vec<AdoptedMount>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptedInspectRaw {
+    #[serde(rename = "Id", default)]
+    id: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "State", default)]
+    state: Option<AdoptedStateRaw>,
+    #[serde(rename = "Config", default)]
+    config: Option<AdoptedConfigRaw>,
+    #[serde(rename = "HostConfig", default)]
+    host_config: Option<AdoptedHostConfigRaw>,
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<AdoptedMountRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptedStateRaw {
+    #[serde(rename = "Status", default)]
+    status: Option<String>,
+    #[serde(rename = "Pid", default)]
+    pid: Option<i64>,
+    #[serde(rename = "StartedAt", default)]
+    started_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptedConfigRaw {
+    #[serde(rename = "Image", default)]
+    image: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptedHostConfigRaw {
+    #[serde(rename = "PortBindings", default)]
+    port_bindings: Option<BTreeMap<String, Option<Vec<PortBindingRaw>>>>,
+    #[serde(rename = "RestartPolicy", default)]
+    restart_policy: Option<RestartPolicyRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PortBindingRaw {
+    #[serde(rename = "HostIp", default)]
+    host_ip: Option<String>,
+    #[serde(rename = "HostPort", default)]
+    host_port: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestartPolicyRaw {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptedMountRaw {
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Destination", default)]
+    destination: String,
+    #[serde(rename = "RW", default)]
+    rw: Option<bool>,
+}
+
+fn parse_adopted_inspect(body: Value, expected_name: &str) -> Result<AdoptedContainer, Failure> {
+    let raw: AdoptedInspectRaw = serde_json::from_value(body).map_err(|error| {
+        Failure::new(
+            API_FAILED,
+            format!("{expected_name}: invalid inspect payload: {error}"),
+        )
+    })?;
+    let id = raw
+        .id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{expected_name}: missing Id")))?;
+    let name = raw
+        .name
+        .as_deref()
+        .and_then(|n| n.strip_prefix('/'))
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{expected_name}: missing Name")))?
+        .to_owned();
+    let state = raw
+        .state
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{expected_name}: missing State")))?;
+    let status = state
+        .status
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{expected_name}: missing Status")))?;
+    let started_at = state.started_at.unwrap_or_default();
+    let pid = state.pid.unwrap_or(0);
+    let image = raw
+        .config
+        .and_then(|c| c.image)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{expected_name}: missing Image")))?;
+    let restart_policy = raw
+        .host_config
+        .as_ref()
+        .and_then(|h| h.restart_policy.as_ref())
+        .and_then(|r| r.name.clone())
+        .unwrap_or_default();
+    let mut ports = Vec::new();
+    if let Some(bindings) = raw.host_config.and_then(|h| h.port_bindings) {
+        for (spec, entries) in bindings {
+            let (port_str, proto) = spec.split_once('/').unwrap_or((&spec, "tcp"));
+            let Ok(container_port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            for entry in entries.into_iter().flatten() {
+                let Some(host_port) = entry
+                    .host_port
+                    .as_deref()
+                    .and_then(|p| p.parse::<u16>().ok())
+                else {
+                    continue;
+                };
+                ports.push(PublishedPort {
+                    host_ip: entry.host_ip.unwrap_or_default(),
+                    host_port,
+                    container_port,
+                    protocol: proto.to_owned(),
+                });
+            }
+        }
+    }
+    ports.sort_by(|a, b| {
+        (a.host_port, &a.host_ip, a.container_port, &a.protocol).cmp(&(
+            b.host_port,
+            &b.host_ip,
+            b.container_port,
+            &b.protocol,
+        ))
+    });
+    let mut mounts: Vec<AdoptedMount> = raw
+        .mounts
+        .into_iter()
+        .map(|m| {
+            let source = if m.kind == "volume" {
+                m.name.unwrap_or(m.source)
+            } else {
+                m.source
+            };
+            AdoptedMount {
+                kind: m.kind,
+                source,
+                target: m.destination,
+                read_only: m.rw == Some(false),
+            }
+        })
+        .collect();
+    mounts.sort_by(|a, b| a.target.cmp(&b.target));
+    Ok(AdoptedContainer {
+        id,
+        name,
+        status,
+        pid,
+        started_at,
+        image,
+        restart_policy,
+        ports,
+        mounts,
+    })
+}
+
+/// Inspects one existing Docker container read-only for in-place adoption, omitting `Config.Env`.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an invalid container name or budget; `docker.container_missing` when Docker answers 404;
+/// `docker.api_failed` or `docker.timeout` on Engine API failure.
+pub fn container_inspect_adopted(
+    name: &str,
+    socket: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<AdoptedContainer, Failure> {
+    target(socket, name, timeout_seconds)?;
+    let docker = system(socket, timeout_seconds);
+    let url = format!("/containers/{name}/json");
+    let answer = docker.request("GET", &url)?;
+    if answer.status == 404 {
+        return Err(Failure::new(
+            "docker.container_missing",
+            format!("{name}: container not found"),
+        ));
+    }
+    if answer.status != 200 {
+        return Err(unexpected(&url, &answer));
+    }
+    parse_adopted_inspect(answer.body, name)
+}
+
+/// Lists all Docker container names (running and stopped, up to 256) on the Engine, sorted.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an invalid socket or budget; `docker.api_failed` or `docker.timeout` on Engine API
+/// failure.
+pub fn container_list_all(
+    socket: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<Vec<String>, Failure> {
+    target(socket, "list", timeout_seconds)?;
+    let docker = system(socket, timeout_seconds);
+    let url = "/containers/json?all=1";
+    let answer = docker.request("GET", url)?;
+    if answer.status != 200 {
+        return Err(unexpected(url, &answer));
+    }
+    let items = answer
+        .body
+        .as_array()
+        .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: a list that is not an array")))?;
+    if items.len() > 256 {
+        return Err(Failure::new(
+            API_FAILED,
+            format!("{url}: {} containers", items.len()),
+        ));
+    }
+    let mut names = Vec::new();
+    for item in items {
+        if let Some(name) = item
+            .pointer("/Names/0")
+            .and_then(Value::as_str)
+            .and_then(|n| n.strip_prefix('/'))
+            .filter(|n| name_ok(n))
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+#[cfg(test)]
+mod adopted_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_adopted_inspect_reads_ports_mounts_and_omits_env() {
+        let body = json!({
+            "Id": "abc123",
+            "Name": "/orbit-process-245-services-postgres",
+            "State": {"Status": "running", "Pid": 4242, "StartedAt": "2026-12-07T10:00:00Z"},
+            "Config": {
+                "Image": "postgres:18",
+                "Env": ["POSTGRES_PASSWORD=super-secret-never-read"]
+            },
+            "HostConfig": {
+                "RestartPolicy": {"Name": "unless-stopped"},
+                "PortBindings": {
+                    "5432/tcp": [
+                        {"HostIp": "10.44.0.3", "HostPort": "5434"},
+                        {"HostIp": "10.0.0.6", "HostPort": "5434"}
+                    ]
+                }
+            },
+            "Mounts": [
+                {"Type": "volume", "Name": "orbit-services-postgres-data", "Source": "/var/lib/docker/volumes/...", "Destination": "/var/lib/postgresql", "RW": true}
+            ]
+        });
+        let c = parse_adopted_inspect(body, "orbit-process-245-services-postgres").expect("parse");
+        assert_eq!(c.id, "abc123");
+        assert_eq!(c.name, "orbit-process-245-services-postgres");
+        assert_eq!(c.status, "running");
+        assert_eq!(c.pid, 4242);
+        assert_eq!(c.image, "postgres:18");
+        assert_eq!(c.restart_policy, "unless-stopped");
+        assert_eq!(c.ports.len(), 2);
+        assert_eq!(c.ports[0].host_ip, "10.0.0.6");
+        assert_eq!(c.ports[1].host_ip, "10.44.0.3");
+        assert_eq!(c.mounts[0].source, "orbit-services-postgres-data");
+        assert!(!c.mounts[0].read_only);
+        let serialized = serde_json::to_string(&c).expect("json");
+        assert!(!serialized.contains("super-secret"));
+    }
+}

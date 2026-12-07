@@ -27,6 +27,16 @@ use crate::{
 /// The database, active and on a reachable server: what a read or write needs. Answers its server.
 async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, Server)> {
     let d = find(slug).await?;
+    if d.driver != "pgsql" {
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            format!(
+                "SQL reads and writes require a pgsql connection; {} is {}",
+                d.slug, d.driver
+            ),
+        ));
+    }
     let server = settled(state, &d).await?;
     if d.status != "active" {
         return Err(ApiError::conflict(
@@ -37,8 +47,8 @@ async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, Server)> {
     Ok((d, server))
 }
 
-/// The login part of every `database.read`, `database.write` and `database.import`: the private address the server
-/// publishes on and the database's owner login. Secret.
+/// The login part of every `database.read`, `database.write` and `database.import`: the private address and port the
+/// server publishes on and the database's owner login. Secret.
 pub(super) fn login(d: &Database, server: &Server) -> ApiResult<Value> {
     let address = server.address.as_deref().ok_or_else(|| {
         ApiError::conflict(
@@ -47,7 +57,11 @@ pub(super) fn login(d: &Database, server: &Server) -> ApiResult<Value> {
         )
     })?;
     Ok(json!({
-        "address": address, "database": d.database, "username": d.username, "password": d.password.as_str(),
+        "address": address,
+        "port": server.port,
+        "database": d.database,
+        "username": d.username,
+        "password": d.password.as_str(),
     }))
 }
 

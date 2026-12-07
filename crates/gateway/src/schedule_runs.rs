@@ -60,8 +60,15 @@ async fn record(node: &str, run: &ScheduleRun) -> laravel::Result<()> {
         tracing::debug!(%node, schedule = %run.schedule_id, "run of an unknown Schedule dropped");
         return Ok(());
     };
-    let host = idb::get(s.instance_id).await?.map(|i| i.node);
-    if i64::try_from(run.instance_id).ok() != Some(s.instance_id) || host.as_deref() != Some(node) {
+    let authorized = match (s.instance_id, &s.node) {
+        (Some(iid), _) => {
+            let host = idb::get(iid).await?.map(|i| i.node);
+            i64::try_from(run.instance_id).ok() == Some(iid) && host.as_deref() == Some(node)
+        }
+        (None, Some(owner)) => run.instance_id == 0 && owner == node,
+        (None, None) => false,
+    };
+    if !authorized {
         tracing::warn!(%node, schedule = %s.id, "a node that does not host the Schedule reported its run");
         return Ok(());
     }
@@ -98,7 +105,8 @@ mod tests {
         let now = Utc::now();
         let s = sdb::Schedule {
             id: uuid::Uuid::new_v4().to_string(),
-            instance_id: i,
+            instance_id: Some(i),
+            node: None,
             project_schedule_id: None,
             name: "scheduler".into(),
             calendar: "minutely".into(),
@@ -108,6 +116,9 @@ mod tests {
             status: sdb::status::ACTIVE.into(),
             failed_step: None,
             error_code: None,
+            working_directory: None,
+            user: None,
+            replaced_timer: None,
             created_at: now,
             updated_at: now,
             last_run: sdb::LastRun::default(),
@@ -118,7 +129,7 @@ mod tests {
 
     fn report(s: &sdb::Schedule, at: i64, exit: Option<i32>) -> Vec<u8> {
         serde_json::to_vec(&ScheduleRun {
-            instance_id: s.instance_id as u64,
+            instance_id: s.instance_id.unwrap_or(0) as u64,
             schedule_id: s.id.clone(),
             finished_at: DateTime::from_timestamp(at, 0).unwrap(),
             status: if exit == Some(0) {

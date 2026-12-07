@@ -70,20 +70,54 @@ pub fn failure<'a>(error: &'a str, verb: &'a str, fallback: &'static str) -> (&'
     (step, code)
 }
 
-async fn load(id: &str) -> Result<(Schedule, Instance, Project), String> {
+enum Loaded {
+    Instance(Box<Schedule>, Box<Instance>, Box<Project>),
+    Node(Box<Schedule>, String),
+}
+
+impl Loaded {
+    fn node(&self) -> &str {
+        match self {
+            Self::Instance(_, i, _) => &i.node,
+            Self::Node(_, node) => node,
+        }
+    }
+
+    fn schedule(&self) -> &Schedule {
+        match self {
+            Self::Instance(s, _, _) | Self::Node(s, _) => s,
+        }
+    }
+
+    fn target_params(&self) -> Value {
+        let s = self.schedule();
+        match self {
+            Self::Instance(_, i, _) => json!({"instance_id": i.id, "schedule_id": s.id}),
+            Self::Node(_, _) => json!({"schedule_id": s.id}),
+        }
+    }
+}
+
+async fn load(id: &str) -> Result<Loaded, String> {
     let s = sdb::get(id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("schedule {id} was removed"))?;
-    let i = idb::get(s.instance_id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("instance {} was removed", s.instance_id))?;
-    let p = pdb::get_project_by_id(i.project_id)
-        .await
-        .map_err(db_err)?
-        .ok_or_else(|| format!("project {} was removed", i.project_id))?;
-    Ok((s, i, p))
+    if let Some(iid) = s.instance_id {
+        let i = idb::get(iid)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("instance {iid} was removed"))?;
+        let p = pdb::get_project_by_id(i.project_id)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| format!("project {} was removed", i.project_id))?;
+        Ok(Loaded::Instance(Box::new(s), Box::new(i), Box::new(p)))
+    } else if let Some(node) = s.node.clone() {
+        Ok(Loaded::Node(Box::new(s), node))
+    } else {
+        Err(format!("schedule {id} has no target"))
+    }
 }
 
 /// The job of a Schedule Operation `kind`, for a start or a resume after a Gateway restart.
@@ -101,11 +135,25 @@ pub fn job(state: AppState, kind: &str, id: String) -> Option<Job> {
 /// schedule.create: installs the Schedule with its full values; `active` on success, `failed` with the agent's code.
 pub async fn create(state: AppState, id: String) -> JobResult {
     let res = async {
-        let (s, i, p) = load(&id).await?;
-        require_online(&state, &i.node).await?;
-        let mut params = definition(&s, &working_directory(&i, &p));
-        params["instance_id"] = json!(i.id);
-        send_action(&state, &i.node, action::SCHEDULE_CREATE, params).await
+        let loaded = load(&id).await?;
+        let node = loaded.node().to_owned();
+        require_online(&state, &node).await?;
+        let params = match &loaded {
+            Loaded::Instance(s, i, p) => {
+                let mut params = definition(s, &working_directory(i, p));
+                params["instance_id"] = json!(i.id);
+                params
+            }
+            Loaded::Node(s, _) => {
+                let dir = s.working_directory.as_deref().unwrap_or("/");
+                let mut params = definition(s, dir);
+                if let Some(user) = &s.user {
+                    params["user"] = json!(user);
+                }
+                params
+            }
+        };
+        send_action(&state, &node, action::SCHEDULE_CREATE, params).await
     }
     .await;
     let (next, error) = match &res {
@@ -154,25 +202,20 @@ pub async fn run(state: AppState, id: String) -> JobResult {
 }
 
 async fn control(state: &AppState, id: &str, kind: &str) -> JobResult {
-    let (s, i, _) = load(id).await?;
-    require_online(state, &i.node).await?;
-    send_action(
-        state,
-        &i.node,
-        kind,
-        json!({"instance_id": i.id, "schedule_id": s.id}),
-    )
-    .await
+    let loaded = load(id).await?;
+    require_online(state, loaded.node()).await?;
+    send_action(state, loaded.node(), kind, loaded.target_params()).await
 }
 
 /// schedule.destroy: the node removes the Schedule's files, then the record goes. A run still active refuses
 /// (`schedule.run_active`) and leaves the Schedule `failed`.
 pub async fn destroy(state: AppState, id: String) -> JobResult {
     let res = async {
-        let (s, i, _) = load(&id).await?;
-        require_online(&state, &i.node).await?;
-        let params = json!({"instance_id": i.id, "schedule_id": s.id, "cascade": false});
-        send_action(&state, &i.node, action::SCHEDULE_DESTROY, params).await
+        let loaded = load(&id).await?;
+        require_online(&state, loaded.node()).await?;
+        let mut params = loaded.target_params();
+        params["cascade"] = json!(false);
+        send_action(&state, loaded.node(), action::SCHEDULE_DESTROY, params).await
     }
     .await;
     match &res {
@@ -214,7 +257,8 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
             }
             None => Schedule {
                 id: uuid::Uuid::new_v4().to_string(),
-                instance_id: i.id,
+                instance_id: Some(i.id),
+                node: None,
                 project_schedule_id: Some(d.id),
                 name: d.name,
                 calendar: d.spec.calendar,
@@ -224,6 +268,9 @@ pub async fn record_for_instance(i: &Instance, p: &Project) -> Result<Vec<Schedu
                 status: status::PROVISIONING.into(),
                 failed_step: None,
                 error_code: None,
+                working_directory: None,
+                user: None,
+                replaced_timer: None,
                 created_at: now,
                 updated_at: now,
                 last_run: Default::default(),

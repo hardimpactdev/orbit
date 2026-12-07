@@ -8,6 +8,7 @@ pub mod agent_install;
 pub mod bus;
 mod cluster;
 mod converge;
+mod data_adopt;
 mod database;
 pub mod firewall;
 mod instance;
@@ -80,6 +81,9 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CADDY_ADOPT => adopt::adopt(ctx, &req.params),
         action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
         action::CADDY_ADOPT_RESTORE => adopt::restore(ctx, &req.params),
+        action::DATA_ADOPT_INSPECT => data_adopt::inspect(ctx, &req.params),
+        action::DATA_ADOPT => data_adopt::adopt(ctx, &req.params),
+        action::DATA_ADOPT_ROLLBACK => data_adopt::rollback(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),

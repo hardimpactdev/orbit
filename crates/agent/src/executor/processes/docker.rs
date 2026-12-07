@@ -481,6 +481,9 @@ pub struct DockerTarget {
     pub name: String,
     /// Always `docker`.
     pub runtime: String,
+    /// Explicit container name for an adopted Docker Process.
+    #[serde(default)]
+    pub runtime_unit: Option<String>,
 }
 
 /// Names a docker Process for `process.logs`.
@@ -491,6 +494,8 @@ pub struct DockerLogs {
     pub name: String,
     /// Always `docker`.
     pub runtime: String,
+    #[serde(default)]
+    pub runtime_unit: Option<String>,
     pub lines: u32,
 }
 
@@ -543,15 +548,30 @@ pub fn control(
     target: &DockerTarget,
     control: Control,
 ) -> Result<Value, ProcessError> {
-    let name = container_name(prefix, target.process_id, &target.name, &target.runtime)?;
     let (step, fail): (&str, fn(String, Output) -> ProcessError) = match control {
         Control::Start => ("start", start_failed),
         Control::Stop => ("stop", stop_failed),
         Control::Restart => ("restart", restart_failed),
     };
-    if owned(engine, &name, target.process_id)?.is_none() {
-        return Err(ProcessError::NotFound { step: step.into() });
-    }
+    let name = match &target.runtime_unit {
+        Some(adopted) => {
+            if engine
+                .read(adopted)
+                .map_err(|c| docker_failed("read", c))?
+                .is_none()
+            {
+                return Err(ProcessError::NotFound { step: step.into() });
+            }
+            adopted.clone()
+        }
+        None => {
+            let name = container_name(prefix, target.process_id, &target.name, &target.runtime)?;
+            if owned(engine, &name, target.process_id)?.is_none() {
+                return Err(ProcessError::NotFound { step: step.into() });
+            }
+            name
+        }
+    };
     engine
         .control(&name, control)
         .map_err(|code| failed_step(step, code, fail))?;
@@ -607,15 +627,32 @@ pub fn logs(
     max_lines: u32,
     max_bytes: usize,
 ) -> Result<Value, ProcessError> {
-    let name = container_name(prefix, input.process_id, &input.name, &input.runtime)?;
     if !(1..=max_lines).contains(&input.lines) {
         return Err(invalid("the line count is 1 to 1,000"));
     }
-    if owned(engine, &name, input.process_id)?.is_none() {
-        return Err(ProcessError::NotFound {
-            step: "logs".into(),
-        });
-    }
+    let name = match &input.runtime_unit {
+        Some(adopted) => {
+            if engine
+                .read(adopted)
+                .map_err(|c| docker_failed("read", c))?
+                .is_none()
+            {
+                return Err(ProcessError::NotFound {
+                    step: "logs".into(),
+                });
+            }
+            adopted.clone()
+        }
+        None => {
+            let name = container_name(prefix, input.process_id, &input.name, &input.runtime)?;
+            if owned(engine, &name, input.process_id)?.is_none() {
+                return Err(ProcessError::NotFound {
+                    step: "logs".into(),
+                });
+            }
+            name
+        }
+    };
     let pieces = engine
         .logs(&name, input.lines as usize, max_bytes)
         .map_err(|code| failed_step("logs", code, logs_failed))?;

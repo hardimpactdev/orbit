@@ -43,6 +43,7 @@ enum Mode {
 /// The login an action uses: the server's address and the connection's database, user and password.
 struct Login {
     address: std::net::Ipv4Addr,
+    port: u16,
     database: String,
     user: String,
     password: String,
@@ -54,7 +55,7 @@ impl Drop for Login {
     }
 }
 
-fn login(params: &Value) -> Result<Login, String> {
+fn login(params: &Value, default_port: u16) -> Result<Login, String> {
     let text = |key: &str| {
         params[key]
             .as_str()
@@ -63,6 +64,14 @@ fn login(params: &Value) -> Result<Login, String> {
     };
     let login = Login {
         address: session::address(params)?,
+        port: match &params["port"] {
+            Value::Null => default_port,
+            v => v
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| "params.port must be between 1 and 65535".to_owned())?,
+        },
         database: text("database")?,
         user: text("username")?,
         password: text("password")?,
@@ -238,10 +247,10 @@ async fn read_rows(connection: &mut PgConnection, statement: &str) -> Result<Row
 }
 
 pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(params)?;
+    let login = login(params, ctx.roles.postgres_port)?;
     let (mode, statement, table) = statement(params)?;
-    let options = session::options(
-        ctx,
+    let options = session::options_on_port(
+        login.port,
         login.address,
         &login.user,
         &login.password,
@@ -386,12 +395,12 @@ fn redact(value: Value, password: &str) -> Value {
 
 /// `database.write`: one statement as the connection's login; the result is the affected row count, never rows.
 pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(params)?;
+    let login = login(params, ctx.roles.postgres_port)?;
     let sql = sql::validate(params["sql"].as_str().unwrap_or_default(), true)
         .map_err(|r| r.to_string())?;
     let sql = sql.trim_end_matches(';').trim_end().to_owned();
-    let options = session::options(
-        ctx,
+    let options = session::options_on_port(
+        login.port,
         login.address,
         &login.user,
         &login.password,
@@ -606,16 +615,16 @@ mod tests {
 
     #[test]
     fn logins_are_checked_and_never_postgres() {
-        assert!(login(&base()).is_ok());
+        assert!(login(&base(), 5432).is_ok());
         let mut p = base();
         p["username"] = json!("postgres");
-        assert!(login(&p).is_err());
+        assert!(login(&p, 5432).is_err());
         let mut p = base();
         p["password"] = json!("");
-        assert!(login(&p).is_err());
+        assert!(login(&p, 5432).is_err());
         let mut p = base();
         p["database"] = json!("a;b");
-        assert!(login(&p).is_err());
+        assert!(login(&p, 5432).is_err());
         // The server never publishes on loopback or a public address.
         for address in [
             json!(null),
@@ -625,7 +634,7 @@ mod tests {
         ] {
             let mut p = base();
             p["address"] = address;
-            assert!(login(&p).is_err());
+            assert!(login(&p, 5432).is_err());
         }
     }
 

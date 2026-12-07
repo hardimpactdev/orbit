@@ -96,6 +96,8 @@ pub struct Target {
     pub instance_id: Option<u64>,
     pub process_id: u64,
     pub name: String,
+    #[serde(default)]
+    pub runtime_unit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +328,22 @@ fn control_on<P: Programs, F: Files>(
     target: &Target,
     control: Control,
 ) -> Result<Value, ProcessError> {
+    if let Some(adopted) = &target.runtime_unit {
+        let verb = match control {
+            Control::Start => "start",
+            Control::Stop => "stop",
+            Control::Restart => "restart",
+        };
+        let out = node.programs.run("systemctl", &[verb, "--", adopted]);
+        if out.exit_code != 0 {
+            return Err(converge_failed(verb.into(), out));
+        }
+        let st = node
+            .programs
+            .run("systemctl", &["is-active", "--", adopted]);
+        let state = st.stdout.trim().to_owned();
+        return Ok(json!({"unit": adopted, "state": state}));
+    }
     let unit = unit_name(&node.prefix, target.process_id, &target.name)?;
     unit::control(node, control, target.process_id, &unit)?;
     let state = unit::status(node, target.process_id, &unit)?;
@@ -376,6 +394,8 @@ pub struct LogsInput {
     pub instance_id: Option<u64>,
     pub process_id: u64,
     pub name: String,
+    #[serde(default)]
+    pub runtime_unit: Option<String>,
     pub lines: u32,
 }
 
@@ -401,15 +421,21 @@ fn logs<P: Programs, F: Files>(
     node: &mut Node<P, F>,
     input: &LogsInput,
 ) -> Result<Value, ProcessError> {
-    let unit = unit_name(&node.prefix, input.process_id, &input.name)?;
     if !(1..=MAX_LOG_LINES).contains(&input.lines) {
         return Err(invalid("the line count is 1 to 1,000"));
     }
-    if !node.owns_unit(input.process_id, &unit, "logs", logs_failed)? {
-        return Err(ProcessError::NotFound {
-            step: "logs".into(),
-        });
-    }
+    let unit = match &input.runtime_unit {
+        Some(adopted) => adopted.clone(),
+        None => {
+            let unit = unit_name(&node.prefix, input.process_id, &input.name)?;
+            if !node.owns_unit(input.process_id, &unit, "logs", logs_failed)? {
+                return Err(ProcessError::NotFound {
+                    step: "logs".into(),
+                });
+            }
+            unit
+        }
+    };
     let command = node.programs.journalctl();
     let bytes = journal::read_newest_with(command, &unit, input.lines as usize, MAX_LOG_BYTES)
         .map_err(|e| logs_failed("logs".into(), Output::io(&e)))?;
@@ -697,6 +723,7 @@ mod tests {
             instance_id: None,
             process_id: 3,
             name: "web".into(),
+            runtime_unit: None,
         };
         let out = destroy(&mut s.node, &s.env, &target).unwrap();
         assert_eq!(out["removed"], true);
@@ -844,6 +871,7 @@ mod tests {
             instance_id: None,
             process_id: 0,
             name: "web".into(),
+            runtime_unit: None,
         };
         assert!(matches!(
             control_on(&mut s.node, &bad, Control::Start),
@@ -853,6 +881,7 @@ mod tests {
             instance_id: None,
             process_id: 9,
             name: "web".into(),
+            runtime_unit: None,
         };
         assert!(matches!(
             control_on(&mut s.node, &missing, Control::Start),
@@ -867,6 +896,7 @@ mod tests {
             instance_id: None,
             process_id: 5,
             name: "web".into(),
+            runtime_unit: None,
             lines,
         };
         assert!(matches!(

@@ -12,8 +12,6 @@ use std::net::Ipv4Addr;
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 
-use super::super::Context;
-
 /// The longest password Orbit accepts for a login.
 const PASSWORD_MAX: usize = 1024;
 
@@ -35,8 +33,8 @@ pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
 /// The login of `user` to `database` on the node's server at `address`. The server publishes only on the node's private
 /// address and the Instance bridge, so the session needs no TLS. `statement_timeout` is in milliseconds; `None` keeps
 /// the server's default.
-pub fn options(
-    ctx: &Context,
+pub fn options_on_port(
+    port: u16,
     address: Ipv4Addr,
     user: &str,
     password: &str,
@@ -45,7 +43,7 @@ pub fn options(
 ) -> PgConnectOptions {
     let mut options = PgConnectOptions::new()
         .host(&address.to_string())
-        .port(ctx.roles.postgres_port)
+        .port(port)
         .username(user)
         .password(password)
         .database(database)

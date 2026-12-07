@@ -99,6 +99,8 @@ fn view(p: Process) -> Value {
         "desired_state": p.desired_state,
         "status": p.status,
         "runtime_status": p.runtime_status,
+        "runtime_unit": p.runtime_unit,
+        "adopted": p.adopted,
         "runtime_config": config,
         "created_at": p.created_at,
         "updated_at": p.updated_at,
@@ -682,6 +684,7 @@ async fn update(
         if pdb::process_busy(id).await? {
             return Err(busy());
         }
+        super::instances::node_services::assert_endpoint_preserved(&p, Some(&spec)).await?;
         let previous = p.spec.clone();
         pdb::set_spec(id, &spec, Utc::now()).await?;
         let mut fields: Vec<&String> = body.keys().collect();
@@ -760,6 +763,9 @@ async fn start(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Re
 }
 
 async fn stop(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<Response> {
+    let id = process_id(&raw)?;
+    let existing = find(id).await?;
+    super::instances::node_services::assert_endpoint_preserved(&existing, None).await?;
     control(state, raw, kind::PROCESS_STOP, action::PROCESS_STOP).await
 }
 
@@ -793,6 +799,9 @@ async fn destroy(
                 })?),
             }
         };
+    let id = process_id(&raw)?;
+    let existing = find(id).await?;
+    super::instances::node_services::assert_process_removable(&existing).await?;
     let (p, op) = begin(&raw, kind::PROCESS_DESTROY, |p| {
         match (p.instance_id, confirm) {
             (Some(_), None) => Err(ApiError::validation(
@@ -920,6 +929,8 @@ mod retired_tests {
             desired_state: "running".into(),
             status: "active".into(),
             runtime_status: None,
+            runtime_unit: None,
+            adopted: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

@@ -96,11 +96,24 @@ fn running(list: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Every run record in the node's running Instance containers. A container that cannot be read is left for the next
-/// read.
+/// Every run record on the host itself (Node Schedules, `instance_id == 0`) and in the node's running Instance
+/// containers. A missing Incus installation or unreadable container never blocks host records.
 pub fn collect(s: &Settings) -> Result<Vec<Ended>, String> {
+    let (folder, units) = (folder(&s.prefix), format!("{}-schedule-", s.prefix));
+    let mut ended = Vec::new();
+    // 1. Host Node Schedules.
+    if std::path::Path::new(&folder).is_dir()
+        && let Ok(out) = std::process::Command::new("sh")
+            .args(["-c", READ, "sh", &folder, &units])
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        ended.extend(text.lines().filter_map(|line| parse(0, line)));
+    }
+    // 2. Running Instance containers (optional: services nodes may have no Incus project).
     let project = instance::project(s);
-    let list = incus::command(
+    if let Ok(list) = incus::command(
         SECS,
         &[
             "incus",
@@ -112,19 +125,18 @@ pub fn collect(s: &Settings) -> Result<Vec<Ended>, String> {
             "--columns",
             "ns",
         ],
-    )?;
-    let (folder, units) = (folder(&s.prefix), format!("{}-schedule-", s.prefix));
-    let mut ended = Vec::new();
-    for id in running(&list) {
-        let name = instance::container_name(id);
-        match incus::exec(
-            &project,
-            &name,
-            SECS,
-            &["sh", "-c", READ, "sh", &folder, &units],
-        ) {
-            Ok(out) => ended.extend(out.lines().filter_map(|line| parse(id, line))),
-            Err(err) => tracing::debug!(%err, container = %name, "read Schedule runs"),
+    ) {
+        for id in running(&list) {
+            let name = instance::container_name(id);
+            match incus::exec(
+                &project,
+                &name,
+                SECS,
+                &["sh", "-c", READ, "sh", &folder, &units],
+            ) {
+                Ok(out) => ended.extend(out.lines().filter_map(|line| parse(id, line))),
+                Err(err) => tracing::debug!(%err, container = %name, "read Schedule runs"),
+            }
         }
     }
     Ok(ended)
@@ -133,6 +145,16 @@ pub fn collect(s: &Settings) -> Result<Vec<Ended>, String> {
 /// Deletes the record of `ended` when it still holds the run that was reported.
 pub fn acknowledge(s: &Settings, ended: &Ended) -> Result<(), String> {
     let path = format!("{}/{}", folder(&s.prefix), ended.run.schedule_id);
+    if ended.run.instance_id == 0 {
+        let out = std::process::Command::new("sh")
+            .args(["-c", ACKNOWLEDGE, "sh", &path, &ended.record])
+            .output()
+            .map_err(|e| format!("acknowledge host schedule run: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err("acknowledge host schedule run failed".into());
+    }
     incus::exec(
         &instance::project(s),
         &instance::container_name(ended.run.instance_id),

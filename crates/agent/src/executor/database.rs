@@ -17,7 +17,7 @@
 mod dump;
 pub mod import;
 pub mod read;
-mod session;
+pub mod session;
 mod sql;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -109,9 +109,19 @@ fn salt() -> Result<[u8; 16], String> {
     Ok(buf)
 }
 
+fn container_param(ctx: &Context, params: &Value) -> String {
+    params["container"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| database::container(&ctx.roles), str::to_owned)
+}
+
 /// Runs SQL as `postgres` on the server's socket and returns the unaligned, tuples-only output.
 fn admin(ctx: &Context, sql: &str) -> Result<String, String> {
-    let container = database::container(&ctx.roles);
+    admin_in(&database::container(&ctx.roles), sql)
+}
+
+fn admin_in(container: &str, sql: &str) -> Result<String, String> {
     process::run(
         &[
             "docker",
@@ -119,7 +129,7 @@ fn admin(ctx: &Context, sql: &str) -> Result<String, String> {
             "-i",
             "-u",
             "postgres",
-            &container,
+            container,
             "psql",
             "--no-psqlrc",
             "--dbname=postgres",
@@ -142,14 +152,23 @@ fn as_login(
     db: &str,
     sql: &str,
 ) -> Result<String, String> {
-    let container = database::container(&ctx.roles);
+    as_login_in(&database::container(&ctx.roles), user, password, db, sql)
+}
+
+fn as_login_in(
+    container: &str,
+    user: &str,
+    password: &str,
+    db: &str,
+    sql: &str,
+) -> Result<String, String> {
     // `IFS=` keeps a password's leading and trailing blanks.
     let script = "IFS= read -r PGPASSWORD && export PGPASSWORD && exec psql --no-psqlrc --host=127.0.0.1 \
                   --username=\"$1\" --dbname=\"$2\" --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1";
     let stdin = format!("{password}\n{sql}");
     process::run(
         &[
-            "docker", "exec", "-i", &container, "sh", "-c", script, "sh", user, db,
+            "docker", "exec", "-i", container, "sh", "-c", script, "sh", user, db,
         ],
         stdin.as_bytes(),
         &[],
@@ -199,9 +218,28 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     if password.is_empty() || password.contains(['\n', '\r', '\0']) {
         return Err("params.password must be one line".into());
     }
+    let lan_address: Option<std::net::Ipv4Addr> = match &params["lan_address"] {
+        Value::Null => None,
+        Value::String(raw) => Some(
+            raw.parse::<std::net::Ipv4Addr>()
+                .ok()
+                .filter(std::net::Ipv4Addr::is_private)
+                .ok_or("database.network_unavailable: params.lan_address must be a private IPv4 address")?,
+        ),
+        _ => return Err("params.lan_address must be a private IPv4 address".into()),
+    };
     let bridge = access::bridge_gateway(s)?;
     let mut binds = vec![address];
-    binds.extend(bridge.filter(|b| *b != address));
+    if let Some(lan) = lan_address
+        && !binds.contains(&lan)
+    {
+        binds.push(lan);
+    }
+    if let Some(b) = bridge
+        && !binds.contains(&b)
+    {
+        binds.push(b);
+    }
     let server = database::server(s);
     let check = || {
         let who = as_login(ctx, "postgres", password, "postgres", "SELECT 1;\n")
@@ -234,6 +272,7 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     Ok(json!({
         "container": server.container, "port": s.postgres_port, "version": version, "changed": changed,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "lan_address": lan_address.map(|l| l.to_string()),
         "bridge_address": bridge.map(|b| b.to_string()),
     }))
 }
@@ -315,11 +354,18 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
         Value::String(l) if l == "C" || l == "C.UTF-8" => Some(l.as_str()),
         _ => return Err("params.locale must be C or C.UTF-8".into()),
     };
-    admin(
-        ctx,
+    let container = container_param(ctx, params);
+    admin_in(
+        &container,
         &create_sql(database, user, &scram(password, &salt()?), locale),
     )?;
-    let who = as_login(ctx, user, password, database, "SELECT current_user;\n")?;
+    let who = as_login_in(
+        &container,
+        user,
+        password,
+        database,
+        "SELECT current_user;\n",
+    )?;
     if lines(&who) != [user] {
         return Err(format!("the login check answered {:?}", who.trim()));
     }
@@ -370,12 +416,13 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "params.users holds an invalid name".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let exists = lines(&admin(
-        ctx,
+    let container = container_param(ctx, params);
+    let exists = lines(&admin_in(
+        &container,
         &format!("SELECT count(*) FROM pg_database WHERE datname = '{database}';\n"),
     )?) == ["1"];
     if exists {
-        let blockers = admin(ctx, &blockers_sql(database))?;
+        let blockers = admin_in(&container, &blockers_sql(database))?;
         if lines(&blockers) != ["0"] {
             return Err(format!(
                 "database.in_use: {} session(s) or dependencies use {database}",
@@ -383,11 +430,11 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
             ));
         }
     }
-    let result = admin(ctx, &destroy_sql(database, &users, exists));
+    let result = admin_in(&container, &destroy_sql(database, &users, exists));
     if result.is_err() && exists {
         // A failed drop leaves the database open again (the batch closes it before dropping).
-        let _ = admin(
-            ctx,
+        let _ = admin_in(
+            &container,
             &format!("ALTER DATABASE \"{database}\" ALLOW_CONNECTIONS true;\n"),
         );
     }
@@ -468,9 +515,10 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err("database.user_reserved: the login is the owner or a system role".into());
     }
     let password = str_param(params, "password")?;
+    let container = container_param(ctx, params);
     if spec.replication {
         // A replication login needs wal_level=logical; Orbit never changes server configuration.
-        let wal = admin(ctx, "SHOW wal_level;\n")?;
+        let wal = admin_in(&container, "SHOW wal_level;\n")?;
         if wal.trim() != "logical" {
             return Err(format!(
                 "database.wal_level: replication needs wal_level=logical, the server has {}",
@@ -478,17 +526,17 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
             ));
         }
     }
-    let stored = admin(
-        ctx,
+    let stored = admin_in(
+        &container,
         &format!(
             "SELECT rolpassword FROM pg_authid WHERE rolname = '{}';\n",
             spec.user
         ),
     )?;
     let verifier = verifier_for(password, lines(&stored).first().copied())?;
-    admin(ctx, &user_sql(&spec, &verifier))?;
-    let check = as_login(
-        ctx,
+    admin_in(&container, &user_sql(&spec, &verifier))?;
+    let check = as_login_in(
+        &container,
         spec.user,
         password,
         spec.database,

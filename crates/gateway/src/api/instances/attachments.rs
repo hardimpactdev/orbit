@@ -153,6 +153,7 @@ struct DatabaseAddBody {
     prefix: Option<String>,
     #[serde(default)]
     replace: bool,
+    network: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -173,7 +174,16 @@ fn prefix(p: Option<&str>) -> ApiResult<String> {
 
 /// The database, its server and the address the Instance's container reaches the server at
 /// ([`attach::server_address`]). The database must be active.
-async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, std::net::Ipv4Addr)> {
+async fn attachable(
+    i: &Instance,
+    slug: &str,
+    network: Option<&str>,
+) -> ApiResult<(Database, Server, std::net::Ipv4Addr)> {
+    if let Some(net) = network
+        && !matches!(net, "wireguard" | "lan")
+    {
+        return Err(ApiError::validation("network must be wireguard or lan"));
+    }
     let d = ddb::get_database(slug)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} not found")))?;
@@ -186,12 +196,8 @@ async fn attachable(i: &Instance, slug: &str) -> ApiResult<(Database, Server, st
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {slug} has no server")))?;
-    let host = attach::server_address(
-        &i.node,
-        &server.node,
-        server.address.as_deref(),
-        server.bridge_address.as_deref(),
-    )
+    let inst_lan = crate::db::get_node(&i.node).await?.and_then(|n| n.lan_ip);
+    let host = attach::server_address_for_network(&i.node, inst_lan.as_deref(), &server, network)
     .ok_or_else(|| {
         ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -213,7 +219,7 @@ async fn database_add(
     let body: DatabaseAddBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
     let (i, application) = settled_instance(&id).await?;
-    let (d, server, host) = attachable(&i, &slug).await?;
+    let (d, server, host) = attachable(&i, &slug, body.network.as_deref()).await?;
     let values = attach::database_values(&prefix, &d, &server, host);
     let recorded = ddb::targets(i.id)
         .await?
@@ -560,7 +566,7 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             let (slug, prefix) = (text("slug")?, text("prefix")?);
             Box::pin(async move {
                 let (i, application) = instance(instance_id).await.map_err(refused)?;
-                let (d, server, host) = attachable(&i, &slug).await.map_err(refused)?;
+                let (d, server, host) = attachable(&i, &slug, None).await.map_err(refused)?;
                 let plan = database_add_change(&s, &i, application, &d, &server, host, &prefix)
                     .await
                     .map_err(refused)?;

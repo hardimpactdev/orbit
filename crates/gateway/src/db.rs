@@ -17,6 +17,7 @@ pub mod extensions;
 pub mod firewall;
 pub mod github;
 pub mod instances;
+pub mod node_services;
 pub mod node_settings;
 pub mod processes;
 pub mod projects;
@@ -103,6 +104,13 @@ pub struct Node {
     pub platform: String,
     /// The node's WireGuard public key (canonical base64 of 32 bytes), unique across nodes.
     pub wireguard_public_key: Option<String>,
+    /// Optional private IPv4 LAN address for same-data-centre traffic (Orbit's `lan_ip`).
+    pub lan_ip: Option<String>,
+}
+
+/// Whether two private IPv4 addresses share a `/24` LAN subnet (Orbit's same-data-centre rule).
+pub fn same_lan_subnet(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr) -> bool {
+    a.is_private() && b.is_private() && a.octets()[..3] == b.octets()[..3]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -176,11 +184,12 @@ fn node_row(r: &AnyRow) -> Result<Node> {
         seal_key: r.try_get(6)?,
         platform: r.try_get(7)?,
         wireguard_public_key: r.try_get(8)?,
+        lan_ip: r.try_get(9)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, lan_ip FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -197,7 +206,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key FROM nodes
+        "SELECT name, host, version, last_seen, created_at, nats_key, seal_key, platform, wireguard_public_key, lan_ip FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

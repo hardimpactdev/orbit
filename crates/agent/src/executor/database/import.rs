@@ -71,6 +71,8 @@ struct StartInput {
     import: String,
     /// The server's private address (`session::address`).
     address: String,
+    #[serde(default)]
+    port: Option<u16>,
     database: String,
     username: String,
     password: String,
@@ -253,8 +255,8 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (sender, receiver) = mpsc::channel();
     let worker = Arc::clone(&load);
     let address = session::address(&json!({"address": input.address}))?;
-    let options = session::options(
-        ctx,
+    let options = session::options_on_port(
+        input.port.unwrap_or(ctx.roles.postgres_port),
         address,
         &input.username,
         &input.password,

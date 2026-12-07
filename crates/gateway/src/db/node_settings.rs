@@ -30,6 +30,15 @@ pub async fn set_wireguard_key(node: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn set_lan_ip(node: &str, lan_ip: Option<&str>) -> Result<()> {
+    sql("UPDATE nodes SET lan_ip = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(lan_ip)
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Whether any Operation on the node is still running.
 pub async fn has_running_operation(node: &str) -> Result<bool> {
     Ok(

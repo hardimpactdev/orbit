@@ -77,6 +77,9 @@ pub fn target(p: &Process) -> Value {
     if p.runtime == "docker" {
         t["runtime"] = json!("docker");
     }
+    if let Some(unit) = &p.runtime_unit {
+        t["runtime_unit"] = json!(unit);
+    }
     t
 }
 
@@ -447,6 +450,8 @@ mod tests {
             desired_state: RUNNING.into(),
             status: "creating".into(),
             runtime_status: None,
+            runtime_unit: None,
+            adopted: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

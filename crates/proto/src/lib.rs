@@ -109,6 +109,14 @@ pub mod action {
     pub const CADDY_ADOPTED_PUBLISH: &str = "caddy.adopted_publish";
     /// Params `{"backup"}`. Puts the backed-up Caddyfile back in one validated reload and ends the adoption.
     pub const CADDY_ADOPT_RESTORE: &str = "caddy.adopt_restore";
+    /// Read-only inventory of live Docker containers, systemd services and timers on a node for in-place adoption.
+    pub const DATA_ADOPT_INSPECT: &str = "data.adopt_inspect";
+    /// Verifies live database servers, credentials and Processes without restarting them, and atomically hands off
+    /// old systemd timers to Omega Schedules.
+    pub const DATA_ADOPT: &str = "data.adopt";
+    /// Re-enables replaced timers and removes Omega Schedule units without stopping or restarting adopted servers
+    /// or Processes.
+    pub const DATA_ADOPT_ROLLBACK: &str = "data.adopt_rollback";
     /// Params `{"driver", "tag", "port"}`. Checks the database role's PostgreSQL server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
     /// Params `{"database", "username", "password", "locale"}`. Creates a database and its owner.

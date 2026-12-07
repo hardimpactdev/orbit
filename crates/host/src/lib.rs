@@ -35,6 +35,8 @@ mod read;
 mod statfs;
 mod swap;
 mod unit;
+mod unit_active;
+pub mod valkey;
 mod xattr;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ pub use publish::{caddy_publish, file_publish, FileMode};
 pub use read::{file_read, Content, Read};
 pub use swap::{swap_file, Swap};
 pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
+pub use unit_active::{unit_active_list, ActiveUnits};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.

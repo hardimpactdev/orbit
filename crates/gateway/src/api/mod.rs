@@ -5,6 +5,7 @@ mod audit;
 pub(crate) mod caddy;
 mod conn;
 pub(crate) mod converge;
+pub(crate) mod data_adopt;
 pub(crate) mod databases;
 pub(crate) mod extensions;
 mod firewall_rules;
@@ -67,6 +68,7 @@ pub fn routes(route: &mut Router) {
             github_token::routes(route);
             nodes::routes(route);
             caddy::routes(route);
+            data_adopt::routes(route);
             node_settings::routes(route);
             firewall_rules::routes(route);
             conn::routes(route);

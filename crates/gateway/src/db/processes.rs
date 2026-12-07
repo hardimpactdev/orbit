@@ -26,6 +26,10 @@ pub struct Process {
     pub status: String,
     /// What the agent last reported for the unit, such as `active` or `failed`.
     pub runtime_status: Option<String>,
+    /// Existing container or systemd unit name for an adopted Process; `None` for Omega-created Processes.
+    pub runtime_unit: Option<String>,
+    /// True when the Process was adopted in place without restarting it.
+    pub adopted: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -54,8 +58,10 @@ fn row(r: &AnyRow) -> Result<Process> {
         desired_state: r.try_get(7)?,
         status: r.try_get(8)?,
         runtime_status: r.try_get(9)?,
-        created_at: time(r, 10)?,
-        updated_at: time(r, 11)?,
+        runtime_unit: r.try_get(10)?,
+        adopted: r.try_get(11)?,
+        created_at: time(r, 12)?,
+        updated_at: time(r, 13)?,
     })
 }
 
@@ -74,13 +80,13 @@ pub async fn instance_node(instance_id: i64) -> Result<Option<String>> {
 }
 
 pub async fn get_process(id: i64) -> Result<Option<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, runtime_unit, adopted, created_at, updated_at FROM processes WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(row).transpose()
 }
 
 /// The owner's Process named `name`.
 pub async fn find_by_name(owner: &Owner, name: &str) -> Result<Option<Process>> {
     let (node, instance) = owner_params(owner);
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, runtime_unit, adopted, created_at, updated_at FROM processes
              WHERE name = ?3 AND ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
                 OR (?2 IS NOT NULL AND instance_id = ?2))")?.bind(node).bind(instance).bind(name).select_one().await?.as_ref().map(row).transpose()
 }
@@ -100,7 +106,7 @@ pub async fn list_processes(
 ) -> Result<Vec<Process>> {
     let (node, instance) = owner_params(owner);
 
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, runtime_unit, adopted, created_at, updated_at FROM processes
          WHERE ((?2 IS NULL AND instance_id IS NULL AND node = ?1)
                 OR (?2 IS NOT NULL AND instance_id = ?2))
            AND (?3 IS NULL OR id > ?3)
@@ -113,7 +119,7 @@ pub async fn list_all(
     after: Option<i64>,
     limit: usize,
 ) -> Result<Vec<Process>> {
-    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, created_at, updated_at FROM processes
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, runtime_unit, adopted, created_at, updated_at FROM processes
          WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR id > ?2)
          ORDER BY id LIMIT ?3")?.bind(node).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
@@ -204,6 +210,86 @@ pub async fn process_busy(id: i64) -> Result<bool> {
     .scalar()
     .await?
     .ok_or_else(|| laravel::Error::msg("query returned no row"))
+}
+
+pub struct AdoptedProcess<'a> {
+    pub node: &'a str,
+    pub name: &'a str,
+    pub runtime: &'a str,
+    pub runtime_unit: &'a str,
+    pub spec: &'a Map<String, Value>,
+    pub desired_state: &'a str,
+    pub runtime_status: Option<&'a str>,
+}
+
+/// Records or keeps an adopted node Process without restarting it. Returns `(process, changed)`.
+pub async fn upsert_adopted_process(
+    p: &AdoptedProcess<'_>,
+    now: DateTime<Utc>,
+) -> Result<(Process, bool)> {
+    if let Some(existing) = find_by_name(&Owner::Node(p.node.to_owned()), p.name).await? {
+        let same = existing.adopted
+            && existing.runtime == p.runtime
+            && existing.runtime_unit.as_deref() == Some(p.runtime_unit)
+            && existing.spec == *p.spec
+            && existing.desired_state == p.desired_state
+            && existing.status == "active";
+        if same {
+            return Ok((existing, false));
+        }
+        sql("UPDATE processes
+             SET runtime = ?2, runtime_unit = ?3, spec = ?4, desired_state = ?5,
+                 status = 'active', runtime_status = COALESCE(?6, runtime_status),
+                 adopted = 1, updated_at = ?7
+             WHERE id = ?1")?
+        .bind(existing.id)
+        .bind(p.runtime)
+        .bind(p.runtime_unit)
+        .bind(&encrypt(Value::Object(p.spec.clone())).await?)
+        .bind(p.desired_state)
+        .bind(p.runtime_status)
+        .bind(ts(now))
+        .update()
+        .await?;
+        let updated = get_process(existing.id).await?.expect("updated process");
+        return Ok((updated, true));
+    }
+    let id = sql("INSERT INTO processes
+             (node, instance_id, project_process_id, name, runtime, spec, desired_state,
+              status, runtime_status, runtime_unit, adopted, created_at, updated_at)
+         VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, 'active', ?6, ?7, 1, ?8, ?8)
+         RETURNING id")?
+    .bind(p.node)
+    .bind(p.name)
+    .bind(p.runtime)
+    .bind(&encrypt(Value::Object(p.spec.clone())).await?)
+    .bind(p.desired_state)
+    .bind(p.runtime_status)
+    .bind(p.runtime_unit)
+    .bind(ts(now))
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+    Ok((get_process(id).await?.expect("inserted process"), true))
+}
+
+/// Every adopted Process on `node`, ordered by id.
+pub async fn list_adopted_on_node(node: &str) -> Result<Vec<Process>> {
+    sql("SELECT id, node, instance_id, project_process_id, name, runtime, spec, desired_state, status, runtime_status, runtime_unit, adopted, created_at, updated_at FROM processes WHERE node = ?1 AND instance_id IS NULL AND adopted = 1 ORDER BY id")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(row)
+        .collect()
+}
+
+/// Forgets every adopted Process record on `node` without touching live runtimes.
+pub async fn delete_adopted_on_node(node: &str) -> Result<u64> {
+    sql("DELETE FROM processes WHERE node = ?1 AND instance_id IS NULL AND adopted = 1")?
+        .bind(node)
+        .delete()
+        .await
 }
 
 #[cfg(test)]

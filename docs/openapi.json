@@ -11566,6 +11566,298 @@
           }
         }
       }
+    },
+    "/api/v1/instances/{instance}/node-service-targets": {
+      "get": {
+        "operationId": "instance-node-service-list",
+        "summary": "List an Instance's Node service targets",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Lists the explicit Node Process TCP service targets attached to an Instance, ordered by attachment id.",
+        "parameters": [
+          {
+            "name": "instance",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attached Node service target records."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-node-service-attach",
+        "summary": "Attach a Node Process service target to an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Records an explicit standalone Docker Node Process TCP service target for an Instance.",
+        "parameters": [
+          {
+            "name": "instance",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "process_id",
+                  "host_env_key",
+                  "port_env_key"
+                ],
+                "properties": {
+                  "process_id": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "protocol": {
+                    "type": "string",
+                    "default": "tcp"
+                  },
+                  "port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "host_env_key": {
+                    "type": "string"
+                  },
+                  "port_env_key": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Attachment recorded or unchanged."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Lifecycle busy or environment key conflict."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/instances/{instance}/node-service-targets/{target}": {
+      "delete": {
+        "operationId": "instance-node-service-detach",
+        "summary": "Detach a Node service target from an Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Starts an `instance.node_service_detach` Operation that withdraws the container access path and deletes the attachment record.",
+        "parameters": [
+          {
+            "name": "instance",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "target",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `instance.node_service_detach` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Lifecycle busy."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/data": {
+      "get": {
+        "operationId": "node-data-show",
+        "summary": "Show adopted prod data records on a node",
+        "tags": [
+          "Adopted Data"
+        ],
+        "description": "Lists the adopted database servers, connections, users, Processes and Schedules on a node without returning secrets.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Adopted data records on the node."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/data/inspect": {
+      "post": {
+        "operationId": "node-data-inspect",
+        "summary": "Read-only live inventory of a node's containers, services and timers",
+        "tags": [
+          "Adopted Data"
+        ],
+        "description": "Inspects live Docker containers (omitting environment secrets), systemd service units and systemd timers on a node without modifying anything.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read-only inventory of containers, units and timers."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node is offline."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/data/adopt": {
+      "post": {
+        "operationId": "node-data-adopt",
+        "summary": "Adopt live database servers, Processes and timers on a node in place",
+        "tags": [
+          "Adopted Data"
+        ],
+        "description": "Verifies live PostgreSQL and Valkey servers and credentials without restarting them, verifies live Processes without restarting them, hands off old systemd timers to Omega Schedules across tick boundaries, and records all entries in SQLite. Idempotent on repeat.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `data.adopt` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Node offline, busy or record conflict."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{node}/data/rollback": {
+      "post": {
+        "operationId": "node-data-rollback",
+        "summary": "Roll back in-place data adoption on a node",
+        "tags": [
+          "Adopted Data"
+        ],
+        "description": "Re-enables replaced old systemd timers, removes Omega Schedule units and forgets adopted Omega records without stopping or restarting database servers or Processes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `data.adopt_rollback` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Node offline, busy or adopted resources still attached to Instances."
+          }
+        }
+      }
     }
   },
   "components": {

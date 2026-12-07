@@ -581,7 +581,8 @@ mod tests {
             let now = Utc::now();
             let s = sdb::Schedule {
                 id: "s".into(),
-                instance_id: i,
+                instance_id: Some(i),
+                node: None,
                 project_schedule_id: None,
                 name: "a".into(),
                 calendar: "daily".into(),
@@ -591,6 +592,9 @@ mod tests {
                 status: "active".into(),
                 failed_step: None,
                 error_code: None,
+                working_directory: None,
+                user: None,
+                replaced_timer: None,
                 created_at: now,
                 updated_at: now,
                 last_run: sdb::LastRun::default(),
