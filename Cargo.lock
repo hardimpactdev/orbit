@@ -909,6 +909,7 @@ dependencies = [
  "futures",
  "libc",
  "orbit-proto",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

@@ -52,6 +52,9 @@ impl Config {
                 websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
                 postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
                 state: format!("/var/lib/{prefix}/agent"),
+                instance_proxy: std::env::var("ORBIT_INSTANCE_PROXY")
+                    .ok()
+                    .filter(|p| !p.is_empty()),
                 prefix,
             },
             nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),

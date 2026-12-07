@@ -12,14 +12,32 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/reverb-release.sh` | websocket | `/opt/<prefix>/websocket` and its release folder |
 | `scripts/postgres-up.sh`, `scripts/postgres-down.sh` | database | Docker container `<prefix>-postgres`, volume `<prefix>-postgres-data` |
+| `scripts/incus-install.sh` | app-dev, app-prod | Incus 7.0.2 (`incus-base`, `incus-client`) from Orbit's pinned packages, once |
+| `scripts/instance-host.sh` | app-dev, app-prod | the Incus pool, bridge `<prefix without hyphens>inst0`, project and default profile |
+| `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project |
+| `scripts/instance-host-remove.sh` | app-dev, app-prod | removes the project, then the bridge once unused |
+| `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 
 ## What each role installs
 
-- **app-dev:** Caddy and the development runtime folder `/opt/<prefix>-runtime/current/` with `php/8.5/bin/{php,frankenphp}` (static PHP 8.5.13, FrankenPHP 1.13.5) and Composer 2.9.5.
-- **app-prod:** Caddy and the production runtime folder `/opt/<prefix>-production-runtime/`.
+- **app-dev:** Caddy, the development runtime folder `/opt/<prefix>-runtime/current/` with `php/8.5/bin/{php,frankenphp}` (static PHP 8.5.13, FrankenPHP 1.13.5) and Composer 2.9.5, and the Instance container host (below) with the Incus project `<prefix>-instances`.
+- **app-prod:** Caddy, the production runtime folder `/opt/<prefix>-production-runtime/`, and the container host with the Incus project `<prefix>-releases`.
 - **database:** `docker.io` and PostgreSQL 18 in Docker, published on `127.0.0.1:<ORBIT_POSTGRES_PORT>`. The root password is generated on the node into `/etc/<prefix>/postgres/root.env` (0600) and passed to the first start only.
 - **websocket:** Caddy, the development runtime folder, and Reverb (`hardimpactdev/orbit-reverb` at Orbit's pinned ref) on `127.0.0.1:<ORBIT_WEBSOCKET_PORT>`, run as the agent user `<prefix>`.
 - **gateway:** nothing; the Gateway node's bootstrap installs the Gateway.
+
+### The Instance container host
+
+As Orbit's app-dev convergence prepares a Node:
+
+- **Incus** from Orbit's pinned 7.0.2 packages. A node that already runs Incus keeps it.
+- **Pool** `<prefix>-instances` (`<prefix>-releases` for app-prod), ZFS or btrfs, so a copy is a clone. A real node needs the pool its operator made. A node inside a container makes a btrfs pool in `/var/lib/<prefix>/instance-pool` (`release-pool`), which must be a btrfs mount.
+- **Bridge** with NAT on the first free `/24` of `10.253.0.0/16`.
+- **Project** with Orbit's restrictions: only that bridge, only isolated unprivileged containers, no VMs.
+- **Default profile**: the root disk on the pool, `eth0` on the bridge, and the runtime folder mounted read-only at its own path (idmapped, or unshifted on a nested node). Every session gets the runtime folder's `PATH` and, with `ORBIT_INSTANCE_PROXY`, the HTTP proxy.
+- **Image** `<prefix>-instance`, from `images:ubuntu/26.04` with Orbit's packages, the users `www-data` (FrankenPHP and Processes) and `agent` (2750, owner of `/srv/workspace`, passwordless sudo).
+
+Each Instance is the container `instance-<id>`. A Project's default comes from the image and its `seed-<commit>` snapshot is the seed. Every other Instance copies the seed. The node keeps a bare mirror of each Instance's repository in `/var/lib/<prefix>/instance-repositories/<id>.git` and brings the branch into the container as a bundle.
 
 `role.remove` stops and removes what the role installed. Caddy and the runtime folders stay while another installed role uses them; the agent records installed roles in `/var/lib/<prefix>/agent/roles/`. The PostgreSQL volume and password stay unless the action has `"purge": true`. Apt packages and the agent user stay.
 
@@ -31,3 +49,4 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT` | `80`, `443` |
 | `ORBIT_WEBSOCKET_PORT` | `8790` |
 | `ORBIT_POSTGRES_PORT` | `5432` |
+| `ORBIT_INSTANCE_PROXY` | none: the HTTP proxy Instance containers reach the internet through, such as `http://10.253.0.1:3128` |

@@ -1,0 +1,339 @@
+//! A Project's setup steps: named bash commands that `instance.run_steps` runs in each new Instance, in order, as
+//! `agent` in the application folder. Rules follow Orbit's `LifecycleStep` and `ProjectLifecycleStepStore`: names are
+//! unique tokens, a step runs for 1 to 540 seconds (240 by default), a list holds at most 32 steps, and its total may
+//! reach 540 seconds, or stay where it was when it was over that already. Commands may hold secrets and show in full
+//! only to callers with the token, as in Orbit.
+
+use axum::{
+    Json, Router,
+    extract::{Path, State, rejection::JsonRejection},
+    http::StatusCode,
+    routing::{get, patch},
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult, data, projects::find_project},
+    db::instances::{self as idb, SetupStep},
+};
+
+pub const DEFAULT_TIMEOUT: i64 = 240;
+pub const MAX_TIMEOUT: i64 = 540;
+pub const MAX_STEPS: usize = 32;
+pub const MAX_COMMAND: usize = 4096;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/projects/{project}/setup-steps", get(list).post(create))
+        .route(
+            "/projects/{project}/setup-steps/{step}",
+            patch(update).delete(destroy),
+        )
+}
+
+fn valid_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+fn check_command(c: &str) -> Result<(), ApiError> {
+    if c.is_empty() || c.chars().count() > MAX_COMMAND || c.contains('\0') {
+        return Err(ApiError::validation(format!(
+            "command: must be 1 to {MAX_COMMAND} characters without NUL"
+        )));
+    }
+    Ok(())
+}
+
+fn check_timeout(t: i64) -> Result<(), ApiError> {
+    if !(1..=MAX_TIMEOUT).contains(&t) {
+        return Err(ApiError::validation(format!(
+            "timeout_seconds: must be between 1 and {MAX_TIMEOUT}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rebalance {
+    name: String,
+    timeout_seconds: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    name: String,
+    command: String,
+    timeout_seconds: Option<i64>,
+    before: Option<String>,
+    after: Option<String>,
+    #[serde(default)]
+    rebalance: Vec<Rebalance>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateBody {
+    command: Option<String>,
+    timeout_seconds: Option<i64>,
+    before: Option<String>,
+    after: Option<String>,
+    #[serde(default)]
+    rebalance: Vec<Rebalance>,
+}
+
+fn index_of(steps: &[SetupStep], name: &str, what: &str) -> Result<usize, ApiError> {
+    steps
+        .iter()
+        .position(|s| s.name == name)
+        .ok_or_else(|| ApiError::validation(format!("{what}: the step {name} is unknown")))
+}
+
+/// Puts `step` before or after the named step, or at the end.
+fn place(
+    steps: &mut Vec<SetupStep>,
+    step: SetupStep,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<(), ApiError> {
+    if steps.iter().any(|s| s.name == step.name) {
+        return Err(ApiError::validation(
+            "name: the setup step names must be unique",
+        ));
+    }
+    let at = match (before, after) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::validation("provide only one of before or after"));
+        }
+        (Some(b), None) => index_of(steps, b, "before")?,
+        (None, Some(a)) => index_of(steps, a, "after")? + 1,
+        (None, None) => steps.len(),
+    };
+    steps.insert(at, step);
+    Ok(())
+}
+
+/// Sets other steps' timeouts in the same write, so a full list can make room.
+fn rebalance(steps: &mut [SetupStep], target: &str, changes: &[Rebalance]) -> Result<(), ApiError> {
+    if changes.len() > MAX_STEPS {
+        return Err(ApiError::validation(format!(
+            "rebalance: at most {MAX_STEPS} entries"
+        )));
+    }
+    for (i, c) in changes.iter().enumerate() {
+        if c.name == target || changes[..i].iter().any(|o| o.name == c.name) {
+            return Err(ApiError::validation(
+                "rebalance: each rebalanced step must be another step in the list, named once",
+            ));
+        }
+        check_timeout(c.timeout_seconds)?;
+        let at = index_of(steps, &c.name, "rebalance")?;
+        steps[at].timeout_seconds = c.timeout_seconds;
+    }
+    Ok(())
+}
+
+fn total(steps: &[SetupStep]) -> i64 {
+    steps.iter().map(|s| s.timeout_seconds).sum()
+}
+
+/// At most 32 steps, and a total within 540 s unless the write does not raise an older, larger total.
+fn check_list(steps: &[SetupStep], previous: &[SetupStep]) -> Result<(), ApiError> {
+    if steps.len() > MAX_STEPS {
+        return Err(ApiError::validation(
+            "the setup step list has too many steps",
+        ));
+    }
+    let t = total(steps);
+    if t > MAX_TIMEOUT && t > total(previous) {
+        return Err(ApiError::validation(format!(
+            "the setup step timeouts total {t}s, more than {MAX_TIMEOUT}s"
+        )));
+    }
+    Ok(())
+}
+
+fn not_found(name: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "setup_step.not_found",
+        format!("setup step {name} not found"),
+    )
+}
+
+async fn list(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    Ok(data(idb::setup_steps(&state.db.lock().unwrap(), p.id)?))
+}
+
+async fn create(
+    State(state): State<AppState>,
+    Path(project): Path<String>,
+    body: Result<Json<CreateBody>, JsonRejection>,
+) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    let Json(b) = body?;
+    if !valid_name(&b.name) {
+        return Err(ApiError::validation(
+            "name: must be 1 to 63 lowercase letters, digits or inner hyphens",
+        ));
+    }
+    check_command(&b.command)?;
+    let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+    check_timeout(timeout)?;
+    let step = SetupStep {
+        name: b.name.clone(),
+        command: b.command,
+        timeout_seconds: timeout,
+    };
+    let conn = state.db.lock().unwrap();
+    let previous = idb::setup_steps(&conn, p.id)?;
+    let mut steps = previous.clone();
+    place(
+        &mut steps,
+        step.clone(),
+        b.before.as_deref(),
+        b.after.as_deref(),
+    )?;
+    rebalance(&mut steps, &b.name, &b.rebalance)?;
+    check_list(&steps, &previous)?;
+    idb::save_setup_steps(&conn, p.id, &steps)?;
+    Ok(data(step))
+}
+
+async fn update(
+    State(state): State<AppState>,
+    Path((project, name)): Path<(String, String)>,
+    body: Result<Json<UpdateBody>, JsonRejection>,
+) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    let Json(b) = body?;
+    if b.command.is_none()
+        && b.timeout_seconds.is_none()
+        && b.before.is_none()
+        && b.after.is_none()
+        && b.rebalance.is_empty()
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "setup_step.update_required",
+            "provide at least one change",
+        ));
+    }
+    if let Some(c) = &b.command {
+        check_command(c)?;
+    }
+    if let Some(t) = b.timeout_seconds {
+        check_timeout(t)?;
+    }
+    let conn = state.db.lock().unwrap();
+    let previous = idb::setup_steps(&conn, p.id)?;
+    let mut steps = previous.clone();
+    let at = steps
+        .iter()
+        .position(|s| s.name == name)
+        .ok_or_else(|| not_found(&name))?;
+    let mut step = steps.remove(at);
+    if let Some(c) = b.command {
+        step.command = c;
+    }
+    if let Some(t) = b.timeout_seconds {
+        step.timeout_seconds = t;
+    }
+    if b.before.is_none() && b.after.is_none() {
+        steps.insert(at, step.clone());
+    } else {
+        place(
+            &mut steps,
+            step.clone(),
+            b.before.as_deref(),
+            b.after.as_deref(),
+        )?;
+    }
+    rebalance(&mut steps, &name, &b.rebalance)?;
+    check_list(&steps, &previous)?;
+    idb::save_setup_steps(&conn, p.id, &steps)?;
+    Ok(data(step))
+}
+
+async fn destroy(
+    State(state): State<AppState>,
+    Path((project, name)): Path<(String, String)>,
+) -> ApiResult {
+    let p = find_project(&state, &project)?;
+    let conn = state.db.lock().unwrap();
+    let mut steps = idb::setup_steps(&conn, p.id)?;
+    let at = steps
+        .iter()
+        .position(|s| s.name == name)
+        .ok_or_else(|| not_found(&name))?;
+    let removed = steps.remove(at);
+    idb::save_setup_steps(&conn, p.id, &steps)?;
+    Ok(data(json!(removed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(name: &str, t: i64) -> SetupStep {
+        SetupStep {
+            name: name.into(),
+            command: "true".into(),
+            timeout_seconds: t,
+        }
+    }
+
+    #[test]
+    fn place_puts_steps_before_after_or_last() {
+        let mut steps = vec![step("a", 1), step("c", 1)];
+        place(&mut steps, step("b", 1), Some("c"), None).unwrap();
+        place(&mut steps, step("d", 1), None, Some("c")).unwrap();
+        place(&mut steps, step("e", 1), None, None).unwrap();
+        let names: Vec<_> = steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
+        assert!(place(&mut steps, step("a", 1), None, None).is_err());
+        assert!(place(&mut steps, step("f", 1), Some("a"), Some("b")).is_err());
+        assert!(place(&mut steps, step("f", 1), Some("zz"), None).is_err());
+    }
+
+    #[test]
+    fn totals_may_not_grow_past_the_limit() {
+        let previous = vec![step("a", 300)];
+        let mut steps = previous.clone();
+        steps.push(step("b", 300));
+        assert!(check_list(&steps, &previous).is_err());
+        rebalance(
+            &mut steps,
+            "b",
+            &[Rebalance {
+                name: "a".into(),
+                timeout_seconds: 200,
+            }],
+        )
+        .unwrap();
+        assert!(check_list(&steps, &previous).is_ok());
+        // A list already over the limit may shrink.
+        let over = vec![step("a", 540), step("b", 100)];
+        assert!(check_list(&[step("a", 540), step("b", 50)], &over).is_ok());
+        assert!(
+            rebalance(
+                &mut steps,
+                "b",
+                &[Rebalance {
+                    name: "b".into(),
+                    timeout_seconds: 1
+                }]
+            )
+            .is_err()
+        );
+    }
+}

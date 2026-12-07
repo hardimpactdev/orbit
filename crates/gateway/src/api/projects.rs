@@ -6,7 +6,7 @@
 //! Gateway records only: no Node contact and no Operation.
 
 mod processes;
-mod rules;
+pub(super) mod rules;
 
 #[cfg(test)]
 mod tests;

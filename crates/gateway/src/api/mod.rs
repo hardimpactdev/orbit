@@ -1,6 +1,7 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `router`.
 
 mod gateway;
+mod instances;
 mod nodes;
 mod operations;
 mod projects;
@@ -29,6 +30,7 @@ pub fn router(state: AppState) -> Router {
         .merge(nodes::routes())
         .merge(operations::routes())
         .merge(projects::routes())
+        .merge(instances::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     Router::new()

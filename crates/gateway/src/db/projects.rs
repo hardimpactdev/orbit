@@ -203,15 +203,12 @@ pub fn list_projects(
         .collect()
 }
 
-/// How many Instances the Project has.
-///
-/// Check point: Instances are not built yet, so a Project has none. When the Instance family
-/// lands, count its rows for `project_id` here; project:destroy refuses while this is above 0.
-pub fn project_instance_count(_conn: &Connection, _project_id: i64) -> rusqlite::Result<i64> {
-    Ok(0)
+/// How many Instances the Project has; project:destroy refuses while this is above 0.
+pub fn project_instance_count(conn: &Connection, project_id: i64) -> rusqlite::Result<i64> {
+    super::instances::count_for_project(conn, project_id)
 }
 
-/// Deletes the Project and (by cascade) its project processes.
+/// Deletes the Project and (by cascade) its project processes and setup steps.
 pub fn delete_project(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
     Ok(())

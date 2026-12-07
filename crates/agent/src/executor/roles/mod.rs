@@ -9,9 +9,10 @@ mod app_dev;
 mod app_prod;
 mod caddy;
 mod database;
+pub mod instances;
 pub mod pins;
 mod runner;
-mod runtime;
+pub mod runtime;
 mod websocket;
 
 pub use runner::run;
@@ -30,6 +31,9 @@ pub struct Settings {
     pub postgres_port: u16,
     /// The agent's own state folder, `/var/lib/<prefix>/agent`.
     pub state: String,
+    /// The HTTP proxy every process in an Instance container reaches the internet through
+    /// (`ORBIT_INSTANCE_PROXY`), as Orbit's containers use the node's egress proxy.
+    pub instance_proxy: Option<String>,
 }
 
 impl Settings {
@@ -155,13 +159,28 @@ pub enum Part {
     ProductionRuntime,
     /// `/var/cache/<prefix>/runtime-parts`, the downloads both runtime folders build from.
     RuntimeCache,
+    /// The development container host: Incus, the bridge, the Instance project and its image.
+    InstanceHost,
+    /// The production container host: Incus, the bridge, the release project and its image.
+    ReleaseHost,
 }
 
 /// The shared parts each role uses.
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
-        "app-dev" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
-        "app-prod" => &[Part::Caddy, Part::ProductionRuntime, Part::RuntimeCache],
+        // The container host goes first on removal: its containers mount the runtime folder.
+        "app-dev" => &[
+            Part::InstanceHost,
+            Part::Caddy,
+            Part::Runtime,
+            Part::RuntimeCache,
+        ],
+        "app-prod" => &[
+            Part::ReleaseHost,
+            Part::Caddy,
+            Part::ProductionRuntime,
+            Part::RuntimeCache,
+        ],
         "websocket" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
         _ => &[],
     }
@@ -196,6 +215,8 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::Runtime => runtime::uninstall(s, runtime::Flavor::Development),
             Part::ProductionRuntime => runtime::uninstall(s, runtime::Flavor::Production),
             Part::RuntimeCache => runtime::uninstall_cache(s),
+            Part::InstanceHost => instances::uninstall(s, runtime::Flavor::Development),
+            Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
         });
     }
     steps
@@ -245,6 +266,7 @@ pub(crate) mod tests {
             websocket_port: 8790,
             postgres_port: 5432,
             state: format!("/var/lib/{prefix}/agent"),
+            instance_proxy: None,
         }
     }
 
@@ -330,8 +352,12 @@ pub(crate) mod tests {
             path: "/var/cache/orbit/runtime-parts".into()
         }));
 
+        // websocket shares Caddy and the runtime folder, not the container host.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
-        assert!(with_ws.is_empty(), "{with_ws:?}");
+        assert_eq!(
+            with_ws,
+            instances::uninstall(&s, runtime::Flavor::Development)
+        );
     }
 
     #[test]

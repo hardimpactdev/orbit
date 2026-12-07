@@ -1,11 +1,12 @@
 //! app-dev: ready to serve development Instances. Caddy in front, and the development runtime
 //! folder (static PHP with FrankenPHP, Composer) that Instances mount.
 
-use super::{Settings, Step, caddy, runtime};
+use super::{Settings, Step, caddy, instances, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
     steps.extend(runtime::install(s, runtime::Flavor::Development));
+    steps.extend(instances::install(s, runtime::Flavor::Development));
     steps
 }
 

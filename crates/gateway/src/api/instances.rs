@@ -1,0 +1,454 @@
+//! Instance routes: create, list, show and destroy Instances, found by id, and each Project's setup steps.
+//!
+//! As in Orbit, a Project's first Instance is its `default` (the name `default`, or the Project's default branch name):
+//! its container comes from the Instance image and becomes the Project's seed. Every other Instance is a copy of the
+//! default's seed on the default's node. Creates and destroys run as Operations (202).
+
+mod setup_steps;
+
+use std::io::Read as _;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection, rejection::QueryRejection},
+    response::Response,
+    routing::get,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use crate::{
+    AppState,
+    db::{
+        self,
+        instances::{self as idb, DEFAULT, Instance, NewInstance, status},
+        projects::{self as pdb, Project},
+    },
+    operations::{
+        self,
+        instances::{self as ops, DEVELOPMENT, WORKSPACE},
+    },
+};
+
+use super::projects::rules::{self, Errors, ProjectType};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/instances", get(list).post(create))
+        .route("/instances/{instance}", get(show).delete(destroy))
+        .merge(setup_steps::routes())
+}
+
+/// The Instance as the API shows it. Its `.env` values never show.
+fn view(i: Instance, p: &Project) -> Value {
+    let effective_root = i.root.clone().or_else(|| p.root.clone());
+    let url = i.domain.as_ref().map(|d| format!("https://{d}"));
+    let seed = i
+        .seed_snapshot
+        .as_ref()
+        .map(|s| json!({"snapshot": s, "commit": i.seed_commit}));
+    json!({
+        "id": i.id,
+        "project": p.slug,
+        "project_id": i.project_id,
+        "node": i.node,
+        "name": i.name,
+        "default": i.is_default(),
+        "status": i.status,
+        "branch": i.branch,
+        "root": i.root,
+        "effective_root": effective_root,
+        "domain": i.domain,
+        "url": url,
+        "container": i.container,
+        "address": i.address,
+        "web_port": ops::serves_web(p).then_some(8080),
+        "checkout_path": WORKSPACE,
+        "starting_commit": i.starting_commit,
+        "source_instance_id": i.source_instance_id,
+        "seed": seed,
+        "created_at": i.created_at,
+        "updated_at": i.updated_at,
+    })
+}
+
+fn project_of(conn: &rusqlite::Connection, i: &Instance) -> ApiResult<Project> {
+    let slug: String = conn.query_row(
+        "SELECT slug FROM projects WHERE id = ?1",
+        [i.project_id],
+        |r| r.get(0),
+    )?;
+    Ok(pdb::get_project(conn, &slug)?.expect("an Instance's Project exists"))
+}
+
+fn find(conn: &rusqlite::Connection, id: &str) -> ApiResult<Instance> {
+    let not_found = || ApiError::not_found(format!("instance {id} not found"));
+    let id: i64 = id.parse().map_err(|_| not_found())?;
+    idb::get(conn, id)?.ok_or_else(not_found)
+}
+
+// ---- create ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateBody {
+    project: Option<Value>,
+    node: Option<Value>,
+    name: Option<Value>,
+    branch: Option<Value>,
+    root: Option<Value>,
+    domain: Option<Value>,
+}
+
+struct Create {
+    project: String,
+    node: String,
+    name: String,
+    branch: Option<String>,
+    root: Option<String>,
+    domain: Option<String>,
+}
+
+/// An Instance name: lowercase letters, digits and inner hyphens, at most 63.
+fn valid_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    (1..=63).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// A lowercase DNS name of at most 253 characters.
+fn valid_domain(d: &str) -> bool {
+    (1..=253).contains(&d.len())
+        && d.split('.').count() >= 2
+        && d.split('.').all(|l| {
+            (1..=63).contains(&l.len())
+                && l.bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        })
+}
+
+fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
+    let mut e = Errors::default();
+    let project = e.required_str("project", &b.project);
+    let node = e.required_str("node", &b.node);
+    let name = e.required_str("name", &b.name);
+    if let Some(n) = name
+        && !valid_name(n)
+    {
+        e.add(
+            "name",
+            "must be 1 to 63 lowercase letters, digits or inner hyphens",
+        );
+    }
+    let branch = e.optional_str("branch", &b.branch);
+    if let Some(br) = branch {
+        rules::check_branch(&mut e, br);
+    }
+    let root = e.optional_str("root", &b.root);
+    let domain = e.optional_str("domain", &b.domain);
+    if let Some(d) = domain
+        && !valid_domain(d)
+    {
+        e.add(
+            "domain",
+            "must be a lowercase domain name of at most 253 characters",
+        );
+    }
+    e.finish()?;
+    Ok(Create {
+        project: project.expect("validated").to_owned(),
+        node: node.expect("validated").to_owned(),
+        name: name.expect("validated").to_owned(),
+        branch: branch.map(str::to_owned),
+        root: root.map(str::to_owned),
+        domain: domain.map(str::to_owned),
+    })
+}
+
+/// `default`, or the Project's default branch name, names the default (Orbit's `DefaultInstanceName`).
+fn resolve_name(p: &Project, name: &str) -> String {
+    if p.default_branch.as_deref() == Some(name) {
+        DEFAULT.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Orbit's development `.env` values: the Project's name, `development`, debug on, the Instance's own Route URL when
+/// it has a domain, and for a Laravel app a new `APP_KEY`, or a copy's default's key, which the copied data is
+/// encrypted with.
+fn environment(
+    p: &Project,
+    domain: Option<&str>,
+    default: Option<&Instance>,
+) -> ApiResult<Map<String, Value>> {
+    let mut env = Map::new();
+    env.insert("APP_NAME".into(), json!(p.name));
+    env.insert("APP_ENV".into(), json!(DEVELOPMENT));
+    env.insert("APP_DEBUG".into(), json!("true"));
+    if let Some(d) = domain {
+        env.insert("APP_URL".into(), json!(format!("https://{d}")));
+    }
+    if p.kind == ProjectType::LaravelApp.as_str() {
+        let key = match default.and_then(|d| d.environment.get("APP_KEY")) {
+            Some(k) => k.clone(),
+            None => json!(laravel_key()?),
+        };
+        env.insert("APP_KEY".into(), key);
+    }
+    Ok(env)
+}
+
+/// `base64:` and 32 random bytes, as `php artisan key:generate` writes it.
+fn laravel_key() -> ApiResult<String> {
+    let mut buf = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|err| {
+            tracing::error!(%err, "read /dev/urandom");
+            ApiError::new(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "no random source",
+            )
+        })?;
+    Ok(format!("base64:{}", base64(&buf)))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Records the Instance as `creating` and starts instance.create.
+async fn create(
+    State(state): State<AppState>,
+    body: Result<Json<CreateBody>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    let c = validate_create(&body)?;
+    let instance = {
+        let conn = state.db.lock().unwrap();
+        let p = pdb::get_project(&conn, &c.project)?.ok_or_else(|| {
+            ApiError::validation(format!("project: project {} not found", c.project))
+        })?;
+        let kind: ProjectType = p.kind.parse().expect("stored type is valid");
+        if !kind.has_repository() {
+            return Err(ApiError::conflict(
+                "project.repository_required",
+                format!(
+                    "project {} holds no repository, so it has no Instances",
+                    p.slug
+                ),
+            ));
+        }
+        if let Some(r) = &c.root {
+            let mut e = Errors::default();
+            rules::check_root(&mut e, r, kind);
+            e.finish()?;
+        }
+        let node = db::get_node(&conn, &c.node)?
+            .ok_or_else(|| ApiError::validation(format!("node: node {} not found", c.node)))?;
+        if !node
+            .roles
+            .iter()
+            .any(|r| r.role == "app-dev" && r.status == "active")
+        {
+            return Err(ApiError::conflict(
+                "instance.host_unavailable",
+                format!("node {} has no active app-dev role", node.name),
+            ));
+        }
+        let name = resolve_name(&p, &c.name);
+        if idb::by_name(&conn, p.id, &name)?.is_some() {
+            return Err(ApiError::conflict(
+                "instance.exists",
+                format!("project {} already has an Instance {name}", p.slug),
+            ));
+        }
+        let default = if name == DEFAULT {
+            None
+        } else {
+            let d = idb::by_name(&conn, p.id, DEFAULT)?.ok_or_else(|| {
+                ApiError::conflict(
+                    "instance.default_missing",
+                    format!(
+                        "project {} has no default Instance; create it first",
+                        p.slug
+                    ),
+                )
+            })?;
+            if d.status != status::ACTIVE || d.seed_snapshot.is_none() {
+                return Err(ApiError::conflict(
+                    "instance.default_seed_in_flight",
+                    "the default Instance has no seed yet; wait for its create to finish",
+                ));
+            }
+            if d.node != node.name {
+                return Err(ApiError::conflict(
+                    "instance.default_elsewhere",
+                    format!("copies of the default run on its node {}", d.node),
+                ));
+            }
+            Some(d)
+        };
+        let all = pdb::list_project_processes(&conn, p.id, None, 10_000)?;
+        if let Some(d) = all.iter().find(|d| {
+            d.environments.iter().any(|e| e == DEVELOPMENT)
+                && d.spec.get("runtime").and_then(Value::as_str) != Some("systemd")
+        }) {
+            return Err(ApiError::conflict(
+                "process.target_unsupported",
+                format!(
+                    "project process {} must use systemd in an Instance container",
+                    d.name
+                ),
+            ));
+        }
+        let new = NewInstance {
+            project_id: p.id,
+            node: node.name.clone(),
+            // The default follows the Project's default branch (the origin's, when the Project names none); a copy
+            // its own branch, named after it unless the create names one, as in Orbit.
+            branch: match (&c.branch, name == DEFAULT) {
+                (Some(b), _) => Some(b.clone()),
+                (None, true) => p.default_branch.clone(),
+                (None, false) => Some(name.clone()),
+            },
+            name,
+            root: c.root.clone(),
+            domain: c.domain.clone(),
+            source_instance_id: default.as_ref().map(|d| d.id),
+            environment: environment(&p, c.domain.as_deref(), default.as_ref())?,
+        };
+        idb::insert(&conn, &new, Utc::now())?
+    };
+    let id = instance.id;
+    let input = json!({"instance_id": id, "project": c.project, "name": instance.name});
+    let op = operations::start(&state, &instance.node, ops::CREATE, input, move |s| {
+        ops::create(s, id)
+    })?;
+    Ok(accepted(op))
+}
+
+// ---- list and show ----
+
+#[derive(Deserialize)]
+struct ListQuery {
+    project: Option<String>,
+    node: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+/// Instances in id order. The cursor holds the last id.
+async fn list(
+    State(state): State<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> ApiResult {
+    let Query(q) = query?;
+    let limit = page_limit(q.limit)?;
+    let after = q
+        .cursor
+        .as_deref()
+        .map(|c| {
+            decode_cursor(c)?
+                .parse::<i64>()
+                .map_err(|_| ApiError::validation("invalid cursor"))
+        })
+        .transpose()?;
+    let conn = state.db.lock().unwrap();
+    let project = match &q.project {
+        None => None,
+        Some(slug) => Some(
+            pdb::get_project(&conn, slug)?
+                .ok_or_else(|| ApiError::not_found(format!("project {slug} not found")))?,
+        ),
+    };
+    let filter = idb::Filter {
+        project_id: project.as_ref().map(|p| p.id),
+        node: q.node.as_deref(),
+        after,
+    };
+    let mut rows = idb::list(&conn, &filter, limit + 1)?;
+    let next = if rows.len() > limit {
+        rows.truncate(limit);
+        rows.last().map(|i| encode_cursor(&i.id.to_string()))
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for i in rows {
+        let p = project_of(&conn, &i)?;
+        items.push(view(i, &p));
+    }
+    Ok(page(items, next))
+}
+
+async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let conn = state.db.lock().unwrap();
+    let i = find(&conn, &id)?;
+    let p = project_of(&conn, &i)?;
+    Ok(data(view(i, &p)))
+}
+
+// ---- destroy ----
+
+/// Starts instance.destroy. Refuses while another Operation runs on the Instance, and for a default that still has
+/// copies (Orbit's `instance.default_has_copies`).
+async fn destroy(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    let i = {
+        let conn = state.db.lock().unwrap();
+        let i = find(&conn, &id)?;
+        if i.status == status::CREATING
+            || i.status == status::DESTROYING
+            || idb::busy(&conn, i.id, &[ops::CREATE, ops::DESTROY])?
+        {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("instance {} is {}", i.id, i.status),
+            ));
+        }
+        if i.is_default() && idb::copies(&conn, i.id)? > 0 {
+            return Err(ApiError::conflict(
+                "instance.default_has_copies",
+                "destroy the Instances copied from this default first",
+            ));
+        }
+        idb::set_status(&conn, i.id, status::DESTROYING, Utc::now())?;
+        i
+    };
+    let id = i.id;
+    let op = operations::start(
+        &state,
+        &i.node,
+        ops::DESTROY,
+        json!({"instance_id": id}),
+        move |s| ops::destroy(s, id),
+    )?;
+    Ok(accepted(op))
+}
+
+#[cfg(test)]
+mod tests;

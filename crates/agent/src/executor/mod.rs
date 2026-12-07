@@ -3,6 +3,7 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+mod instance;
 mod node_remove;
 mod ping;
 mod role;
@@ -29,6 +30,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::ROLE_ADD => role::add(ctx, &req.params),
         action::ROLE_REMOVE => role::remove(ctx, &req.params),
         action::NODE_REMOVE => node_remove::node_remove(ctx, &req.params),
+        action::INSTANCE_CREATE => instance::create(ctx, &req.params),
+        action::INSTANCE_RUN_STEPS => instance::run_steps(ctx, &req.params),
+        action::INSTANCE_START => instance::start(ctx, &req.params),
+        action::INSTANCE_SEED => instance::seed(ctx, &req.params),
+        action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
         other => Err(format!("unknown action kind: {other}")),
     };
     match result {
@@ -103,6 +109,7 @@ mod tests {
                     .join(format!("orbit-agent-test-{}", Uuid::new_v4()))
                     .to_string_lossy()
                     .into_owned(),
+                instance_proxy: None,
             },
         }
     }

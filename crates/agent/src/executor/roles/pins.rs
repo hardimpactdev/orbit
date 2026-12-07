@@ -37,3 +37,16 @@ pub const POSTGRES_IMAGE: &str = "postgres:18";
 
 pub const REVERB_REPOSITORY: &str = "https://github.com/hardimpactdev/orbit-reverb.git";
 pub const REVERB_REF: &str = "713bceace83d314cbafc707c341e4f8d5e19c3aa";
+
+/// Incus 7.0.2 (LTS 7.0), the daemon and the client: Orbit's `incus-base` and `incus-client` pins in `core.yaml`, the
+/// packages its Instance fleet Nodes install (the metapackage `incus` only adds the VM tools a container host does not need).
+/// The URLs are Orbit's `artifact_mirror`, which Orbit tries first; upstream no longer serves this build.
+pub const INCUS_VERSION: &str = "7.0.2";
+pub const INCUS_BASE_DEB: Artifact = Artifact {
+    url: "https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-base_a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c.deb",
+    sha256: "a64fcd5215ae336785dd762b29dbf2e49f0db8ec4023c95d772158c1403a4b2c",
+};
+pub const INCUS_CLIENT_DEB: Artifact = Artifact {
+    url: "https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb",
+    sha256: "4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128",
+};

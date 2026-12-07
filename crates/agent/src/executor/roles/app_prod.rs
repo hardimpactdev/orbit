@@ -1,11 +1,12 @@
 //! app-prod: ready to serve production Instances. Caddy in front, and the production runtime
 //! folder that release containers mount.
 
-use super::{Settings, Step, caddy, runtime};
+use super::{Settings, Step, caddy, instances, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
     steps.extend(runtime::install(s, runtime::Flavor::Production));
+    steps.extend(instances::install(s, runtime::Flavor::Production));
     steps
 }
 

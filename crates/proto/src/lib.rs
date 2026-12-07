@@ -37,6 +37,18 @@ pub mod action {
     pub const ROLE_REMOVE: &str = "role.remove";
     /// The node leaves the fleet: the agent answers, then stops and disables its own systemd unit.
     pub const NODE_REMOVE: &str = "node.remove";
+    /// Params `{"instance_id", "repository_url", "branch", "source", "application", "environment"}`. Makes the
+    /// Instance's container (from the Instance image, or a copy of its default's seed `source`), checks out its branch
+    /// and writes its `.env`.
+    pub const INSTANCE_CREATE: &str = "instance.create";
+    /// Params `{"instance_id", "instance_name", "directory", "steps"}`. Runs the Project's setup steps in the container.
+    pub const INSTANCE_RUN_STEPS: &str = "instance.run_steps";
+    /// Params `{"instance_id", "web", "processes"}`. Installs and starts FrankenPHP and the Project processes.
+    pub const INSTANCE_START: &str = "instance.start";
+    /// Params `{"instance_id", "snapshot"}`. Takes the seed snapshot of a Project's default Instance.
+    pub const INSTANCE_SEED: &str = "instance.seed";
+    /// Params `{"instance_id"}`. Deletes the Instance's container and the node's mirror of its repository.
+    pub const INSTANCE_DESTROY: &str = "instance.destroy";
 }
 
 /// The systemd unit the agent runs as when `ORBIT_AGENT_UNIT` is unset.

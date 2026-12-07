@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub mod instances;
 pub mod projects;
 
 /// Migrations run in order; `PRAGMA user_version` records how many have run. Only append.
@@ -73,6 +74,38 @@ const MIGRATIONS: &[&str] = &[
     );",
     // Records that say which process every new Instance of a Project gets are Project processes.
     "ALTER TABLE process_definitions RENAME TO project_processes;",
+    // Instances: a Project's containers on an app-dev node. The default is the Project's seed; every other Instance
+    // is a copy of it. Ids are never reused: a container, Route or database names its Instance by id. A Project
+    // with Instances cannot go; a removed node takes its Instances' records with it.
+    "CREATE TABLE instances (
+        id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id         INTEGER NOT NULL REFERENCES projects (id),
+        node               TEXT NOT NULL REFERENCES nodes (name) ON DELETE CASCADE,
+        name               TEXT NOT NULL,
+        branch             TEXT,
+        root               TEXT,
+        domain             TEXT,
+        status             TEXT NOT NULL,
+        container          TEXT,
+        address            TEXT,
+        starting_commit    TEXT,
+        source_instance_id INTEGER REFERENCES instances (id),
+        seed_snapshot      TEXT,
+        seed_commit        TEXT,
+        environment        TEXT NOT NULL,
+        created_at         TEXT NOT NULL,
+        updated_at         TEXT NOT NULL,
+        UNIQUE (project_id, name)
+    );
+    CREATE INDEX instances_node ON instances (node);
+    CREATE TABLE project_setup_steps (
+        project_id      INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+        position        INTEGER NOT NULL,
+        name            TEXT NOT NULL,
+        command         TEXT NOT NULL,
+        timeout_seconds INTEGER NOT NULL,
+        PRIMARY KEY (project_id, name)
+    );",
 ];
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {

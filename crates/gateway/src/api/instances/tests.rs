@@ -1,0 +1,383 @@
+//! Instance and setup step handler tests against an in-memory database. NATS is not running, so the create and
+//! destroy Operations fail at the node; the local run covers the agent paths.
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use serde_json::{Value, json};
+
+use super::{base64, resolve_name};
+use crate::api::tests::{call, state};
+use crate::db::instances::{self as idb, status};
+use crate::{AppState, db};
+
+const I: &str = "/api/v1/instances";
+
+fn code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or_default()
+}
+
+async fn project(s: &AppState, slug: &str, kind: &str) {
+    let body = if kind == "generic" {
+        json!({"slug": slug, "type": "generic"})
+    } else {
+        json!({"slug": slug, "type": kind, "repository_url": format!("https://github.com/acme/{slug}.git"),
+               "root": "public", "default_branch": "main"})
+    };
+    let (status, res) = call(s, Method::POST, "/api/v1/projects", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+}
+
+/// A node with an active app-dev role (and one without).
+fn nodes(s: &AppState) {
+    let conn = s.db.lock().unwrap();
+    db::insert_node(&conn, "dev", "h", &["app-dev".into()], Utc::now()).unwrap();
+    db::set_role(&conn, "dev", "app-dev", "active", Utc::now()).unwrap();
+    db::insert_node(&conn, "db", "h", &["database".into()], Utc::now()).unwrap();
+}
+
+async fn create(s: &AppState, body: Value) -> (StatusCode, Value) {
+    call(s, Method::POST, I, Some(body)).await
+}
+
+/// Waits for the Operation's job to end (it fails: no node answers).
+async fn settle(s: &AppState, op: &Value) {
+    let id = op["id"].as_str().unwrap();
+    for _ in 0..100 {
+        let (_, body) = call(s, Method::GET, &format!("/api/v1/operations/{id}"), None).await;
+        if body["data"]["status"] != "running" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("operation {id} did not end");
+}
+
+#[tokio::test]
+async fn create_admits_the_default_and_keeps_its_env_secret() {
+    let s = state().await;
+    nodes(&s);
+    project(&s, "shop", "laravel-app").await;
+    // The Project's default branch name names the default.
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "main", "domain": "shop.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "instance.create");
+    assert_eq!(body["data"]["node"], "dev");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &body["data"]).await;
+
+    let i = idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap();
+    assert_eq!(i.name, "default");
+    assert_eq!(i.branch.as_deref(), Some("main"));
+    assert_eq!(i.environment["APP_URL"], "https://shop.orbit");
+    assert_eq!(i.environment["APP_ENV"], "development");
+    let key = i.environment["APP_KEY"].as_str().unwrap();
+    assert!(key.starts_with("base64:") && key.len() == 51, "{key}");
+    // No node answered, so the create failed and the Instance is failed.
+    assert_eq!(i.status, status::FAILED);
+
+    let (status, shown) = call(&s, Method::GET, &format!("{I}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let v = &shown["data"];
+    assert_eq!(v["project"], "shop");
+    assert_eq!(v["default"], true);
+    assert_eq!(v["url"], "https://shop.orbit");
+    assert_eq!(v["effective_root"], "public");
+    assert_eq!(v["web_port"], 8080);
+    assert!(!shown.to_string().contains(key));
+
+    let (_, listed) = call(&s, Method::GET, &format!("{I}?project=shop"), None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert!(!listed.to_string().contains(key));
+
+    let (status, again) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&again), "instance.exists");
+}
+
+#[tokio::test]
+async fn create_refuses_what_orbit_refuses() {
+    let s = state().await;
+    nodes(&s);
+    project(&s, "shop", "laravel-app").await;
+    project(&s, "notes", "generic").await;
+
+    let (status, body) = create(
+        &s,
+        json!({"project": "nope", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "Bad_Name"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "x", "extra": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (_, body) = create(
+        &s,
+        json!({"project": "notes", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(code(&body), "project.repository_required");
+    let (_, body) = create(
+        &s,
+        json!({"project": "shop", "node": "db", "name": "default"}),
+    )
+    .await;
+    assert_eq!(code(&body), "instance.host_unavailable");
+    let (_, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(code(&body), "instance.default_missing");
+
+    // A default whose create has not seeded yet cannot be copied.
+    let pid = crate::db::projects::get_project(&s.db.lock().unwrap(), "shop")
+        .unwrap()
+        .unwrap()
+        .id;
+    let d = idb::insert(
+        &s.db.lock().unwrap(),
+        &idb::NewInstance {
+            project_id: pid,
+            node: "dev".into(),
+            name: "default".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::from_iter([("APP_KEY".into(), json!("base64:seed"))]),
+        },
+        Utc::now(),
+    )
+    .unwrap();
+    let (_, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(code(&body), "instance.default_seed_in_flight");
+
+    {
+        let conn = s.db.lock().unwrap();
+        idb::set_seed(&conn, d.id, "seed-abc1234", "abc1234", Utc::now()).unwrap();
+        idb::set_status(&conn, d.id, status::ACTIVE, Utc::now()).unwrap();
+        db::insert_node(&conn, "dev2", "h", &["app-dev".into()], Utc::now()).unwrap();
+        db::set_role(&conn, "dev2", "app-dev", "active", Utc::now()).unwrap();
+    }
+    let (_, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev2", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(code(&body), "instance.default_elsewhere");
+
+    // A copy takes the default's APP_KEY and its own branch.
+    let (status, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    let c = idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap();
+    assert_eq!(c.environment["APP_KEY"], "base64:seed");
+    assert_eq!(c.branch.as_deref(), Some("feature"));
+    assert_eq!(c.source_instance_id, Some(d.id));
+
+    // The default keeps its copies' seed: it cannot go first, and the busy copy cannot go either.
+    let (_, body) = call(&s, Method::DELETE, &format!("{I}/{}", d.id), None).await;
+    assert_eq!(code(&body), "instance.default_has_copies");
+    let (_, body) = call(&s, Method::DELETE, &format!("{I}/{id}"), None).await;
+    assert_eq!(code(&body), "operation.target_busy");
+    settle(&s, &json!({"id": op_of(&s, id).await})).await;
+
+    // A Project with Instances cannot be destroyed.
+    let (status, body) = call(&s, Method::DELETE, "/api/v1/projects/shop", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code(&body), "project.has_instances");
+}
+
+async fn op_of(s: &AppState, instance: i64) -> String {
+    let (_, ops) = call(
+        s,
+        Method::GET,
+        "/api/v1/operations?kind=instance.create",
+        None,
+    )
+    .await;
+    ops["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["input"]["instance_id"] == instance)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn destroy_of_a_failed_instance_starts_and_unknown_ids_are_404() {
+    let s = state().await;
+    nodes(&s);
+    project(&s, "shop", "laravel-app").await;
+    let (_, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "default"}),
+    )
+    .await;
+    let id = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    settle(&s, &body["data"]).await;
+    let (status, body) = call(&s, Method::DELETE, &format!("{I}/{id}"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "instance.destroy");
+    settle(&s, &body["data"]).await;
+    // The node is offline, so the record stays, failed.
+    assert_eq!(
+        idb::get(&s.db.lock().unwrap(), id).unwrap().unwrap().status,
+        status::FAILED
+    );
+    assert_eq!(
+        call(&s, Method::DELETE, &format!("{I}/999"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&s, Method::GET, &format!("{I}/x"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn setup_steps_are_ordered_named_and_bounded() {
+    let s = state().await;
+    project(&s, "shop", "laravel-app").await;
+    let url = "/api/v1/projects/shop/setup-steps";
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        url,
+        Some(json!({"name": "migrate", "command": "php artisan migrate"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"],
+        json!({"name": "migrate", "command": "php artisan migrate", "timeout_seconds": 240})
+    );
+    let (status, _) = call(&s, Method::POST, url,
+        Some(json!({"name": "composer", "command": "composer install", "timeout_seconds": 200, "before": "migrate"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    // 240 + 200 + 200 > 540 refuses, unless a rebalance makes room.
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        url,
+        Some(json!({"name": "seed", "command": "x", "timeout_seconds": 200})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        url,
+        Some(
+            json!({"name": "seed", "command": "x", "timeout_seconds": 100,
+        "rebalance": [{"name": "migrate", "timeout_seconds": 100}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    let names: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["composer", "migrate", "seed"]);
+
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/seed"),
+        Some(json!({"after": "composer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(listed["data"][1]["name"], "seed");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("{url}/nope"),
+        Some(json!({"command": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&body), "setup_step.not_found");
+    let (status, body) = call(&s, Method::DELETE, &format!("{url}/seed"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["name"], "seed");
+    let (_, listed) = call(&s, Method::GET, url, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2);
+    let (status, _) = call(
+        &s,
+        Method::POST,
+        url,
+        Some(json!({"name": "Bad", "command": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        call(&s, Method::GET, "/api/v1/projects/nope/setup-steps", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn base64_matches_the_standard_alphabet() {
+    assert_eq!(base64(b""), "");
+    assert_eq!(base64(b"f"), "Zg==");
+    assert_eq!(base64(b"fo"), "Zm8=");
+    assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+}
+
+#[test]
+fn default_names_resolve() {
+    let p = crate::db::projects::Project {
+        id: 1,
+        name: "s".into(),
+        slug: "s".into(),
+        code: "SSS".into(),
+        kind: "laravel-app".into(),
+        repository_url: None,
+        repository_identity: None,
+        source_access: "github_app".into(),
+        default_branch: Some("trunk".into()),
+        root: None,
+        node: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    assert_eq!(resolve_name(&p, "trunk"), "default");
+    assert_eq!(resolve_name(&p, "default"), "default");
+    assert_eq!(resolve_name(&p, "x"), "x");
+}

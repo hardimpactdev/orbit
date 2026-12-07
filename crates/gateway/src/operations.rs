@@ -1,6 +1,8 @@
 //! Operations: recorded, async units of work. A start records the Operation as `running`,
 //! spawns its job and returns at once; the job's outcome finishes it.
 
+pub mod instances;
+
 use std::{future::Future, time::Duration};
 
 use chrono::{DateTime, Utc};
@@ -19,10 +21,19 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
 pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// How long the Gateway waits for an Instance phase: a container copy or image start, a checkout, or the setup steps
+/// (at most 540 s together, as Orbit bounds them).
+pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 /// The answer timeout for an action kind.
 pub fn action_timeout(kind: &str) -> Duration {
     match kind {
         action::ROLE_ADD | action::ROLE_REMOVE => ROLE_ACTION_TIMEOUT,
+        action::INSTANCE_CREATE
+        | action::INSTANCE_RUN_STEPS
+        | action::INSTANCE_START
+        | action::INSTANCE_SEED
+        | action::INSTANCE_DESTROY => INSTANCE_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }
@@ -107,7 +118,9 @@ pub fn resume(state: &AppState) -> rusqlite::Result<()> {
             op.status = Status::Failed;
             op.error = Some("interrupted: the Gateway restarted".into());
             op.finished_at = Some(Utc::now());
-            db::finish_operation(&state.db.lock().unwrap(), &op)?;
+            let conn = state.db.lock().unwrap();
+            db::finish_operation(&conn, &op)?;
+            instances::interrupted(&conn, &op)?;
         }
     }
     Ok(())
@@ -265,5 +278,9 @@ mod tests {
         assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::INSTANCE_RUN_STEPS),
+            INSTANCE_ACTION_TIMEOUT
+        );
     }
 }
