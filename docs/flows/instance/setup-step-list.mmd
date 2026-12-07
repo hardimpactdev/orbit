@@ -1,6 +1,9 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/setup-step-list.mmd
   %% command: instance:setup-step:list
   %% kind: instance.setup_step.list
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: looks up the Project by slug and returns ordered setup steps with inputs without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -18,7 +21,7 @@ sequenceDiagram
     G->>D: Read the records<br/>projects · project_setup_steps
     %%> What it does:
     %%> - looks up the Project by `slug` (`404 not_found` if absent) and reads its setup steps in run order
-    %%> - steps run during `instance:create` and `instance:deploy`
+    %%> - steps run during `instance:create` (`instance:deploy` runs dev deploy steps instead)
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Ordered setup steps

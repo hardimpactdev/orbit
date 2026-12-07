@@ -1,6 +1,9 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-list.mmd
   %% command: instance:teardown-step:list
   %% kind: instance.teardown_step.list
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: reads ordered steps with encrypted commands from project_teardown_steps without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

@@ -13,7 +13,7 @@ description: "Add a named setup step to a Project."
   - `name`: required, 1 to 63 lowercase ASCII letters, digits, or inner hyphens, unique within the Project.
   - `command`: required shell command, 1 to 4096 characters, with no NUL bytes.
   - `timeout_seconds`: optional integer from `1` to `540` (default `240`). A Project allows at most 32 setup steps, and all step timeouts combined cannot exceed 540 seconds (unless an older list was already over 540 seconds and this write does not raise the total).
-  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root (each at most 1024 bytes, no leading `/`, no `.` or `..` segments, no control characters), such as `composer.lock` or `package-lock.json`. A create that resumes after a restart skips a step whose command and inputs match its last passed run.
+  - `inputs`: optional list of at most 32 distinct paths relative to the workspace root (each at most 1024 bytes, no leading `/`, no `.` or `..` segments, no control characters), such as `composer.lock` or `package-lock.json`. A create that resumes after a stop and start skips a step whose command and inputs match its last passed run.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
   - `rebalance`: optional list of up to 32 `{ "name": "...", "timeout_seconds": ... }` objects to adjust other existing steps' timeouts in the same write so the total stays within 540 seconds. Each rebalanced step must be another step in the list, named once.
 

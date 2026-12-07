@@ -1,6 +1,9 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/setup-step-update.mmd
   %% command: instance:setup-step:update
   %% kind: instance.setup_step.update
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: adds inputs field and aligns rebalance ([{name, timeout_seconds}]) and error codes (404 setup_step.not_found, 422 setup_step.update_required, 422 validation_failed) without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

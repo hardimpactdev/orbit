@@ -1,6 +1,9 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-destroy.mmd
   %% command: instance:teardown-step:destroy
   %% kind: instance.teardown_step.destroy
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: returns 404 teardown_step.not_found for missing steps without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

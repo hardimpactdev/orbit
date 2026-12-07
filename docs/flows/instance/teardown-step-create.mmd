@@ -1,6 +1,9 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/teardown-step-create.mmd
   %% command: instance:teardown-step:create
   %% kind: instance.teardown_step.create
+  %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
+  %% deviation: aligns rebalance ([{name, timeout_seconds}]), encrypted storage in project_teardown_steps, 201 Created, and 422 validation_failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
