@@ -13,13 +13,15 @@ sequenceDiagram
   C->>GW: tool:install<br/>POST /api/v1/tools
   %%> Request:
   %%> - `node`, `manager` (`apt` or `release`) and `package`
-  %%> - optional `desired_version` and `repository` (apt); `desired_version` and `release` (release Tools)
+  %%> - optional `desired_version`, `version_constraint` and `repository` (apt); `desired_version` and `release` (release Tools)
   %%> - MCP: `tools/call tool-install`
   Note over GW: Validate and record<br/>Tool: installing · tool.install
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`) and a body with known fields only (`422 validation_failed`)
   %%> - the node exists (`404 not_found`); `agent` is refused (`409 tool.core`)
   %%> - the manager, package and pin are valid (`422 tool.manager_unsupported`, `tool.package_invalid`, `tool.release_invalid`)
+  %%> - the package is not reserved on the node: a role installs it (`409 tool.package_role_owned`) or the host needs it (`409 tool.package_protected`)
+  %%> - a constraint is a valid apt range (`422 tool.constraint_invalid`), holds `desired_version` (`422 tool.version_constraint_blocked`) and matches the Tool's own (`409 tool.constraint_conflict`)
   %%> - a named repository exists on the node (`422 tool.repository_missing`) and is `ready` (`409 tool.repository_not_ready`)
   %%> - no other Operation holds the node (`409 node.busy`)
   %%> Result:
@@ -35,7 +37,7 @@ sequenceDiagram
     %%> - checks the node is online (`tool.node_offline`), then sends the sealed order with the Tool, its repository and login, the repository's owned packages, and any Processes that run the Tool
     alt apt Tool
       A->>N: Read candidate, simulate, install<br/>apt-get install package=version
-      %%> Refuses a package Orbit does not own (`tool.package_already_installed`), a held package at another version (`tool.package_held`), and a transaction that upgrades or removes another package (`tool.transaction_unsafe`). After a change, cycles and checks dependent Processes and rolls back on failure (`tool.upgrade_rolled_back`).
+      %%> Refuses a reserved package (`tool.package_role_owned`, `tool.package_protected`), a candidate or installed version outside the constraint (`tool.version_constraint_blocked`, `tool.installed_version_constraint_violated`), a package Orbit does not own (`tool.package_already_installed`), a held package at another version (`tool.package_held`), and a transaction that upgrades or removes another package (`tool.transaction_unsafe`). After a change, cycles and checks dependent Processes and rolls back on failure (`tool.upgrade_rolled_back`).
     else release Tool
       A->>N: Download, check, link, cycle unit<br/>sha256 · version folder · bin link
       %%> Checks the tarball digest (`tool.release_checksum_mismatch`) and the binary (`tool.release_layout_mismatch`), moves the link in one rename, cycles `unit` when set, and checks dependent Processes; restores the old link on failure.

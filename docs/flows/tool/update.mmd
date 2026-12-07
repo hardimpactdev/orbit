@@ -21,6 +21,8 @@ sequenceDiagram
   %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
   %%> Result:
   %%> - stores the new intent, marks the Tool `updating` and starts a `tool.update` Operation
+  %%> Reserved packages:
+  %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
   else admitted

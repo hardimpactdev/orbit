@@ -16,7 +16,7 @@ sequenceDiagram
   B-->>GW: Record node state<br/>kept in memory
   C->>GW: tool:adopt<br/>POST /api/v1/tools/adopt
   %%> Request:
-  %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version` and `repository`
+  %%> - `node`, `manager` (`apt`), `package`, and optional `desired_version`, `version_constraint` and `repository`
   %%> - MCP: `tools/call tool-adopt`
   Note over GW: Validate the request<br/>token · node · package · repository
   %%> Requirements:
@@ -27,6 +27,8 @@ sequenceDiagram
   %%> Requirements:
   %%> - a recent report lists the manager (`409 tool.not_observed`) and the package (`409 tool.package_absent`)
   %%> - the installed version equals `desired_version` when set (`409 tool.installed_version_mismatch`)
+  %%> - the installed version fits `version_constraint` (`409 tool.installed_version_constraint_violated`, `409 tool.installed_version_unparseable`)
+  %%> - the package is not reserved: a role's package (`409 tool.package_role_owned`) or a protected one (`409 tool.adoption_unsupported`)
   %%> - no other Operation holds the node (`409 node.busy`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
