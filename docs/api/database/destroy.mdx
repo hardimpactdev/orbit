@@ -2,7 +2,7 @@
 title: "database:destroy"
 sidebarTitle: "database:destroy"
 openapi: "/openapi.json DELETE /api/v1/database-connections/{database_connection}"
-description: "Drop a managed PostgreSQL database and its logins from its database server."
+description: "Drop a managed PostgreSQL or MySQL database and its logins, or remove a Valkey ACL user, from its database server."
 ---
 
 ## Behavior
@@ -16,13 +16,13 @@ description: "Drop a managed PostgreSQL database and its logins from its databas
 - **Execution**:
   1. Marks the database `removing` (saving its previous status for rollback on failure), starts a `database.destroy` Operation, and returns HTTP `202 Accepted`.
   2. Publishes a sealed `database.destroy` order (order ID `<operation>.database.destroy.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
-  3. The sealed order carries the server's private `address`, `root_password`, the database name, the owner login, the recorded extra logins, the create tag of the owner, and whether the create succeeded. `orbit-agent` connects over `sqlx` on the private address with the admin password.
-  4. On the node, `orbit-agent` drops only what Orbit made. The owner login is Orbit's only when it carries the create tag and holds no elevated attribute (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`). An extra login is Orbit's when it holds no elevated attribute, and `REPLICATION` only when its record has it. The database is Orbit's only when that owner holds it. Any other holder of a name is foreign:
-     - If the create succeeded, a foreign name refuses the removal with `database.ownership_unproven`, and nothing changes.
-     - If the create failed (for example with `database.name_conflict`), the foreign names stay on the server, and the record goes.
-  5. Before anything changes, `orbit-agent` refuses with `database.in_use` if sessions, replication slots, prepared transactions, or subscriptions use the database, or if the logins to drop own or hold grants on objects outside it.
-  6. It then closes the database to new sessions (`ALTER DATABASE … ALLOW_CONNECTIONS false`), counts the blockers again, and only then drops the database with everything in it, then the logins. Each name is bound to the OID the read saw. If any step fails, the database gets its original `ALLOW_CONNECTIONS` back and keeps all its data.
-  7. On success, deletes the `database_connections` row (cascading `database_users`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
+  3. The sealed order carries the server's `driver`, private `address`, `port`, `root_password`, and engine target details (for SQL: database name, owner login, recorded extra logins, create tag, and whether the create succeeded; for Valkey: server slug, `default_open`, username, and remaining ACL users).
+  4. On the node, `orbit-agent` removes only what Orbit made:
+     - **PostgreSQL (`pgsql`)**: connects over `sqlx` on the private address with the admin password, verifies the owner carries the create tag and no elevated attribute (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`), verifies extra logins carry no elevated attribute (and `REPLICATION` only when recorded), verifies the database is owned by that owner, checks blockers (sessions, replication slots, prepared transactions, subscriptions, external ownership/grants -> `database.in_use`), sets `ALLOW_CONNECTIONS false`, rechecks blockers, and drops the database and logins by OID (restoring `ALLOW_CONNECTIONS` on failure).
+     - **MySQL (`mysql`)**: connects over `sqlx` (TLS required), verifies `'<owner>'@'%'` carries the attempt attribute (`information_schema.USER_ATTRIBUTES`), holds no elevated privileges or foreign host rows, and holds grants on the database; verifies extra logins hold no elevated privileges or foreign host rows; checks blockers (`PROCESSLIST` and cross-schema `KEY_COLUMN_USAGE` -> `database.in_use`); re-verifies ownership before dropping the database and accounts.
+     - **Valkey (`redis`)**: atomically rewrites `/data/users.acl` without the removed ACL user, reloads live ACLs (`ACL LOAD` or restart fallback), and confirms `ACL GETUSER` returns nil.
+     - For SQL engines, if the create succeeded, any foreign holder refuses removal with `database.ownership_unproven` and changes nothing; if the create failed, foreign names stay on the server and the Gateway record goes.
+  5. On success, deletes the `database_connections` row (cascading `database_users`) and marks the Operation `succeeded`. On failure, restores the previous status and marks the Operation `failed`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow

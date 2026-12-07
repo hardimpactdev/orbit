@@ -9,6 +9,7 @@
 use axum::{
     Json,
     extract::{Path, Query, rejection::JsonRejection, rejection::QueryRejection},
+    http::StatusCode,
     response::Response,
 };
 use laravel::container::Inject;
@@ -24,10 +25,17 @@ use crate::{
     operations,
 };
 
-/// The database, active and on a reachable server: what a read or write needs. Answers its server.
+/// The database, active and on a reachable SQL server: what a read or write needs. Answers its server.
 async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, Server)> {
     let d = find(slug).await?;
     let server = settled(state, &d).await?;
+    if !matches!(d.driver.as_str(), "pgsql" | "mysql") {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            "SQL queries and tables require a PostgreSQL or MySQL Database server.",
+        ));
+    }
     if d.status != "active" {
         return Err(ApiError::conflict(
             "database.connection_inactive",
@@ -37,8 +45,8 @@ async fn ready(state: &AppState, slug: &str) -> ApiResult<(Database, Server)> {
     Ok((d, server))
 }
 
-/// The login part of every `database.read`, `database.write` and `database.import`: the private address the server
-/// publishes on and the database's owner login. Secret.
+/// The login part of every `database.read`, `database.write` and `database.import`: the engine
+/// driver, private address and port the server publishes on, and the database's owner login. Secret.
 pub(super) fn login(d: &Database, server: &Server) -> ApiResult<Value> {
     let address = server.address.as_deref().ok_or_else(|| {
         ApiError::conflict(
@@ -47,7 +55,12 @@ pub(super) fn login(d: &Database, server: &Server) -> ApiResult<Value> {
         )
     })?;
     Ok(json!({
-        "address": address, "database": d.database, "username": d.username, "password": d.password.as_str(),
+        "driver": d.driver,
+        "address": address,
+        "port": server.port,
+        "database": d.database,
+        "username": d.username,
+        "password": d.password.as_str(),
     }))
 }
 
@@ -177,6 +190,7 @@ pub(super) mod tests {
                 locale: None,
                 username: "shop",
                 password: "shop-secret",
+                acl_rules: None,
             },
             Utc::now(),
         )
@@ -328,5 +342,92 @@ pub(super) mod tests {
             done["result"]["rows"][0]["token"],
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn valkey_connections_refuse_sql_and_mysql_connections_allow_sql(app: Application) {
+        let s = state(&app).await;
+        active_database().await;
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let vk_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "cache",
+                driver: "redis",
+                server_id: vk_server,
+                database: "0",
+                locale: None,
+                username: "cache",
+                password: "vk-secret",
+                acl_rules: Some(
+                    "on ~app:* resetchannels -@all +@read -@admin -@dangerous -function -script",
+                ),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(vk_id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        for (method, uri, body) in [
+            (
+                Method::GET,
+                "/api/v1/database-connections/cache/tables",
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/v1/database-connections/cache/query",
+                Some(json!({"sql": "SELECT 1"})),
+            ),
+        ] {
+            let (status, res) = call(&s, method, uri, body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{uri}: {res}");
+            assert_eq!(res["error"]["code"], "database.driver_unsupported");
+        }
+
+        let my_server = ddb::upsert_server("my", "mysql", "db", "8.4", 3306, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(my_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let my_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "billing",
+                driver: "mysql",
+                server_id: my_server,
+                database: "billing",
+                locale: None,
+                username: "billing",
+                password: "my-secret",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(my_id, "active", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/billing/tables",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database.read");
     }
 }

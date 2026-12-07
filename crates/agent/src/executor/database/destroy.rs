@@ -16,9 +16,10 @@
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, MySqlConnection, PgConnection};
 
-use super::{ADMIN_TIMEOUT, Context, attempt_tag, name_param, session, valid_name};
+use super::super::roles::database::Driver;
+use super::{ADMIN_TIMEOUT, Context, attempt_tag, mysql, name_param, session, valid_name};
 
 /// Parameterized catalog read of the plan's roles (oid, elevated flags, replication, attempt tag).
 pub(super) const ROLES_READ_SQL: &str = "SELECT rolname::text, oid::bigint, \
@@ -107,12 +108,16 @@ pub(super) struct Plan<'a> {
     pub(super) strict: bool,
 }
 
-fn reserved(name: &str) -> bool {
-    name == "postgres" || name.starts_with("pg_")
+fn reserved(driver: Driver, name: &str) -> bool {
+    match driver {
+        Driver::Pgsql => name == "postgres" || name.starts_with("pg_"),
+        Driver::Mysql => mysql::reserved_user(name),
+        Driver::Redis => name == "default",
+    }
 }
 
 impl<'a> Plan<'a> {
-    pub(super) fn from_params(params: &'a Value) -> Result<Self, String> {
+    pub(super) fn from_params(driver: Driver, params: &'a Value) -> Result<Self, String> {
         let database = name_param(params, "database")?;
         let owner = name_param(params, "owner")?;
         let users = params["users"]
@@ -122,7 +127,7 @@ impl<'a> Plan<'a> {
             .map(|u| {
                 let name = u["name"]
                     .as_str()
-                    .filter(|n| valid_name(n) && !reserved(n) && *n != owner)
+                    .filter(|n| valid_name(n) && !reserved(driver, n) && *n != owner)
                     .ok_or("params.users holds an invalid name")?;
                 let replication = u["replication"]
                     .as_bool()
@@ -130,7 +135,7 @@ impl<'a> Plan<'a> {
                 Ok((name, replication))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if reserved(owner) {
+        if reserved(driver, owner) {
             return Err("params.owner is a system role".into());
         }
         let attempt = match &params["attempt"] {
@@ -344,12 +349,12 @@ async fn blockers_count(
 }
 
 async fn restore_database(
-    ctx: &Context,
+    _ctx: &Context,
     admin: &session::Admin,
     name: &str,
     held: Held,
 ) -> Result<(), String> {
-    let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+    let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
     let res = async {
         let exists: bool = sqlx::query_scalar(VERIFY_DB_EXISTS_FOR_RESTORE_SQL)
             .bind(held.oid)
@@ -386,12 +391,12 @@ pub(super) struct Removal<'a> {
 
 /// Reads and classifies every name of the plan. A strict plan with a foreign name is `database.ownership_unproven`.
 pub(super) fn prepare<'a>(
-    ctx: &Context,
+    _ctx: &Context,
     admin: &session::Admin,
     plan: &Plan<'a>,
 ) -> Result<Removal<'a>, String> {
     let found = session::block_on(async {
-        let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+        let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
         let found = read_found(&mut conn, plan).await;
         let _ = conn.close().await;
         found
@@ -418,12 +423,12 @@ impl Removal<'_> {
     }
 
     /// Refuses while anything uses what would go; nothing has changed yet.
-    pub(super) fn check(&self, ctx: &Context, admin: &session::Admin) -> Result<(), String> {
+    pub(super) fn check(&self, _ctx: &Context, admin: &session::Admin) -> Result<(), String> {
         if self.database.is_none() && self.roles.is_empty() {
             return Ok(());
         }
         let blockers = session::block_on(async {
-            let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+            let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
             let count = blockers_count(
                 &mut conn,
                 self.bound_database().map(|(n, h)| (n, h.oid)),
@@ -446,7 +451,7 @@ impl Removal<'_> {
         }
         let database = self.bound_database();
         session::block_on(async {
-            let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+            let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
             let mut fenced = false;
             let outcome = async {
                 if let Some((name, held)) = database {
@@ -530,19 +535,263 @@ impl Removal<'_> {
     }
 }
 
+/// What MySQL holds under one user account (Orbit's `sql_destroy.rs::Account`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MyAccount {
+    elevated: bool,
+    replication: bool,
+    elsewhere: bool,
+    tagged: bool,
+}
+
+async fn my_read_account(
+    conn: &mut MySqlConnection,
+    name: &str,
+    attempt: Option<&str>,
+) -> Result<Option<MyAccount>, String> {
+    let elsewhere = mysql::user_elsewhere(conn, name).await?;
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT CAST(Super_priv = 'Y' AS SIGNED), \
+                CAST(Create_user_priv = 'Y' OR Grant_priv = 'Y' AS SIGNED), \
+                CAST(Repl_slave_priv = 'Y' AS SIGNED) \
+         FROM mysql.user WHERE User = ? AND Host = '%'",
+    )
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|_| "database.query_failed: failed to inspect MySQL account".to_owned())?;
+    let Some((superuser, createrole, replication)) = row else {
+        return Ok(None);
+    };
+    let tag: Option<String> = sqlx::query_scalar(
+        "SELECT JSON_UNQUOTE(JSON_EXTRACT(ATTRIBUTE, '$.attempt')) \
+         FROM information_schema.USER_ATTRIBUTES WHERE USER = ? AND HOST = '%'",
+    )
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|_| "database.query_failed: failed to inspect MySQL account attributes".to_owned())?
+    .flatten();
+    Ok(Some(MyAccount {
+        elevated: superuser == 1 || createrole == 1,
+        replication: replication == 1,
+        elsewhere,
+        tagged: attempt.is_some() && tag.as_deref() == attempt,
+    }))
+}
+
+fn my_classify_owner(account: Option<&MyAccount>) -> State {
+    match account {
+        None => State::Absent,
+        Some(a) if !a.elevated && !a.elsewhere && !a.replication && a.tagged => State::Own,
+        Some(_) => State::Foreign,
+    }
+}
+
+fn my_classify_extra(account: Option<&MyAccount>) -> State {
+    match account {
+        None => State::Absent,
+        Some(a) if !a.elevated && !a.elsewhere && !a.replication => State::Own,
+        Some(_) => State::Foreign,
+    }
+}
+
+async fn my_blocked(
+    conn: &mut MySqlConnection,
+    database: Option<&str>,
+    users: &[&str],
+) -> Result<bool, String> {
+    if let Some(db) = database {
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+             WHERE ID <> CONNECTION_ID() AND DB = ?",
+        )
+        .bind(db)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to inspect MySQL sessions".to_owned())?;
+        if sessions != 0 {
+            return Ok(true);
+        }
+        let fks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE REFERENCED_TABLE_SCHEMA = ? AND TABLE_SCHEMA <> ?",
+        )
+        .bind(db)
+        .bind(db)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to inspect MySQL foreign keys".to_owned())?;
+        if fks != 0 {
+            return Ok(true);
+        }
+    }
+    for user in users {
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+             WHERE ID <> CONNECTION_ID() AND USER = ?",
+        )
+        .bind(*user)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to inspect MySQL user sessions".to_owned())?;
+        if sessions != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn mysql_destroy_async(admin: &session::Admin, plan: &Plan<'_>) -> Result<Value, String> {
+    let mut conn = admin.my_connect("mysql").await?;
+    let outcome = async {
+        // Phase 1: classify owner, extra users and database.
+        let owner_acc = my_read_account(&mut conn, plan.owner, plan.attempt).await?;
+        let owner_state = my_classify_owner(owner_acc.as_ref());
+        let mut user_states = Vec::with_capacity(plan.users.len());
+        for (name, _) in &plan.users {
+            let acc = my_read_account(&mut conn, name, plan.attempt).await?;
+            user_states.push((*name, my_classify_extra(acc.as_ref())));
+        }
+        let db_state = if !mysql::schema_exists(&mut conn, plan.database).await? {
+            State::Absent
+        } else if owner_state == State::Own
+            && mysql::database_granted(&mut conn, plan.owner, plan.database).await?
+        {
+            State::Own
+        } else {
+            State::Foreign
+        };
+
+        let mut kept = Vec::new();
+        if owner_state == State::Foreign {
+            kept.push(plan.owner);
+        }
+        for (name, state) in &user_states {
+            if *state == State::Foreign {
+                kept.push(*name);
+            }
+        }
+        if db_state == State::Foreign {
+            kept.push(plan.database);
+        }
+        if plan.strict && !kept.is_empty() {
+            return Err(format!(
+                "database.ownership_unproven: Orbit cannot prove it made {} on the server",
+                kept.join(", ")
+            ));
+        }
+
+        let drop_db = (db_state == State::Own).then_some(plan.database);
+        let mut drop_users: Vec<&str> = user_states
+            .iter()
+            .filter_map(|(n, s)| (*s == State::Own).then_some(*n))
+            .collect();
+        if owner_state == State::Own {
+            drop_users.push(plan.owner);
+        }
+
+        if drop_db.is_none() && drop_users.is_empty() {
+            return Ok(json!({
+                "database": plan.database,
+                "dropped": false,
+                "users": Vec::<&str>::new(),
+                "kept": kept,
+            }));
+        }
+
+        if my_blocked(&mut conn, drop_db, &drop_users).await? {
+            return Err(in_use(plan.database));
+        }
+
+        // Phase 2: MySQL has no OIDs; re-verify classification immediately before each DROP.
+        if let Some(db) = drop_db
+            && mysql::schema_exists(&mut conn, db).await?
+        {
+            let owner_now = my_read_account(&mut conn, plan.owner, plan.attempt).await?;
+            if my_classify_owner(owner_now.as_ref()) != State::Own
+                || !mysql::database_granted(&mut conn, plan.owner, db).await?
+            {
+                return Err(stale(db));
+            }
+            if my_blocked(&mut conn, Some(db), &[]).await? {
+                return Err(in_use(db));
+            }
+            sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE `{db}`")))
+                .execute(&mut conn)
+                .await
+                .map_err(|err| drop_sqlx_error(db, &err))?;
+            if mysql::schema_exists(&mut conn, db).await? {
+                return Err(format!(
+                    "database.destroy_incomplete: {db} is still on the server"
+                ));
+            }
+        }
+
+        for user in &drop_users {
+            let Some(acc) = my_read_account(&mut conn, user, plan.attempt).await? else {
+                continue;
+            };
+            let ok = if *user == plan.owner {
+                my_classify_owner(Some(&acc)) == State::Own
+            } else {
+                my_classify_extra(Some(&acc)) == State::Own
+            };
+            if !ok {
+                return Err(stale(plan.database));
+            }
+            if my_blocked(&mut conn, None, &[*user]).await? {
+                return Err(in_use(plan.database));
+            }
+            sqlx::raw_sql(AssertSqlSafe(format!("DROP USER '{user}'@'%'")))
+                .execute(&mut conn)
+                .await
+                .map_err(|err| drop_sqlx_error(plan.database, &err))?;
+            if my_read_account(&mut conn, user, plan.attempt)
+                .await?
+                .is_some()
+            {
+                return Err(format!(
+                    "database.destroy_incomplete: login {user} is still on the server"
+                ));
+            }
+        }
+
+        Ok(json!({
+            "database": plan.database,
+            "dropped": drop_db.is_some(),
+            "users": drop_users,
+            "kept": kept,
+        }))
+    }
+    .await;
+    let _ = conn.close().await;
+    outcome
+}
+
 /// Classifies, then refuses or drops (see the module docs). Answers what went and the foreign names that stayed.
 pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let plan = Plan::from_params(params)?;
-    let admin = session::Admin::from_params(params)?;
-    let removal = prepare(ctx, &admin, &plan)?;
-    removal.check(ctx, &admin)?;
-    removal.run(ctx, &admin)?;
-    Ok(json!({
-        "database": plan.database,
-        "dropped": removal.database.is_some(),
-        "users": removal.roles.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        "kept": removal.kept,
-    }))
+    let driver = session::driver(params)?;
+    if driver == Driver::Redis {
+        return super::valkey::user_destroy(ctx, params);
+    }
+    let plan = Plan::from_params(driver, params)?;
+    let admin = session::Admin::from_params(ctx, params)?;
+    match driver {
+        Driver::Pgsql => {
+            let removal = prepare(ctx, &admin, &plan)?;
+            removal.check(ctx, &admin)?;
+            removal.run(ctx, &admin)?;
+            Ok(json!({
+                "database": plan.database,
+                "dropped": removal.database.is_some(),
+                "users": removal.roles.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+                "kept": removal.kept,
+            }))
+        }
+        Driver::Mysql => session::block_on(mysql_destroy_async(&admin, &plan))?,
+        Driver::Redis => unreachable!(),
+    }
 }
 
 #[cfg(test)]

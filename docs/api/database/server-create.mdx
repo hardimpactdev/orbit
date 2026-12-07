@@ -2,7 +2,7 @@
 title: "database:server:create"
 sidebarTitle: "database:server:create"
 openapi: "/openapi.json POST /api/v1/database-servers"
-description: "Run the PostgreSQL database server on a database node, published on its private address and Instance bridge."
+description: "Run a PostgreSQL, MySQL, or Valkey database server on a database node, published on its private address and Instance bridge."
 ---
 
 ## Behavior
@@ -11,19 +11,18 @@ description: "Run the PostgreSQL database server on a database node, published o
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database_server.create` with the same input replays the stored Operation (`202 Accepted`); reusing it with a different input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `slug`: required unique server slug (`1` to `63` lowercase letters or digits joined by single hyphens).
-  - `node`: required name of an online node with an active `database` role. One database server per node is allowed.
-  - `driver`: optional engine driver. Must be `pgsql` (default `pgsql`).
-  - `tag`: optional container image tag. Must be `18` (default `18`).
-  - `port`: optional TCP port (`1` to `65535`, default `5432`). Must match the node's PostgreSQL port (`ORBIT_POSTGRES_PORT`).
+  - `node`: required name of an online node with an active `database` role. Multiple servers may share one node on distinct ports.
+  - `driver`: optional engine driver: `pgsql` (default), `mysql`, or `redis` (Valkey).
+  - `tag`: optional container image tag matching the engine's pinned release: `18` for `pgsql` (default), `8.4` for `mysql`, `8.1` for `redis`.
+  - `port`: optional TCP port (`1` to `65535`). Defaults to `5432` (`pgsql`), `3306` (`mysql`), or `6379` (`redis`).
   - Unknown fields are rejected.
 - **Execution**:
   1. Validates the request and checks that `node` exists, has an active `database` role, sent a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged), and has a private IPv4 address as its `host`.
-  2. Inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry. A new server is refused while a docker Process on the node publishes the same port. Generates the admin password the first time (24 random bytes as 48 lowercase hex characters) and keeps it encrypted; a retry reuses it.
+  2. Inserts a `pending` row in `database_servers`, or resets a `failed` row with the same `slug` and `node` to `pending` for retry. A new server (or retried server changing ports) is refused with `409 database.server_port_in_use` while another database server or docker Process on the node already publishes the port. Generates the admin password the first time (24 random bytes as 48 lowercase hex characters) and keeps it encrypted; a retry reuses it.
   3. Starts a `database_server.create` Operation and returns HTTP `202 Accepted`. Its input holds the address, never the password.
-  4. Publishes a sealed `database_server.create` order (order ID `<operation>.database-server.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 15-minute timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). The order carries `driver`, `slug`, `tag`, `port`, `address` and the admin password. `orbit-agent` pulls the pinned `postgres:18` image and runs the container on the node's private address and, when the node has it, the Instance bridge's address. The server keeps its data in its own Docker volume, `orbit-<slug>-data`, mounted at `/var/lib/postgresql`.
-     - A container that still carries a first-start variable (`POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE` or `POSTGRES_INITDB_ARGS`) is removed first, so a retry after a failed or interrupted create never leaves the password in `docker inspect`.
-     - When the volume holds no initialized cluster, the first start gets the admin password from a 0600 file on the node's tmpfs, removed as soon as the container exists. The agent checks an admin login over TCP and removes that container again, also when the start or the check fails.
-     - The container then runs without the password. The agent sets the admin password over the container's socket (peer authentication, as a SCRAM verifier), so a volume that already holds data, such as one kept from a server destroyed under the same slug, takes the new password. It checks the admin login over TCP and `SHOW server_version;`. An existing container without first-start variables is kept.
+  4. Publishes a sealed `database_server.create` order (order ID `<operation>.database-server.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 15-minute timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). The order carries `driver`, `slug`, `tag`, `port`, `address`, and the admin password (plus `default_open` and recorded ACL users for `redis`). `orbit-agent` pulls the pinned digest (`postgres:18`, `mysql:8.4`, or `valkey/valkey:8.1`) and runs container `<prefix>-db-<slug>` on the node's private address and, when the node has it, the Instance bridge's address. Each server keeps its data in its own Docker volume, `orbit-<slug>-data`, mounted at `/var/lib/postgresql`, `/var/lib/mysql`, or `/data`.
+     - **SQL engines (`pgsql`, `mysql`)**: A container that still carries a first-start password variable (`POSTGRES_PASSWORD`, `POSTGRES_PASSWORD_FILE`, `POSTGRES_INITDB_ARGS`, `MYSQL_ROOT_PASSWORD`, or `MYSQL_ROOT_PASSWORD_FILE`) is removed first, so a retry never leaves the password in `docker inspect`. When the volume holds no initialized cluster, the first start gets the admin password from a `0600` file on the node's tmpfs, removed as soon as the container exists; after verifying the admin login over TCP, that container is replaced without the password. For `pgsql`, the agent also sets the admin SCRAM verifier over local peer auth so a kept volume adopts the current admin password. Finally, the agent checks the admin login over TCP (`SHOW server_version` / `SELECT VERSION()`).
+     - **Valkey (`redis`)**: Publishes `/data/users.acl` (`0600`, SHA-256 hashes only) inside the server's volume before starting `valkey-server --appendonly yes --dir /data --aclfile /data/users.acl`, reconciles the live server (`ACL LOAD` or restart fallback), verifies unauthenticated `PING` returns `NOAUTH` (when `default_open` is `false`), checks wrong-password refusal and admin `AUTH`/`PING`, and verifies `INFO server` matches `8.1`.
   5. On success, marks the server `active` with the addresses it publishes on. On failure, marks the server `failed` so the same `slug` and `node` can be retried.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
@@ -47,8 +46,8 @@ description: "Run the PostgreSQL database server on a database node, published o
 | `404` | `not_found` | The target node does not exist. |
 | `409` | `database.node_role_missing` | The target node does not have an active `database` role. |
 | `409` | `database.node_offline` | The target node is offline. |
-| `409` | `database.server_slug_conflict` | Another database server already uses this slug, or the node already hosts a database server. |
-| `409` | `database.server_port_in_use` | A docker Process on the node (its own or an Instance's) already publishes the port. |
+| `409` | `database.server_slug_conflict` | Another database server already uses this slug. |
+| `409` | `database.server_port_in_use` | Another database server or a docker Process on the node already publishes the port. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database_server.create` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — one or more body fields are missing, invalid, or unknown, the node's `host` is not a private IPv4 address, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

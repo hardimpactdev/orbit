@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:server:create`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-create.cases.yaml.
-# Adapted to Orbit Omega: POST/GET /api/v1/database-servers (PostgreSQL 18 on Docker, node names not ids,
-# NATS -> agent); drops MySQL/Valkey drivers, PHP admission quirks, and signed-order plumbing.
+# Adapted to Orbit Omega: POST/GET /api/v1/database-servers (PostgreSQL 18, MySQL 8.4, Valkey 8.1 on Docker,
+# node names not ids, NATS -> agent); drops PHP admission quirks and signed-order plumbing.
 command: database:server:create
 chart: database/server-create
 target: app-dev
@@ -64,7 +64,7 @@ cases:
     batch: standing-fixture
     read_only: true
     covers: [refused, validation]
-    summary: Invalid slug, non-pgsql driver, port 0, or unknown field returns 422 validation_failed with no Operation.
+    summary: Invalid slug, unsupported driver, port 0, or unknown field returns 422 validation_failed with no Operation.
     act:
       - api:
           method: POST
@@ -74,7 +74,7 @@ cases:
       - api:
           method: POST
           path: database-servers
-          body: {slug: proof-mysql, node: app-dev, driver: mysql}
+          body: {slug: proof-oracle, node: app-dev, driver: oracle}
           expect: {status: 422, code: validation_failed, request: none}
       - api:
           method: POST
@@ -141,17 +141,58 @@ cases:
 
   - id: mysql-and-valkey-server-create
     batch: service-fleet
-    pending: "MySQL and Valkey database server drivers are not built in Orbit Omega (PostgreSQL 18 only)"
-    covers: [mysql, valkey]
-    summary: Creating a MySQL or Valkey database server on a database node.
+    exclusive: true
+    covers: [mysql, valkey, succeeded]
+    timeout: 600
+    summary: POST /api/v1/database-servers creates MySQL 8.4 and Valkey 8.1 servers on app-dev over NATS and marks both active.
     act:
       - api:
           method: POST
           path: database-servers
+          body: {slug: proof-mysql, node: app-dev, driver: mysql}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-servers
           body: {slug: proof-valkey, node: app-dev, driver: redis}
-          expect: {status: 202}
+          operation_seconds: 300
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.create}
+            operation:
+              - {path: status, equals: succeeded}
     expect:
       - api:
           method: GET
+          path: database-servers/proof-mysql
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-mysql}
+              - {path: data.driver, equals: mysql}
+              - {path: data.tag, equals: "8.4"}
+              - {path: data.port, equals: 3306}
+              - {path: data.status, equals: active}
+              - {path: data.node, equals: app-dev}
+      - api:
+          method: GET
           path: database-servers/proof-valkey
-          expect: {status: 200}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.driver, equals: redis}
+              - {path: data.tag, equals: "8.1"}
+              - {path: data.port, equals: 6379}
+              - {path: data.status, equals: active}
+              - {path: data.default_open, equals: false}
+              - {path: data.node, equals: app-dev}

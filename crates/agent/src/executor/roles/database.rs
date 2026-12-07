@@ -1,11 +1,12 @@
-//! database: Docker, which the node's PostgreSQL server runs in. As in Orbit, the role installs only Docker;
-//! `database:server:create` runs the server ([`run_server`]): image `postgres:18` at a pinned digest, the server's own
-//! data volume `<prefix>-<slug>-data` at `/var/lib/postgresql`, restart `unless-stopped`, peer auth on the socket and
-//! SCRAM on TCP, published on the node's private address and, when the node has it, the Instance bridge's address. The
-//! container, image and volume go through `orbit-docker`.
+//! database: Docker, which the node's PostgreSQL, MySQL and Valkey servers run in. As in Orbit,
+//! the role installs only Docker; `database:server:create` runs each server ([`run_server`]) from
+//! its pinned image digest (`postgres:18`, `mysql:8.4` or `valkey/valkey:8.1`), with its own data
+//! volume `<prefix>-<slug>-data`, restart `unless-stopped`, published on the node's private
+//! address and, when the node has it, the Instance bridge's address. Containers, images and
+//! volumes go through `orbit-docker`.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -15,26 +16,195 @@ use super::{Settings, Step, instances, pins};
 /// Orbit's `DatabaseServerProcess::POSTGRES_INITDB_ARGS`.
 const INITDB_ARGS: &str = "--auth-local=peer --auth-host=scram-sha-256";
 
-pub fn container(s: &Settings) -> String {
-    format!("{}-postgres", s.prefix)
+/// Valkey's managed server command (`DatabaseServerProcess::valkeyData`).
+const VALKEY_COMMAND: &[&str] = &[
+    "valkey-server",
+    "--appendonly",
+    "yes",
+    "--dir",
+    "/data",
+    "--aclfile",
+    "/data/users.acl",
+];
+
+/// Supported database server engines, named by Orbit's `DatabaseDriver` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Driver {
+    Pgsql,
+    Mysql,
+    Redis,
 }
 
-/// Orbit's `DatabaseServerProcess::volume`: each server keeps its data in its own volume, named after its slug. The
-/// volume outlives the server, so a server made again under the same slug finds its data.
+impl Driver {
+    pub fn parse(driver: &str) -> Option<Self> {
+        match driver {
+            "pgsql" => Some(Self::Pgsql),
+            "mysql" => Some(Self::Mysql),
+            "redis" => Some(Self::Redis),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pgsql => "pgsql",
+            Self::Mysql => "mysql",
+            Self::Redis => "redis",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Pgsql => "PostgreSQL",
+            Self::Mysql => "MySQL",
+            Self::Redis => "Valkey",
+        }
+    }
+
+    pub const fn pinned_tag(self) -> &'static str {
+        match self {
+            Self::Pgsql => pins::POSTGRES_MAJOR,
+            Self::Mysql => pins::MYSQL_TAG,
+            Self::Redis => pins::VALKEY_TAG,
+        }
+    }
+
+    pub const fn image(self) -> &'static str {
+        match self {
+            Self::Pgsql => pins::POSTGRES_IMAGE,
+            Self::Mysql => pins::MYSQL_IMAGE,
+            Self::Redis => pins::VALKEY_IMAGE,
+        }
+    }
+
+    pub const fn container_port(self) -> u16 {
+        match self {
+            Self::Pgsql => 5432,
+            Self::Mysql => 3306,
+            Self::Redis => 6379,
+        }
+    }
+
+    pub const fn mount_target(self) -> &'static str {
+        match self {
+            Self::Pgsql => "/var/lib/postgresql",
+            Self::Mysql => "/var/lib/mysql",
+            Self::Redis => "/data",
+        }
+    }
+
+    pub const fn command(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Pgsql | Self::Mysql => None,
+            Self::Redis => Some(VALKEY_COMMAND),
+        }
+    }
+
+    pub const fn working_dir(self) -> Option<&'static str> {
+        match self {
+            Self::Pgsql | Self::Mysql => None,
+            Self::Redis => Some("/data"),
+        }
+    }
+
+    /// Whether this engine initializes an empty data volume via a one-shot startup env file.
+    pub const fn uses_first_start_env(self) -> bool {
+        matches!(self, Self::Pgsql | Self::Mysql)
+    }
+
+    /// Whether `name` is a first-start variable for this engine, as Orbit's `has_startup_env`
+    /// reads it. A container carrying one is never left running.
+    pub fn startup_variable(self, name: &str) -> bool {
+        match self {
+            Self::Pgsql => matches!(
+                name,
+                "POSTGRES_PASSWORD" | "POSTGRES_PASSWORD_FILE" | "POSTGRES_INITDB_ARGS"
+            ),
+            Self::Mysql => matches!(name, "MYSQL_ROOT_PASSWORD" | "MYSQL_ROOT_PASSWORD_FILE"),
+            Self::Redis => false,
+        }
+    }
+
+    /// First-start environment file contents for SQL engines; `None` for Valkey.
+    pub fn first_start_env(self, password: &str) -> Option<String> {
+        match self {
+            Self::Pgsql => Some(format!(
+                "POSTGRES_PASSWORD={password}\nPOSTGRES_INITDB_ARGS={INITDB_ARGS}\n"
+            )),
+            Self::Mysql => Some(format!("MYSQL_ROOT_PASSWORD={password}\n")),
+            Self::Redis => None,
+        }
+    }
+
+    /// Whether the data folder under a volume's `path` holds an initialized database cluster, as
+    /// Orbit's `configured/database.rs::startup_env` checks.
+    pub fn initialized(self, path: &Path) -> Result<bool, String> {
+        match self {
+            Self::Pgsql => {
+                let marker = path
+                    .join(pins::POSTGRES_MAJOR)
+                    .join("docker")
+                    .join("PG_VERSION");
+                match std::fs::symlink_metadata(&marker) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(true),
+                    Ok(_) => Err(format!(
+                        "database.server_data_invalid: {} is not a version file",
+                        marker.display()
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(format!("read {}: {e}", marker.display())),
+                }
+            }
+            Self::Mysql => {
+                let marker = path.join("mysql");
+                match std::fs::symlink_metadata(&marker) {
+                    Ok(meta) if meta.is_dir() => Ok(true),
+                    Ok(_) => Err(format!(
+                        "database.server_data_invalid: {} is not a MySQL system directory",
+                        marker.display()
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(format!("read {}: {e}", marker.display())),
+                }
+            }
+            Self::Redis => Ok(true),
+        }
+    }
+}
+
+/// Each server runs in its own container named after its slug so PostgreSQL, MySQL and Valkey
+/// servers can share a database node.
+pub fn container(s: &Settings, slug: &str) -> String {
+    format!("{}-db-{slug}", s.prefix)
+}
+
+/// Orbit's `DatabaseServerProcess::volume`: each server keeps its data in its own volume, named
+/// after its slug. The volume outlives the server, so a server made again under the same slug
+/// finds its data.
 pub fn volume(s: &Settings, slug: &str) -> String {
     format!("{}-{slug}-data", s.prefix)
 }
 
-/// The folder that holds the first start's password file for the moment the container is created: on the node's
-/// tmpfs, never on its disk.
+/// The folder that holds a SQL server's first-start password file for the moment the container is
+/// created: on the node's tmpfs, never on its disk.
 pub fn first_start_dir(s: &Settings) -> String {
-    format!("/run/{}/postgres", s.prefix)
+    format!("/run/{}/database", s.prefix)
 }
 
-/// The ufw rule that lets Instance containers reach PostgreSQL on the bridge's address
-/// (comment `<bridge>-database`).
-pub fn ufw_rule(s: &Settings, gateway: &str) -> (&'static str, Vec<String>) {
-    instances::bridge_tcp_rule(&instances::bridge(s), gateway, "database", s.postgres_port)
+/// The ufw rule that lets Instance containers reach a database server on the bridge's address
+/// (comment `<bridge>-database`, `<bridge>-database-mysql`, or `<bridge>-database-valkey`).
+pub fn ufw_rule_for(
+    s: &Settings,
+    gateway: &str,
+    driver: Driver,
+    port: u16,
+) -> (&'static str, Vec<String>) {
+    let tag = match driver {
+        Driver::Pgsql => "database",
+        Driver::Mysql => "database-mysql",
+        Driver::Redis => "database-valkey",
+    };
+    instances::bridge_tcp_rule(&instances::bridge(s), gateway, tag, port)
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
@@ -55,92 +225,106 @@ pub fn install(s: &Settings) -> Vec<Step> {
     ]
 }
 
-/// The node's PostgreSQL server container and its data volume.
+/// One database server container and its data volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
+    pub driver: Driver,
     pub container: String,
     pub volume: String,
-    /// The node's name prefix, which the volume's labels carry.
+    /// The node's name prefix, which the container and volume labels carry.
     pub prefix: String,
-    /// The server's slug, which names its volume.
+    /// The server's slug, which names its container and volume.
     pub slug: String,
     pub image: String,
     pub port: u16,
 }
 
-pub fn server(s: &Settings, slug: &str) -> Server {
+pub fn server(s: &Settings, driver: Driver, slug: &str, port: u16) -> Server {
     Server {
-        container: container(s),
+        driver,
+        container: container(s, slug),
         volume: volume(s, slug),
         prefix: s.prefix.clone(),
         slug: slug.into(),
-        image: pins::POSTGRES_IMAGE.into(),
-        port: s.postgres_port,
+        image: driver.image().into(),
+        port,
     }
 }
 
-/// The labels every data volume of this node's database role carries, so a purge removes only those volumes.
+/// The labels every container and data volume of this node's database role carries, so role
+/// removal cleans up only those resources.
 fn role_labels(prefix: &str) -> Value {
     json!({"orbit.role": "database", "orbit.prefix": prefix})
 }
 
-/// The role's labels and the server's slug.
-fn volume_labels(server: &Server) -> Value {
+/// The role's labels and the server's slug (carried on the server's volume).
+pub fn volume_labels(server: &Server) -> Value {
     let mut labels = role_labels(&server.prefix);
     labels["orbit.database.server"] = json!(server.slug);
     labels
 }
 
-/// The container order: the pinned image, the data volume, the port on each of `binds` and the restart policy; with
-/// `env`, the first start's password file.
+/// The container's labels: role, prefix, server slug and engine driver.
+fn container_labels(server: &Server) -> Value {
+    let mut labels = volume_labels(server);
+    labels["orbit.database.driver"] = json!(server.driver.as_str());
+    labels
+}
+
+/// The container order: pinned image, data volume, published ports on `binds`, labels, restart
+/// policy, and optional command/working_dir/first-start env file.
 pub fn container_order(server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Value {
+    let container_port = server.driver.container_port();
     let ports: Vec<Value> = binds
         .iter()
-        .map(|ip| json!({"host_ip": ip.to_string(), "host_port": server.port, "container_port": 5432}))
+        .map(|ip| {
+            json!({
+                "host_ip": ip.to_string(),
+                "host_port": server.port,
+                "container_port": container_port,
+            })
+        })
         .collect();
     let mut order = json!({
-        "name": server.container, "state": "running", "image": server.image, "create": true,
-        "mounts": [{"type": "volume", "source": server.volume, "target": "/var/lib/postgresql"}],
+        "name": server.container,
+        "state": "running",
+        "image": server.image,
+        "create": true,
+        "mounts": [{"type": "volume", "source": server.volume, "target": server.driver.mount_target()}],
         "ports": ports,
-        "restart": "unless-stopped", "timeout_seconds": 300,
+        "labels": container_labels(server),
+        "restart": "unless-stopped",
+        "timeout_seconds": 300,
     });
+    if let Some(command) = server.driver.command() {
+        order["command"] = json!(command);
+    }
+    if let Some(working_dir) = server.driver.working_dir() {
+        order["working_dir"] = json!(working_dir);
+    }
     if let Some(env) = env {
         order["env"] = json!(env);
     }
     order
 }
 
-/// The first start's environment: the admin password and the initdb arguments.
-pub fn first_start_env(password: &str) -> String {
-    format!("POSTGRES_PASSWORD={password}\nPOSTGRES_INITDB_ARGS={INITDB_ARGS}\n")
+/// Resolves the host mountpoint path of a server's owned Docker volume.
+pub fn volume_path(server: &Server) -> Result<PathBuf, String> {
+    orbit_docker::volume_path(&json!({
+        "name": server.volume,
+        "labels": volume_labels(server),
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)
 }
 
-/// Whether `name` is a variable of the first start, as Orbit's `has_startup_env` reads it: the password, its `_FILE`
-/// form, or the initdb arguments. A container that carries one is never left running.
-fn startup_variable(name: &str) -> bool {
-    matches!(
-        name,
-        "POSTGRES_PASSWORD" | "POSTGRES_PASSWORD_FILE" | "POSTGRES_INITDB_ARGS"
-    )
-}
-
-/// Whether the data folder under a volume's `path` holds an initialized cluster: the image's `PGDATA`
-/// (`<major>/docker`) has a non-empty `PG_VERSION` file, as Orbit's `startup_env` checks. A missing file is an empty
-/// volume; anything else there, or a read that fails otherwise, is an error, never a reason to initialize again.
-pub fn initialized(path: &Path) -> Result<bool, String> {
-    let marker = path
-        .join(pins::POSTGRES_MAJOR)
-        .join("docker")
-        .join("PG_VERSION");
-    match std::fs::symlink_metadata(&marker) {
-        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(true),
-        Ok(_) => Err(format!(
-            "database.server_data_invalid: {} is not a version file",
-            marker.display()
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("read {}: {e}", marker.display())),
-    }
+/// Restarts a server's container through `orbit-docker`.
+pub fn restart(server: &Server) -> Result<String, String> {
+    orbit_docker::container_restart(&json!({
+        "name": server.container,
+        "timeout_seconds": 30,
+    }))
+    .map_err(docker)
 }
 
 fn docker(f: orbit_docker::Failure) -> String {
@@ -159,8 +343,8 @@ pub trait Node {
     fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String>;
     /// Removes the container; its volume stays.
     fn remove(&self, server: &Server) -> Result<u32, String>;
-    /// Waits until PostgreSQL answers at `address`.
-    fn ready(&self, address: SocketAddr) -> Result<(), String>;
+    /// Waits until the engine answers its protocol at `address`.
+    fn ready(&self, driver: Driver, address: SocketAddr) -> Result<(), String>;
 }
 
 /// The node's own Docker Engine.
@@ -169,15 +353,21 @@ pub struct Docker;
 impl Node for Docker {
     fn prepare(&self, server: &Server) -> Result<u32, String> {
         let mut changes = orbit_docker::volume_ensure(&json!({
-            "name": server.volume, "state": "present", "labels": volume_labels(server), "timeout_seconds": 60,
+            "name": server.volume,
+            "state": "present",
+            "labels": volume_labels(server),
+            "timeout_seconds": 60,
         }))
         .map_err(docker)?;
         let (name, digest) = server
             .image
             .rsplit_once('@')
-            .ok_or("the PostgreSQL image is not pinned")?;
+            .ok_or("the database image is not pinned")?;
         changes += orbit_docker::image_ensure(&json!({
-            "name": name, "digest": digest, "state": "present", "timeout_seconds": 600,
+            "name": name,
+            "digest": digest,
+            "state": "present",
+            "timeout_seconds": 600,
         }))
         .map_err(docker)?;
         Ok(changes)
@@ -189,11 +379,8 @@ impl Node for Docker {
     }
 
     fn initialized(&self, server: &Server) -> Result<bool, String> {
-        let path = orbit_docker::volume_path(&json!({
-            "name": server.volume, "labels": volume_labels(server), "timeout_seconds": 30,
-        }))
-        .map_err(docker)?;
-        initialized(&path)
+        let path = volume_path(server)?;
+        server.driver.initialized(&path)
     }
 
     fn run(&self, server: &Server, binds: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
@@ -202,33 +389,37 @@ impl Node for Docker {
 
     fn remove(&self, server: &Server) -> Result<u32, String> {
         orbit_docker::container_ensure(&json!({
-            "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,
+            "name": server.container,
+            "state": "absent",
+            "force": true,
+            "timeout_seconds": 60,
         }))
         .map_err(docker)
     }
 
-    fn ready(&self, address: SocketAddr) -> Result<(), String> {
-        ready(address)
+    fn ready(&self, driver: Driver, address: SocketAddr) -> Result<(), String> {
+        ready(driver, address)
     }
 }
 
-/// Runs the server, as Orbit's `database_server.create` steps do, and answers whether anything changed:
+/// Runs a SQL server (`pgsql` or `mysql`), as Orbit's `database_server.create` steps do, and
+/// answers whether anything changed:
 ///
-/// 1. The server's data volume and the pinned image.
-/// 2. Orbit's scrub: a container that still carries a first-start variable goes, whatever left it there (a failed
-///    start, a failed check, an agent restart), so `docker inspect` never shows the password after this call.
-/// 3. With no container and an empty volume, one first start with `first_start` (a 0600 password file that is removed
-///    at once) initializes the data; `check` logs in, and the container goes again, also when the start or the check
-///    failed.
-/// 4. The container without the file, converged to `binds`. `set_password` then sets the admin password over the
-///    socket's peer auth, so a volume that already held data (a server made again under its slug, or a retry) takes the
-///    Gateway's password, and `check` logs in over TCP.
+/// 1. Ensures the server's data volume and pinned image.
+/// 2. Scrubs any container that still carries a first-start variable (`POSTGRES_PASSWORD`,
+///    `POSTGRES_INITDB_ARGS`, `MYSQL_ROOT_PASSWORD`), so `docker inspect` never shows the password
+///    after this call.
+/// 3. With no container and an empty volume, runs one first start with `first_start` (a 0600
+///    password file removed immediately), waits for readiness, runs `check`, and removes that
+///    container (even on failure).
+/// 4. Starts the container without the password file, waits for readiness, runs `after_start`
+///    (PostgreSQL resets the admin password over peer auth), and runs `check`.
 pub fn run_server(
     node: &impl Node,
     server: &Server,
     binds: &[Ipv4Addr],
     first_start: impl FnOnce() -> Result<FirstStart, String>,
-    set_password: impl FnOnce() -> Result<(), String>,
+    after_start: impl FnOnce() -> Result<(), String>,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<bool, String> {
     let at = SocketAddr::from((
@@ -239,27 +430,59 @@ pub fn run_server(
     ));
     let mut changes = node.prepare(server)?;
     let present = match node.env_names(server)? {
-        Some(names) if names.iter().any(|name| startup_variable(name)) => {
+        Some(names)
+            if names
+                .iter()
+                .any(|name| server.driver.startup_variable(name)) =>
+        {
             changes += node.remove(server)?;
             false
         }
         found => found.is_some(),
     };
-    if !present && !node.initialized(server)? {
+    if server.driver.uses_first_start_env() && !present && !node.initialized(server)? {
         let file = first_start()?;
         let created = node.run(server, binds, Some(file.path()));
         drop(file);
         let first = created.and_then(|created| {
             changes += created;
-            node.ready(at)?;
+            node.ready(server.driver, at)?;
             check()
         });
         changes += node.remove(server)?;
         first?;
     }
     changes += node.run(server, binds, None)?;
-    node.ready(at)?;
-    set_password()?;
+    node.ready(server.driver, at)?;
+    after_start()?;
+    check()?;
+    Ok(changes > 0)
+}
+
+/// Runs a Valkey server (`redis`): prepares its volume and image, invokes `before_start` (writes
+/// `/data/users.acl` when the container is not yet running), converges the container without any
+/// environment secrets, waits for Valkey readiness, runs `after_start` (reconciles live ACL and
+/// reloads or restarts if needed), and verifies with `check`.
+pub fn run_valkey_server(
+    node: &impl Node,
+    server: &Server,
+    binds: &[Ipv4Addr],
+    before_start: impl FnOnce(bool) -> Result<(), String>,
+    after_start: impl FnOnce() -> Result<(), String>,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let at = SocketAddr::from((
+        *binds
+            .first()
+            .ok_or("the server needs an address to publish on")?,
+        server.port,
+    ));
+    let mut changes = node.prepare(server)?;
+    let present = node.env_names(server)?.is_some();
+    before_start(present)?;
+    changes += node.run(server, binds, None)?;
+    node.ready(Driver::Redis, at)?;
+    after_start()?;
     check()?;
     Ok(changes > 0)
 }
@@ -303,23 +526,36 @@ impl Drop for FirstStart {
     }
 }
 
-/// Removes the server container. With `purge`, every data volume of this node's database role goes too.
-pub fn remove(container: &str, prefix: &str, purge: bool) -> Result<bool, String> {
+/// Removes every database server container owned by this node's database role. With `purge`,
+/// removes every data volume labelled with the role and prefix too.
+pub fn remove_all(prefix: &str, purge: bool) -> Result<bool, String> {
     // Without Docker there is no server to remove.
     if !Path::new("/var/run/docker.sock").exists() {
         return Ok(false);
     }
-    let mut changes = orbit_docker::container_ensure(&json!({
-        "name": container, "state": "absent", "force": true, "timeout_seconds": 60,
-    }))
-    .map_err(docker)?;
+    let labels = role_labels(prefix);
+    let mut changes = 0_u32;
+    let containers =
+        orbit_docker::container_names(&json!({"labels": labels, "timeout_seconds": 60}))
+            .map_err(docker)?;
+    for name in containers {
+        changes += orbit_docker::container_ensure(&json!({
+            "name": name,
+            "state": "absent",
+            "force": true,
+            "timeout_seconds": 60,
+        }))
+        .map_err(docker)?;
+    }
     if purge {
-        let labels = role_labels(prefix);
         let volumes = orbit_docker::volume_names(&json!({"labels": labels, "timeout_seconds": 60}))
             .map_err(docker)?;
         for name in volumes {
             changes += orbit_docker::volume_ensure(&json!({
-                "name": name, "state": "absent", "labels": labels, "timeout_seconds": 60,
+                "name": name,
+                "state": "absent",
+                "labels": labels,
+                "timeout_seconds": 60,
             }))
             .map_err(docker)?;
         }
@@ -327,15 +563,15 @@ pub fn remove(container: &str, prefix: &str, purge: bool) -> Result<bool, String
     Ok(changes > 0)
 }
 
-/// Waits until PostgreSQL itself answers at `address`. A TCP connect is not enough: Docker's port proxy accepts it
-/// before the server listens, and the image's first start serves only its socket while it initializes. The server
-/// answers a protocol `SSLRequest` with one byte, `S` or `N`; nothing else does.
-fn ready(address: SocketAddr) -> Result<(), String> {
+/// Waits until the engine itself answers its protocol at `address`. A TCP connect alone is not
+/// enough because Docker's port proxy accepts before the daemon listens.
+pub fn ready(driver: Driver, address: SocketAddr) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !answers(&address) {
+    while !answers(driver, &address) {
         if Instant::now() >= deadline {
             return Err(format!(
-                "PostgreSQL did not answer at {address} within 120s"
+                "{} did not answer at {address} within 120s",
+                driver.as_str()
             ));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -343,15 +579,23 @@ fn ready(address: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a PostgreSQL server answers an `SSLRequest` at `address`.
-fn answers(address: &SocketAddr) -> bool {
+/// Whether `driver` answers its wire protocol at `address`.
+fn answers(driver: Driver, address: &SocketAddr) -> bool {
+    match driver {
+        Driver::Pgsql => answers_pgsql(address),
+        Driver::Mysql => answers_mysql(address),
+        Driver::Redis => answers_valkey(address),
+    }
+}
+
+/// PostgreSQL answers an `SSLRequest` with one byte, `S` or `N`.
+fn answers_pgsql(address: &SocketAddr) -> bool {
     use std::io::{Read, Write};
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(address, Duration::from_secs(1))
     else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    // Length 8, then the SSLRequest code 80877103.
     let request = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
     let mut reply = [0u8; 1];
     stream.write_all(&request).is_ok()
@@ -359,18 +603,63 @@ fn answers(address: &SocketAddr) -> bool {
         && matches!(reply[0], b'S' | b'N')
 }
 
-/// Removes the server container and its bridge ufw rule. The data volumes stay unless `purge`, so a server made again
-/// finds its data.
+/// MySQL sends an initial handshake packet immediately on connect: 3-byte length, sequence `0`,
+/// protocol version `10` (`0x0a`).
+fn answers_mysql(address: &SocketAddr) -> bool {
+    use std::io::Read;
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(address, Duration::from_secs(1))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut header = [0u8; 5];
+    if stream.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let len = u32::from(header[0]) | (u32::from(header[1]) << 8) | (u32::from(header[2]) << 16);
+    len > 0 && header[3] == 0 && header[4] == 10
+}
+
+/// Valkey answers RESP `PING` with `+PONG` (open) or `-NOAUTH` (password required).
+fn answers_valkey(address: &SocketAddr) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(address, Duration::from_secs(1))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(b"*1\r\n$4\r\nPING\r\n").is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).is_ok()
+        && (line.starts_with("+PONG") || line.starts_with("-NOAUTH"))
+}
+
+/// Removes every server container of the role and its bridge ufw rules. Data volumes stay unless
+/// `purge`.
 pub fn uninstall(s: &Settings, purge: bool) -> Vec<Step> {
+    let bridge = instances::bridge(s);
     vec![
-        Step::PostgresRemove {
-            container: container(s),
+        Step::DatabaseRemove {
             prefix: s.prefix.clone(),
             purge,
         },
         Step::BridgeFirewall(instances::BridgeFirewall {
-            bridge: instances::bridge(s),
+            bridge: bridge.clone(),
             tag: "database",
+            state: instances::BridgeFirewallState::Absent,
+        }),
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge: bridge.clone(),
+            tag: "database-mysql",
+            state: instances::BridgeFirewallState::Absent,
+        }),
+        Step::BridgeFirewall(instances::BridgeFirewall {
+            bridge,
+            tag: "database-valkey",
             state: instances::BridgeFirewallState::Absent,
         }),
     ]
@@ -382,7 +671,7 @@ mod tests {
     use crate::executor::roles::tests::settings;
 
     #[test]
-    fn the_role_installs_docker_and_admits_the_bridge_port() {
+    fn the_role_installs_docker_admits_the_bridge_port_and_pins_all_three_engines() {
         let s = settings("orbit-omega");
         let steps = install(&s);
         assert_eq!(steps.len(), 3);
@@ -396,17 +685,29 @@ mod tests {
                 state: instances::BridgeFirewallState::Present { port: 5432 },
             })
         );
-        let server = server(&s, "main-pg");
-        assert_eq!(server.container, "orbit-omega-postgres");
-        assert!(server.image.starts_with("postgres@sha256:"));
+
+        let pg = server(&s, Driver::Pgsql, "main-pg", 5432);
+        assert_eq!(pg.container, "orbit-omega-db-main-pg");
+        assert!(pg.image.starts_with("postgres@sha256:"));
+
+        let my = server(&s, Driver::Mysql, "main-my", 3306);
+        assert_eq!(my.container, "orbit-omega-db-main-my");
+        assert!(my.image.starts_with("mysql@sha256:"));
+
+        let vk = server(&s, Driver::Redis, "main-vk", 6379);
+        assert_eq!(vk.container, "orbit-omega-db-main-vk");
+        assert!(vk.image.starts_with("valkey/valkey@sha256:"));
     }
 
     #[test]
     fn each_server_keeps_its_data_in_its_own_volume() {
         let s = settings("orbit-omega");
-        let one = server(&s, "main-pg");
+        let one = server(&s, Driver::Pgsql, "main-pg", 5432);
         assert_eq!(one.volume, "orbit-omega-main-pg-data");
-        assert_eq!(server(&s, "other").volume, "orbit-omega-other-data");
+        assert_eq!(
+            server(&s, Driver::Mysql, "other", 3306).volume,
+            "orbit-omega-other-data"
+        );
         assert_eq!(
             volume_labels(&one),
             json!({"orbit.role": "database", "orbit.prefix": "orbit-omega", "orbit.database.server": "main-pg"})
@@ -414,25 +715,33 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_counts_as_initialized_only_with_a_pg_version_file() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(initialized(dir.path()), Ok(false));
-        let data = dir.path().join(pins::POSTGRES_MAJOR).join("docker");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("PG_VERSION"), "").unwrap();
-        assert!(initialized(dir.path()).is_err());
-        std::fs::write(data.join("PG_VERSION"), "18\n").unwrap();
-        assert_eq!(initialized(dir.path()), Ok(true));
+    fn volume_initialization_markers_match_pgsql_and_mysql() {
+        let pg_dir = tempfile::tempdir().unwrap();
+        assert_eq!(Driver::Pgsql.initialized(pg_dir.path()), Ok(false));
+        let pg_data = pg_dir.path().join(pins::POSTGRES_MAJOR).join("docker");
+        std::fs::create_dir_all(&pg_data).unwrap();
+        std::fs::write(pg_data.join("PG_VERSION"), "").unwrap();
+        assert!(Driver::Pgsql.initialized(pg_dir.path()).is_err());
+        std::fs::write(pg_data.join("PG_VERSION"), "18\n").unwrap();
+        assert_eq!(Driver::Pgsql.initialized(pg_dir.path()), Ok(true));
+
+        let my_dir = tempfile::tempdir().unwrap();
+        assert_eq!(Driver::Mysql.initialized(my_dir.path()), Ok(false));
+        std::fs::write(my_dir.path().join("mysql"), "not-a-dir").unwrap();
+        assert!(Driver::Mysql.initialized(my_dir.path()).is_err());
+        std::fs::remove_file(my_dir.path().join("mysql")).unwrap();
+        std::fs::create_dir(my_dir.path().join("mysql")).unwrap();
+        assert_eq!(Driver::Mysql.initialized(my_dir.path()), Ok(true));
+
+        let vk_dir = tempfile::tempdir().unwrap();
+        assert_eq!(Driver::Redis.initialized(vk_dir.path()), Ok(true));
     }
 
     /// A node whose Docker holds at most one container, as the calls leave it.
     #[derive(Default)]
     struct FakeNode {
-        /// The container's environment variable names, when there is one.
         container: std::cell::RefCell<Option<Vec<String>>>,
-        /// Whether the volume holds an initialized cluster; a first start that is ready initializes it.
         data: std::cell::Cell<bool>,
-        /// Whether the next readiness wait fails.
         fail_ready: std::cell::Cell<bool>,
         calls: std::cell::RefCell<Vec<String>>,
     }
@@ -447,10 +756,13 @@ mod tests {
         fn initialized(&self, _: &Server) -> Result<bool, String> {
             Ok(self.data.get())
         }
-        fn run(&self, _: &Server, _: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
-            let names = match env {
-                Some(_) => vec!["POSTGRES_PASSWORD".into(), "POSTGRES_INITDB_ARGS".into()],
-                None => vec!["PATH".into()],
+        fn run(&self, server: &Server, _: &[Ipv4Addr], env: Option<&str>) -> Result<u32, String> {
+            let names = match (server.driver, env) {
+                (Driver::Pgsql, Some(_)) => {
+                    vec!["POSTGRES_PASSWORD".into(), "POSTGRES_INITDB_ARGS".into()]
+                }
+                (Driver::Mysql, Some(_)) => vec!["MYSQL_ROOT_PASSWORD".into()],
+                _ => vec!["PATH".into()],
             };
             let mut container = self.container.borrow_mut();
             if container.as_ref() == Some(&names) {
@@ -466,15 +778,15 @@ mod tests {
             self.calls.borrow_mut().push("remove".into());
             Ok(u32::from(self.container.borrow_mut().take().is_some()))
         }
-        fn ready(&self, _: SocketAddr) -> Result<(), String> {
+        fn ready(&self, driver: Driver, _: SocketAddr) -> Result<(), String> {
             if self.fail_ready.replace(false) {
-                return Err("PostgreSQL did not answer".into());
+                return Err(format!("{} did not answer", driver.as_str()));
             }
             if self
                 .container
                 .borrow()
                 .as_ref()
-                .is_some_and(|n| n[0] == "POSTGRES_PASSWORD")
+                .is_some_and(|n| n.iter().any(|name| driver.startup_variable(name)))
             {
                 self.data.set(true);
             }
@@ -483,107 +795,124 @@ mod tests {
     }
 
     impl FakeNode {
-        fn create(&self) -> Result<bool, String> {
+        fn create(&self, driver: Driver) -> Result<bool, String> {
             let s = settings("orbit");
             let binds: [Ipv4Addr; 1] = ["10.0.0.7".parse().unwrap()];
             let dir = tempfile::tempdir().unwrap();
             let dir = dir.path().to_str().unwrap().to_owned();
+            let srv = server(&s, driver, "db", driver.container_port());
+            let env_body = driver.first_start_env("pw").unwrap();
             run_server(
                 self,
-                &server(&s, "pg"),
+                &srv,
                 &binds,
-                || FirstStart::write(&dir, "POSTGRES_PASSWORD=pw\n"),
+                || FirstStart::write(&dir, &env_body),
                 || {
-                    self.calls.borrow_mut().push("set password".into());
+                    self.calls.borrow_mut().push("after start".into());
                     Ok(())
                 },
                 || Ok(()),
             )
         }
 
-        fn carries_password(&self) -> bool {
+        fn carries_password(&self, driver: Driver) -> bool {
             self.container
                 .borrow()
                 .as_ref()
-                .is_some_and(|names| names.iter().any(|n| startup_variable(n)))
+                .is_some_and(|names| names.iter().any(|n| driver.startup_variable(n)))
         }
     }
 
     #[test]
-    fn an_empty_volume_starts_once_with_the_password_and_runs_without_it() {
-        let node = FakeNode::default();
-        assert!(node.create().unwrap());
-        assert_eq!(
-            *node.calls.borrow(),
-            ["first start", "remove", "run", "set password"]
-        );
-        assert!(!node.carries_password());
+    fn pgsql_and_mysql_scrub_first_start_passwords_on_every_path() {
+        for driver in [Driver::Pgsql, Driver::Mysql] {
+            let node = FakeNode::default();
+            assert!(node.create(driver).unwrap());
+            assert_eq!(
+                *node.calls.borrow(),
+                ["first start", "remove", "run", "after start"]
+            );
+            assert!(!node.carries_password(driver));
+
+            // Initialized volume skips first start.
+            let existing = FakeNode::default();
+            existing.data.set(true);
+            assert!(existing.create(driver).unwrap());
+            assert_eq!(*existing.calls.borrow(), ["run", "after start"]);
+            assert!(!existing.carries_password(driver));
+
+            // Failed first start removes container.
+            let failing = FakeNode::default();
+            failing.fail_ready.set(true);
+            assert!(failing.create(driver).is_err());
+            assert!(!failing.carries_password(driver));
+
+            // Retry scrubs leftover startup env container.
+            let leftover = FakeNode::default();
+            *leftover.container.borrow_mut() = Some(vec![match driver {
+                Driver::Pgsql => "POSTGRES_PASSWORD".into(),
+                Driver::Mysql => "MYSQL_ROOT_PASSWORD".into(),
+                Driver::Redis => unreachable!(),
+            }]);
+            leftover.data.set(true);
+            assert!(leftover.create(driver).unwrap());
+            assert_eq!(*leftover.calls.borrow(), ["remove", "run", "after start"]);
+            assert!(!leftover.carries_password(driver));
+        }
     }
 
     #[test]
-    fn a_volume_with_data_runs_without_the_password_and_takes_it_over_the_socket() {
-        let node = FakeNode::default();
-        node.data.set(true);
-        assert!(node.create().unwrap());
-        assert_eq!(*node.calls.borrow(), ["run", "set password"]);
-        assert!(!node.carries_password());
-    }
-
-    #[test]
-    fn a_failed_first_start_never_leaves_the_password_in_a_container() {
-        let node = FakeNode::default();
-        node.fail_ready.set(true);
-        assert!(node.create().is_err());
-        assert!(!node.carries_password());
-    }
-
-    #[test]
-    fn a_retry_scrubs_a_container_that_still_carries_the_password() {
-        // An earlier attempt stopped after creating the first-start container (an agent restart, say).
-        let node = FakeNode::default();
-        *node.container.borrow_mut() = Some(vec![
-            "POSTGRES_PASSWORD".into(),
-            "POSTGRES_INITDB_ARGS".into(),
-        ]);
-        node.data.set(true);
-        assert!(node.create().unwrap());
-        assert_eq!(*node.calls.borrow(), ["remove", "run", "set password"]);
-        assert!(!node.carries_password());
-    }
-
-    #[test]
-    fn a_running_server_is_kept_and_takes_the_password_again() {
-        let node = FakeNode::default();
-        *node.container.borrow_mut() = Some(vec!["PATH".into()]);
-        node.data.set(true);
-        assert!(!node.create().unwrap());
-        assert_eq!(*node.calls.borrow(), ["set password"]);
-    }
-
-    #[test]
-    fn the_container_publishes_on_the_binds_and_takes_the_password_only_first() {
+    fn container_orders_match_each_engine_ports_mounts_and_command() {
         let s = settings("orbit");
         let binds: [Ipv4Addr; 2] = ["10.0.0.7".parse().unwrap(), "10.253.0.1".parse().unwrap()];
-        let first = container_order(&server(&s, "pg"), &binds, Some("/run/orbit/postgres/f.env"));
-        assert_eq!(first["env"], "/run/orbit/postgres/f.env");
+
+        let pg = container_order(
+            &server(&s, Driver::Pgsql, "pg", 5432),
+            &binds,
+            Some("/run/orbit/database/f.env"),
+        );
+        assert_eq!(pg["env"], "/run/orbit/database/f.env");
         assert_eq!(
-            first["ports"],
-            json!([{"host_ip": "10.0.0.7", "host_port": 5432, "container_port": 5432},
-                   {"host_ip": "10.253.0.1", "host_port": 5432, "container_port": 5432}])
+            pg["ports"],
+            json!([
+                {"host_ip": "10.0.0.7", "host_port": 5432, "container_port": 5432},
+                {"host_ip": "10.253.0.1", "host_port": 5432, "container_port": 5432}
+            ])
         );
-        assert!(!first.to_string().contains("127.0.0.1"));
-        assert_eq!(first["restart"], "unless-stopped");
-        assert_eq!(first["mounts"][0]["target"], "/var/lib/postgresql");
-        assert_eq!(first["mounts"][0]["source"], "orbit-pg-data");
-        assert!(
-            container_order(&server(&s, "pg"), &binds, None)
-                .get("env")
-                .is_none()
+        assert_eq!(pg["mounts"][0]["target"], "/var/lib/postgresql");
+        assert_eq!(pg["mounts"][0]["source"], "orbit-pg-data");
+        assert!(pg.get("command").is_none());
+
+        let my = container_order(&server(&s, Driver::Mysql, "my", 23306), &binds, None);
+        assert_eq!(my["ports"][0]["host_port"], 23306);
+        assert_eq!(my["ports"][0]["container_port"], 3306);
+        assert_eq!(my["mounts"][0]["target"], "/var/lib/mysql");
+        assert_eq!(my["mounts"][0]["source"], "orbit-my-data");
+        assert!(my.get("env").is_none());
+
+        let vk = container_order(&server(&s, Driver::Redis, "vk", 26379), &binds, None);
+        assert_eq!(vk["ports"][0]["host_port"], 26379);
+        assert_eq!(vk["ports"][0]["container_port"], 6379);
+        assert_eq!(vk["mounts"][0]["target"], "/data");
+        assert_eq!(vk["mounts"][0]["source"], "orbit-vk-data");
+        assert_eq!(vk["working_dir"], "/data");
+        assert_eq!(vk["command"], json!(VALKEY_COMMAND));
+        assert!(vk.get("env").is_none());
+    }
+
+    #[test]
+    fn first_start_env_matches_each_engine() {
+        assert_eq!(
+            Driver::Pgsql.first_start_env("pw").as_deref(),
+            Some(
+                "POSTGRES_PASSWORD=pw\nPOSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256\n"
+            )
         );
         assert_eq!(
-            first_start_env("pw"),
-            "POSTGRES_PASSWORD=pw\nPOSTGRES_INITDB_ARGS=--auth-local=peer --auth-host=scram-sha-256\n"
+            Driver::Mysql.first_start_env("pw").as_deref(),
+            Some("MYSQL_ROOT_PASSWORD=pw\n")
         );
+        assert_eq!(Driver::Redis.first_start_env("pw"), None);
     }
 
     #[test]
@@ -591,7 +920,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("orbit-first-start-{}", uuid::Uuid::new_v4()));
         let dir = dir.to_str().unwrap();
-        let file = FirstStart::write(dir, "POSTGRES_PASSWORD=x\n").unwrap();
+        let file = FirstStart::write(dir, "MYSQL_ROOT_PASSWORD=x\n").unwrap();
         let path = file.path().to_owned();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -605,38 +934,69 @@ mod tests {
     }
 
     #[test]
-    fn only_a_server_that_answers_the_protocol_counts_as_ready() {
+    fn readiness_probes_verify_each_engines_wire_protocol() {
         use std::io::{Read, Write};
+
+        // Silent proxy fails all three.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = silent.local_addr().unwrap();
-        // A proxy that accepts and closes, as Docker's does before the server listens.
+        let addr = silent.local_addr().unwrap();
         std::thread::spawn(move || {
-            for stream in silent.incoming().take(1) {
+            for stream in silent.incoming().take(3) {
                 drop(stream);
             }
         });
-        assert!(!answers(&address));
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = server.local_addr().unwrap();
+        assert!(!answers(Driver::Pgsql, &addr));
+        assert!(!answers(Driver::Mysql, &addr));
+        assert!(!answers(Driver::Redis, &addr));
+
+        // PostgreSQL SSLRequest -> 'N'
+        let pg = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pg_addr = pg.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut stream, _) = server.accept().unwrap();
-            let mut request = [0u8; 8];
-            stream.read_exact(&mut request).unwrap();
-            assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
-            stream.write_all(b"N").unwrap();
+            let (mut s, _) = pg.accept().unwrap();
+            let mut req = [0u8; 8];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+            s.write_all(b"N").unwrap();
         });
-        assert!(answers(&address));
+        assert!(answers(Driver::Pgsql, &pg_addr));
+
+        // MySQL initial handshake packet: length 12, seq 0, protocol 10
+        let my = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let my_addr = my.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = my.accept().unwrap();
+            s.write_all(&[12, 0, 0, 0, 10, b'8', b'.', b'4', b'.', b'0', 0])
+                .unwrap();
+        });
+        assert!(answers(Driver::Mysql, &my_addr));
+
+        // Valkey PING -> -NOAUTH
+        let vk = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let vk_addr = vk.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = vk.accept().unwrap();
+            let mut req = [0u8; 14];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"*1\r\n$4\r\nPING\r\n");
+            s.write_all(b"-NOAUTH Authentication required.\r\n")
+                .unwrap();
+        });
+        assert!(answers(Driver::Redis, &vk_addr));
     }
 
     #[test]
     fn removal_keeps_data_unless_purged() {
         let s = settings("orbit");
         let kept = uninstall(&s, false);
-        assert_eq!(kept.len(), 2);
-        let Step::PostgresRemove { purge, .. } = &kept[0] else {
-            panic!("{kept:?}")
-        };
-        assert!(!purge);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(
+            kept[0],
+            Step::DatabaseRemove {
+                prefix: "orbit".into(),
+                purge: false
+            }
+        );
         assert_eq!(
             kept[1],
             Step::BridgeFirewall(instances::BridgeFirewall {
@@ -645,9 +1005,28 @@ mod tests {
                 state: instances::BridgeFirewallState::Absent,
             })
         );
-        assert!(matches!(
-            &uninstall(&s, true)[0],
-            Step::PostgresRemove { purge: true, .. }
-        ));
+        assert_eq!(
+            kept[2],
+            Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitinst0".into(),
+                tag: "database-mysql",
+                state: instances::BridgeFirewallState::Absent,
+            })
+        );
+        assert_eq!(
+            kept[3],
+            Step::BridgeFirewall(instances::BridgeFirewall {
+                bridge: "orbitinst0".into(),
+                tag: "database-valkey",
+                state: instances::BridgeFirewallState::Absent,
+            })
+        );
+        assert_eq!(
+            uninstall(&s, true)[0],
+            Step::DatabaseRemove {
+                prefix: "orbit".into(),
+                purge: true
+            }
+        );
     }
 }

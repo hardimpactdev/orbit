@@ -2,7 +2,7 @@
 title: "database:create"
 sidebarTitle: "database:create"
 openapi: "/openapi.json POST /api/v1/database-connections"
-description: "Create a managed PostgreSQL database and scoped owner login on an active database server."
+description: "Create a managed PostgreSQL or MySQL database and owner login, or a scoped Valkey ACL user, on an active database server."
 ---
 
 ## Behavior
@@ -10,19 +10,28 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database.create` with the same input replays the stored Operation (`202 Accepted`); reusing it with a different input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
-  - `slug`: required unique database slug (`1` to `63` lowercase letters or digits joined by single hyphens).
-  - `server`: required slug of an active database server.
-  - `locale`: optional PostgreSQL builtin locale: `C` or `C.UTF-8`.
+  - `slug`: required unique database connection slug (`1` to `63` lowercase letters or digits joined by single hyphens).
+  - `server`: required slug of an active database server (`pgsql`, `mysql`, or `redis`).
+  - `locale`: optional PostgreSQL builtin locale: `C` or `C.UTF-8`. Refused with `422 database.driver_unsupported` on `mysql` and `redis`.
+  - `patterns`: required for `redis` servers (refused on SQL servers). Array of `1` to `32` key patterns (`1` to `255` printable non-space ASCII bytes, not starting with `~`, `%`, `&`, `*`, `?`, `[`, or `\`).
+  - `allow`: required for `redis` servers (refused on SQL servers). Array of `1` to `64` ACL categories (`@<lowercase>`, excluding `@all` and `@scripting`) or commands (`command` or `command|subcommand`).
+  - `database`: optional for `redis` servers (refused on SQL servers). Logical Valkey database index (`0` to `999`, default `0`), verified against `CONFIG GET databases` on the node.
   - `instance_id`: optional numeric Instance ID. Instance-owned databases and test pools are being built; passing `instance_id` currently returns `404 not_found`.
   - `test_processes`: optional integer; requires `instance_id`.
   - Unknown fields are rejected.
 - **Execution**:
   1. Validates the request and verifies the server exists and is `active`, and its node exists, holds an active `database` role, and is online (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged).
-  2. Derives the PostgreSQL `database` name (up to 63 characters) and owner `username` (up to 32 characters) from `slug`, refusing system databases (`postgres`, `template*`) and reserved system logins (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`).
-  3. Generates a 40-character owner password privately in the Gateway, verifies `slug`, `database`, and `username` are free on the server, stores the password encrypted in SQLite, and inserts a `pending` row in `database_connections`.
-  4. Starts a `database.create` Operation with `slug`, `server`, `database`, `username`, and `locale` in `input` (never the password) and returns HTTP `202 Accepted`.
-  5. Publishes a sealed `database.create` order (order ID `<operation>.database.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). The sealed order carries the server's private `address`, `root_password`, `database`, `username`, `password`, `locale`, and `attempt`. `orbit-agent` connects to PostgreSQL over `sqlx` on the private address with the admin password, computes a SCRAM-SHA-256 verifier, and installs it through `set_config` so the plaintext password never enters SQL. It creates the owner closed (`NOLOGIN`, no elevated attribute), tags it with the record's create attempt as the role comment, and only then sets its password and opens it. It creates the database owned by the owner, revokes `PUBLIC` access, and grants schema `public` to the owner with read-back. A login of the name that does not carry this create's tag, or that holds an elevated attribute, and a database of the name that another login holds, refuse the create with `database.name_conflict`. The server's own logins and databases are never changed or taken over. `orbit-agent` then verifies the owner login over TCP via `sqlx`.
-  6. Marks the database `active` on success or `failed` on failure.
+  2. Derives connection identity according to the server engine:
+     - **PostgreSQL (`pgsql`)**: derives `database` (up to 63 characters) and owner `username` (up to 32 characters) from `slug`, refusing system databases (`postgres`, `template*`) and reserved logins (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, `pg_*`).
+     - **MySQL (`mysql`)**: derives `database` (up to 64 characters counting `_` grant escapes) and owner `username` (up to 32 characters) from `slug`, refusing system databases (`mysql`, `sys`, `information_schema`, `performance_schema`) and reserved logins (`root`, `mysql*`, `sys`, `public`, `mariadb`).
+     - **Valkey (`redis`)**: uses `slug` as the ACL username (refusing `default`), stores `database` index (`0` to `999`), and renders the scoped ACL rules (`on ~<patterns> resetchannels -@all +<allow> -@admin -@dangerous -function -script`).
+  3. Generates a 40-character password privately in the Gateway, verifies uniqueness on the server (`(server_id, database)` and logins for SQL; `(server_id, username)` for Valkey), stores the password encrypted in SQLite, and inserts a `pending` row in `database_connections`.
+  4. Starts a `database.create` Operation with `slug`, `server`, `driver`, `database`, `username`, and `locale` in `input` (never the password) and returns HTTP `202 Accepted`.
+  5. Publishes a sealed `database.create` order (order ID `<operation>.database.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`):
+     - **PostgreSQL (`pgsql`)**: connects over `sqlx` on the server's private address with the admin password, creates the owner locked (`NOLOGIN`, no elevated attribute) tagged with the create attempt as role comment, installs a SCRAM-SHA-256 verifier through `set_config` so the plaintext password never enters SQL, creates the database owned by the owner, revokes `PUBLIC` access, grants schema `public` with read-back, and verifies owner login over TCP via `sqlx`. Any untagged or foreign holder returns `database.name_conflict`.
+     - **MySQL (`mysql`)**: connects over `sqlx` (TLS required) on the server's private address, checks no foreign host account exists, creates `'<user>'@'%'` locked with `ATTRIBUTE '{"attempt":"<tag>"}'`, unlocks after verifying the credential, grants `ALL PRIVILEGES` on the wildcard-escaped database name, creates the database, proves wrong-password refusal, and verifies owner login over TCP via `sqlx`. Any untagged or foreign holder returns `database.name_conflict`.
+     - **Valkey (`redis`)**: checks the optional database index against `CONFIG GET databases`, atomically publishes `/data/users.acl` (`0600`, SHA-256 hashes only), reloads live ACLs (`ACL LOAD` or restart fallback), proves wrong-password refusal, and verifies the new ACL user's `AUTH` over TCP.
+  6. Marks the connection `active` on success or `failed` on failure.
 - **Redaction**: Passwords are stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
@@ -50,7 +59,8 @@ description: "Create a managed PostgreSQL database and scoped owner login on an 
 | `409` | `database.name_conflict` | The server already has a database or login with the derived name. The Operation also fails with this code when the server holds a login or database of the name that Orbit did not make. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.create` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — one or more body fields are missing, invalid, or unknown, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `422` | `database.system_database` | The derived database name matches a PostgreSQL system database (`postgres` or `template*`). |
-| `422` | `database.user_reserved` | The derived owner login matches a reserved system role. |
+| `422` | `database.driver_unsupported` | `locale` was passed for a `mysql` or `redis` server. |
+| `422` | `database.system_database` | The derived database name matches a PostgreSQL or MySQL system database. |
+| `422` | `database.user_reserved` | The derived login matches a reserved engine account (or `default` on Valkey). |
 | `500` | `internal` | Internal database or password generation error. |
 | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

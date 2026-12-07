@@ -26,13 +26,15 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::mysql::{MySqlConnection, MySqlDatabaseError};
 use sqlx::postgres::PgConnection;
 use sqlx::{AssertSqlSafe, Connection as _};
 use tokio::io::AsyncReadExt as _;
 use zeroize::Zeroize as _;
 
+use super::super::roles::database::Driver;
 use super::super::{Context, Nats};
-use super::dump::{Item, Refusal, Source, Splitter};
+use super::dump::{Dialect, Escapes, Item, Refusal, Source, Splitter};
 use super::{session, valid_name};
 
 /// The largest dump the Gateway may store for one import, compressed or not.
@@ -69,8 +71,12 @@ struct DumpObject {
 #[serde(deny_unknown_fields)]
 struct StartInput {
     import: String,
+    #[serde(default)]
+    driver: Option<String>,
     /// The server's private address (`session::address`).
     address: String,
+    #[serde(default)]
+    port: Option<u16>,
     database: String,
     username: String,
     password: String,
@@ -185,21 +191,51 @@ fn valid_sha256(digest: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn check(input: &StartInput) -> Result<(), String> {
+fn parse_driver(input: &StartInput) -> Result<Driver, String> {
+    match input.driver.as_deref() {
+        None => Ok(Driver::Pgsql),
+        Some("pgsql") => Ok(Driver::Pgsql),
+        Some("mysql") => Ok(Driver::Mysql),
+        Some("redis") => Err(
+            "database.import_unsupported: Valkey connections do not support SQL dump imports."
+                .into(),
+        ),
+        Some(other) => Err(format!("params.driver must be pgsql or mysql, not {other}")),
+    }
+}
+
+fn check(input: &StartInput) -> Result<Driver, String> {
+    let driver = parse_driver(input)?;
     let dump = &input.dump;
     if !valid_key(&input.import) {
         return Err("params.import must be 32 lowercase hex digits".into());
     }
     session::address(&json!({"address": input.address}))?;
-    if !valid_name(&input.database) {
+    if input.port == Some(0) {
+        return Err("params.port must be between 1 and 65535".into());
+    }
+    let db_max = match driver {
+        Driver::Mysql => 64,
+        Driver::Pgsql | Driver::Redis => 63,
+    };
+    if input.database.is_empty()
+        || input.database.len() > db_max
+        || !input
+            .database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return Err("params.database is not a valid name".into());
     }
-    if !valid_name(&input.username) || input.username == "postgres" {
+    let admin = match driver {
+        Driver::Pgsql => "postgres",
+        Driver::Mysql => "root",
+        Driver::Redis => "default",
+    };
+    if !valid_name(&input.username) || input.username.eq_ignore_ascii_case(admin) {
         return Err("params.username is not a valid login".into());
     }
-    if !session::valid_password(&input.password) {
-        return Err(session::PASSWORD_ERROR.into());
-    }
+    session::check_password(driver, &input.password)?;
     if !valid_bucket(&dump.bucket) || !valid_object(&dump.name) || !valid_sha256(&dump.sha256) {
         return Err("params.dump is not one object with its SHA-256".into());
     }
@@ -208,7 +244,7 @@ fn check(input: &StartInput) -> Result<(), String> {
             "database.import_too_large: a dump holds 1 to {DUMP_MAX} bytes"
         ));
     }
-    Ok(())
+    Ok(driver)
 }
 
 fn state_dir(ctx: &Context) -> PathBuf {
@@ -225,7 +261,7 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: StartInput = serde_json::from_value(params.clone()).map_err(|_| {
         "params must hold import, address, database, username, password and dump".to_string()
     })?;
-    check(&input)?;
+    let driver = check(&input)?;
     let nats = ctx
         .nats
         .clone()
@@ -253,20 +289,20 @@ pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (sender, receiver) = mpsc::channel();
     let worker = Arc::clone(&load);
     let address = session::address(&json!({"address": input.address}))?;
-    let options = session::options(
-        ctx,
+    let port = input.port.unwrap_or(match driver {
+        Driver::Pgsql => ctx.roles.postgres_port,
+        Driver::Mysql | Driver::Redis => driver.container_port(),
+    });
+    let target = Target {
+        driver,
         address,
-        &input.username,
-        &input.password,
-        &input.database,
-        None,
-    );
+        port,
+    };
     let thread_key = key.clone();
     let spawned = std::thread::Builder::new()
         .name("database-import".to_owned())
         .spawn(move || {
-            let answer = run_load(&input, &options, &nats, &sender, &worker);
-            drop(options);
+            let answer = run_load(&input, target, &nats, &sender, &worker);
             record(&dir, &thread_key, &worker, &answer);
         });
     if spawned.is_err() {
@@ -479,63 +515,174 @@ fn open_object(nats: &Nats, dump: &DumpObject) -> Result<(ObjectReader, Arc<Atom
     ))
 }
 
-/// What the owner's session proved about the database: the database OID and the postmaster start.
+#[derive(Clone, Copy)]
+struct Target {
+    driver: Driver,
+    address: std::net::Ipv4Addr,
+    port: u16,
+}
+
+enum Session {
+    Pg(PgConnection),
+    My(MySqlConnection),
+}
+
+/// What the owner's session proved about the database: binding, statement packet limit and initial
+/// MySQL escape mode.
 struct Identity {
     binding: String,
+    packet: usize,
+    escapes: Escapes,
 }
 
-/// The owner is the recorded owner, logged in to the recorded database; it holds no wider right: the database's owner
-/// (`datdba`) is this role, which has no superuser, create, role, replication or row-security bypass right and is a
-/// member of no role (so no `SET ROLE` reaches `pg_execute_server_program` or `pg_read_server_files`).
-async fn identity(connection: &mut PgConnection, owner: &str, database: &str) -> Option<Identity> {
-    let row = sqlx::query_as::<_, (String, String, i64, bool, bool, bool, i64)>(
-        "SELECT current_user::text, current_database()::text, d.oid::int8, d.datdba = r.oid,
-                NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls),
-                NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid),
-                (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8
-         FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.rolname = current_user
-         WHERE d.datname = current_database()",
-    )
-    .fetch_optional(connection)
-    .await
-    .ok()??;
-    let (user, name, oid, owns, plain, alone, started) = row;
-    (user == owner && name == database && owns && plain && alone && oid >= 16384).then(|| {
-        Identity {
-            binding: format!("{oid}:{started}"),
+fn mysql_escapes(mode: &str) -> Escapes {
+    if mode
+        .split(',')
+        .any(|part| part.eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES"))
+    {
+        Escapes::Plain
+    } else {
+        Escapes::Backslash
+    }
+}
+
+impl Session {
+    async fn open(
+        target: Target,
+        user: &str,
+        password: &str,
+        database: &str,
+    ) -> Result<Self, String> {
+        match target.driver {
+            Driver::Pgsql => {
+                let opts = session::pg_options(
+                    target.address,
+                    target.port,
+                    user,
+                    password,
+                    database,
+                    None,
+                );
+                Ok(Self::Pg(session::pg_connect(&opts).await?))
+            }
+            Driver::Mysql => {
+                let opts =
+                    session::my_options(target.address, target.port, user, password, database);
+                Ok(Self::My(session::my_connect(&opts).await?))
+            }
+            Driver::Redis => {
+                Err("database.import_unsupported: Valkey does not support SQL imports".into())
+            }
         }
-    })
-}
+    }
 
-/// The table count Orbit's "empty" means: relations of kinds r, p, v, m and f outside the system schemas.
-async fn tables(connection: &mut PgConnection) -> Option<i64> {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname <> 'information_schema'
-         AND n.nspname NOT LIKE 'pg\\_%'",
-    )
-    .fetch_one(connection)
-    .await
-    .ok()
-}
+    /// Proves the owner login is scoped to the recorded database with no elevated or wider privileges.
+    async fn identity(&mut self, owner: &str, database: &str) -> Option<Identity> {
+        match self {
+            Self::Pg(connection) => {
+                let row = sqlx::query_as::<_, (String, String, i64, bool, bool, bool, i64)>(
+                    "SELECT current_user::text, current_database()::text, d.oid::int8, d.datdba = r.oid,
+                            NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls),
+                            NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid),
+                            (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8
+                     FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.rolname = current_user
+                     WHERE d.datname = current_database()",
+                )
+                .fetch_optional(connection)
+                .await
+                .ok()??;
+                let (user, name, oid, owns, plain, alone, started) = row;
+                (user == owner && name == database && owns && plain && alone && oid >= 16384).then(
+                    || Identity {
+                        binding: format!("{oid}:{started}"),
+                        packet: PG_CAP,
+                        escapes: Escapes::Plain,
+                    },
+                )
+            }
+            Self::My(connection) => {
+                let row = sqlx::query_as::<_, (String, Option<String>, String, i64, String, String)>(
+                    "SELECT CAST(CURRENT_USER() AS CHAR), CAST(DATABASE() AS CHAR), CAST(@@server_uuid AS CHAR),
+                            CAST(@@max_allowed_packet AS SIGNED), CAST(@@SESSION.sql_mode AS CHAR), CAST(CURRENT_ROLE() AS CHAR)",
+                )
+                .fetch_one(&mut *connection)
+                .await
+                .ok()?;
+                let (user, name, uuid, packet, mode, role) = row;
+                let wide = sqlx::query_scalar::<_, i64>(
+                    "SELECT (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE <> 'USAGE')
+                          + (SELECT COUNT(*) FROM information_schema.APPLICABLE_ROLES)",
+                )
+                .fetch_one(&mut *connection)
+                .await
+                .ok()?;
+                (user == format!("{owner}@%")
+                    && name.as_deref() == Some(database)
+                    && role == "NONE"
+                    && wide == 0)
+                    .then(|| Identity {
+                        binding: format!("mysql:{uuid}"),
+                        packet: usize::try_from(packet)
+                            .unwrap_or(0)
+                            .saturating_sub(1024)
+                            .max(1024),
+                        escapes: mysql_escapes(&mode),
+                    })
+            }
+        }
+    }
 
-/// The binding before the commit: the same database OID and postmaster start.
-async fn binding(connection: &mut PgConnection) -> Option<String> {
-    sqlx::query_as::<_, (i64, i64)>(
-        "SELECT d.oid::int8, (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8
-         FROM pg_catalog.pg_database d WHERE d.datname = current_database()",
-    )
-    .fetch_one(connection)
-    .await
-    .ok()
-    .map(|(oid, started)| format!("{oid}:{started}"))
-}
+    /// The table count Orbit's "empty" means: PostgreSQL relations outside system schemas; MySQL
+    /// tables and views in `database`.
+    async fn tables(&mut self, database: &str) -> Option<i64> {
+        match self {
+            Self::Pg(connection) => sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname <> 'information_schema'
+                 AND n.nspname NOT LIKE 'pg\\_%'",
+            )
+            .fetch_one(connection)
+            .await
+            .ok(),
+            Self::My(connection) => sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+            )
+            .bind(database)
+            .fetch_one(connection)
+            .await
+            .ok(),
+        }
+    }
 
-async fn raw(connection: &mut PgConnection, sql: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-        .execute(connection)
+    /// PostgreSQL: the binding before the commit (same database OID and postmaster start).
+    async fn pg_binding(&mut self) -> Option<String> {
+        let Self::Pg(connection) = self else {
+            return None;
+        };
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT d.oid::int8, (extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::int8
+             FROM pg_catalog.pg_database d WHERE d.datname = current_database()",
+        )
+        .fetch_one(connection)
         .await
-        .map(drop)
+        .ok()
+        .map(|(oid, started)| format!("{oid}:{started}"))
+    }
+
+    async fn raw(&mut self, sql: &str) -> Result<(), sqlx::Error> {
+        let stmt = sqlx::raw_sql(AssertSqlSafe(sql.to_owned()));
+        match self {
+            Self::Pg(connection) => stmt.execute(connection).await.map(drop),
+            Self::My(connection) => stmt.execute(connection).await.map(drop),
+        }
+    }
+
+    async fn close(self) {
+        let _ = match self {
+            Self::Pg(connection) => connection.close().await,
+            Self::My(connection) => connection.close().await,
+        };
+    }
 }
 
 /// Why a load stopped.
@@ -559,7 +706,8 @@ impl Stop {
     }
 }
 
-/// The server's error as code and line, never its message: `ERROR <SQLSTATE> at line N`.
+/// The server's error as code and line, never its message: `ERROR <SQLSTATE> at line N` (or
+/// `ERROR <num> (<SQLSTATE>) at line N` for MySQL).
 fn sql_error(error: &sqlx::Error, line: u64) -> Stop {
     let Some(database) = error.as_database_error() else {
         return Stop::Sql(format!("connection lost at line {line}"));
@@ -568,20 +716,23 @@ fn sql_error(error: &sqlx::Error, line: u64) -> Stop {
         .code()
         .map(std::borrow::Cow::into_owned)
         .filter(|code| code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()));
-    Stop::Sql(match state {
-        Some(state) => format!("ERROR {state} at line {line}"),
-        None => format!("ERROR at line {line}"),
-    })
+    let text = match (database.try_downcast_ref::<MySqlDatabaseError>(), state) {
+        (Some(mysql), Some(state)) => format!("ERROR {} ({state}) at line {line}", mysql.number()),
+        (Some(mysql), None) => format!("ERROR {} at line {line}", mysql.number()),
+        (None, Some(state)) => format!("ERROR {state} at line {line}"),
+        (None, None) => format!("ERROR at line {line}"),
+    };
+    Stop::Sql(text)
 }
 
 type Dump = Splitter<BufReader<Box<dyn Read + Send>>>;
 
-/// Runs every statement inside the caller's transaction. Each item's own error stops the load.
-async fn load_items(connection: &mut PgConnection, dump: &mut Dump) -> Result<(), Stop> {
+/// Runs every statement; PostgreSQL inside the caller's transaction. Each item's own error stops the load.
+async fn load_items(session: &mut Session, dump: &mut Dump) -> Result<(), Stop> {
     while let Some(item) = dump.next_item()? {
         let line = item.line();
-        match item {
-            Item::Copy { sql, .. } => {
+        match (&mut *session, item) {
+            (Session::Pg(connection), Item::Copy { sql, .. }) => {
                 let mut copy = connection
                     .copy_in_raw(&sql)
                     .await
@@ -604,10 +755,24 @@ async fn load_items(connection: &mut PgConnection, dump: &mut Dump) -> Result<()
                     .await
                     .map_err(|error| sql_error(&error, line))?;
             }
-            Item::Statement { sql, .. } => {
-                raw(connection, &sql)
+            (Session::My(_), Item::Copy { .. }) => {
+                return Err(Stop::Sql(format!("copy at line {line}")));
+            }
+            (session, Item::Statement { sql, .. }) => {
+                session
+                    .raw(&sql)
                     .await
                     .map_err(|error| sql_error(&error, line))?;
+                if let (Session::My(connection), true) =
+                    (session, sql.to_ascii_uppercase().contains("SQL_MODE"))
+                {
+                    let mode =
+                        sqlx::query_scalar::<_, String>("SELECT CAST(@@SESSION.sql_mode AS CHAR)")
+                            .fetch_one(connection)
+                            .await
+                            .map_err(|error| sql_error(&error, line))?;
+                    dump.set_mysql_escapes(mysql_escapes(&mode));
+                }
             }
         }
     }
@@ -617,7 +782,7 @@ async fn load_items(connection: &mut PgConnection, dump: &mut Dump) -> Result<()
 /// The load on its own thread and runtime. Answers the final result; `sender` gets the refusal or `Loading` first.
 fn run_load(
     input: &StartInput,
-    options: &sqlx::postgres::PgConnectOptions,
+    target: Target,
     nats: &Nats,
     sender: &mpsc::Sender<Begin>,
     load: &Load,
@@ -627,36 +792,40 @@ fn run_load(
         answer
     };
     let Ok(answer) = session::block_on(async {
-        let opened = tokio::time::timeout(CHECK, session::connect(options)).await;
-        let Ok(Ok(mut connection)) = opened else {
+        let opened = tokio::time::timeout(
+            CHECK,
+            Session::open(target, &input.username, &input.password, &input.database),
+        )
+        .await;
+        let Ok(Ok(mut session)) = opened else {
             return refuse(login_failed());
         };
         let owner = input.username.as_str();
         let database = input.database.as_str();
         let Ok(Some(identity)) =
-            tokio::time::timeout(CHECK, identity(&mut connection, owner, database)).await
+            tokio::time::timeout(CHECK, session.identity(owner, database)).await
         else {
-            let _ = connection.close().await;
+            session.close().await;
             return refuse(login_failed());
         };
-        let Ok(Some(before)) = tokio::time::timeout(CHECK, tables(&mut connection)).await else {
-            let _ = connection.close().await;
+        let Ok(Some(before)) = tokio::time::timeout(CHECK, session.tables(database)).await else {
+            session.close().await;
             return refuse(login_failed());
         };
         if before != 0 {
-            let _ = connection.close().await;
+            session.close().await;
             return refuse(Answer::not_empty(before));
         }
         let Ok((object, read)) = open_object(nats, &input.dump) else {
-            let _ = connection.close().await;
+            session.close().await;
             return refuse(file_refused());
         };
         if load.abandoned.load(Ordering::SeqCst) {
-            let _ = connection.close().await;
+            session.close().await;
             return refuse(login_failed());
         }
         let _ = sender.send(Begin::Loading);
-        load_and_count(input, options, object, read, connection, &identity, load).await
+        load_and_count(input, target, object, read, session, &identity, load).await
     }) else {
         return refuse(login_failed());
     };
@@ -664,7 +833,7 @@ fn run_load(
 }
 
 /// The dump's statement splitter over the object, gunzipped for `.sql.gz`.
-fn splitter(input: &StartInput, object: ObjectReader) -> Dump {
+fn splitter(input: &StartInput, driver: Driver, object: ObjectReader, identity: &Identity) -> Dump {
     let (reader, source): (Box<dyn Read + Send>, Source) = if input.dump.name.ends_with(".gz") {
         (
             Box::new(flate2::read::MultiGzDecoder::new(object)),
@@ -673,47 +842,69 @@ fn splitter(input: &StartInput, object: ObjectReader) -> Dump {
     } else {
         (Box::new(object), Source::Plain)
     };
-    Splitter::new(BufReader::with_capacity(1 << 20, reader), PG_CAP, source)
+    let dialect = match driver {
+        Driver::Mysql => Dialect::My,
+        Driver::Pgsql | Driver::Redis => Dialect::Pg,
+    };
+    let mut dump = Splitter::new(
+        BufReader::with_capacity(1 << 20, reader),
+        dialect,
+        identity.packet,
+        &input.database,
+        source,
+    );
+    if dialect == Dialect::My {
+        dump.set_mysql_escapes(identity.escapes);
+    }
+    dump
 }
 
-/// The load itself, after its checks: every statement, then the commit and the final count. A failure is rolled back
-/// and recounted; the hard limit bounds it all.
+/// The load itself, after its checks: every statement, then the commit (PostgreSQL) and final
+/// table count. A failure rolls back (PostgreSQL) and recounts; the hard limit bounds it all.
 async fn load_and_count(
     input: &StartInput,
-    options: &sqlx::postgres::PgConnectOptions,
+    target: Target,
     object: ObjectReader,
     read: Arc<AtomicU64>,
-    mut connection: PgConnection,
+    mut session: Session,
     identity: &Identity,
     load: &Load,
 ) -> Answer {
-    let mut dump = splitter(input, object);
+    let mut dump = splitter(input, target.driver, object, identity);
     let deadline =
         tokio::time::Instant::from_std(load.hard.checked_sub(RECOUNT).unwrap_or(load.hard));
     let hard = tokio::time::Instant::from_std(load.hard);
+    let is_pg = matches!(session, Session::Pg(_));
     let work = async {
-        raw(&mut connection, "BEGIN")
-            .await
-            .map_err(|error| sql_error(&error, 0))?;
-        load_items(&mut connection, &mut dump).await?;
-        if binding(&mut connection).await.as_deref() != Some(identity.binding.as_str()) {
-            return Err(Stop::Sql("run changed".to_owned()));
+        if is_pg {
+            session
+                .raw("BEGIN")
+                .await
+                .map_err(|error| sql_error(&error, 0))?;
         }
-        raw(&mut connection, "COMMIT")
-            .await
-            .map_err(|_| Stop::Sql("commit unknown".to_owned()))?;
+        load_items(&mut session, &mut dump).await?;
+        if is_pg {
+            if session.pg_binding().await.as_deref() != Some(identity.binding.as_str()) {
+                return Err(Stop::Sql("run changed".to_owned()));
+            }
+            session
+                .raw("COMMIT")
+                .await
+                .map_err(|_| Stop::Sql("commit unknown".to_owned()))?;
+        }
         Ok(())
     };
     let outcome = tokio::time::timeout_at(deadline, work).await;
     drop(dump);
     let bytes = read.load(Ordering::Relaxed);
+    let database = input.database.as_str();
     match outcome {
         Ok(Ok(())) => {
-            let tables = tokio::time::timeout_at(hard, tables(&mut connection))
+            let tables = tokio::time::timeout_at(hard, session.tables(database))
                 .await
                 .ok()
                 .flatten();
-            let _ = connection.close().await;
+            session.close().await;
             match tables {
                 Some(tables) => Answer {
                     outcome: "ok",
@@ -723,19 +914,17 @@ async fn load_and_count(
                     tables: Some(tables),
                     error: None,
                 },
-                // The commit happened; the count could not be read after it.
                 None => failed(None, bytes, "count unknown".to_owned()),
             }
         }
         Ok(Err(stop)) => {
-            // The failed transaction is rolled back before the recount.
             let tables = tokio::time::timeout_at(hard, async {
-                if raw(&mut connection, "ROLLBACK").await.is_err() {
-                    let _ = connection.close().await;
-                    return recount(options).await;
+                if is_pg && session.raw("ROLLBACK").await.is_err() {
+                    session.close().await;
+                    return recount(target, &input.username, &input.password, database).await;
                 }
-                let tables = tables(&mut connection).await;
-                let _ = connection.close().await;
+                let tables = session.tables(database).await;
+                session.close().await;
                 tables
             })
             .await
@@ -744,22 +933,24 @@ async fn load_and_count(
             failed(tables, bytes, stop.message())
         }
         Err(_) => {
-            // The session may be mid-statement: drop it (PostgreSQL then never commits) and count on a new one.
-            drop(connection);
-            let tables = tokio::time::timeout_at(hard, recount(options))
-                .await
-                .ok()
-                .flatten();
+            drop(session);
+            let tables = tokio::time::timeout_at(
+                hard,
+                recount(target, &input.username, &input.password, database),
+            )
+            .await
+            .ok()
+            .flatten();
             failed(tables, bytes, "timed out".to_owned())
         }
     }
 }
 
 /// The table count on a new session, after the load's own session was lost.
-async fn recount(options: &sqlx::postgres::PgConnectOptions) -> Option<i64> {
-    let mut connection = session::connect(options).await.ok()?;
-    let tables = tables(&mut connection).await;
-    let _ = connection.close().await;
+async fn recount(target: Target, user: &str, password: &str, database: &str) -> Option<i64> {
+    let mut session = Session::open(target, user, password, database).await.ok()?;
+    let tables = session.tables(database).await;
+    session.close().await;
     tables
 }
 
@@ -783,7 +974,7 @@ fn failed(tables: Option<i64>, bytes: u64, error: String) -> Answer {
 mod tests {
     use super::*;
 
-    fn input(params: Value) -> Result<(), String> {
+    fn input(params: Value) -> Result<Driver, String> {
         let input: StartInput = serde_json::from_value(params).map_err(|e| e.to_string())?;
         check(&input)
     }
@@ -796,7 +987,20 @@ mod tests {
 
     #[test]
     fn the_input_is_checked_before_anything_runs() {
-        assert_eq!(input(params()), Ok(()));
+        assert_eq!(input(params()), Ok(Driver::Pgsql));
+        let mut my = params();
+        my["driver"] = json!("mysql");
+        my["port"] = json!(3306);
+        assert_eq!(input(my.clone()), Ok(Driver::Mysql));
+        my["username"] = json!("root");
+        assert!(input(my).is_err());
+        let mut vk = params();
+        vk["driver"] = json!("redis");
+        assert!(
+            input(vk)
+                .unwrap_err()
+                .starts_with("database.import_unsupported:")
+        );
         let cases = [
             ("/import", json!("0123456789ABCDEF0123456789abcdef")),
             ("/address", json!("127.0.0.1")),
@@ -910,7 +1114,9 @@ mod tests {
                 Box::new(reader(vec![dump], dump.len() as u64, "00".repeat(32)))
                     as Box<dyn Read + Send>,
             ),
+            Dialect::Pg,
             PG_CAP,
+            "shop",
             Source::Plain,
         );
         assert!(matches!(

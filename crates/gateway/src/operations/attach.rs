@@ -364,6 +364,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 create_attempt: None,
+                acl_rules: None,
             },
             Server {
                 id: 1,
@@ -375,6 +376,7 @@ mod tests {
                 status: "active".into(),
                 address: Some("10.0.0.7".into()),
                 bridge_address: Some("10.253.0.1".into()),
+                default_open: false,
                 created_at: now,
                 updated_at: now,
             },

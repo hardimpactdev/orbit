@@ -145,10 +145,9 @@ pub enum Step {
     },
     /// The Incus side of a container host: pool, bridge, project and default profile ([`instances::converge`]).
     InstanceHost(instances::Host),
-    /// Removes the PostgreSQL server container, and with `purge` every data volume the role made under `prefix`
-    /// ([`database::remove`]).
-    PostgresRemove {
-        container: String,
+    /// Removes every database server container under `prefix`, and with `purge` every data volume the role made
+    /// ([`database::remove_all`]).
+    DatabaseRemove {
         prefix: String,
         purge: bool,
     },
@@ -413,9 +412,9 @@ pub(crate) mod tests {
             Step::InstanceHost(h) => {
                 vec![h.project.clone(), h.pool.clone(), h.nested_source.clone()]
             }
-            Step::PostgresRemove {
-                container, prefix, ..
-            } => vec![container.clone(), format!("{prefix}-*-data")],
+            Step::DatabaseRemove { prefix, .. } => {
+                vec![format!("{prefix}-db-*"), format!("{prefix}-*-data")]
+            }
             Step::RemoveUnit { unit } => vec![unit.clone()],
             Step::RemoveUser { name } => vec![name.clone()],
             Step::ReverbRelease(r) => vec![r.install.clone(), format!("{}.releases", r.install)],

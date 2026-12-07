@@ -13,13 +13,14 @@ description: "List a database's tables, or include each table's column definitio
   - `include`: optional. Pass `columns` to return each table together with its column definitions. Any other value or unknown query parameter returns `422` (`validation.failed`).
 - **Guards**:
   - The database connection, its server, and its hosting node must exist (`404 not_found`).
+  - The database connection must use a SQL engine (`pgsql` or `mysql`); Valkey (`redis`) returns `422 database.driver_unsupported`.
   - The database must not be `pending`, `removing`, or importing (`409 operation.target_busy`) and must be `active` (`409 database.connection_inactive`).
   - The hosting node must hold an active `database` role (`409 database.node_role_missing`) and be online with a heartbeat within 15 seconds while the heartbeat subscriber is current (`503 node.liveness_unknown` when liveness cannot be judged, `409 database.node_offline` when offline).
   - The database server must have a recorded private address (`409 database.server_inactive`).
 - **Execution**:
   1. Starts a `database.read` Operation with `slug`, `database`, and `mode` (`tables`, or `schema` when `include=columns`) in `input` (never the password) and returns HTTP `202 Accepted`.
   2. Publishes a sealed `database.read` order (order ID `<operation>.database.read.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the server's private address, owner login, and `mode`, and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
-  3. On the node, `orbit-agent` connects to PostgreSQL on the server's private address as the database's owner login and runs a fixed catalog query inside a `READ ONLY` transaction with a 25-second statement timeout, then rolls back.
+  3. On the node, `orbit-agent` connects to PostgreSQL or MySQL on the server's private address as the database's owner login and runs a fixed catalog query inside a `READ ONLY` transaction with a 25-second statement timeout, then rolls back.
 - **Result**:
   - Without `include`: `{"tables": ["orders", "users"]}`.
   - With `include=columns`: `{"tables": [{"name": "orders", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`.
@@ -49,6 +50,7 @@ description: "List a database's tables, or include each table's column definitio
 | `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
 | `409` | `database.node_offline` | The server's node is offline. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.read` request. |
+| `422` | `database.driver_unsupported` | The connection is Valkey (`redis`), which does not support SQL table inspection. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `include` is not `columns`, an unknown query parameter was supplied, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

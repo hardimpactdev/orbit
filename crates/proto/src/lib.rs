@@ -167,16 +167,18 @@ pub mod action {
     pub const CADDY_ADOPTED_PUBLISH: &str = "caddy.adopted_publish";
     /// Params `{"backup"}`. Puts the backed-up Caddyfile back in one validated reload and ends the adoption.
     pub const CADDY_ADOPT_RESTORE: &str = "caddy.adopt_restore";
-    /// Params `{"driver", "tag", "port"}`. Checks the database role's PostgreSQL server.
+    /// Params `{"driver", "slug", "tag", "port", "address", "password", ...}`. Runs a managed PostgreSQL, MySQL or Valkey server.
     pub const DATABASE_SERVER_CREATE: &str = "database_server.create";
-    /// Params `{"database", "username", "password", "locale"}`. Creates a database and its owner.
+    /// Params `{"driver", "slug", ...}`. Creates a database and its owner (SQL) or ACL user (Valkey).
     pub const DATABASE_CREATE: &str = "database.create";
-    /// Params `{"database", "users"}`. Drops a database and its logins.
+    /// Params `{"driver", "database", "users", ...}`. Drops a database and its logins (SQL) or ACL user (Valkey).
     pub const DATABASE_DESTROY: &str = "database.destroy";
-    /// Params `{"database", "owner", "username", "password", "read_only", "replication"}`.
+    /// Params `{"driver", "database", "owner", "username", "password", "read_only", "replication"}`.
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
-    /// Params `{"driver": "pgsql"}`. Removes the database role's server container; its data volume stays.
+    /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
+    /// Params `{"slug", "address", "port", "password", "default_open", "users"}`. Closes a Valkey server's default user to require its password.
+    pub const DATABASE_SERVER_CLOSE: &str = "database_server.close";
     /// Params `{"import", "address", "database", "username", "password", "dump": {"bucket", "name", "size", "sha256"}}`.
     /// Starts loading a PostgreSQL dump from the JetStream object store into an empty database, as its owner.
     /// Answers `{"state": "loading"}`, or `{"state": "finished", "result"}` for a refusal before the load.
@@ -384,6 +386,7 @@ pub mod action {
         DATABASE_DESTROY,
         DATABASE_USER_CREATE,
         DATABASE_SERVER_DESTROY,
+        DATABASE_SERVER_CLOSE,
         DATABASE_IMPORT,
         DATABASE_IMPORT_READ,
         DATABASE_READ,

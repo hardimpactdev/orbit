@@ -8,13 +8,18 @@ description: "Require a password for a database server's default user."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database_server.close` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
   - `require_password`: required boolean, must be `true`. Missing or `null` returns `422` (`validation.failed`, `"The request data is invalid."`, with `error.details.require_password`: `"The require password field is required."`); any other value returns it with `"The require_password field must be true."`.
   - Any other field returns `422` (`validation.failed`).
 - **Execution**:
   1. Validates the JSON body before looking up the server.
   2. Resolves the database server by `slug` (`404 not_found` if unknown).
-  3. Closing a passwordless default user applies only to Valkey (`redis`) servers. Because the `database` role runs PostgreSQL only—whose logins always require a password—every managed server returns `422` (`database.driver_unsupported`) and starts no Operation.
+  3. Closing a passwordless default user applies only to Valkey (`redis`) servers. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422` (`database.driver_unsupported`) and start no Operation.
+  4. Verifies the Valkey server is `active` (`409 database.server_inactive`), its hosting node holds an active `database` role and is online (`409 database.node_role_missing`, `409 database.node_offline`, `503 node.liveness_unknown`), and every connection recorded on the server has a password (`409 database.server_in_use`).
+  5. Starts a resumable `database_server.close` Operation (`202 Accepted`) and publishes a sealed `database_server.close` order to `orbit-agent`. When `default_open` is `true`, the agent checks `CLIENT LIST` to confirm no other `default` client is connected (`database.valkey_default_in_use`), atomically writes `/data/users.acl` (`0600`, SHA-256 hashes only) with the admin hash on `default`, reloads ACLs (`ACL LOAD` or restart fallback), and verifies unauthenticated `PING` returns `NOAUTH` while admin `AUTH` succeeds.
+  6. On success, sets `default_open` to `false` on the server record.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -30,7 +35,12 @@ description: "Require a password for a database server's default user."
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
-| `404` | `not_found` | No database server has this slug. |
+| `404` | `not_found` | No database server has this slug, or its node does not exist. |
+| `409` | `database.server_inactive` | The Valkey server is not `active`. |
+| `409` | `database.server_in_use` | One or more connections on the Valkey server still have no password. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
 | `422` | `validation.failed` | `"The request data is invalid."` — `require_password` is missing or not `true`, the body is not a JSON object, or the body contains an unknown field (per-field messages in `error.details`). |
-| `422` | `database.driver_unsupported` | The server driver does not support closing a passwordless default user. |
+| `422` | `database.driver_unsupported` | The server driver does not support closing a passwordless default user (`pgsql` or `mysql`). |
 | `500` | `internal` | Internal database error. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

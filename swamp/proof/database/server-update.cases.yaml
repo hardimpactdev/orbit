@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:server:update`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/server-update.cases.yaml.
-# Adapted to Orbit Omega: PATCH /api/v1/database-servers/{slug} validates require_password=true and refuses
-# non-redis servers with 422 database.driver_unsupported (Omega runs PostgreSQL 18 only).
+# Adapted to Orbit Omega: PATCH /api/v1/database-servers/{slug} validates require_password=true, refuses
+# non-redis servers with 422 database.driver_unsupported, and closes Valkey default users over NATS -> agent.
 command: database:server:update
 chart: database/server-update
 target: app-dev
@@ -64,17 +64,40 @@ cases:
 
   - id: valkey-close-default-user
     batch: service-fleet
-    pending: "Valkey/Redis server driver is not built in Orbit Omega; database role runs PostgreSQL 18 only"
-    covers: [valkey, close-open]
-    summary: Closing a passwordless Valkey default user via PATCH /api/v1/database-servers/{slug}.
+    exclusive: true
+    covers: [valkey, close-open, succeeded]
+    timeout: 600
+    summary: Closing a Valkey server default user via PATCH /api/v1/database-servers/{slug} runs database_server.close and keeps default_open=false.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-valkey, node: app-dev, driver: redis}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
     act:
       - api:
           method: PATCH
           path: database-servers/proof-valkey
           body: {require_password: true}
-          expect: {status: 202}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.close}
+            operation:
+              - {path: status, equals: succeeded}
     expect:
       - api:
           method: GET
           path: database-servers/proof-valkey
-          expect: {status: 200}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.slug, equals: proof-valkey}
+              - {path: data.driver, equals: redis}
+              - {path: data.status, equals: active}
+              - {path: data.default_open, equals: false}

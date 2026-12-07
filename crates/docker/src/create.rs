@@ -36,6 +36,12 @@ struct CreateInput {
     /// Labels the container carries, such as its owner. Named, each must be on the container; others may be too.
     #[serde(default)]
     labels: Option<BTreeMap<String, String>>,
+    /// Command arguments (`Config.Cmd`). Left out, the image's default command is used and not compared.
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    /// Working directory inside the container (`Config.WorkingDir`). Left out, not compared.
+    #[serde(default)]
+    working_dir: Option<String>,
     timeout_seconds: u64,
     create: bool,
 }
@@ -97,6 +103,8 @@ struct Spec {
     ports: BTreeSet<Port>,
     restart: String,
     labels: BTreeMap<String, String>,
+    command: Vec<String>,
+    working_dir: String,
 }
 
 struct Want<'a> {
@@ -111,6 +119,8 @@ struct Want<'a> {
     ports: Option<&'a BTreeSet<Port>>,
     restart: Option<&'a str>,
     labels: Option<&'a BTreeMap<String, String>>,
+    command: Option<&'a [String]>,
+    working_dir: Option<&'a str>,
 }
 
 /// `O_NOFOLLOW`: a link in the env file's place is never followed.
@@ -244,6 +254,18 @@ pub fn update(input: &Value) -> Result<Update, Failure> {
     }) {
         return Err(invalid("labels"));
     }
+    if input.command.as_ref().is_some_and(|cmd| {
+        cmd.is_empty()
+            || cmd.len() > 64
+            || cmd.iter().any(|arg| arg.len() > 1024 || arg.contains('\0'))
+    }) {
+        return Err(invalid("command"));
+    }
+    if input.working_dir.as_deref().is_some_and(|dir| {
+        !dir.starts_with('/') || dir.len() > 1024 || dir.contains(['\0', '\r', '\n'])
+    }) {
+        return Err(invalid("working_dir"));
+    }
     let env = input.env.as_deref().map(read_env).transpose()?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let declared = image_volumes(&docker, &input.image)?;
@@ -257,6 +279,8 @@ pub fn update(input: &Value) -> Result<Update, Failure> {
         ports: ports.as_ref(),
         restart: input.restart.as_deref(),
         labels: input.labels.as_ref(),
+        command: input.command.as_deref(),
+        working_dir: input.working_dir.as_deref(),
     };
     let found = read_spec(&docker, want.name)?;
     let (changes, backup) = match &found {
@@ -359,6 +383,15 @@ fn drift(found: &Spec, want: &Want<'_>) -> Option<&'static str> {
         .is_some_and(|labels| labels.iter().any(|(k, v)| found.labels.get(k) != Some(v)))
     {
         return Some("labels differ");
+    }
+    if want
+        .command
+        .is_some_and(|cmd| cmd != found.command.as_slice())
+    {
+        return Some("command differs");
+    }
+    if want.working_dir.is_some_and(|dir| dir != found.working_dir) {
+        return Some("working_dir differs");
     }
     None
 }
@@ -680,6 +713,12 @@ fn spec_body(want: &Want<'_>) -> Value {
     if let Some(labels) = want.labels {
         spec["Labels"] = json!(labels);
     }
+    if let Some(command) = want.command {
+        spec["Cmd"] = json!(command);
+    }
+    if let Some(working_dir) = want.working_dir {
+        spec["WorkingDir"] = json!(working_dir);
+    }
     spec
 }
 
@@ -788,6 +827,24 @@ fn read_spec(docker: &NodeSystem, name: &str) -> Result<Option<Spec>, Failure> {
         .and_then(Value::as_str)
         .unwrap_or("no")
         .to_owned();
+    let command = answer
+        .body
+        .pointer("/Config/Cmd")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let working_dir = answer
+        .body
+        .pointer("/Config/WorkingDir")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     Ok(Some(Spec {
         id,
         status,
@@ -798,6 +855,8 @@ fn read_spec(docker: &NodeSystem, name: &str) -> Result<Option<Spec>, Failure> {
         env,
         ports,
         labels,
+        command,
+        working_dir,
         restart: if restart.is_empty() {
             "no".to_owned()
         } else {

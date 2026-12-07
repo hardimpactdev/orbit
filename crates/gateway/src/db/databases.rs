@@ -23,6 +23,8 @@ pub struct Server {
     pub address: Option<String>,
     /// The Instance bridge's address the server also publishes on, when its node has the bridge.
     pub bridge_address: Option<String>,
+    /// Whether a Valkey server's `default` user accepts passwordless connections.
+    pub default_open: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -38,8 +40,9 @@ fn server_row(r: &AnyRow) -> Result<Server> {
         status: r.try_get(6)?,
         address: r.try_get(7)?,
         bridge_address: r.try_get(8)?,
-        created_at: time(r, 9)?,
-        updated_at: time(r, 10)?,
+        default_open: r.try_get(9)?,
+        created_at: time(r, 10)?,
+        updated_at: time(r, 11)?,
     })
 }
 
@@ -47,7 +50,8 @@ fn server_row(r: &AnyRow) -> Result<Server> {
 #[derive(Debug, PartialEq)]
 pub enum ServerTaken {
     Slug,
-    Node,
+    /// Another database server on the same node already uses this port; carries that server's slug.
+    ServerPort(String),
     /// A docker Process on the node already publishes the port; it carries that Process's name.
     Port(String),
 }
@@ -110,34 +114,70 @@ pub async fn upsert_server(
             if s.status != "failed" || s.node != node {
                 return Ok(Err(ServerTaken::Slug));
             }
-            sql("UPDATE database_servers SET driver = ?2, tag = ?3, port = ?4, status = 'pending', updated_at = ?5 WHERE id = ?1")?.bind(s.id).bind(driver).bind(tag).bind(port).bind(ts(now)).update().await?;
+            if let Some(other) = sql(
+                "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1",
+            )?
+            .bind(node)
+            .bind(port)
+            .bind(s.id)
+            .select_one()
+            .await?
+            {
+                return Ok(Err(ServerTaken::ServerPort(other.try_get(0)?)));
+            }
+            if let Some(owner) = port_owner(node, port).await? {
+                return Ok(Err(ServerTaken::Port(owner)));
+            }
+            sql("UPDATE database_servers SET driver = ?2, tag = ?3, port = ?4, status = 'pending', updated_at = ?5 WHERE id = ?1")?
+                .bind(s.id)
+                .bind(driver)
+                .bind(tag)
+                .bind(port)
+                .bind(ts(now))
+                .update()
+                .await?;
             return Ok(Ok(s.id));
         }
-        let taken: bool = sql("SELECT EXISTS (SELECT 1 FROM database_servers WHERE node = ?1)")?.bind(node).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
-        if taken {
-            return Ok(Err(ServerTaken::Node));
+        if let Some(other) = sql(
+            "SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 LIMIT 1",
+        )?
+        .bind(node)
+        .bind(port)
+        .select_one()
+        .await?
+        {
+            return Ok(Err(ServerTaken::ServerPort(other.try_get(0)?)));
         }
         if let Some(owner) = port_owner(node, port).await? {
             return Ok(Err(ServerTaken::Port(owner)));
         }
-        let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6) RETURNING id")?.bind(slug).bind(driver).bind(node).bind(tag).bind(port).bind(ts(now)).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        let id = sql("INSERT INTO database_servers (slug, driver, node, tag, port, status, default_open, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?6) RETURNING id")?
+            .bind(slug)
+            .bind(driver)
+            .bind(node)
+            .bind(tag)
+            .bind(port)
+            .bind(ts(now))
+            .insert_returning_id()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
         Ok(Ok(id))
     })
     .await
 }
 
 pub async fn get_server(slug: &str) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 pub async fn get_server_by_id(id: i64) -> Result<Option<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(server_row).transpose()
 }
 
 /// Servers by slug, after `after`.
 pub async fn list_servers(after: Option<&str>, limit: usize) -> Result<Vec<Server>> {
-    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, default_open, created_at, updated_at FROM database_servers WHERE ?1 IS NULL OR slug > ?1 ORDER BY slug LIMIT ?2")?.bind(after).bind(limit as i64).select().await?.iter().map(server_row).collect()
 }
 
 /// The server's admin password: `password` the first time, the stored one on a retry, so a rerun logs in to the data
@@ -191,6 +231,21 @@ pub async fn set_server_status(
     now: DateTime<Utc>,
 ) -> Result<()> {
     sql("UPDATE database_servers SET status = ?2, port = COALESCE(?3, port), updated_at = ?4 WHERE id = ?1")?.bind(id).bind(status).bind(port).bind(ts(now)).update().await?;
+    Ok(())
+}
+
+/// Records whether a Valkey server's `default` user accepts passwordless connections.
+pub async fn set_server_default_open(
+    id: i64,
+    default_open: bool,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("UPDATE database_servers SET default_open = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(default_open)
+        .bind(ts(now))
+        .update()
+        .await?;
     Ok(())
 }
 
@@ -256,6 +311,9 @@ pub struct Database {
     /// with this tag. A connection recorded before tags existed has none, so its owner is never proven.
     #[serde(skip)]
     pub create_attempt: Option<String>,
+    /// The rendered Valkey ACL rule string (`on ~... resetchannels -@all +...`) for `driver = "redis"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acl_rules: Option<String>,
 }
 
 fn database_row(r: &AnyRow) -> Result<Database> {
@@ -273,6 +331,7 @@ fn database_row(r: &AnyRow) -> Result<Database> {
         created_at: time(r, 10)?,
         updated_at: time(r, 11)?,
         create_attempt: r.try_get(12)?,
+        acl_rules: r.try_get(13)?,
     })
 }
 
@@ -284,6 +343,7 @@ pub struct NewDatabase<'a> {
     pub locale: Option<&'a str>,
     pub username: &'a str,
     pub password: &'a str,
+    pub acl_rules: Option<&'a str>,
 }
 
 /// Why a database could not be recorded.
@@ -302,21 +362,49 @@ pub async fn insert_database(
         if get_database(d.slug).await?.is_some() {
             return Ok(Err(DatabaseTaken::Slug));
         }
-        let name_taken: bool = sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND (database = ?2 OR username = ?3))
+        let name_taken: bool = if d.driver == "redis" {
+            sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?2)")?
+                .bind(d.server_id)
+                .bind(d.username)
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("query returned no row"))?
+        } else {
+            sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND (database = ?2 OR username = ?3))
                  OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                            WHERE c.server_id = ?1 AND u.username = ?3)")?.bind(d.server_id).bind(d.database).bind(d.username).scalar().await?.ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+                            WHERE c.server_id = ?1 AND u.username = ?3)")?
+                .bind(d.server_id)
+                .bind(d.database)
+                .bind(d.username)
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("query returned no row"))?
+        };
         if name_taken {
             return Ok(Err(DatabaseTaken::Name));
         }
-        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at, create_attempt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9) RETURNING id")?.bind(d.slug).bind(d.driver).bind(d.server_id).bind(d.database).bind(d.locale).bind(d.username).bind(&encrypt(d.password.to_owned()).await?).bind(ts(now)).bind(uuid::Uuid::new_v4().simple().to_string()).insert_returning_id().await?.ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10) RETURNING id")?
+            .bind(d.slug)
+            .bind(d.driver)
+            .bind(d.server_id)
+            .bind(d.database)
+            .bind(d.locale)
+            .bind(d.username)
+            .bind(&encrypt(d.password.to_owned()).await?)
+            .bind(ts(now))
+            .bind(uuid::Uuid::new_v4().simple().to_string())
+            .bind(d.acl_rules)
+            .insert_returning_id()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
         Ok(Ok(id))
     })
     .await
 }
 
 pub async fn get_database(slug: &str) -> Result<Option<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
 }
 
 pub async fn list_databases(
@@ -324,8 +412,42 @@ pub async fn list_databases(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt FROM database_connections
+    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules FROM database_connections
          WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3")?.bind(server_id).bind(after).bind(limit as i64).select().await?.iter().map(database_row).collect()
+}
+
+/// Recorded Valkey ACL users on `server_id` (pending or active, excluding `exclude_id`), ordered by
+/// username for deterministic `users.acl` publication.
+pub async fn valkey_acl_users(
+    server_id: i64,
+    exclude_id: Option<i64>,
+) -> Result<Vec<(String, Encrypted<String>, String)>> {
+    sql(
+        "SELECT username, password, acl_rules FROM database_connections
+         WHERE server_id = ?1 AND driver = 'redis' AND acl_rules IS NOT NULL
+           AND status IN ('pending', 'active') AND (?2 IS NULL OR id <> ?2)
+         ORDER BY username",
+    )?
+    .bind(server_id)
+    .bind(exclude_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok((
+            r.try_get::<String>(0)?,
+            r.try_get::<Encrypted<String>>(1)?,
+            r.try_get::<String>(2)?,
+        ))
+    })
+    .collect()
+}
+
+/// Whether any connection on `server_id` holds an empty password (refusing `database:server:update`
+/// from closing a Valkey server's `default` user).
+pub async fn has_passwordless_connection(server_id: i64) -> Result<bool> {
+    let connections = list_databases(Some(server_id), None, 10_000).await?;
+    Ok(connections.iter().any(|c| c.password.is_empty()))
 }
 
 pub async fn count_databases(server_id: i64) -> Result<i64> {
@@ -368,7 +490,7 @@ pub struct Target {
 pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
     sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
-                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, t.prefix
+                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, c.acl_rules, t.prefix
          FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
          WHERE t.instance_id = ?1 ORDER BY t.prefix")?
@@ -378,7 +500,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .iter()
     .map(|r| {
         Ok(Target {
-            prefix: r.try_get(13)?,
+            prefix: r.try_get(14)?,
             database: database_row(r)?,
         })
     })
@@ -538,10 +660,10 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn one_server_per_node_and_failed_servers_retry() {
+    async fn multiple_engines_share_a_node_on_distinct_ports_and_failed_servers_retry() {
         let now = Utc::now();
         db::insert_node("n1", "h", &[], now).await.unwrap();
-        let id = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
+        let pg_id = upsert_server("pg", "pgsql", "n1", "18", 5432, now)
             .await
             .unwrap()
             .unwrap();
@@ -551,20 +673,88 @@ mod tests {
                 .unwrap(),
             Err(ServerTaken::Slug)
         );
+        // Same node, same port -> ServerPort conflict naming the owner.
         assert_eq!(
             upsert_server("pg2", "pgsql", "n1", "18", 5432, now)
                 .await
                 .unwrap(),
-            Err(ServerTaken::Node)
+            Err(ServerTaken::ServerPort("pg".into()))
         );
-        set_server_status(id, "failed", None, now).await.unwrap();
+        // Same node, distinct ports -> MySQL and Valkey coexist with PostgreSQL.
+        let my_id = upsert_server("my", "mysql", "n1", "8.4", 3306, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let vk_id = upsert_server("vk", "redis", "n1", "8.1", 6379, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(pg_id, my_id);
+        assert_ne!(my_id, vk_id);
+        set_server_default_open(vk_id, true, now).await.unwrap();
+        assert!(get_server("vk").await.unwrap().unwrap().default_open);
+        set_server_default_open(vk_id, false, now).await.unwrap();
+        assert!(!get_server("vk").await.unwrap().unwrap().default_open);
+
+        // Failed server retries on its port, and refuses moving onto another server's port.
+        set_server_status(pg_id, "failed", None, now).await.unwrap();
+        assert_eq!(
+            upsert_server("pg", "pgsql", "n1", "18", 3306, now)
+                .await
+                .unwrap(),
+            Err(ServerTaken::ServerPort("my".into()))
+        );
         assert_eq!(
             upsert_server("pg", "pgsql", "n1", "18", 5432, now)
                 .await
                 .unwrap(),
-            Ok(id)
+            Ok(pg_id)
         );
         assert_eq!(get_server("pg").await.unwrap().unwrap().status, "pending");
+
+        // Multiple Valkey connections can share DB index "0" with distinct usernames.
+        let c1 = insert_database(
+            &NewDatabase {
+                slug: "cache-a",
+                driver: "redis",
+                server_id: vk_id,
+                database: "0",
+                locale: None,
+                username: "cache-a",
+                password: "pw1",
+                acl_rules: Some(
+                    "on ~a:* resetchannels -@all +@read -@admin -@dangerous -function -script",
+                ),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let c2 = insert_database(
+            &NewDatabase {
+                slug: "cache-b",
+                driver: "redis",
+                server_id: vk_id,
+                database: "0",
+                locale: None,
+                username: "cache-b",
+                password: "pw2",
+                acl_rules: Some(
+                    "on ~b:* resetchannels -@all +@read -@admin -@dangerous -function -script",
+                ),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(c1, c2);
+        let acl_users = valkey_acl_users(vk_id, None).await.unwrap();
+        assert_eq!(acl_users.len(), 2);
+        assert_eq!(acl_users[0].0, "cache-a");
+        assert_eq!(acl_users[1].0, "cache-b");
+        assert_eq!(valkey_acl_users(vk_id, Some(c1)).await.unwrap().len(), 1);
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -583,6 +773,7 @@ mod tests {
             locale: None,
             username,
             password: "secret",
+            acl_rules: None,
         };
         let id = insert_database(&new("app", "app", "app"), now)
             .await

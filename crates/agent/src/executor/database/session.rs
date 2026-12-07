@@ -1,76 +1,143 @@
-//! What the sqlx actions share: the login to the database role's server at the private address it publishes on, the input
-//! rules, and a small runtime to drive one async session from an action's blocking thread.
+//! What the database actions share: driver/port/address/password validation, PostgreSQL and MySQL
+//! sqlx connect options, error classification, and a small runtime to drive one async session from
+//! an action's blocking thread.
 //!
-//! From the old Orbit agent's `sql_read.rs` (`pg_options`) and `database_run.rs` (`validate_password`) on
-//! `feat/gateway-rust-migration`. The old actions first attached to the exact Docker run through its published port;
-//! here the agent owns the server container, so the server's binding (database OID and postmaster start) guards a
-//! long load instead.
+//! Ported from Orbit's `sql_create.rs`, `sql_read.rs` (`pg_options`, `my_options`), and
+//! `database_run.rs` (`validate_password`) on `feat/gateway-rust-migration`.
 
 use std::future::Future;
 use std::net::Ipv4Addr;
 
 use sqlx::ConnectOptions as _;
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use zeroize::Zeroizing;
 
 use super::super::Context;
+use super::super::roles::database::Driver;
 
 /// The longest password Orbit accepts for a login.
 const PASSWORD_MAX: usize = 1024;
+/// Random bytes for wrong-password refusal probes.
+const PROBE_BYTES: usize = 24;
 
-/// Error returned when a database password fails [`valid_password`].
+/// Error returned when a PostgreSQL password fails [`valid_pg_password`].
 pub const PASSWORD_ERROR: &str = "params.password must be 1 to 1024 printable ASCII characters";
 
-/// Error returned when the server admin password fails [`valid_password`].
+/// Error returned when a MySQL or Valkey password fails [`valid_general_password`].
+pub const GENERAL_PASSWORD_ERROR: &str =
+    "params.password must be 1 to 1024 characters without NUL or line breaks";
+
+/// Error returned when the server admin password fails [`valid_pg_password`].
 pub const ROOT_PASSWORD_ERROR: &str =
     "params.root_password must be 1 to 1024 printable ASCII characters";
 
 /// A PostgreSQL password Orbit sends to the server: 1 to 1024 printable ASCII characters (`' '` through `'~'`).
-pub fn valid_password(password: &str) -> bool {
+pub fn valid_pg_password(password: &str) -> bool {
     (1..=PASSWORD_MAX).contains(&password.len())
         && password.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
-/// The server's admin password from `params.root_password`, validated under [`valid_password`].
+/// Alias kept for existing PostgreSQL callers and tests.
+pub fn valid_password(password: &str) -> bool {
+    valid_pg_password(password)
+}
+
+/// A MySQL or Valkey password: 1 to 1024 bytes without NUL or line breaks.
+pub fn valid_general_password(password: &str) -> bool {
+    (1..=PASSWORD_MAX).contains(&password.len()) && !password.contains(['\0', '\r', '\n'])
+}
+
+/// Validates a user password for `driver`.
+pub fn check_password(driver: Driver, password: &str) -> Result<(), String> {
+    match driver {
+        Driver::Pgsql => {
+            if !valid_pg_password(password) {
+                return Err(PASSWORD_ERROR.into());
+            }
+        }
+        Driver::Mysql | Driver::Redis => {
+            if !valid_general_password(password) {
+                return Err(GENERAL_PASSWORD_ERROR.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses optional `params.driver`, defaulting to PostgreSQL when omitted.
+pub fn driver(params: &serde_json::Value) -> Result<Driver, String> {
+    match &params["driver"] {
+        serde_json::Value::Null => Ok(Driver::Pgsql),
+        serde_json::Value::String(s) => Driver::parse(s)
+            .ok_or_else(|| format!("params.driver must be pgsql, mysql or redis, not {s}")),
+        _ => Err("params.driver must be a string".into()),
+    }
+}
+
+/// Parses optional `params.port`, defaulting to the node's PostgreSQL port for `pgsql` or the
+/// driver's default container port otherwise.
+pub fn port(ctx: &Context, driver: Driver, params: &serde_json::Value) -> Result<u16, String> {
+    match &params["port"] {
+        serde_json::Value::Null => Ok(match driver {
+            Driver::Pgsql => ctx.roles.postgres_port,
+            Driver::Mysql | Driver::Redis => driver.container_port(),
+        }),
+        v => v
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "params.port must be between 1 and 65535".to_owned()),
+    }
+}
+
+/// The server's admin password from `params.root_password`, validated under [`valid_pg_password`].
 pub fn root_password(params: &serde_json::Value) -> Result<&str, String> {
     let password = params["root_password"]
         .as_str()
         .ok_or_else(|| "params.root_password is required".to_owned())?;
-    if !valid_password(password) {
+    if !valid_pg_password(password) {
         return Err(ROOT_PASSWORD_ERROR.into());
     }
     Ok(password)
 }
 
-/// The server's published address and `postgres` admin password for one admin sqlx session.
+/// The server's published address, port and admin password for one admin session.
 pub struct Admin {
     pub address: Ipv4Addr,
+    pub port: u16,
     password: Zeroizing<String>,
 }
 
 impl Admin {
-    pub fn from_params(params: &serde_json::Value) -> Result<Self, String> {
+    pub fn from_params(ctx: &Context, params: &serde_json::Value) -> Result<Self, String> {
+        let driver = driver(params)?;
         let address = address(params)?;
+        let port = port(ctx, driver, params)?;
         let password = Zeroizing::new(root_password(params)?.to_owned());
-        Ok(Self { address, password })
+        Ok(Self {
+            address,
+            port,
+            password,
+        })
     }
 
-    pub fn new(address: Ipv4Addr, password: &str) -> Self {
+    pub fn new(address: Ipv4Addr, port: u16, password: &str) -> Self {
         Self {
             address,
+            port,
             password: Zeroizing::new(password.to_owned()),
         }
     }
 
-    pub fn options(
-        &self,
-        ctx: &Context,
-        database: &str,
-        statement_timeout: Option<&str>,
-    ) -> PgConnectOptions {
-        options(
-            ctx,
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub fn pg_options(&self, database: &str, statement_timeout: Option<&str>) -> PgConnectOptions {
+        pg_options(
             self.address,
+            self.port,
             "postgres",
             &self.password,
             database,
@@ -78,18 +145,25 @@ impl Admin {
         )
     }
 
-    pub async fn connect(
+    pub async fn pg_connect(
         &self,
-        ctx: &Context,
         database: &str,
         statement_timeout: Option<&str>,
     ) -> Result<PgConnection, String> {
-        connect(&self.options(ctx, database, statement_timeout)).await
+        pg_connect(&self.pg_options(database, statement_timeout)).await
+    }
+
+    pub fn my_options(&self, database: &str) -> MySqlConnectOptions {
+        my_options(self.address, self.port, "root", &self.password, database)
+    }
+
+    pub async fn my_connect(&self, database: &str) -> Result<MySqlConnection, String> {
+        my_connect(&self.my_options(database)).await
     }
 }
 
-/// The server's address from `params.address`: the node's private IPv4 address the server publishes on, as the Gateway
-/// recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
+/// The server's address from `params.address`: the node's private IPv4 address the server publishes
+/// on, as the Gateway recorded it at `database_server.create`. The server never publishes on 127.0.0.1.
 pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
     params["address"]
         .as_str()
@@ -98,12 +172,11 @@ pub fn address(params: &serde_json::Value) -> Result<Ipv4Addr, String> {
         .ok_or_else(|| "params.address must be the server's private IPv4 address".into())
 }
 
-/// The login of `user` to `database` on the node's server at `address`. The server publishes only on the node's private
-/// address and the Instance bridge, so the session needs no TLS. `statement_timeout` is in milliseconds; `None` keeps
-/// the server's default.
-pub fn options(
-    ctx: &Context,
+/// The login of `user` to PostgreSQL `database` at `address:port`. The server publishes only on
+/// private addresses, so the session needs no TLS. `statement_timeout` is in milliseconds.
+pub fn pg_options(
     address: Ipv4Addr,
+    port: u16,
     user: &str,
     password: &str,
     database: &str,
@@ -111,7 +184,7 @@ pub fn options(
 ) -> PgConnectOptions {
     let mut options = PgConnectOptions::new()
         .host(&address.to_string())
-        .port(ctx.roles.postgres_port)
+        .port(port)
         .username(user)
         .password(password)
         .database(database)
@@ -127,18 +200,77 @@ pub fn options(
     options
 }
 
-pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, String> {
+pub async fn pg_connect(options: &PgConnectOptions) -> Result<PgConnection, String> {
     options
         .connect()
         .await
         .map_err(|_| "database.connect_failed: the database login failed".to_string())
 }
 
-/// Whether a PostgreSQL sqlx error reports object-in-use (`55006`) or dependent objects (`2BP01`).
+/// The login of `user` to MySQL `database` at `address:port`. MySQL 8.4 requires TLS for a first
+/// `caching_sha2_password` login; the server's own self-signed certificate is not verified
+/// (`MySqlSslMode::Required`), matching Orbit's `sql_read.rs::my_options`.
+pub fn my_options(
+    address: Ipv4Addr,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> MySqlConnectOptions {
+    MySqlConnectOptions::new()
+        .host(&address.to_string())
+        .port(port)
+        .username(user)
+        .password(password)
+        .database(database)
+        .ssl_mode(MySqlSslMode::Required)
+        .pipes_as_concat(false)
+        .timezone(None)
+        .disable_statement_logging()
+}
+
+pub async fn my_connect(options: &MySqlConnectOptions) -> Result<MySqlConnection, String> {
+    options
+        .connect()
+        .await
+        .map_err(|_| "database.connect_failed: the database login failed".to_string())
+}
+
+/// Generates a random hex password for proving that a server refuses wrong credentials.
+pub fn probe_password() -> Result<Zeroizing<String>, String> {
+    use std::io::Read;
+    let mut buf = [0u8; PROBE_BYTES];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Zeroizing::new(hex))
+}
+
+/// Whether a sqlx error is an authentication refusal (PostgreSQL `28P01`, MySQL `28000` / 1045).
+pub fn auth_refused(error: &sqlx::Error) -> bool {
+    let Some(db) = error.as_database_error() else {
+        return false;
+    };
+    if let Some(my) = db.try_downcast_ref::<MySqlDatabaseError>()
+        && my.number() == 1045
+    {
+        return true;
+    }
+    db.code()
+        .is_some_and(|code| matches!(code.as_ref(), "28P01" | "28000"))
+}
+
+/// Whether a sqlx error reports object-in-use or dependent objects: PostgreSQL `55006`/`2BP01`,
+/// MySQL `1205` (lock wait timeout) or `3730` (foreign key references a table).
 pub fn in_use_error(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(sqlx::error::DatabaseError::code)
+    let Some(db) = error.as_database_error() else {
+        return false;
+    };
+    if let Some(my) = db.try_downcast_ref::<MySqlDatabaseError>() {
+        return matches!(my.number(), 1205 | 3730);
+    }
+    db.code()
         .is_some_and(|code| matches!(code.as_ref(), "55006" | "2BP01"))
 }
 
@@ -164,9 +296,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passwords_are_bounded_printable_ascii() {
-        assert!(valid_password("s3cret"));
-        assert!(valid_password(" secret "));
+    fn passwords_follow_each_drivers_rule() {
+        assert!(valid_pg_password("s3cret"));
+        assert!(valid_pg_password(" secret "));
         for bad in [
             "",
             "a\nb",
@@ -176,7 +308,36 @@ mod tests {
             "caf\u{e9}",
             &"x".repeat(PASSWORD_MAX + 1),
         ] {
-            assert!(!valid_password(bad), "{bad:?}");
+            assert!(!valid_pg_password(bad), "{bad:?}");
         }
+        assert!(valid_general_password("caf\u{e9}"));
+        assert!(valid_general_password("tab\there"));
+        for bad in ["", "a\nb", "a\rb", "a\0b", &"x".repeat(PASSWORD_MAX + 1)] {
+            assert!(!valid_general_password(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn driver_and_port_defaults_match_orbit() {
+        let ctx = crate::executor::tests::ctx();
+        assert_eq!(driver(&serde_json::json!({})), Ok(Driver::Pgsql));
+        assert_eq!(
+            driver(&serde_json::json!({"driver": "mysql"})),
+            Ok(Driver::Mysql)
+        );
+        assert_eq!(
+            driver(&serde_json::json!({"driver": "redis"})),
+            Ok(Driver::Redis)
+        );
+        assert!(driver(&serde_json::json!({"driver": "oracle"})).is_err());
+
+        assert_eq!(port(&ctx, Driver::Pgsql, &serde_json::json!({})), Ok(5432));
+        assert_eq!(port(&ctx, Driver::Mysql, &serde_json::json!({})), Ok(3306));
+        assert_eq!(port(&ctx, Driver::Redis, &serde_json::json!({})), Ok(6379));
+        assert_eq!(
+            port(&ctx, Driver::Mysql, &serde_json::json!({"port": 23306})),
+            Ok(23306)
+        );
+        assert!(port(&ctx, Driver::Mysql, &serde_json::json!({"port": 0})).is_err());
     }
 }

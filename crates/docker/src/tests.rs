@@ -38,6 +38,8 @@ struct Container {
     layer: String,
     /// `State.Health.Status`, for a container with a `HEALTHCHECK`.
     health: Option<String>,
+    command: Vec<String>,
+    working_dir: String,
 }
 
 #[derive(Clone)]
@@ -154,6 +156,8 @@ impl Fake {
                 host_config: serde_json::Map::new(),
                 layer: String::new(),
                 health: None,
+                command: Vec::new(),
+                working_dir: String::new(),
             },
         );
     }
@@ -480,7 +484,7 @@ fn container_body(state: &State, name: &str) -> Value {
         "HostConfig": host_config(found),
         "Mounts": mounts,
         "NetworkSettings": {"Networks": networks, "IPAddress": found.secret.clone().unwrap_or_else(|| "172.17.0.2".to_owned())},
-        "Config": {"Image": config_image, "Env": env, "Labels": labels}});
+        "Config": {"Image": config_image, "Env": env, "Labels": labels, "Cmd": found.command, "WorkingDir": found.working_dir}});
     if let Some(secret) = &found.secret {
         body["LogPath"] = json!(format!("/tmp/{secret}"));
     }
@@ -838,6 +842,22 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             host_config,
             layer: String::new(),
             health: None,
+            command: spec
+                .get("Cmd")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            working_dir: spec
+                .get("WorkingDir")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
         },
     );
     (201, Some(json!({"Id": id})))
@@ -2866,5 +2886,50 @@ fn volume_names_list_only_volumes_with_every_label() {
             .unwrap_err()
             .code,
         "docker.input_invalid"
+    );
+}
+
+#[test]
+fn command_and_working_dir_are_sent_checked_and_trigger_replacement_on_drift() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    let order = |cmd: &[&str], dir: &str| {
+        let mut order = create_order(&fake, "running");
+        order["command"] = json!(cmd);
+        order["working_dir"] = json!(dir);
+        order
+    };
+    assert_eq!(
+        ensure_code(&order(
+            &["valkey-server", "--aclfile", "/data/users.acl"],
+            "/data"
+        )),
+        Ok(1)
+    );
+    // Repeat matches with no change.
+    assert_eq!(
+        ensure_code(&order(
+            &["valkey-server", "--aclfile", "/data/users.acl"],
+            "/data"
+        )),
+        Ok(0)
+    );
+    // Changing command or working_dir replaces the container.
+    assert_eq!(
+        ensure_code(&order(&["valkey-server", "--appendonly", "yes"], "/data")),
+        Ok(1)
+    );
+    assert_eq!(
+        ensure_code(&order(&["valkey-server", "--appendonly", "yes"], "/srv")),
+        Ok(1)
+    );
+    // Invalid command or relative working_dir is refused.
+    assert_eq!(
+        ensure_code(&order(&[], "/data")),
+        Err("docker.input_invalid")
+    );
+    assert_eq!(
+        ensure_code(&order(&["valkey-server"], "relative")),
+        Err("docker.input_invalid")
     );
 }

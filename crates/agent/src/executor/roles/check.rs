@@ -286,7 +286,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::Script { .. }
         | Step::InstanceHost(_)
         | Step::BridgeFirewall(_)
-        | Step::PostgresRemove { .. }
+        | Step::DatabaseRemove { .. }
         | Step::WaitHttp { .. } => true,
     }
 }

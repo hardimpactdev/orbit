@@ -87,6 +87,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CADDY_ADOPTED_PUBLISH => adopt::publish(ctx, &req.params),
         action::CADDY_ADOPT_RESTORE => adopt::restore(ctx, &req.params),
         action::DATABASE_SERVER_CREATE => database::server_create(ctx, &req.params),
+        action::DATABASE_SERVER_CLOSE => database::server_close(ctx, &req.params),
         action::DATABASE_CREATE => database::create(ctx, &req.params),
         action::DATABASE_DESTROY => database::destroy(ctx, &req.params),
         action::DATABASE_USER_CREATE => database::user_create(ctx, &req.params),
@@ -343,7 +344,11 @@ pub(crate) mod tests {
         // Each kind answers its own input check, never "unknown action kind".
         let ctx = ctx();
         for (kind, error) in [
-            ("database_server.destroy", "params.driver must be pgsql"),
+            (
+                "database_server.destroy",
+                "params.driver must be pgsql, mysql or redis",
+            ),
+            ("database_server.close", "params.slug is required"),
             (
                 "database.import",
                 "params must hold import, address, database, username, password and dump",

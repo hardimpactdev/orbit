@@ -3,14 +3,11 @@
 //!
 //! Fields, rules and refusal codes follow Orbit's StoreDatabaseServerRequest,
 //! StoreDatabaseConnectionRequest, StoreDatabaseUserRequest, CreateServerDatabaseAction,
-//! MysqlNames and DatabaseUserPrivileges, for PostgreSQL: a node with the database role runs one
-//! PostgreSQL 18 server, as Docker container `<prefix>-postgres`, made by `database:server:create`.
-//! As in Orbit, the Gateway generates the server's admin password and keeps it encrypted; the
-//! server publishes on the node's private address (its `host`) and on the Instance bridge. The
-//! agent reaches it over that private address through sqlx with the admin password (only
-//! `database_server.create` resets the admin password over the container's peer-auth socket).
-//! MySQL and Valkey servers, external registration and test databases are not part of this
-//! Gateway yet. Reads, writes and imports live in `sql` and `import`.
+//! CloseDatabaseServerAction, MysqlNames, ValkeyAcl and DatabaseUserPrivileges, across
+//! PostgreSQL 18 (`pgsql`), MySQL 8.4 (`mysql`) and Valkey 8.1 (`redis`). As in Orbit, the
+//! Gateway generates each server's admin password and keeps it encrypted; servers publish on the
+//! node's private address and on the Instance bridge. Reads, writes and imports live in `sql` and
+//! `import`.
 
 pub(crate) mod import;
 mod sql;
@@ -48,6 +45,7 @@ use crate::{
 /// Operation kinds.
 pub mod kind {
     pub const SERVER_CREATE: &str = "database_server.create";
+    pub const SERVER_CLOSE: &str = "database_server.close";
     pub const CREATE: &str = "database.create";
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
@@ -58,12 +56,34 @@ pub mod kind {
     pub const IMPORT: &str = "database.import";
 }
 
-/// The PostgreSQL image tag the database role runs.
+/// Pinned image tags and default ports per database engine.
 const POSTGRES_TAG: &str = "18";
+const MYSQL_TAG: &str = "8.4";
+const VALKEY_TAG: &str = "8.1";
+
+fn default_tag(driver: &str) -> Option<&'static str> {
+    match driver {
+        "pgsql" => Some(POSTGRES_TAG),
+        "mysql" => Some(MYSQL_TAG),
+        "redis" => Some(VALKEY_TAG),
+        _ => None,
+    }
+}
+
+fn default_port(driver: &str) -> Option<u16> {
+    match driver {
+        "pgsql" => Some(5432),
+        "mysql" => Some(3306),
+        "redis" => Some(6379),
+        _ => None,
+    }
+}
+
 /// Orbit's generated password length.
 const PASSWORD_LENGTH: usize = 40;
-/// PostgreSQL's identifier limit and Orbit's login limit.
-const DATABASE_MAX_LENGTH: usize = 63;
+/// Identifier limits.
+const PG_DATABASE_MAX_LENGTH: usize = 63;
+const MYSQL_DATABASE_MAX_LENGTH: usize = 64;
 const USER_MAX_LENGTH: usize = 32;
 
 pub fn routes(route: &mut Router) {
@@ -100,8 +120,9 @@ pub fn valid_slug(slug: &str) -> bool {
 }
 
 /// Orbit's `MysqlNames`: lowercase, anything but letters, digits and `_` becomes `_`, and a
-/// name over the limit keeps its start plus `_` and 8 hex digits of its SHA-1.
-pub fn limited_name(name: &str, max: usize) -> String {
+/// name over the limit keeps its start plus `_` and 8 hex digits of its SHA-1. When `escape_grant`
+/// is true (MySQL databases), each `_` counts double so the grant-escaped name (`\_`) fits `max`.
+pub fn managed_name(name: &str, max: usize, escape_grant: bool) -> String {
     let name: String = name
         .to_ascii_lowercase()
         .chars()
@@ -113,12 +134,33 @@ pub fn limited_name(name: &str, max: usize) -> String {
             }
         })
         .collect();
-    if name.len() <= max {
+    let extra = if escape_grant {
+        name.bytes().filter(|&b| b == b'_').count()
+    } else {
+        0
+    };
+    if name.len() + extra <= max {
         return name;
     }
     let hash = sha1_smol::Sha1::from(name.as_bytes()).digest().to_string();
-    let suffix = format!("_{}", &hash[..8]);
-    format!("{}{suffix}", &name[..max - suffix.len()])
+    let mut prefix = max - 9;
+    if escape_grant {
+        while prefix
+            + 10
+            + name.as_bytes()[..prefix]
+                .iter()
+                .filter(|&&b| b == b'_')
+                .count()
+            > max
+        {
+            prefix -= 1;
+        }
+    }
+    format!("{}_{}", &name[..prefix], &hash[..8])
+}
+
+pub fn limited_name(name: &str, max: usize) -> String {
+    managed_name(name, max, false)
 }
 
 /// Orbit's `DatabaseUserPrivileges::USERNAME_PATTERN`.
@@ -129,26 +171,164 @@ pub fn valid_username(name: &str) -> bool {
 }
 
 /// Names PostgreSQL keeps for itself (Orbit's `DatabaseUserPrivileges::reserved`).
+#[cfg(test)]
 pub fn reserved(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    [
-        "postgres",
-        "public",
-        "none",
-        "current_user",
-        "session_user",
-        "current_role",
-        "system_user",
-    ]
-    .contains(&name.as_str())
-        || name.starts_with("pg_")
+    reserved_for("pgsql", name)
+}
+
+/// Engine-specific reserved login names.
+pub fn reserved_for(driver: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match driver {
+        "pgsql" => {
+            [
+                "postgres",
+                "public",
+                "none",
+                "current_user",
+                "session_user",
+                "current_role",
+                "system_user",
+            ]
+            .contains(&lower.as_str())
+                || lower.starts_with("pg_")
+        }
+        "mysql" => {
+            lower.starts_with("mysql")
+                || ["root", "mysql", "sys", "public", "mariadb"].contains(&lower.as_str())
+        }
+        "redis" => lower == "default",
+        _ => false,
+    }
 }
 
 /// Databases PostgreSQL keeps for itself (Orbit's Rust Gateway `database/create.rs`
 /// `system_database`).
+#[cfg(test)]
 pub fn system_database(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name == "postgres" || name.starts_with("template")
+    system_database_for("pgsql", name)
+}
+
+/// Engine-specific reserved database names.
+pub fn system_database_for(driver: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match driver {
+        "pgsql" => lower == "postgres" || lower.starts_with("template"),
+        "mysql" => {
+            ["mysql", "sys", "information_schema", "performance_schema"].contains(&lower.as_str())
+        }
+        _ => false,
+    }
+}
+
+/// Validates Valkey ACL key patterns (`DatabaseConnectionFieldRules` / `ValkeyAcl`): 1..=32 items,
+/// 1..=255 printable ASCII bytes without spaces, not starting with `~`, `%`, `&`, `*`, `?`, `[` or `\`.
+fn validate_valkey_patterns(patterns: &[String]) -> ApiResult<()> {
+    if patterns.is_empty() || patterns.len() > 32 {
+        return Err(ApiError::validation(
+            "patterns",
+            "patterns must contain between 1 and 32 key patterns",
+        ));
+    }
+    for p in patterns {
+        let valid = (1..=255).contains(&p.len())
+            && p.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            && !p.starts_with(['~', '%', '&', '*', '?', '[', '\\']);
+        if !valid {
+            return Err(ApiError::validation(
+                "patterns",
+                "each pattern must be 1 to 255 printable non-space ASCII characters not starting with ~, %, &, *, ?, [ or \\",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates Valkey ACL `allow` entries (`ValkeyAcl`): 1..=64 items, `@category` (not `@all` or
+/// `@scripting`) or `command` / `command|subcommand`, lowercase ASCII.
+fn validate_valkey_allow(allow: &[String]) -> ApiResult<()> {
+    fn valid_cmd(part: &str) -> bool {
+        let bytes = part.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_lowercase()
+            && bytes.iter().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+            })
+    }
+    if allow.is_empty() || allow.len() > 64 {
+        return Err(ApiError::validation(
+            "allow",
+            "allow must contain between 1 and 64 commands or categories",
+        ));
+    }
+    for entry in allow {
+        if entry.is_empty() || entry.len() > 128 {
+            return Err(ApiError::validation("allow", "invalid Valkey allow rule"));
+        }
+        if let Some(cat) = entry.strip_prefix('@') {
+            if cat.is_empty()
+                || !cat.bytes().all(|b| b.is_ascii_lowercase())
+                || matches!(entry.as_str(), "@all" | "@scripting")
+            {
+                return Err(ApiError::validation(
+                    "allow",
+                    "allow category must be lowercase @<category> and cannot be @all or @scripting",
+                ));
+            }
+        } else {
+            let valid = match entry.split_once('|') {
+                Some((cmd, sub)) => !sub.contains('|') && valid_cmd(cmd) && valid_cmd(sub),
+                None => valid_cmd(entry),
+            };
+            if !valid {
+                return Err(ApiError::validation(
+                    "allow",
+                    "allow command must match command or command|subcommand in lowercase ASCII",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds Orbit's Valkey ACL rule string (`ValkeyAcl::rules`).
+pub fn build_valkey_acl_rules(patterns: &[String], allow: &[String]) -> String {
+    let pats = patterns
+        .iter()
+        .map(|p| format!("~{p}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cmds = allow
+        .iter()
+        .map(|a| format!("+{a}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("on {pats} resetchannels -@all {cmds} -@admin -@dangerous -function -script")
+}
+
+/// Validates optional Valkey logical database index (`0..=999`, default `"0"`).
+fn valkey_database_index(value: Option<&Value>) -> ApiResult<String> {
+    match value {
+        None | Some(Value::Null) => Ok("0".to_owned()),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) if v <= 999 => Ok(v.to_string()),
+            _ => Err(ApiError::validation(
+                "database",
+                "database must be an integer between 0 and 999",
+            )),
+        },
+        Some(Value::String(s)) => match s.parse::<u16>() {
+            Ok(v) if v <= 999 && v.to_string() == *s => Ok(s.clone()),
+            _ => Err(ApiError::validation(
+                "database",
+                "database must be an integer between 0 and 999",
+            )),
+        },
+        Some(_) => Err(ApiError::validation(
+            "database",
+            "database must be an integer between 0 and 999",
+        )),
+    }
 }
 
 fn reserved_error(name: &str) -> ApiError {
@@ -204,23 +384,29 @@ struct ServerBody {
     port: Option<u16>,
 }
 
-fn validate_server(b: &ServerBody) -> ApiResult<()> {
+fn validate_server(b: &ServerBody) -> ApiResult<(&'static str, &'static str, i64)> {
     if !valid_slug(&b.slug) {
         return Err(ApiError::validation(
             "slug",
             "slug must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
         ));
     }
-    if b.driver.as_deref().is_some_and(|d| d != "pgsql") {
-        return Err(ApiError::validation(
-            "driver",
-            "driver must be pgsql: the database role runs PostgreSQL",
-        ));
-    }
-    if b.tag.as_deref().is_some_and(|t| t != POSTGRES_TAG) {
+    let driver = match b.driver.as_deref().unwrap_or("pgsql") {
+        "pgsql" => "pgsql",
+        "mysql" => "mysql",
+        "redis" => "redis",
+        _ => {
+            return Err(ApiError::validation(
+                "driver",
+                "driver must be pgsql, mysql or redis",
+            ));
+        }
+    };
+    let expected_tag = default_tag(driver).expect("validated driver");
+    if b.tag.as_deref().is_some_and(|t| t != expected_tag) {
         return Err(ApiError::validation(
             "tag",
-            format!("tag must be {POSTGRES_TAG}: the database role runs postgres:{POSTGRES_TAG}"),
+            format!("tag must be {expected_tag} for driver {driver}"),
         ));
     }
     if b.port == Some(0) {
@@ -229,7 +415,11 @@ fn validate_server(b: &ServerBody) -> ApiResult<()> {
             "port must be between 1 and 65535",
         ));
     }
-    Ok(())
+    let port = i64::from(
+        b.port
+            .unwrap_or_else(|| default_port(driver).expect("validated driver")),
+    );
+    Ok((driver, expected_tag, port))
 }
 
 async fn server_create(
@@ -237,38 +427,33 @@ async fn server_create(
     body: Result<Json<ServerBody>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(body) = body?;
-    validate_server(&body)?;
+    let (driver, tag, port) = validate_server(&body)?;
     let address = private_address(&database_node(&state, &body.node).await?)?;
-    let port = i64::from(body.port.unwrap_or(5432));
-    let id = ddb::upsert_server(
-        &body.slug,
-        "pgsql",
-        &body.node,
-        POSTGRES_TAG,
-        port,
-        Utc::now(),
-    )
-    .await?
-    .map_err(|taken| match taken {
-        ServerTaken::Slug => ApiError::conflict(
-            "database.server_slug_conflict",
-            format!("database server {} already exists", body.slug),
-        ),
-        ServerTaken::Node => ApiError::conflict(
-            "database.server_slug_conflict",
-            format!("node {} already has a database server", body.node),
-        ),
-        ServerTaken::Port(process) => ApiError::conflict(
-            "database.server_port_in_use",
-            format!(
-                "Process [{process}] on Node [{}] already publishes port {port}.",
-                body.node
+    let id = ddb::upsert_server(&body.slug, driver, &body.node, tag, port, Utc::now())
+        .await?
+        .map_err(|taken| match taken {
+            ServerTaken::Slug => ApiError::conflict(
+                "database.server_slug_conflict",
+                format!("database server {} already exists", body.slug),
             ),
-        ),
-    })?;
+            ServerTaken::ServerPort(other) => ApiError::conflict(
+                "database.server_port_in_use",
+                format!(
+                    "Database server [{other}] on Node [{}] already publishes port {port}.",
+                    body.node
+                ),
+            ),
+            ServerTaken::Port(process) => ApiError::conflict(
+                "database.server_port_in_use",
+                format!(
+                    "Process [{process}] on Node [{}] already publishes port {port}.",
+                    body.node
+                ),
+            ),
+        })?;
     // A retry keeps the password the first start made the data with.
     ddb::root_password(id, &admin_password()?).await?;
-    let input = json!({"slug": body.slug, "node": body.node, "driver": "pgsql", "tag": POSTGRES_TAG,
+    let input = json!({"slug": body.slug, "node": body.node, "driver": driver, "tag": tag,
         "port": port, "address": address.to_string()});
     let op = operations::start(&state, &body.node, kind::SERVER_CREATE, input, {
         let (node, address) = (body.node.clone(), address.to_string());
@@ -314,6 +499,7 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
         kind::SERVER_CREATE => {
             Box::pin(server_create_job(s, node, text("slug")?, text("address")?))
         }
+        kind::SERVER_CLOSE => Box::pin(server_close_job(s, node, text("slug")?)),
         kind::SERVER_DESTROY => Box::pin(server_destroy_job(
             s,
             node,
@@ -337,6 +523,19 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
     })
 }
 
+/// Formats recorded Valkey ACL users on `server_id` for the agent's sealed action payload.
+async fn valkey_users_param(server_id: i64, exclude_id: Option<i64>) -> Result<Vec<Value>, String> {
+    let users = ddb::valkey_acl_users(server_id, exclude_id)
+        .await
+        .map_err(db_err)?;
+    Ok(users
+        .into_iter()
+        .map(|(username, password, rules)| {
+            json!({"username": username, "password": password.as_str(), "rules": rules})
+        })
+        .collect())
+}
+
 /// The admin password comes from the server's encrypted column.
 async fn server_create_job(
     state: AppState,
@@ -352,8 +551,12 @@ async fn server_create_job(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {slug} has no admin password"))?;
-    let params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
+    let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password.as_str()});
+    if server.driver == "redis" {
+        params["default_open"] = json!(server.default_open);
+        params["users"] = json!(valkey_users_param(server.id, None).await?);
+    }
     let res = operations::send_action(&state, &node, action::DATABASE_SERVER_CREATE, params).await;
     let now = Utc::now();
     match &res {
@@ -375,20 +578,23 @@ async fn load(slug: &str) -> Result<Database, String> {
         .ok_or_else(|| format!("database {slug} was removed"))
 }
 
-/// The private address and encrypted admin password of a database's server, for the agent's sqlx session.
-async fn server_admin(server_id: i64) -> Result<(String, crate::db::Encrypted<String>), String> {
+/// The server record, private address, and encrypted admin password of a database's server.
+async fn server_admin(
+    server_id: i64,
+) -> Result<(Server, String, crate::db::Encrypted<String>), String> {
     let server = ddb::get_server_by_id(server_id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {server_id} was removed"))?;
     let address = server
         .address
+        .clone()
         .ok_or_else(|| format!("database server {} has no address yet", server.slug))?;
     let root_password = ddb::admin_password(server.id)
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
-    Ok((address, root_password))
+    Ok((server, address, root_password))
 }
 
 #[derive(Deserialize)]
@@ -416,10 +622,11 @@ async fn server_list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResu
     Ok(page(items, next))
 }
 
-/// Orbit's `database:server:update`: `{"require_password": true}` closes an adopted Valkey server's passwordless
-/// default user (`CloseDatabaseServerAction`). The database role runs PostgreSQL only, whose logins always need a
-/// password, so every server answers `database.driver_unsupported`, as Orbit answers for a non-Valkey server.
+/// Orbit's `database:server:update`: `{"require_password": true}` closes a Valkey (`redis`)
+/// server's passwordless `default` user (`CloseDatabaseServerAction`). Non-Valkey servers answer
+/// `422 database.driver_unsupported`.
 async fn server_update(
+    state: Inject<AppState>,
     Path(slug): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> ApiResult<Response> {
@@ -440,14 +647,65 @@ async fn server_update(
         return Err(ApiError::validation("require_password", message));
     }
     let server = find_server(&slug).await?;
-    Err(ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "database.driver_unsupported",
-        format!(
-            "Only a redis server can close its default user; {} is {}.",
-            server.slug, server.driver
-        ),
-    ))
+    if server.driver != "redis" {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            format!(
+                "Only a redis server can close its default user; {} is {}.",
+                server.slug, server.driver
+            ),
+        ));
+    }
+    if server.status != "active" {
+        return Err(ApiError::conflict(
+            "database.server_inactive",
+            format!("database server {} is {}", server.slug, server.status),
+        ));
+    }
+    database_node(&state, &server.node).await?;
+    if ddb::has_passwordless_connection(server.id).await? {
+        return Err(ApiError::conflict(
+            "database.server_in_use",
+            "A connection still has no password. Move its clients first.",
+        ));
+    }
+    let input = json!({"slug": server.slug, "node": server.node, "driver": server.driver});
+    let op = operations::start(&state, &server.node, kind::SERVER_CLOSE, input, {
+        let node = server.node.clone();
+        move |s| server_close_job(s, node, server.slug)
+    })
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn server_close_job(state: AppState, node: String, slug: String) -> JobResult {
+    let server = ddb::get_server(&slug)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {slug} was removed"))?;
+    let address = server
+        .address
+        .clone()
+        .ok_or_else(|| format!("database server {} has no address yet", server.slug))?;
+    let password = ddb::admin_password(server.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {} has no admin password", server.slug))?;
+    let users = valkey_users_param(server.id, None).await?;
+    let params = json!({
+        "slug": server.slug,
+        "address": address,
+        "port": server.port,
+        "password": password.as_str(),
+        "default_open": server.default_open,
+        "users": users,
+    });
+    let out = operations::send_action(&state, &node, action::DATABASE_SERVER_CLOSE, params).await?;
+    ddb::set_server_default_open(server.id, false, Utc::now())
+        .await
+        .map_err(db_err)?;
+    Ok(out)
 }
 
 /// Orbit's `database:server:destroy`: removes an unused server's container; its data volume stays on the node.
@@ -536,6 +794,9 @@ struct CreateBody {
     instance_id: Option<i64>,
     test_processes: Option<i64>,
     locale: Option<String>,
+    database: Option<Value>,
+    patterns: Option<Vec<String>>,
+    allow: Option<Vec<String>>,
 }
 
 async fn create(
@@ -583,28 +844,101 @@ async fn create(
         ));
     }
     database_node(&state, &server.node).await?;
-    let database = limited_name(&body.slug, DATABASE_MAX_LENGTH);
-    let username = limited_name(&body.slug, USER_MAX_LENGTH);
-    if system_database(&database) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "database.system_database",
-            format!("{database} is a system database"),
-        ));
-    }
-    if reserved(&username) {
-        return Err(reserved_error(&username));
-    }
+
+    let (database, username, acl_rules): (String, String, Option<String>) =
+        match server.driver.as_str() {
+            "pgsql" => {
+                if body.patterns.is_some() || body.allow.is_some() || body.database.is_some() {
+                    return Err(ApiError::validation(
+                        "body",
+                        "patterns, allow and database are only supported for redis servers",
+                    ));
+                }
+                let database = limited_name(&body.slug, PG_DATABASE_MAX_LENGTH);
+                let username = limited_name(&body.slug, USER_MAX_LENGTH);
+                if system_database_for("pgsql", &database) {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.system_database",
+                        format!("{database} is a system database"),
+                    ));
+                }
+                if reserved_for("pgsql", &username) {
+                    return Err(reserved_error(&username));
+                }
+                (database, username, None)
+            }
+            "mysql" => {
+                if body.patterns.is_some() || body.allow.is_some() || body.database.is_some() {
+                    return Err(ApiError::validation(
+                        "body",
+                        "patterns, allow and database are only supported for redis servers",
+                    ));
+                }
+                if body.locale.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.driver_unsupported",
+                        "Database locale requires a PostgreSQL Database server.",
+                    ));
+                }
+                let database = managed_name(&body.slug, MYSQL_DATABASE_MAX_LENGTH, true);
+                let username = limited_name(&body.slug, USER_MAX_LENGTH);
+                if system_database_for("mysql", &database) {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.system_database",
+                        format!("{database} is a system database"),
+                    ));
+                }
+                if reserved_for("mysql", &username) {
+                    return Err(reserved_error(&username));
+                }
+                (database, username, None)
+            }
+            "redis" => {
+                if body.locale.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.driver_unsupported",
+                        "Database locale requires a PostgreSQL Database server.",
+                    ));
+                }
+                if reserved_for("redis", &body.slug) {
+                    return Err(reserved_error(&body.slug));
+                }
+                let patterns = body.patterns.as_deref().ok_or_else(|| {
+                    ApiError::validation("patterns", "patterns is required for a redis connection")
+                })?;
+                validate_valkey_patterns(patterns)?;
+                let allow = body.allow.as_deref().ok_or_else(|| {
+                    ApiError::validation("allow", "allow is required for a redis connection")
+                })?;
+                validate_valkey_allow(allow)?;
+                let db_index = valkey_database_index(body.database.as_ref())?;
+                let rules = build_valkey_acl_rules(patterns, allow);
+                (db_index, body.slug.clone(), Some(rules))
+            }
+            other => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "database.driver_unsupported",
+                    format!("unsupported database server driver {other}"),
+                ));
+            }
+        };
+
     let password = generated_password()?;
     ddb::insert_database(
         &NewDatabase {
             slug: &body.slug,
-            driver: "pgsql",
+            driver: &server.driver,
             server_id: server.id,
             database: &database,
             locale: body.locale.as_deref(),
             username: &username,
             password: &password,
+            acl_rules: acl_rules.as_deref(),
         },
         Utc::now(),
     )
@@ -622,7 +956,14 @@ async fn create(
             ),
         ),
     })?;
-    let input = json!({"slug": body.slug, "server": server.slug, "database": database, "username": username, "locale": body.locale});
+    let input = json!({
+        "slug": body.slug,
+        "server": server.slug,
+        "driver": server.driver,
+        "database": database,
+        "username": username,
+        "locale": body.locale,
+    });
     let op = operations::start(&state, &server.node, kind::CREATE, input, {
         let node = server.node.clone();
         move |s| create_job(s, node, body.slug)
@@ -632,18 +973,42 @@ async fn create(
 }
 
 /// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
-/// The create tags the owner login it makes with the record's create attempt; a login or database of the name that this
-/// attempt did not make is `database.name_conflict`.
+/// SQL creates tag the owner login with the record's create attempt; Valkey creates reconcile the
+/// server's ACL file and live users.
 async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
     let d = load(&slug).await?;
-    let (address, root_password) = server_admin(d.server_id).await?;
-    let attempt = d
-        .create_attempt
-        .as_deref()
-        .ok_or("the database has no create attempt")?;
-    let params = json!({"address": address, "root_password": root_password.as_str(),
-        "database": d.database, "username": d.username,
-        "password": d.password.as_str(), "locale": d.locale, "attempt": attempt});
+    let (server, address, root_password) = server_admin(d.server_id).await?;
+    let params = if d.driver == "redis" {
+        let users = valkey_users_param(server.id, None).await?;
+        json!({
+            "driver": "redis",
+            "server_slug": server.slug,
+            "address": address,
+            "port": server.port,
+            "root_password": root_password.as_str(),
+            "default_open": server.default_open,
+            "database": d.database,
+            "username": d.username,
+            "password": d.password.as_str(),
+            "users": users,
+        })
+    } else {
+        let attempt = d
+            .create_attempt
+            .as_deref()
+            .ok_or("the database has no create attempt")?;
+        json!({
+            "driver": d.driver,
+            "address": address,
+            "port": server.port,
+            "root_password": root_password.as_str(),
+            "database": d.database,
+            "username": d.username,
+            "password": d.password.as_str(),
+            "locale": d.locale,
+            "attempt": attempt,
+        })
+    };
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
     let status = if res.is_ok() { "active" } else { "failed" };
     ddb::set_database_status(d.id, status, Utc::now())
@@ -839,16 +1204,38 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 /// create failed (a name another holder had, say) keeps those names on the server, and its record goes.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
-    let (address, root_password) = server_admin(d.server_id).await?;
-    let users: Vec<Value> = ddb::list_users(d.id)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|u| json!({"name": u.username, "replication": u.replication}))
-        .collect();
-    let params = json!({"address": address, "root_password": root_password.as_str(),
-        "database": d.database, "owner": d.username, "users": users,
-        "attempt": d.create_attempt, "strict": previous != "failed"});
+    let (server, address, root_password) = server_admin(d.server_id).await?;
+    let params = if d.driver == "redis" {
+        let remaining = valkey_users_param(server.id, Some(d.id)).await?;
+        json!({
+            "driver": "redis",
+            "server_slug": server.slug,
+            "address": address,
+            "port": server.port,
+            "root_password": root_password.as_str(),
+            "default_open": server.default_open,
+            "username": d.username,
+            "users": remaining,
+        })
+    } else {
+        let users: Vec<Value> = ddb::list_users(d.id)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(|u| json!({"name": u.username, "replication": u.replication}))
+            .collect();
+        json!({
+            "driver": d.driver,
+            "address": address,
+            "port": server.port,
+            "root_password": root_password.as_str(),
+            "database": d.database,
+            "owner": d.username,
+            "users": users,
+            "attempt": d.create_attempt,
+            "strict": previous != "failed",
+        })
+    };
     let res = operations::send_action(&state, &node, action::DATABASE_DESTROY, params).await;
     match &res {
         Ok(_) => ddb::delete_database(d.id).await,
@@ -891,9 +1278,6 @@ fn validate_user(b: &UserBody) -> ApiResult<()> {
             "password must be 1 to 1024 characters without NUL or line breaks",
         ));
     }
-    if reserved(&b.username) {
-        return Err(reserved_error(&b.username));
-    }
     Ok(())
 }
 
@@ -905,6 +1289,23 @@ async fn user_create(
     let Json(body) = body?;
     validate_user(&body)?;
     let d = find(&slug).await?;
+    if !matches!(d.driver.as_str(), "pgsql" | "mysql") {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            "Database users require a PostgreSQL or MySQL Database server.",
+        ));
+    }
+    if d.driver == "mysql" && body.replication {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            "Replication users require a PostgreSQL Database server.",
+        ));
+    }
+    if reserved_for(&d.driver, &body.username) {
+        return Err(reserved_error(&body.username));
+    }
     // Orbit's rule: PostgreSQL takes a user's password only as printable ASCII.
     if d.driver == "pgsql" && !body.password.bytes().all(|c| (b' '..=b'~').contains(&c)) {
         return Err(ApiError::validation(
@@ -971,16 +1372,23 @@ async fn user_create_job(
         .ok_or("the operation's secret holds no password")?
         .to_owned();
     let d = load(&slug).await?;
-    let (address, root_password) = server_admin(d.server_id).await?;
+    let (server, address, root_password) = server_admin(d.server_id).await?;
     let known = ddb::list_users(d.id)
         .await
         .map_err(db_err)?
         .iter()
         .any(|u| u.username == user.username);
     let params = json!({
-        "address": address, "root_password": root_password.as_str(),
-        "database": d.database, "owner": d.username, "username": user.username,
-        "password": password, "read_only": user.read_only, "replication": user.replication,
+        "driver": d.driver,
+        "address": address,
+        "port": server.port,
+        "root_password": root_password.as_str(),
+        "database": d.database,
+        "owner": d.username,
+        "username": user.username,
+        "password": password,
+        "read_only": user.read_only,
+        "replication": user.replication,
         "known_user": known,
     });
     let out = operations::send_action(&state, &node, action::DATABASE_USER_CREATE, params).await?;
@@ -1047,8 +1455,10 @@ mod tests {
         let s = state(&app).await;
         for body in [
             json!({"slug": "Pg", "node": "db"}),
-            json!({"slug": "pg", "node": "db", "driver": "mysql"}),
+            json!({"slug": "pg", "node": "db", "driver": "oracle"}),
             json!({"slug": "pg", "node": "db", "tag": "17"}),
+            json!({"slug": "pg", "node": "db", "driver": "mysql", "tag": "8.0"}),
+            json!({"slug": "pg", "node": "db", "driver": "redis", "tag": "7.2"}),
             json!({"slug": "pg", "node": "db", "port": 0}),
             json!({"slug": "pg", "node": "db", "root_password": "x"}),
         ] {
@@ -1256,6 +1666,7 @@ mod tests {
                 locale: None,
                 username: "shop",
                 password: "p",
+                acl_rules: None,
             },
             Utc::now(),
         )
@@ -1393,6 +1804,7 @@ mod tests {
                 locale: None,
                 username: "shop",
                 password: "p",
+                acl_rules: None,
             },
             Utc::now(),
         )
@@ -1427,6 +1839,7 @@ mod tests {
                 locale: None,
                 username: "shop",
                 password: "stored-secret",
+                acl_rules: None,
             },
             Utc::now(),
         )
@@ -1504,6 +1917,7 @@ mod tests {
                 locale: None,
                 username: "shop",
                 password: "p",
+                acl_rules: None,
             },
             Utc::now(),
         )
@@ -1528,5 +1942,221 @@ mod tests {
         assert_eq!(res["data"][1]["database_connection"], "shop");
         assert_eq!(res["data"][1]["replication"], false);
         assert!(!res.to_string().contains("user-secret"));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mysql_and_valkey_servers_coexist_and_follow_engine_rules(app: Application) {
+        let s = state(&app).await;
+        database_node_record(true).await;
+
+        // Create PostgreSQL, MySQL and Valkey servers on the same node on default ports.
+        for (slug, driver, tag, port) in [
+            ("pg", "pgsql", "18", 5432),
+            ("my", "mysql", "8.4", 3306),
+            ("vk", "redis", "8.1", 6379),
+        ] {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/database-servers",
+                Some(json!({"slug": slug, "node": "db", "driver": driver})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{slug}: {res}");
+            assert_eq!(res["data"]["input"]["driver"], driver);
+            assert_eq!(res["data"]["input"]["tag"], tag);
+            assert_eq!(res["data"]["input"]["port"], port);
+        }
+
+        // Another server on the same node and port is refused with database.server_port_in_use.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "my2", "node": "db", "driver": "mysql", "port": 3306})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_port_in_use");
+
+        // Mark MySQL and Valkey active.
+        for slug in ["my", "vk"] {
+            let srv = ddb::get_server(slug).await.unwrap().unwrap();
+            ddb::set_server_active(srv.id, "10.0.0.7", None, Utc::now())
+                .await
+                .unwrap();
+        }
+
+        // MySQL database create: refuses locale and system databases; accepts valid slug and escapes grants.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "shop", "server": "my", "locale": "C.UTF-8"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "mysql", "server": "my"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.system_database");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "orders-app", "server": "my"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["driver"], "mysql");
+        assert_eq!(res["data"]["input"]["database"], "orders_app");
+        let my_db = ddb::get_database("orders-app").await.unwrap().unwrap();
+        ddb::set_database_status(my_db.id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        // MySQL user create: refuses replication, reserved names, accepts non-ASCII password without NUL/newlines.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/orders-app/users",
+            Some(json!({"username": "repl", "password": "pw", "replication": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/orders-app/users",
+            Some(json!({"username": "root", "password": "pw"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.user_reserved");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/orders-app/users",
+            Some(json!({"username": "reader", "password": "pässword", "read_only": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database_user.create");
+
+        // Valkey database create: requires patterns and allow, refuses default/invalid rules, builds ACL rules.
+        for bad in [
+            json!({"slug": "cache", "server": "vk"}),
+            json!({"slug": "cache", "server": "vk", "patterns": ["*"], "allow": ["@read"]}),
+            json!({"slug": "cache", "server": "vk", "patterns": ["app:*"], "allow": ["@all"]}),
+            json!({"slug": "cache", "server": "vk", "patterns": ["app:*"], "allow": ["@scripting"]}),
+            json!({"slug": "cache", "server": "vk", "patterns": ["app:*"], "allow": ["@read"], "database": 1000}),
+        ] {
+            let (status, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/database-connections",
+                Some(bad.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
+        }
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({"slug": "default", "server": "vk", "patterns": ["app:*"], "allow": ["@read"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.user_reserved");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "app-cache",
+                "server": "vk",
+                "patterns": ["app:*"],
+                "allow": ["@read", "@write", "ping"],
+                "database": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["input"]["driver"], "redis");
+        assert_eq!(res["data"]["input"]["database"], "2");
+        assert_eq!(res["data"]["input"]["username"], "app-cache");
+        let vk_db = ddb::get_database("app-cache").await.unwrap().unwrap();
+        assert_eq!(
+            vk_db.acl_rules.as_deref(),
+            Some(
+                "on ~app:* resetchannels -@all +@read +@write +ping -@admin -@dangerous -function -script"
+            )
+        );
+        ddb::set_database_status(vk_db.id, "active", Utc::now())
+            .await
+            .unwrap();
+
+        // Extra users on Valkey are refused.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/app-cache/users",
+            Some(json!({"username": "reader", "password": "pw"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        // PATCH /database-servers/vk starts database_server.close Operation.
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/database-servers/vk",
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database_server.close");
+
+        // Closing a Valkey server that has a passwordless connection is refused with database.server_in_use.
+        let vk_srv = ddb::get_server("vk").await.unwrap().unwrap();
+        ddb::insert_database(
+            &NewDatabase {
+                slug: "legacy-nopass",
+                driver: "redis",
+                server_id: vk_srv.id,
+                database: "0",
+                locale: None,
+                username: "legacy-nopass",
+                password: "",
+                acl_rules: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/database-servers/vk",
+            Some(json!({"require_password": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_in_use");
     }
 }

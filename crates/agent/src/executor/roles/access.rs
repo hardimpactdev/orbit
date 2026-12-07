@@ -40,9 +40,9 @@ pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> 
     nic(&super::instances::bridge(s), &acls)
 }
 
-/// The ports the guard closes on the node's addresses: PostgreSQL's and Reverb's Instance listener.
+/// The ports the guard closes on the node's addresses: default PostgreSQL, MySQL, Valkey and Reverb Instance listener ports.
 pub fn guarded_ports(s: &Settings) -> BTreeSet<u16> {
-    BTreeSet::from([s.postgres_port, INSTANCE_REVERB_PORT])
+    BTreeSet::from([s.postgres_port, 3306, 6379, INSTANCE_REVERB_PORT])
 }
 
 /// A container NIC on `bridge` with `acls`, isolated from the bridge's other ports, rejecting what no rule allows.

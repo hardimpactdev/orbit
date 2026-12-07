@@ -10,6 +10,7 @@
 
 use futures::TryStreamExt as _;
 use serde_json::{Map, Value, json};
+use sqlx::mysql::{MySqlConnection, MySqlDatabaseError, MySqlRow};
 use sqlx::postgres::{PgConnection, PgRow};
 use sqlx::{
     AssertSqlSafe, Column as _, Connection as _, Executor as _, Row as _, SqlSafeStr as _,
@@ -18,6 +19,7 @@ use sqlx::{
 use zeroize::Zeroize as _;
 
 use super::super::Context;
+use super::super::roles::database::Driver;
 use super::{session, sql, valid_name};
 
 /// The most rows one read takes from the server; one more marks it truncated.
@@ -40,9 +42,11 @@ enum Mode {
     Describe,
 }
 
-/// The login an action uses: the server's address and the connection's database, user and password.
+/// The login an action uses: the server's driver, address, port and the connection's database, user and password.
 struct Login {
+    driver: Driver,
     address: std::net::Ipv4Addr,
+    port: u16,
     database: String,
     user: String,
     password: String,
@@ -54,28 +58,51 @@ impl Drop for Login {
     }
 }
 
-fn login(params: &Value) -> Result<Login, String> {
+fn login(ctx: &Context, params: &Value) -> Result<Login, String> {
+    let driver = session::driver(params)?;
+    if driver == Driver::Redis {
+        return Err(
+            "database.driver_unsupported: Valkey connections do not support SQL inspection.".into(),
+        );
+    }
     let text = |key: &str| {
         params[key]
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| format!("params.{key} is required"))
     };
+    let address = session::address(params)?;
+    let port = session::port(ctx, driver, params)?;
     let login = Login {
-        address: session::address(params)?,
+        driver,
+        address,
+        port,
         database: text("database")?,
         user: text("username")?,
         password: text("password")?,
     };
-    if !valid_name(&login.database) {
+    let db_max = match driver {
+        Driver::Mysql => 64,
+        Driver::Pgsql | Driver::Redis => 63,
+    };
+    if login.database.is_empty()
+        || login.database.len() > db_max
+        || !login
+            .database
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return Err("params.database is not a valid name".into());
     }
-    if !valid_name(&login.user) || login.user == "postgres" {
+    let admin = match driver {
+        Driver::Pgsql => "postgres",
+        Driver::Mysql => "root",
+        Driver::Redis => "default",
+    };
+    if !valid_name(&login.user) || login.user.eq_ignore_ascii_case(admin) {
         return Err("params.username is not a valid login".into());
     }
-    if !session::valid_password(&login.password) {
-        return Err(session::PASSWORD_ERROR.into());
-    }
+    session::check_password(driver, &login.password)?;
     Ok(login)
 }
 
@@ -91,24 +118,45 @@ fn table_name(table: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-const TABLES: &str = "SELECT tablename AS name FROM pg_catalog.pg_tables WHERE schemaname = current_schema() ORDER BY tablename";
+const PG_TABLES: &str = "SELECT tablename AS name FROM pg_catalog.pg_tables WHERE schemaname = current_schema() ORDER BY tablename";
+const MY_TABLES: &str = "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME";
+
+fn tables_sql(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Mysql => MY_TABLES,
+        Driver::Pgsql | Driver::Redis => PG_TABLES,
+    }
+}
 
 /// One catalog query for one table (describe) or every table (schema), in column order.
-fn columns(table: Option<&str>) -> String {
-    format!(
-        "SELECT c.relname AS table_name, a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, \
-         NOT a.attnotnull AS nullable, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_value, \
-         COALESCE(i.indisprimary, false) AS is_primary FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c \
-         ON c.oid = a.attrelid AND c.relkind IN ('r', 'p') AND c.relnamespace = pg_catalog.to_regnamespace(current_schema()) \
-         LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
-         LEFT JOIN pg_catalog.pg_index i ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND i.indisprimary \
-         WHERE a.attnum > 0 AND NOT a.attisdropped{} ORDER BY c.relname, a.attnum",
-        table.map_or_else(String::new, |table| format!(" AND c.relname = '{table}'"))
-    )
+fn columns(driver: Driver, table: Option<&str>) -> String {
+    match driver {
+        Driver::Mysql => format!(
+            "SELECT c.TABLE_NAME AS table_name, c.COLUMN_NAME AS name, c.COLUMN_TYPE AS type, \
+             c.IS_NULLABLE = 'YES' AS nullable, c.COLUMN_DEFAULT AS default_value, \
+             c.COLUMN_KEY = 'PRI' AS is_primary \
+             FROM information_schema.COLUMNS c JOIN information_schema.TABLES t \
+             ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE' \
+             WHERE c.TABLE_SCHEMA = DATABASE(){} ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
+            table.map_or_else(String::new, |table| format!(
+                " AND c.TABLE_NAME = '{table}'"
+            ))
+        ),
+        Driver::Pgsql | Driver::Redis => format!(
+            "SELECT c.relname AS table_name, a.attname AS name, pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, \
+             NOT a.attnotnull AS nullable, pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_value, \
+             COALESCE(i.indisprimary, false) AS is_primary FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c \
+             ON c.oid = a.attrelid AND c.relkind IN ('r', 'p') AND c.relnamespace = pg_catalog.to_regnamespace(current_schema()) \
+             LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+             LEFT JOIN pg_catalog.pg_index i ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) AND i.indisprimary \
+             WHERE a.attnum > 0 AND NOT a.attisdropped{} ORDER BY c.relname, a.attnum",
+            table.map_or_else(String::new, |table| format!(" AND c.relname = '{table}'"))
+        ),
+    }
 }
 
 /// The mode, the statement it runs and, for describe, its table.
-fn statement(params: &Value) -> Result<(Mode, String, String), String> {
+fn statement(driver: Driver, params: &Value) -> Result<(Mode, String, String), String> {
     let mode = match params["mode"].as_str() {
         Some("query") => Mode::Query,
         Some("tables") => Mode::Tables,
@@ -130,8 +178,8 @@ fn statement(params: &Value) -> Result<(Mode, String, String), String> {
         Mode::Tables | Mode::Schema if sql.is_some() || table.is_some() => {
             Err("a catalog read takes no SQL or table".into())
         }
-        Mode::Tables => Ok((mode, TABLES.to_owned(), String::new())),
-        Mode::Schema => Ok((mode, columns(None), String::new())),
+        Mode::Tables => Ok((mode, tables_sql(driver).to_owned(), String::new())),
+        Mode::Schema => Ok((mode, columns(driver, None), String::new())),
         Mode::Describe => {
             let table = table
                 .filter(|table| table_name(table))
@@ -139,7 +187,7 @@ fn statement(params: &Value) -> Result<(Mode, String, String), String> {
             if sql.is_some() {
                 return Err("a catalog read takes no SQL".into());
             }
-            Ok((mode, columns(Some(table)), table.to_owned()))
+            Ok((mode, columns(driver, Some(table)), table.to_owned()))
         }
     }
 }
@@ -237,23 +285,95 @@ async fn read_rows(connection: &mut PgConnection, statement: &str) -> Result<Row
     Ok(rows)
 }
 
+async fn execute_my(connection: &mut MySqlConnection, sql: &'static str) -> Result<(), String> {
+    sqlx::raw_sql(sql)
+        .execute(connection)
+        .await
+        .map(drop)
+        .map_err(|_| query_failed())
+}
+
+fn my_values(row: &MySqlRow) -> Result<Vec<Option<String>>, String> {
+    (0..row.len())
+        .map(|index| {
+            row.try_get_unchecked::<Option<Vec<u8>>, _>(index)
+                .map(|value| value.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+                .map_err(|_| query_failed())
+        })
+        .collect()
+}
+
+async fn read_rows_my(connection: &mut MySqlConnection, statement: &str) -> Result<Rows, String> {
+    execute_my(connection, "SET SESSION max_execution_time = 25000").await?;
+    execute_my(connection, "START TRANSACTION READ ONLY").await?;
+    let mut rows = Rows::default();
+    {
+        let mut stream = sqlx::raw_sql(AssertSqlSafe(statement.to_owned())).fetch(&mut *connection);
+        while let Some(row) = stream.try_next().await.map_err(|_| query_failed())? {
+            if rows.columns.is_empty() {
+                rows.columns = row
+                    .columns()
+                    .iter()
+                    .map(|column| column.name().to_owned())
+                    .collect();
+            }
+            if !rows.push(my_values(&row)?) {
+                break;
+            }
+        }
+    }
+    if rows.rows.is_empty()
+        && let Ok(prepared) = (&mut *connection)
+            .prepare(AssertSqlSafe(statement.to_owned()).into_sql_str())
+            .await
+    {
+        rows.columns = prepared
+            .columns()
+            .iter()
+            .map(|column| column.name().to_owned())
+            .collect();
+    }
+    execute_my(connection, "ROLLBACK").await?;
+    Ok(rows)
+}
+
 pub fn read(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(params)?;
-    let (mode, statement, table) = statement(params)?;
-    let options = session::options(
-        ctx,
-        login.address,
-        &login.user,
-        &login.password,
-        &login.database,
-        Some(STATEMENT_TIMEOUT),
-    );
-    let rows = session::block_on(async {
-        let mut connection = session::connect(&options).await?;
-        let rows = read_rows(&mut connection, &statement).await;
-        let _ = connection.close().await;
-        rows
-    })??;
+    let login = login(ctx, params)?;
+    let (mode, statement, table) = statement(login.driver, params)?;
+    let rows = match login.driver {
+        Driver::Pgsql => {
+            let options = session::pg_options(
+                login.address,
+                login.port,
+                &login.user,
+                &login.password,
+                &login.database,
+                Some(STATEMENT_TIMEOUT),
+            );
+            session::block_on(async {
+                let mut connection = session::pg_connect(&options).await?;
+                let rows = read_rows(&mut connection, &statement).await;
+                let _ = connection.close().await;
+                rows
+            })??
+        }
+        Driver::Mysql => {
+            let options = session::my_options(
+                login.address,
+                login.port,
+                &login.user,
+                &login.password,
+                &login.database,
+            );
+            session::block_on(async {
+                let mut connection = session::my_connect(&options).await?;
+                let rows = read_rows_my(&mut connection, &statement).await;
+                let _ = connection.close().await;
+                rows
+            })??
+        }
+        Driver::Redis => unreachable!(),
+    };
     let result =
         shape(mode, &table, rows).map_err(|code| format!("{code}: the read answered no result"))?;
     let result = redact(result, &login.password);
@@ -330,9 +450,14 @@ fn text(record: &Map<String, Value>, name: &str) -> String {
         .to_owned()
 }
 
-/// One catalog row as Orbit's column: PostgreSQL answers `t` for true.
+/// One catalog row as Orbit's column: PostgreSQL answers `t`/`true`, MySQL answers `1`.
 fn column(record: &Map<String, Value>) -> Value {
-    let truth = |name: &str| matches!(record.get(name).and_then(Value::as_str), Some("t" | "true"));
+    let truth = |name: &str| {
+        matches!(
+            record.get(name).and_then(Value::as_str),
+            Some("t" | "true" | "1")
+        )
+    };
     json!({"name": text(record, "name"), "type": text(record, "type"), "nullable": truth("nullable"),
         "default": record.get("default_value").cloned().unwrap_or(Value::Null), "primary": truth("is_primary")})
 }
@@ -394,37 +519,79 @@ fn redact(value: Value, password: &str) -> Value {
     }
 }
 
+fn write_error(error: &sqlx::Error) -> String {
+    let Some(db) = error.as_database_error() else {
+        return "database.write_outcome_unknown: the session ended before the answer".into();
+    };
+    match (db.try_downcast_ref::<MySqlDatabaseError>(), db.code()) {
+        (Some(my), Some(state)) => {
+            format!("database.query_failed: ERROR {} ({state})", my.number())
+        }
+        (Some(my), None) => format!("database.query_failed: ERROR {}", my.number()),
+        (None, Some(state)) => format!("database.query_failed: ERROR {state}"),
+        (None, None) => "database.query_failed: ERROR".into(),
+    }
+}
+
 /// `database.write`: one statement as the connection's login; the result is the affected row count, never rows.
 pub fn write(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let login = login(params)?;
+    let login = login(ctx, params)?;
     let sql = sql::validate(params["sql"].as_str().unwrap_or_default(), true)
         .map_err(|r| r.to_string())?;
     let sql = sql.trim_end_matches(';').trim_end().to_owned();
-    let options = session::options(
-        ctx,
-        login.address,
-        &login.user,
-        &login.password,
-        &login.database,
-        Some(STATEMENT_TIMEOUT),
-    );
-    let count = session::block_on(async {
-        let mut connection = session::connect(&options).await?;
-        let done = sqlx::raw_sql(AssertSqlSafe(sql))
-            .execute(&mut connection)
-            .await
-            .map(|result| result.rows_affected())
-            .map_err(
-                |error| match error.as_database_error().and_then(|e| e.code()) {
-                    Some(state) => format!("database.query_failed: ERROR {state}"),
-                    None => {
-                        "database.write_outcome_unknown: the session ended before the answer".into()
-                    }
-                },
+    let count = match login.driver {
+        Driver::Pgsql => {
+            let options = session::pg_options(
+                login.address,
+                login.port,
+                &login.user,
+                &login.password,
+                &login.database,
+                Some(STATEMENT_TIMEOUT),
             );
-        let _ = connection.close().await;
-        done
-    })??;
+            session::block_on(async {
+                let mut connection = session::pg_connect(&options).await?;
+                let done = sqlx::raw_sql(AssertSqlSafe(sql))
+                    .execute(&mut connection)
+                    .await
+                    .map(|result| result.rows_affected())
+                    .map_err(|error| write_error(&error));
+                let _ = connection.close().await;
+                done
+            })??
+        }
+        Driver::Mysql => {
+            let options = session::my_options(
+                login.address,
+                login.port,
+                &login.user,
+                &login.password,
+                &login.database,
+            )
+            .found_rows(false);
+            session::block_on(async {
+                let mut connection = session::my_connect(&options).await?;
+                let setup = sqlx::raw_sql(
+                    "SET SESSION innodb_lock_wait_timeout = 25, SESSION lock_wait_timeout = 25, \
+                     SESSION max_execution_time = 25000",
+                )
+                .execute(&mut connection)
+                .await
+                .map_err(|_| query_failed());
+                let done = match setup {
+                    Ok(_) => sqlx::raw_sql(AssertSqlSafe(sql))
+                        .execute(&mut connection)
+                        .await
+                        .map(|result| result.rows_affected())
+                        .map_err(|error| write_error(&error)),
+                    Err(e) => Err(e),
+                };
+                let _ = connection.close().await;
+                done
+            })??
+        }
+        Driver::Redis => unreachable!(),
+    };
     Ok(json!({"row_count": count, "truncated": false}))
 }
 
@@ -611,51 +778,99 @@ mod tests {
 
     #[test]
     fn statements_follow_the_mode() {
-        let with = |extra: Value| {
+        let with = |driver: Driver, extra: Value| {
             let mut p = base();
             p.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            statement(&p)
+            statement(driver, &p)
         };
         assert_eq!(
-            with(json!({"mode": "query", "sql": "SELECT 1;"}))
+            with(Driver::Pgsql, json!({"mode": "query", "sql": "SELECT 1;"}))
                 .unwrap()
                 .1,
             "SELECT 1"
         );
-        assert_eq!(with(json!({"mode": "tables"})).unwrap().1, TABLES);
-        assert!(
-            with(json!({"mode": "describe", "table": "orders"}))
-                .unwrap()
-                .1
-                .contains("c.relname = 'orders'")
-        );
-        assert!(with(json!({"mode": "describe", "table": "o'rders"})).is_err());
-        assert!(with(json!({"mode": "tables", "sql": "SELECT 1"})).is_err());
-        assert!(with(json!({"mode": "other"})).is_err());
         assert_eq!(
-            with(json!({"mode": "query", "sql": "DELETE FROM orders"})).unwrap_err(),
+            with(Driver::Pgsql, json!({"mode": "tables"})).unwrap().1,
+            PG_TABLES
+        );
+        assert_eq!(
+            with(Driver::Mysql, json!({"mode": "tables"})).unwrap().1,
+            MY_TABLES
+        );
+        assert!(
+            with(
+                Driver::Pgsql,
+                json!({"mode": "describe", "table": "orders"})
+            )
+            .unwrap()
+            .1
+            .contains("c.relname = 'orders'")
+        );
+        assert!(
+            with(
+                Driver::Mysql,
+                json!({"mode": "describe", "table": "orders"})
+            )
+            .unwrap()
+            .1
+            .contains("c.TABLE_NAME = 'orders'")
+        );
+        assert!(
+            with(
+                Driver::Pgsql,
+                json!({"mode": "describe", "table": "o'rders"})
+            )
+            .is_err()
+        );
+        assert!(with(Driver::Pgsql, json!({"mode": "tables", "sql": "SELECT 1"})).is_err());
+        assert!(with(Driver::Pgsql, json!({"mode": "other"})).is_err());
+        assert_eq!(
+            with(
+                Driver::Pgsql,
+                json!({"mode": "query", "sql": "DELETE FROM orders"})
+            )
+            .unwrap_err(),
             "database.write_required: Write SQL requires the write flag."
         );
         assert_eq!(
-            with(json!({"mode": "query", "sql": "SELECT lo_unlink(1)"})).unwrap_err(),
+            with(
+                Driver::Pgsql,
+                json!({"mode": "query", "sql": "SELECT lo_unlink(1)"})
+            )
+            .unwrap_err(),
             "database.query_refused: The read calls a statement, verb or function that a read may not use."
         );
     }
 
     #[test]
-    fn logins_are_checked_and_never_postgres() {
-        assert!(login(&base()).is_ok());
+    fn logins_are_checked_and_never_admin() {
+        let ctx = crate::executor::tests::ctx();
+        assert!(login(&ctx, &base()).is_ok());
         let mut p = base();
         p["username"] = json!("postgres");
-        assert!(login(&p).is_err());
+        assert!(login(&ctx, &p).is_err());
+        let mut my = base();
+        my["driver"] = json!("mysql");
+        my["port"] = json!(3306);
+        assert!(login(&ctx, &my).is_ok());
+        my["username"] = json!("root");
+        assert!(login(&ctx, &my).is_err());
+        let mut vk = base();
+        vk["driver"] = json!("redis");
+        assert!(
+            login(&ctx, &vk)
+                .err()
+                .expect("redis must be refused")
+                .starts_with("database.driver_unsupported:")
+        );
         let mut p = base();
         p["password"] = json!("");
-        assert!(login(&p).is_err());
+        assert!(login(&ctx, &p).is_err());
         let mut p = base();
         p["database"] = json!("a;b");
-        assert!(login(&p).is_err());
+        assert!(login(&ctx, &p).is_err());
         // The server never publishes on loopback or a public address.
         for address in [
             json!(null),
@@ -665,7 +880,7 @@ mod tests {
         ] {
             let mut p = base();
             p["address"] = address;
-            assert!(login(&p).is_err());
+            assert!(login(&ctx, &p).is_err());
         }
     }
 

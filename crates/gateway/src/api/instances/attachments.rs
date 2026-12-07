@@ -665,6 +665,7 @@ mod tests {
                         locale: None,
                         username: &name,
                         password: "pw-secret",
+                        acl_rules: None,
                     },
                     Utc::now(),
                 )
@@ -895,6 +896,7 @@ mod tests {
                     locale: None,
                     username: "shop_two",
                     password: "pw2",
+                    acl_rules: None,
                 },
                 Utc::now(),
             )
@@ -1106,6 +1108,7 @@ mod tests {
                 locale: None,
                 username: "shop_dev",
                 password: "pw",
+                acl_rules: None,
             },
             Utc::now(),
         )

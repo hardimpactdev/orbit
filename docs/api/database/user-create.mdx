@@ -2,7 +2,7 @@
 title: "database:user:create"
 sidebarTitle: "database:user:create"
 openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/users"
-description: "Create or update a scoped user login on a managed PostgreSQL database."
+description: "Create or update a scoped user login on a managed PostgreSQL or MySQL database."
 ---
 
 ## Behavior
@@ -10,17 +10,18 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database_user.create` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). `password` is verified through an encrypted verifier and never stored in plain text. See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
-  - `username`: required database login identifier (`1` to `32` ASCII letters, digits, or `_`, not starting with a digit). Reserved system accounts (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`) are refused.
-  - `password`: required password string (`1` to `1024` characters). On a PostgreSQL database it must be printable ASCII (space to `~`); other characters are refused with `422 validation.failed`. Stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
-  - `read_only`: optional boolean (default `false`). Grants `SELECT` on tables and sequences when `true`; otherwise grants read-write table and sequence privileges without superuser rights.
-  - `replication`: optional boolean (default `false`). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`. A replication user is always read-only: `read_only` is stored and granted as `true`.
+  - `username`: required database login identifier (`1` to `32` ASCII letters, digits, or `_`, not starting with a digit). Engine-reserved accounts (`postgres`, `pg_*`, `root`, `mysql*`, `sys`, `mariadb`, `public`, etc.) are refused.
+  - `password`: required password string (`1` to `1024` characters without NUL or line breaks). On PostgreSQL it must be printable ASCII (space to `~`); other characters are refused with `422 validation.failed`. Stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
+  - `read_only`: optional boolean (default `false`). Grants `SELECT` only when `true`; otherwise grants read-write privileges on the database without administrative rights.
+  - `replication`: optional boolean (default `false`, PostgreSQL only; refused with `422 database.driver_unsupported` on MySQL). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`. A replication user is always read-only: `read_only` is stored and granted as `true`.
+  - Extra database users are not supported on Valkey (`redis`) connections (`422 database.driver_unsupported`).
   - The password is used exactly as given, leading and trailing spaces included.
   - Unknown fields are rejected.
 - **Execution**:
-  1. Validates the body, checks that the database exists and is `active`, verifies the server node is online (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged) with an active `database` role, and confirms `username` is neither an owner login on the server nor a user of another database on the server.
+  1. Validates the body, checks that the database exists, uses `pgsql` or `mysql`, and is `active`, verifies the server node is online (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged) with an active `database` role, and confirms `username` is neither an owner login on the server nor a user of another database on the server.
   2. Starts a `database_user.create` Operation with `database`, `username`, `read_only`, and `replication` in `input` (never `password`) and returns HTTP `202 Accepted`.
-  3. Publishes a sealed `database_user.create` order (order ID `<operation>.database-user.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). The sealed order carries the server's private `address`, `root_password`, `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user`. `orbit-agent` connects to PostgreSQL over `sqlx` on the private address with the admin password; if `replication` is `true`, it checks `SHOW wal_level;` first and fails with `database.wal_level_not_logical` unless it is `logical`.
-  4. Computes a SCRAM-SHA-256 verifier and guards against an unmanaged role when the user is not yet recorded on this database (`database.name_conflict`). An existing role passes this guard only when its stored SCRAM verifier matches the given password, so a retry after a failure succeeds while a role with another password is refused. `orbit-agent` then installs the verifier through `set_config`, creates or updates the role and its exact grants on the database, schema `public`, existing objects, and default privileges for the database owner, and verifies the login and `CONNECT`/`USAGE` grants over TCP via `sqlx`.
+  3. Publishes a sealed `database_user.create` order (order ID `<operation>.database-user.create.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). The sealed order carries `driver`, `address`, `port`, `root_password`, `database`, `owner`, `username`, `password`, `read_only`, `replication`, and `known_user`.
+  4. On PostgreSQL, `orbit-agent` connects over `sqlx` on the private address with the admin password, checks `SHOW wal_level;` when `replication` is `true` (`database.wal_level_not_logical`), installs a SCRAM-SHA-256 verifier through `set_config` while guarding against unmanaged roles (`database.name_conflict`), applies exact database/schema/default grants, and verifies login and `CONNECT`/`USAGE` privileges over TCP via `sqlx`. On MySQL, `orbit-agent` connects over `sqlx` (TLS required), guards against foreign accounts or non-`%` host rows, creates or updates `'<user>'@'%'` with exact `SELECT` or `ALL PRIVILEGES` on the wildcard-escaped database, proves wrong-password refusal and `SHOW GRANTS` over TCP via `sqlx`, and rolls back if attestation fails.
   5. On success, upserts the user in `database_users` so calling again updates its password and privileges, and marks the Operation `succeeded`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
@@ -47,6 +48,7 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
 | `409` | `database.name_conflict` | This login belongs to another database or is this database's owner. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database_user.create` request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — one or more body fields are missing, invalid, or unknown, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
-| `422` | `database.user_reserved` | The username is a reserved system role. |
+| `422` | `database.driver_unsupported` | The connection is Valkey (`redis`), or `replication: true` was requested on a MySQL connection. |
+| `422` | `database.user_reserved` | The username is a reserved system account. |
 | `500` | `internal` | Internal database error. |
 | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |

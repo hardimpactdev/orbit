@@ -220,6 +220,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     // Databases
     endpoint("POST", "/api/v1/database-servers", "database_server.create"),
     endpoint(
+        "PATCH",
+        "/api/v1/database-servers/{}",
+        "database_server.close",
+    ),
+    endpoint(
         "DELETE",
         "/api/v1/database-servers/{}",
         "database_server.destroy",

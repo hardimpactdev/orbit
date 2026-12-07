@@ -257,6 +257,7 @@ async fn fleet(agent: &Agent) -> i64 {
             locale: None,
             username: "shop",
             password: "owner-secret",
+            acl_rules: None,
         },
         now,
     )

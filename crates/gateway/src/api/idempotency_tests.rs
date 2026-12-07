@@ -695,6 +695,7 @@ async fn query_string_and_dynamic_scopes_are_part_of_key_identity(app: Applicati
             locale: None,
             username: "shop",
             password: "pw",
+            acl_rules: None,
         },
         Utc::now(),
     )
@@ -1176,6 +1177,8 @@ fn openapi_secret_fields_are_registered_in_idempotency_endpoints() {
             "/api/v1/apt-repositories",
             "definition.signing_key.fingerprint",
         ),
+        // Boolean flag (`true`) closing a Valkey server's passwordless default user; carries no secret.
+        ("PATCH", "/api/v1/database-servers/{}", "require_password"),
     ];
 
     fn looks_secret(method: &str, endpoint_path: &str, f: &FieldInfo) -> bool {

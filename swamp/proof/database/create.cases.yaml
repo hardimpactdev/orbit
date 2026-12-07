@@ -1,7 +1,7 @@
 # Swamp proof cases for Slice 2 `database` family: `database:create`.
 # Ported from hardimpactdev/orbit (feat/gateway-rust-migration) swamp/proof/database/create.cases.yaml.
-# Adapted to Orbit Omega: POST/GET /api/v1/database-connections on PostgreSQL 18 servers over NATS -> agent;
-# drops MySQL/Valkey/legacy-instance/Swamp-order cases.
+# Adapted to Orbit Omega: POST/GET /api/v1/database-connections on PostgreSQL 18, MySQL 8.4, and Valkey 8.1
+# servers over NATS -> agent; drops legacy-instance/Swamp-order cases.
 command: database:create
 chart: database/create
 target: app-dev
@@ -162,3 +162,75 @@ cases:
             request: none
             json:
               - {path: data.locale, equals: "C.UTF-8"}
+
+  - id: mysql-and-valkey-create
+    batch: service-fleet
+    exclusive: true
+    covers: [mysql, valkey, succeeded]
+    timeout: 600
+    summary: Creating a MySQL database and a scoped Valkey ACL connection succeeds via database.create and records active connections.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-my, node: app-dev, driver: mysql}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-vk, node: app-dev, driver: redis}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    act:
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-my-app, server: proof-my}
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: database-connections
+          body:
+            slug: proof-vk-app
+            server: proof-vk
+            patterns: ["app:*"]
+            allow: ["@read", "@write", "ping"]
+          operation_seconds: 180
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database.create}
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - api:
+          method: GET
+          path: database-connections/proof-my-app
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.driver, equals: mysql}
+              - {path: data.status, equals: active}
+              - {path: data.database, equals: proof_my_app}
+      - api:
+          method: GET
+          path: database-connections/proof-vk-app
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.driver, equals: redis}
+              - {path: data.status, equals: active}
+              - {path: data.username, equals: proof-vk-app}

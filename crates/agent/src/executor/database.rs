@@ -1,21 +1,19 @@
-//! The database actions on the node's PostgreSQL server (the database role's Docker container
-//! `<prefix>-postgres`). Every SQL action runs through sqlx over the server's published private
-//! address, with parameterized statements where PostgreSQL allows and Orbit's validated quoting
-//! where it does not (identifiers and DDL), and with passwords sent only as SCRAM verifiers bound
-//! to `creation.verifier` inside a quiet transaction. Only `database_server.create` resets the
-//! admin password over the container's peer-auth socket, so a recreated server on kept data takes
-//! the Gateway's password.
+//! The database actions on a node's database servers (PostgreSQL 18, MySQL 8.4, and Valkey 8.1
+//! Docker containers `<prefix>-db-<slug>`). SQL actions run through sqlx over the server's
+//! published private address; Valkey actions speak RESP2 over TCP and publish hash-only ACL files
+//! atomically to `/data/users.acl`.
 //!
-//! - `database_server.create`: the server container runs the pinned image on the node's private
-//!   address and the Instance bridge, initialized with the Gateway's admin password, which then
-//!   leaves the container; admin password reset runs over peer auth, login and version checks over
-//!   sqlx.
-//! - `database.create`: the owner login, tagged with the create's attempt, and its database, owned
-//!   by it, closed to PUBLIC. Any login or database of the name that the attempt did not make is
-//!   `database.name_conflict`.
-//! - `database.destroy` ([`destroy`]): only what Orbit provably made goes, the database closed to
-//!   new sessions first.
-//! - `database_user.create`: a login with exact grants on one database, or an update of it.
+//! - `database_server.create`: runs the pinned engine container on the node's private address and
+//!   the Instance bridge. SQL servers initialize with the Gateway's admin password once, then
+//!   scrub it from container env; Valkey initializes and reconciles `/data/users.acl` with SHA-256
+//!   hashes only.
+//! - `database_server.close`: closes an open Valkey server's `default` user after proving no other
+//!   `default` client is connected.
+//! - `database.create`: creates an attempt-tagged owner and database (PostgreSQL / MySQL) or a
+//!   scoped ACL user (Valkey), proving login over TCP.
+//! - `database.destroy` ([`destroy`]): removes only what Orbit provably made (PostgreSQL / MySQL)
+//!   or removes the Valkey ACL user and reloads `/data/users.acl`.
+//! - `database_user.create`: a SQL login with exact grants on one database, or an update of it.
 //! - `database_server.destroy`: the server container goes through `orbit_docker`; its data volume
 //!   stays (Orbit's `operation-database-server-destroy` workflow).
 //! - `database.import` and `database.import_read` ([`import`]), `database.read` and
@@ -24,9 +22,11 @@
 mod destroy;
 mod dump;
 pub mod import;
+mod mysql;
 pub mod read;
 mod session;
 mod sql;
+mod valkey;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
@@ -37,8 +37,14 @@ use zeroize::Zeroizing;
 
 use super::{
     Context, process,
-    roles::{access, database, instances, pins},
+    roles::{
+        access,
+        database::{self, Driver},
+        instances,
+    },
 };
+
+pub use valkey::server_close;
 
 /// Statement and idle-in-transaction timeout for admin sqlx sessions, in milliseconds.
 const ADMIN_TIMEOUT: &str = "30000";
@@ -53,7 +59,11 @@ const PG_QUIET: &str = "SET LOCAL log_statement = 'none'; SET LOCAL log_min_dura
 
 /// Orbit's `DatabaseStatements::NAME`: database and login names the statements may hold.
 fn valid_name(name: &str) -> bool {
-    (1..=63).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    valid_name_max(name, 63)
+}
+
+fn valid_name_max(name: &str, max: usize) -> bool {
+    (1..=max).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// A server slug as the Gateway admits it: lowercase letters or digits, words joined by single hyphens, at most 63
@@ -90,12 +100,16 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("params.{key} is required"))
 }
 
-fn name_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
+fn name_param_max<'a>(params: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {
     let name = str_param(params, key)?;
-    if !valid_name(name) {
+    if !valid_name_max(name, max) {
         return Err(format!("params.{key} is not a valid name"));
     }
     Ok(name)
+}
+
+fn name_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
+    name_param_max(params, key, 63)
 }
 
 fn bool_param(params: &Value, key: &str) -> Result<bool, String> {
@@ -161,8 +175,7 @@ fn salt() -> Result<[u8; 16], String> {
 /// Sets the `postgres` superuser's SCRAM verifier over the container's local peer-auth socket, so
 /// a server brought up on an existing data volume adopts the Gateway's admin password without
 /// knowing any earlier one.
-fn peer_set_password(ctx: &Context, verifier: &str) -> Result<(), String> {
-    let container = database::container(&ctx.roles);
+fn peer_set_password(container: &str, verifier: &str) -> Result<(), String> {
     let statement = Zeroizing::new(format!("ALTER ROLE postgres PASSWORD '{verifier}';\n"));
     // psql may echo the statement in its error, so its output stays out of the error.
     process::run(
@@ -172,7 +185,7 @@ fn peer_set_password(ctx: &Context, verifier: &str) -> Result<(), String> {
             "-i",
             "-u",
             "postgres",
-            &container,
+            container,
             "psql",
             "--no-psqlrc",
             "--dbname=postgres",
@@ -190,36 +203,35 @@ fn peer_set_password(ctx: &Context, verifier: &str) -> Result<(), String> {
 
 // ---- database_server.create ----
 
-/// Params `{driver: "pgsql", slug, tag, port, address, password}`: `slug` names the server's data volume, `address` is
-/// the node's private IPv4 address, `password` the admin password the Gateway keeps encrypted. Runs the server as
-/// Orbit's `database_server.create` does ([`database::run_server`]): published on `address` and, when the node has it,
-/// the Instance bridge's address. An empty volume is initialized by one start with the password, which then leaves the
-/// container; the admin password is then set over the socket's peer auth, as a SCRAM verifier, so a volume that already
-/// holds data takes it too; an admin login over TCP checks it through sqlx. The password reaches the node's tmpfs only
-/// while the first container is created. Answers the addresses, never the password.
+/// Params `{driver: "pgsql"|"mysql"|"redis", slug, tag, port, address, password, ...}`: `slug`
+/// names the server's container and data volume, `address` is the node's private IPv4 address,
+/// `password` is the admin password the Gateway keeps encrypted. Runs the server as Orbit's
+/// `database_server.create` does ([`database::run_server`] / [`valkey::server_create`]): published
+/// on `address` and, when the node has it, the Instance bridge's address. Answers the addresses
+/// and reported server version, never the password.
 pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
-    if params["driver"].as_str() != Some("pgsql") {
-        return Err("params.driver must be pgsql".into());
-    }
+    let driver = params["driver"]
+        .as_str()
+        .and_then(Driver::parse)
+        .ok_or("params.driver must be pgsql, mysql or redis")?;
     let slug = str_param(params, "slug")?;
     if !valid_slug(slug) {
         return Err("params.slug is not a valid server slug".into());
     }
     let tag = str_param(params, "tag")?;
-    if tag != pins::POSTGRES_MAJOR {
+    if tag != driver.pinned_tag() {
         return Err(format!(
-            "the node runs PostgreSQL {}, not {tag}",
-            pins::POSTGRES_MAJOR
+            "the node runs {} {}, not {tag}",
+            driver.display_name(),
+            driver.pinned_tag()
         ));
     }
-    let port = params["port"].as_u64().ok_or("params.port is required")?;
-    if port != u64::from(s.postgres_port) {
-        return Err(format!(
-            "the node publishes PostgreSQL on port {}, not {port}",
-            s.postgres_port
-        ));
-    }
+    let port: u16 = params["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .ok_or("params.port must be between 1 and 65535")?;
     let address: std::net::Ipv4Addr = str_param(params, "address")?
         .parse()
         .ok()
@@ -234,69 +246,122 @@ pub fn server_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         let name = instances::bridge(s);
         instances::admit(
             &name,
-            vec![database::ufw_rule(s, &gateway.to_string())],
+            vec![database::ufw_rule_for(
+                s,
+                &gateway.to_string(),
+                driver,
+                port,
+            )],
             "ufw",
         )?;
     }
     let mut binds = vec![address];
     binds.extend(bridge.filter(|b| *b != address));
-    let server = database::server(s, slug);
-    let admin_session = session::Admin::new(address, password);
-    let set_password = || {
-        let verifier = Zeroizing::new(scram(password, &salt()?));
-        peer_set_password(ctx, &verifier)
-    };
-    let check = || {
-        let ok = session::block_on(async {
-            let mut conn = admin_session
-                .connect(ctx, "postgres", Some(ADMIN_TIMEOUT))
-                .await
-                .map_err(|e| format!("database.server_login_failed: {e}"))?;
-            let one: Result<i32, _> = sqlx::query_scalar("SELECT 1").fetch_one(&mut conn).await;
-            let _ = conn.close().await;
-            let one = one.map_err(|_| {
-                "database.server_login_failed: the admin login query failed".to_owned()
-            })?;
-            Ok::<_, String>(one == 1)
-        })??;
-        if ok {
-            Ok(())
-        } else {
-            Err("database.server_login_failed: the admin login answered otherwise".into())
+    let server = database::server(s, driver, slug, port);
+
+    let (changed, version) = match driver {
+        Driver::Pgsql => {
+            let admin_session = session::Admin::new(address, port, password);
+            let container = server.container.clone();
+            let set_password = || {
+                let verifier = Zeroizing::new(scram(password, &salt()?));
+                peer_set_password(&container, &verifier)
+            };
+            let check = || {
+                let ok = session::block_on(async {
+                    let mut conn = admin_session
+                        .pg_connect("postgres", Some(ADMIN_TIMEOUT))
+                        .await
+                        .map_err(|e| format!("database.server_login_failed: {e}"))?;
+                    let one: Result<i32, _> =
+                        sqlx::query_scalar("SELECT 1").fetch_one(&mut conn).await;
+                    let _ = conn.close().await;
+                    let one = one.map_err(|_| {
+                        "database.server_login_failed: the admin login query failed".to_owned()
+                    })?;
+                    Ok::<_, String>(one == 1)
+                })??;
+                if ok {
+                    Ok(())
+                } else {
+                    Err("database.server_login_failed: the admin login answered otherwise".into())
+                }
+            };
+            let changed = database::run_server(
+                &database::Docker,
+                &server,
+                &binds,
+                || {
+                    let env = driver
+                        .first_start_env(password)
+                        .expect("pgsql uses first-start env");
+                    database::FirstStart::write(&database::first_start_dir(s), &env)
+                },
+                set_password,
+                check,
+            )?;
+            let version = session::block_on(async {
+                let mut conn = admin_session
+                    .pg_connect("postgres", Some(ADMIN_TIMEOUT))
+                    .await?;
+                let version: Result<String, _> = sqlx::query_scalar("SHOW server_version")
+                    .fetch_one(&mut conn)
+                    .await;
+                let _ = conn.close().await;
+                version
+                    .map_err(|_| "database.query_failed: reading server_version failed".to_owned())
+            })??;
+            let version = version.trim().to_owned();
+            if !version.starts_with(&format!("{tag}.")) && version != tag {
+                return Err(format!(
+                    "{} answers PostgreSQL {version}, not {tag}",
+                    server.container
+                ));
+            }
+            (changed, version)
+        }
+        Driver::Mysql => {
+            let admin_session = session::Admin::new(address, port, password);
+            let check = || session::block_on(mysql::check_admin_login(&admin_session))?;
+            let changed = database::run_server(
+                &database::Docker,
+                &server,
+                &binds,
+                || {
+                    let env = driver
+                        .first_start_env(password)
+                        .expect("mysql uses first-start env");
+                    database::FirstStart::write(&database::first_start_dir(s), &env)
+                },
+                || Ok(()),
+                check,
+            )?;
+            let version = session::block_on(mysql::server_version(&admin_session))??;
+            let version = version.trim().to_owned();
+            if !version.starts_with(&format!("{tag}.")) && version != tag {
+                return Err(format!(
+                    "{} answers MySQL {version}, not {tag}",
+                    server.container
+                ));
+            }
+            (changed, version)
+        }
+        Driver::Redis => {
+            let default_open = bool_param(params, "default_open")?;
+            let users = valkey::parse_users(params)?;
+            valkey::server_create(
+                &server,
+                &binds,
+                address,
+                tag,
+                password,
+                default_open,
+                &users,
+            )?
         }
     };
-    let changed = database::run_server(
-        &database::Docker,
-        &server,
-        &binds,
-        || {
-            database::FirstStart::write(
-                &database::first_start_dir(s),
-                &database::first_start_env(password),
-            )
-        },
-        set_password,
-        check,
-    )?;
-    let version = session::block_on(async {
-        let mut conn = admin_session
-            .connect(ctx, "postgres", Some(ADMIN_TIMEOUT))
-            .await?;
-        let version: Result<String, _> = sqlx::query_scalar("SHOW server_version")
-            .fetch_one(&mut conn)
-            .await;
-        let _ = conn.close().await;
-        version.map_err(|_| "database.query_failed: reading server_version failed".to_owned())
-    })??;
-    let version = version.trim();
-    if !version.starts_with(&format!("{tag}.")) && version != tag {
-        return Err(format!(
-            "{} answers PostgreSQL {version}, not {tag}",
-            server.container
-        ));
-    }
     Ok(json!({
-        "container": server.container, "port": s.postgres_port, "version": version, "changed": changed,
+        "container": server.container, "port": port, "version": version, "changed": changed,
         "addresses": binds.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "bridge_address": bridge.map(|b| b.to_string()),
     }))
@@ -318,19 +383,19 @@ fn map_server_remove(result: Result<u32, orbit_docker::Failure>) -> Result<bool,
     }
 }
 
-/// Params `{driver: "pgsql", slug}`. Removes the server container through `orbit_docker` and checks
-/// it is gone. A container that is already gone counts as removed. The server's data volume stays,
-/// so a server made again under the slug finds its data.
+/// Params `{driver: "pgsql"|"mysql"|"redis", slug}`. Removes the server container through
+/// `orbit_docker` and checks it is gone. A container that is already gone counts as removed. The
+/// server's data volume stays, so a server made again under the slug finds its data.
 pub fn server_destroy(ctx: &Context, params: &Value) -> Result<Value, String> {
     let s = &ctx.roles;
-    if params["driver"].as_str() != Some("pgsql") {
-        return Err("params.driver must be pgsql".into());
+    if params["driver"].as_str().and_then(Driver::parse).is_none() {
+        return Err("params.driver must be pgsql, mysql or redis".into());
     }
     let slug = str_param(params, "slug")?;
     if !valid_slug(slug) {
         return Err("params.slug is not a valid server slug".into());
     }
-    let container = database::container(s);
+    let container = database::container(s, slug);
     let removed = map_server_remove(orbit_docker::container_ensure(&json!({
         "name": container,
         "state": "absent",
@@ -439,7 +504,6 @@ async fn pg_database_owner_matches(
 }
 
 async fn create_async(
-    ctx: &Context,
     admin: &session::Admin,
     database: &str,
     user: &str,
@@ -450,7 +514,7 @@ async fn create_async(
     let verifier = Zeroizing::new(scram(password, &salt()?));
 
     // Phase 1: create/verify the attempt-tagged owner and check database conflict in one locked transaction.
-    let mut conn = admin.connect(ctx, "postgres", Some(ADMIN_TIMEOUT)).await?;
+    let mut conn = admin.pg_connect("postgres", Some(ADMIN_TIMEOUT)).await?;
     let owner_tx = async {
         sqlx::raw_sql("BEGIN; LOCK TABLE pg_catalog.pg_authid IN SHARE ROW EXCLUSIVE MODE")
             .execute(&mut conn)
@@ -529,7 +593,7 @@ async fn create_async(
     db_phase?;
 
     // Phase 3: restrict the public schema inside the new database and read back the grants.
-    let mut inside = admin.connect(ctx, database, Some(ADMIN_TIMEOUT)).await?;
+    let mut inside = admin.pg_connect(database, Some(ADMIN_TIMEOUT)).await?;
     let restrict = async {
         pg_exec(&mut inside, pg_restrict_schema_sql(user)).await?;
         let restricted: bool = sqlx::query_scalar(
@@ -556,15 +620,15 @@ async fn create_async(
     restrict?;
 
     // Phase 4: prove the owner can log in over TCP with its password.
-    let owner_options = session::options(
-        ctx,
+    let owner_options = session::pg_options(
         admin.address,
+        admin.port,
         user,
         password,
         database,
         Some(ADMIN_TIMEOUT),
     );
-    let mut owner_conn = session::connect(&owner_options).await?;
+    let mut owner_conn = session::pg_connect(&owner_options).await?;
     let who: Result<(String, String), _> =
         sqlx::query_as("SELECT current_user::text, current_database()::text")
             .fetch_one(&mut owner_conn)
@@ -579,28 +643,63 @@ async fn create_async(
 }
 
 pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let database = name_param(params, "database")?;
-    let user = name_param(params, "username")?;
-    let password = str_param(params, "password")?;
-    if !session::valid_password(password) {
-        return Err(session::PASSWORD_ERROR.into());
+    let driver = session::driver(params)?;
+    if driver == Driver::Redis {
+        return valkey::user_create(ctx, params);
     }
+    let db_max = match driver {
+        Driver::Pgsql => 63,
+        Driver::Mysql => 64,
+        Driver::Redis => unreachable!(),
+    };
+    let user_max = match driver {
+        Driver::Pgsql => 63,
+        Driver::Mysql => 32,
+        Driver::Redis => unreachable!(),
+    };
+    let database = name_param_max(params, "database", db_max)?;
+    let user = name_param_max(params, "username", user_max)?;
+    let password = str_param(params, "password")?;
+    session::check_password(driver, password)?;
     let attempt = str_param(params, "attempt")?;
     if !attempt_tag(attempt) {
         return Err("params.attempt must be 32 lower-case hex digits".into());
     }
-    if user == "postgres" || user.starts_with("pg_") {
-        return Err("database.user_reserved: the owner is a system role".into());
+    match driver {
+        Driver::Pgsql => {
+            if user == "postgres" || user.starts_with("pg_") {
+                return Err("database.user_reserved: the owner is a system role".into());
+            }
+            let locale = match &params["locale"] {
+                Value::Null => None,
+                Value::String(l) if l == "C" || l == "C.UTF-8" => Some(l.as_str()),
+                _ => return Err("params.locale must be C or C.UTF-8".into()),
+            };
+            let admin = session::Admin::from_params(ctx, params)?;
+            session::block_on(create_async(
+                &admin, database, user, password, locale, attempt,
+            ))??;
+        }
+        Driver::Mysql => {
+            if mysql::system_database(database) {
+                return Err("database.name_reserved: the database name is reserved".into());
+            }
+            if mysql::reserved_owner(user) {
+                return Err("database.user_reserved: the owner is a system account".into());
+            }
+            if !params["locale"].is_null() {
+                return Err(
+                    "database.driver_unsupported: Database locale requires a PostgreSQL Database server."
+                        .into(),
+                );
+            }
+            let admin = session::Admin::from_params(ctx, params)?;
+            session::block_on(mysql::create_async(
+                &admin, database, user, password, attempt,
+            ))??;
+        }
+        Driver::Redis => unreachable!(),
     }
-    let locale = match &params["locale"] {
-        Value::Null => None,
-        Value::String(l) if l == "C" || l == "C.UTF-8" => Some(l.as_str()),
-        _ => return Err("params.locale must be C or C.UTF-8".into()),
-    };
-    let admin = session::Admin::from_params(params)?;
-    session::block_on(create_async(
-        ctx, &admin, database, user, password, locale, attempt,
-    ))??;
     Ok(json!({"database": database, "username": user, "login_checked": true}))
 }
 
@@ -686,14 +785,11 @@ fn pg_user_grants_sql(u: &UserSpec) -> String {
 }
 
 async fn user_create_async(
-    ctx: &Context,
     admin: &session::Admin,
     spec: &UserSpec<'_>,
     password: &str,
 ) -> Result<(), String> {
-    let mut conn = admin
-        .connect(ctx, spec.database, Some(ADMIN_TIMEOUT))
-        .await?;
+    let mut conn = admin.pg_connect(spec.database, Some(ADMIN_TIMEOUT)).await?;
     let ensure = async {
         if spec.replication {
             // A replication login needs wal_level=logical; Orbit never changes server configuration.
@@ -757,15 +853,15 @@ async fn user_create_async(
     let _ = conn.close().await;
 
     // Prove the user can log in over TCP with its exact password (blanks included) and holds the expected role flags and entry privileges.
-    let user_options = session::options(
-        ctx,
+    let user_options = session::pg_options(
         admin.address,
+        admin.port,
         spec.user,
         password,
         spec.database,
         Some(ADMIN_TIMEOUT),
     );
-    let mut user_conn = session::connect(&user_options).await?;
+    let mut user_conn = session::pg_connect(&user_options).await?;
     let checked: Result<bool, _> = sqlx::query_scalar(
         "SELECT current_user::text = $1 \
             AND current_database()::text = $2 \
@@ -798,23 +894,55 @@ async fn user_create_async(
 }
 
 pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let driver = session::driver(params)?;
+    if driver == Driver::Redis {
+        return Err(
+            "database.driver_unsupported: Database users require a PostgreSQL or MySQL Database server."
+                .into(),
+        );
+    }
+    let db_max = match driver {
+        Driver::Pgsql => 63,
+        Driver::Mysql => 64,
+        Driver::Redis => unreachable!(),
+    };
+    let user_max = match driver {
+        Driver::Pgsql => 63,
+        Driver::Mysql => 32,
+        Driver::Redis => unreachable!(),
+    };
     let spec = UserSpec {
-        database: name_param(params, "database")?,
-        owner: name_param(params, "owner")?,
-        user: name_param(params, "username")?,
+        database: name_param_max(params, "database", db_max)?,
+        owner: name_param_max(params, "owner", user_max)?,
+        user: name_param_max(params, "username", user_max)?,
         read_only: bool_param(params, "read_only")?,
         replication: bool_param(params, "replication")?,
         known: bool_param(params, "known_user")?,
     };
-    if spec.user == "postgres" || spec.user.starts_with("pg_") || spec.user == spec.owner {
+    let reserved = match driver {
+        Driver::Pgsql => {
+            spec.user == "postgres" || spec.user.starts_with("pg_") || spec.user == spec.owner
+        }
+        Driver::Mysql => mysql::reserved_user(spec.user) || spec.user == spec.owner,
+        Driver::Redis => unreachable!(),
+    };
+    if reserved {
         return Err("database.user_reserved: the login is the owner or a system role".into());
     }
     let password = str_param(params, "password")?;
-    if !session::valid_password(password) {
-        return Err(session::PASSWORD_ERROR.into());
+    session::check_password(driver, password)?;
+    if driver == Driver::Mysql && spec.replication {
+        return Err(
+            "database.driver_unsupported: Replication users require a PostgreSQL Database server."
+                .into(),
+        );
     }
-    let admin = session::Admin::from_params(params)?;
-    session::block_on(user_create_async(ctx, &admin, &spec, password))??;
+    let admin = session::Admin::from_params(ctx, params)?;
+    match driver {
+        Driver::Pgsql => session::block_on(user_create_async(&admin, &spec, password))??,
+        Driver::Mysql => session::block_on(mysql::user_create_async(&admin, &spec, password))??,
+        Driver::Redis => unreachable!(),
+    }
     Ok(json!({
         "database": spec.database,
         "username": spec.user,
@@ -846,10 +974,11 @@ pub(super) mod pg_test {
             if let Ok(port) = std::env::var("ORBIT_TEST_PG_PORT") {
                 ctx.roles.postgres_port = port.parse().expect("ORBIT_TEST_PG_PORT");
             }
+            let slug = std::env::var("ORBIT_TEST_PG_SLUG").unwrap_or_else(|_| "main".to_owned());
             let address: Ipv4Addr = match std::env::var("ORBIT_TEST_PG_ADDRESS") {
                 Ok(addr) => addr.parse().expect("ORBIT_TEST_PG_ADDRESS"),
                 Err(_) => {
-                    let container = database::container(&ctx.roles);
+                    let container = database::container(&ctx.roles, &slug);
                     let out = process::run(
                         &[
                             "docker",
@@ -878,11 +1007,15 @@ pub(super) mod pg_test {
         }
 
         pub fn admin(&self) -> session::Admin {
-            session::Admin::new(self.address, &self.root_password)
+            session::Admin::new(
+                self.address,
+                self.ctx.roles.postgres_port,
+                &self.root_password,
+            )
         }
 
         pub fn admin_exec(&self, db: &str, sql: &str) {
-            let options = self.admin().options(&self.ctx, db, Some(ADMIN_TIMEOUT));
+            let options = self.admin().pg_options(db, Some(ADMIN_TIMEOUT));
             session::block_on(async {
                 let mut conn = sqlx::ConnectOptions::connect(&options)
                     .await
@@ -897,7 +1030,7 @@ pub(super) mod pg_test {
         }
 
         pub fn admin_scalar_text(&self, db: &str, query: &str) -> String {
-            let options = self.admin().options(&self.ctx, db, Some(ADMIN_TIMEOUT));
+            let options = self.admin().pg_options(db, Some(ADMIN_TIMEOUT));
             session::block_on(async {
                 let mut conn = sqlx::ConnectOptions::connect(&options)
                     .await
@@ -918,9 +1051,9 @@ pub(super) mod pg_test {
             db: &str,
             sql: &str,
         ) -> Result<(), String> {
-            let options = session::options(
-                &self.ctx,
+            let options = session::pg_options(
                 self.address,
+                self.ctx.roles.postgres_port,
                 user,
                 password,
                 db,
@@ -947,9 +1080,9 @@ pub(super) mod pg_test {
             db: &str,
             query: &str,
         ) -> Result<String, String> {
-            let options = session::options(
-                &self.ctx,
+            let options = session::pg_options(
                 self.address,
+                self.ctx.roles.postgres_port,
                 user,
                 password,
                 db,
@@ -1228,11 +1361,11 @@ mod tests {
     }
 
     #[test]
-    fn server_destroy_is_for_the_pgsql_server() {
+    fn server_destroy_refuses_unknown_driver() {
         let ctx = crate::executor::tests::ctx();
         assert_eq!(
-            server_destroy(&ctx, &json!({"driver": "mysql"})),
-            Err("params.driver must be pgsql".into())
+            server_destroy(&ctx, &json!({"driver": "oracle"})),
+            Err("params.driver must be pgsql, mysql or redis".into())
         );
     }
 
@@ -1294,7 +1427,7 @@ mod tests {
         ] {
             assert!(server_destroy(&ctx, &params).is_err(), "{params}");
             let mut create = params.clone();
-            create["tag"] = json!(pins::POSTGRES_MAJOR);
+            create["tag"] = json!(Driver::Pgsql.pinned_tag());
             assert!(
                 server_create(&ctx, &create).unwrap_err().contains("slug"),
                 "{create}"
@@ -1319,11 +1452,11 @@ mod tests {
         let mut ctx = crate::executor::tests::ctx();
         ctx.roles.prefix = env("ORBIT_PROOF_PREFIX");
         ctx.roles.postgres_port = env("ORBIT_PROOF_PORT").parse().unwrap();
-        let container = database::container(&ctx.roles);
+        let container = database::container(&ctx.roles, "proof");
         let create = |password: &str| {
             server_create(
                 &ctx,
-                &json!({"driver": "pgsql", "slug": "proof", "tag": pins::POSTGRES_MAJOR,
+                &json!({"driver": "pgsql", "slug": "proof", "tag": Driver::Pgsql.pinned_tag(),
                     "port": ctx.roles.postgres_port, "address": address, "password": password}),
             )
         };
@@ -1336,8 +1469,8 @@ mod tests {
                 .any(|name| name == "POSTGRES_PASSWORD")
         };
         let admin_exec = |pw: &str, sql: &str| {
-            let options =
-                session::Admin::new(ip, pw).options(&ctx, "postgres", Some(ADMIN_TIMEOUT));
+            let options = session::Admin::new(ip, ctx.roles.postgres_port, pw)
+                .pg_options("postgres", Some(ADMIN_TIMEOUT));
             session::block_on(async {
                 let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
                 let res = sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
@@ -1349,8 +1482,8 @@ mod tests {
             .unwrap();
         };
         let admin_scalar = |pw: &str, query: &str| -> String {
-            let options =
-                session::Admin::new(ip, pw).options(&ctx, "postgres", Some(ADMIN_TIMEOUT));
+            let options = session::Admin::new(ip, ctx.roles.postgres_port, pw)
+                .pg_options("postgres", Some(ADMIN_TIMEOUT));
             session::block_on(async {
                 let mut conn = sqlx::ConnectOptions::connect(&options).await.unwrap();
                 let res: Result<String, _> = sqlx::query_scalar(AssertSqlSafe(query.to_owned()))
@@ -1383,12 +1516,12 @@ mod tests {
 
         // A create that stopped right after it made the first-start container, then its retry.
         destroy().unwrap();
-        let server = database::server(&ctx.roles, "proof");
-        let file = database::FirstStart::write(
-            &database::first_start_dir(&ctx.roles),
-            &database::first_start_env("third-proof-password"),
-        )
-        .unwrap();
+        let server = database::server(&ctx.roles, Driver::Pgsql, "proof", ctx.roles.postgres_port);
+        let env = Driver::Pgsql
+            .first_start_env("third-proof-password")
+            .unwrap();
+        let file =
+            database::FirstStart::write(&database::first_start_dir(&ctx.roles), &env).unwrap();
         database::Docker
             .run(&server, &[ip], Some(file.path()))
             .unwrap();
@@ -1404,7 +1537,7 @@ mod tests {
         );
 
         destroy().unwrap();
-        assert!(database::remove(&container, &ctx.roles.prefix, true).unwrap());
+        assert!(database::remove_all(&ctx.roles.prefix, true).unwrap());
         eprintln!("removed the container and purged the volume");
     }
 
@@ -1549,5 +1682,570 @@ mod tests {
             .unwrap_err(),
             session::ROOT_PASSWORD_ERROR
         );
+    }
+
+    /// Real end-to-end proof against Orbit's pinned MySQL 8.4 image in a throwaway container on
+    /// Beast (deleted along with its volume on exit):
+    /// `ORBIT_PROOF_ADDRESS=192.168.6.20 dev/cargo.sh test -p orbit-agent real_mysql_8_4_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore = "runs a throwaway MySQL 8.4 container on Docker"]
+    fn real_mysql_8_4_end_to_end() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let address: Ipv4Addr = std::env::var("ORBIT_PROOF_ADDRESS")
+            .unwrap_or_else(|_| "192.168.6.20".into())
+            .parse()
+            .expect("ORBIT_PROOF_ADDRESS");
+        let port: u16 = std::env::var("ORBIT_PROOF_MYSQL_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(23399);
+        let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let prefix = format!("omegaproof-my-{id}");
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.prefix = prefix.clone();
+        let slug = "proof-my";
+        let server = database::server(&ctx.roles, Driver::Mysql, slug, port);
+        let root_pw = "mysql-proof-root-0123456789abcdef";
+
+        struct Cleanup {
+            container: String,
+            volume: String,
+            env_dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = orbit_docker::container_ensure(&json!({
+                    "name": self.container, "state": "absent", "force": true, "timeout_seconds": 60,
+                }));
+                let _ = process::run(&["docker", "volume", "rm", "-f", &self.volume], b"", &[]);
+                let _ = std::fs::remove_dir_all(&self.env_dir);
+            }
+        }
+        let env_dir = std::path::PathBuf::from(format!("/dev/shm/{prefix}"));
+        let _cleanup = Cleanup {
+            container: server.container.clone(),
+            volume: server.volume.clone(),
+            env_dir: env_dir.clone(),
+        };
+
+        // 1. First start with tmpfs env file, verify login, replace without env, verify scrubbed & version 8.4.*.
+        let at = SocketAddr::from((address, port));
+        let first_env = Driver::Mysql.first_start_env(root_pw).unwrap();
+        let env_file = database::FirstStart::write(env_dir.to_str().unwrap(), &first_env).unwrap();
+        let order1 = database::container_order(&server, &[address], Some(env_file.path()));
+        orbit_docker::container_ensure(&order1).expect("first start mysql");
+        drop(env_file);
+        database::ready(Driver::Mysql, at).expect("mysql ready on first start");
+        let envs_before = orbit_docker::container_env_names(&json!({
+            "name": server.container, "timeout_seconds": 30
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(envs_before.iter().any(|k| k == "MYSQL_ROOT_PASSWORD"));
+        let admin = session::Admin::new(address, port, root_pw);
+        session::block_on(mysql::check_admin_login(&admin))
+            .unwrap()
+            .expect("first-start admin login");
+
+        // Replace container without MYSQL_ROOT_PASSWORD.
+        orbit_docker::container_ensure(&json!({
+            "name": server.container, "state": "absent", "force": true, "timeout_seconds": 60,
+        }))
+        .unwrap();
+        let order2 = database::container_order(&server, &[address], None);
+        orbit_docker::container_ensure(&order2).expect("scrubbed start mysql");
+        database::ready(Driver::Mysql, at).expect("mysql ready after scrub");
+        let envs_after = orbit_docker::container_env_names(&json!({
+            "name": server.container, "timeout_seconds": 30
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(
+            !envs_after.iter().any(|k| k == "MYSQL_ROOT_PASSWORD"),
+            "MYSQL_ROOT_PASSWORD must not remain in container env: {envs_after:?}"
+        );
+        session::block_on(mysql::check_admin_login(&admin))
+            .unwrap()
+            .expect("scrubbed admin login");
+        let version = session::block_on(mysql::server_version(&admin))
+            .unwrap()
+            .expect("mysql version");
+        assert!(version.starts_with("8.4."), "unexpected version: {version}");
+        eprintln!(
+            "[mysql] server ready: container={} version={version} env_scrubbed=true",
+            server.container
+        );
+
+        // 2. database.create (with retry idempotency and conflict check).
+        let owner_pw = "owner-proof-pw-1234";
+        let created = create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "attempt": ATTEMPT,
+            }),
+        )
+        .expect("mysql database.create");
+        assert_eq!(created["login_checked"], true);
+        // Same attempt retry succeeds.
+        create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "attempt": ATTEMPT,
+            }),
+        )
+        .expect("mysql database.create retry");
+        // Different attempt is refused with database.name_conflict.
+        let conflict = create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "attempt": "ffffffffffffffffffffffffffffffff",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            conflict.starts_with("database.name_conflict:"),
+            "{conflict}"
+        );
+        eprintln!("[mysql] database.create ok + conflict guard verified");
+
+        // 3. database.write and database.read (tables, schema, query, write_required refusal).
+        let w1 = read::write(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "sql": "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(64) NOT NULL)",
+            }),
+        )
+        .expect("create table");
+        assert_eq!(w1["truncated"], false);
+        let w2 = read::write(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "sql": "INSERT INTO items (name) VALUES ('alpha'), ('beta')",
+            }),
+        )
+        .expect("insert rows");
+        assert_eq!(w2["row_count"], 2);
+        let tables = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "tables",
+            }),
+        )
+        .expect("tables");
+        assert_eq!(tables["tables"], json!(["items"]));
+        let schema = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "schema",
+            }),
+        )
+        .expect("schema");
+        assert_eq!(schema["tables"][0]["name"], "items");
+        let queried = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "query",
+                "sql": "SELECT id, name FROM items ORDER BY id",
+            }),
+        )
+        .expect("select query");
+        assert_eq!(queried["row_count"], 2);
+        assert_eq!(queried["rows"][0]["name"], "alpha");
+        let read_write_refused = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "shop_app",
+                "password": owner_pw,
+                "mode": "query",
+                "sql": "DELETE FROM items",
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            read_write_refused.starts_with("database.write_required:"),
+            "{read_write_refused}"
+        );
+        eprintln!("[mysql] read/write/tables/schema ok");
+
+        // 4. database_user.create (read_only + read_write + replication refused + foreign conflict).
+        let ro = user_create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "username": "reader",
+                "password": "reader-pw-1",
+                "read_only": true,
+            }),
+        )
+        .expect("mysql read_only user");
+        assert_eq!(ro["login_checked"], true);
+        assert_eq!(ro["read_only"], true);
+        let rw = user_create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "username": "writer",
+                "password": "writer-pw-1",
+                "read_only": false,
+            }),
+        )
+        .expect("mysql read_write user");
+        assert_eq!(rw["login_checked"], true);
+        // Reader reads, cannot write.
+        let ro_read = read::read(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "database": "shop_app",
+                "username": "reader",
+                "password": "reader-pw-1",
+                "mode": "query",
+                "sql": "SELECT COUNT(*) AS n FROM items",
+            }),
+        )
+        .expect("reader select");
+        assert_eq!(ro_read["rows"][0]["n"], "2");
+        assert!(
+            read::write(
+                &ctx,
+                &json!({
+                    "driver": "mysql",
+                    "address": address.to_string(),
+                    "port": port,
+                    "database": "shop_app",
+                    "username": "reader",
+                    "password": "reader-pw-1",
+                    "sql": "INSERT INTO items (name) VALUES ('nope')",
+                }),
+            )
+            .is_err()
+        );
+        // Replication user refused on MySQL.
+        let repl_err = user_create(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "username": "repl",
+                "password": "repl-pw",
+                "replication": true,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            repl_err.starts_with("database.driver_unsupported:"),
+            "{repl_err}"
+        );
+        eprintln!("[mysql] database_user.create (ro/rw/replication-refusal) ok");
+
+        // 5. database.destroy (strict) drops database, owner, and extra users.
+        let destroyed = destroy(
+            &ctx,
+            &json!({
+                "driver": "mysql",
+                "address": address.to_string(),
+                "port": port,
+                "root_password": root_pw,
+                "database": "shop_app",
+                "owner": "shop_app",
+                "users": [
+                    {"name": "reader", "replication": false},
+                    {"name": "writer", "replication": false},
+                ],
+                "attempt": ATTEMPT,
+                "strict": true,
+            }),
+        )
+        .expect("mysql database.destroy");
+        assert_eq!(destroyed["dropped"], true);
+        eprintln!("[mysql] database.destroy ok: {destroyed}");
+
+        // 6. database_server.destroy removes container.
+        let srv_del = server_destroy(&ctx, &json!({"driver": "mysql", "slug": slug}))
+            .expect("mysql server_destroy");
+        assert_eq!(srv_del["removed"], true);
+        eprintln!("[mysql] server_destroy ok: {srv_del}");
+    }
+
+    /// Real end-to-end proof against Orbit's pinned Valkey 8.1 image in a throwaway container on
+    /// Beast (deleted along with its temp data dir on exit):
+    /// `ORBIT_PROOF_ADDRESS=192.168.6.20 dev/cargo.sh test -p orbit-agent real_valkey_8_1_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore = "runs a throwaway Valkey 8.1 container on Docker"]
+    fn real_valkey_8_1_end_to_end() {
+        use super::super::roles::pins;
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let address: Ipv4Addr = std::env::var("ORBIT_PROOF_ADDRESS")
+            .unwrap_or_else(|_| "192.168.6.20".into())
+            .parse()
+            .expect("ORBIT_PROOF_ADDRESS");
+        let port: u16 = std::env::var("ORBIT_PROOF_VALKEY_PORT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(26399);
+        let id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let prefix = format!("omegaproof-vk-{id}");
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.prefix = prefix.clone();
+        let slug = "proof-vk";
+        let container = database::container(&ctx.roles, slug);
+        let data_dir = std::env::temp_dir().join(format!("{prefix}-data"));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let root_pw = "valkey-proof-root-0123456789abcdef";
+
+        struct Cleanup {
+            container: String,
+            data_dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = orbit_docker::container_ensure(&json!({
+                    "name": self.container, "state": "absent", "force": true, "timeout_seconds": 60,
+                }));
+                let _ = std::fs::remove_dir_all(&self.data_dir);
+            }
+        }
+        let _cleanup = Cleanup {
+            container: container.clone(),
+            data_dir: data_dir.clone(),
+        };
+
+        // 1. Start pinned Valkey 8.1 container with default_open=true (proving real default-user close).
+        let open_acl = valkey::render_acl(root_pw, true, &[]).unwrap();
+        assert!(valkey::publish_acl(&data_dir, &open_acl).unwrap());
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let bind_arg = format!("{}:/data", data_dir.display());
+        let port_arg = format!("{address}:{port}:6379");
+        let user_arg = format!("{uid}:{gid}");
+        process::run(
+            &[
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                &container,
+                "--user",
+                &user_arg,
+                "-w",
+                "/data",
+                "-v",
+                &bind_arg,
+                "-p",
+                &port_arg,
+                pins::VALKEY_IMAGE,
+                "valkey-server",
+                "--appendonly",
+                "yes",
+                "--dir",
+                "/data",
+                "--aclfile",
+                "/data/users.acl",
+            ],
+            b"",
+            &[],
+        )
+        .expect("start pinned valkey container");
+        let at = SocketAddr::from((address, port));
+        database::ready(Driver::Redis, at).expect("valkey ready");
+
+        let mut open_client = valkey::Client::connect(at).expect("open connect");
+        assert_eq!(open_client.command(&["PING"]).unwrap(), valkey::Resp::Pong);
+        let info = open_client.command(&["INFO", "server"]).unwrap();
+        let version = valkey::parse_server_version(info.as_str().unwrap()).unwrap();
+        assert!(version.starts_with("8.1."), "unexpected version: {version}");
+        assert!(!valkey::test_probe_requires_password(at).unwrap());
+        eprintln!(
+            "[valkey] server ready (default_open=true): container={container} version={version}"
+        );
+
+        // 2. Add scoped ACL user `app-cache` and reload live via ACL LOAD.
+        let app_pw = "app-cache-secret-pw-42";
+        let app_user = valkey::AclUser {
+            username: "app-cache".into(),
+            password: Zeroizing::new(app_pw.into()),
+            rules: "on ~app:* resetchannels -@all +@read +@write +ping -@admin -@dangerous -function -script".into(),
+        };
+        let acl_with_user =
+            valkey::render_acl(root_pw, true, std::slice::from_ref(&app_user)).unwrap();
+        assert!(
+            !acl_with_user.contains(app_pw),
+            "users.acl must never contain plaintext password"
+        );
+        assert!(valkey::publish_acl(&data_dir, &acl_with_user).unwrap());
+        assert_eq!(
+            open_client.command(&["ACL", "LOAD"]).unwrap(),
+            valkey::Resp::Ok
+        );
+        valkey::test_verify_live_users(
+            &mut open_client,
+            root_pw,
+            true,
+            std::slice::from_ref(&app_user),
+        )
+        .expect("verify live acl with user");
+
+        // Wrong password refused; valid ACL user accesses app:* and is denied other:* and CONFIG.
+        assert!(valkey::Client::authenticate(at, "app-cache", "wrong-pw").is_err());
+        let mut app_client =
+            valkey::Client::authenticate(at, "app-cache", app_pw).expect("app-cache auth");
+        assert_eq!(
+            app_client.command(&["SET", "app:k1", "hello"]).unwrap(),
+            valkey::Resp::Ok
+        );
+        assert_eq!(
+            app_client.command(&["GET", "app:k1"]).unwrap(),
+            valkey::Resp::Text("hello".into())
+        );
+        assert!(matches!(
+            app_client.command(&["SET", "other:k1", "nope"]).unwrap(),
+            valkey::Resp::Err(ref e) if e.contains("NOPERM")
+        ));
+        assert!(matches!(
+            app_client.command(&["CONFIG", "GET", "dir"]).unwrap(),
+            valkey::Resp::Err(ref e) if e.contains("NOPERM")
+        ));
+        eprintln!(
+            "[valkey] ACL user `app-cache` authenticated, allowed app:*, denied other:* and CONFIG"
+        );
+
+        // 3. Default-user close guard refuses while another default client is connected, then closes cleanly.
+        let bystander = valkey::Client::connect(at).expect("bystander default client");
+        let drain_err = valkey::test_require_drained(&mut open_client).unwrap_err();
+        assert!(
+            drain_err.starts_with("database.server_in_use:"),
+            "{drain_err}"
+        );
+        drop(bystander);
+        valkey::test_require_drained(&mut open_client).expect("drained once bystander left");
+
+        let closed_acl =
+            valkey::render_acl(root_pw, false, std::slice::from_ref(&app_user)).unwrap();
+        assert!(!closed_acl.contains(root_pw));
+        assert!(valkey::publish_acl(&data_dir, &closed_acl).unwrap());
+        assert_eq!(
+            open_client.command(&["ACL", "LOAD"]).unwrap(),
+            valkey::Resp::Ok
+        );
+        drop(open_client);
+
+        // Fresh unauthenticated PING now returns NOAUTH; wrong password refused; admin AUTH + PING ok.
+        assert!(valkey::test_probe_requires_password(at).unwrap());
+        assert!(valkey::Client::authenticate(at, "default", "wrong-root").is_err());
+        let mut admin_client =
+            valkey::Client::authenticate(at, "default", root_pw).expect("admin auth");
+        assert_eq!(admin_client.command(&["PING"]).unwrap(), valkey::Resp::Pong);
+        valkey::test_verify_live_users(
+            &mut admin_client,
+            root_pw,
+            false,
+            std::slice::from_ref(&app_user),
+        )
+        .expect("verify closed live acl");
+        // Scoped user still works after closing default user.
+        let mut app_client2 =
+            valkey::Client::authenticate(at, "app-cache", app_pw).expect("app-cache still works");
+        assert_eq!(
+            app_client2.command(&["GET", "app:k1"]).unwrap(),
+            valkey::Resp::Text("hello".into())
+        );
+        eprintln!(
+            "[valkey] default user closed: NOAUTH verified, admin AUTH verified, ACL user preserved"
+        );
+
+        // 4. Destroy ACL user `app-cache`.
+        let final_acl = valkey::render_acl(root_pw, false, &[]).unwrap();
+        assert!(valkey::publish_acl(&data_dir, &final_acl).unwrap());
+        assert_eq!(
+            admin_client.command(&["ACL", "LOAD"]).unwrap(),
+            valkey::Resp::Ok
+        );
+        assert_eq!(
+            admin_client
+                .command(&["ACL", "GETUSER", "app-cache"])
+                .unwrap(),
+            valkey::Resp::Nil
+        );
+        assert!(valkey::Client::authenticate(at, "app-cache", app_pw).is_err());
+        eprintln!("[valkey] ACL user `app-cache` destroyed and refused");
+
+        // 5. Destroy server container.
+        let srv_del = server_destroy(&ctx, &json!({"driver": "redis", "slug": slug}))
+            .expect("valkey server_destroy");
+        assert_eq!(srv_del["removed"], true);
+        eprintln!("[valkey] server_destroy ok: {srv_del}");
     }
 }

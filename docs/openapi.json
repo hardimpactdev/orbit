@@ -4236,7 +4236,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Lists registered managed PostgreSQL database servers ordered by slug with cursor pagination.",
+        "description": "Lists registered managed PostgreSQL, MySQL, and Valkey database servers ordered by slug with cursor pagination.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Limit"
@@ -4285,7 +4285,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database_server.create` Operation to register and verify the PostgreSQL 18 server on a `database` node.",
+        "description": "Starts a `database_server.create` Operation to register and verify a PostgreSQL 18, MySQL 8.4, or Valkey 8.1 server on a `database` node.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -4320,25 +4320,27 @@
                   "driver": {
                     "type": "string",
                     "enum": [
-                      "pgsql"
+                      "pgsql",
+                      "mysql",
+                      "redis"
                     ],
                     "default": "pgsql",
-                    "description": "Database server engine driver (`pgsql` only)."
+                    "description": "Database server engine driver (`pgsql`, `mysql`, or `redis` for Valkey)."
                   },
                   "tag": {
                     "type": "string",
                     "enum": [
-                      "18"
+                      "18",
+                      "8.4",
+                      "8.1"
                     ],
-                    "default": "18",
-                    "description": "PostgreSQL container image tag (`18` only)."
+                    "description": "Pinned engine image tag (`18` for `pgsql`, `8.4` for `mysql`, `8.1` for `redis`). Defaults to the engine's pinned tag."
                   },
                   "port": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 65535,
-                    "default": 5432,
-                    "description": "Optional TCP port matching the database role's published PostgreSQL port."
+                    "description": "Optional TCP port (defaults to `5432` for `pgsql`, `3306` for `mysql`, `6379` for `redis`)."
                   }
                 }
               }
@@ -4434,10 +4436,13 @@
         "tags": [
           "Databases"
         ],
-        "description": "Requires `{\"require_password\": true}`. Closing a passwordless default user applies only to Valkey servers; because the `database` role runs PostgreSQL only, every managed server returns `422 database.driver_unsupported`.",
+        "description": "Requires `{\"require_password\": true}`. Starts a `database_server.close` Operation (`202`) on an active Valkey (`redis`) server to close its passwordless default user. PostgreSQL (`pgsql`) and MySQL (`mysql`) servers return `422 database.driver_unsupported`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseServerSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -4461,14 +4466,44 @@
           }
         },
         "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database_server.close` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "description": "Conflict (`database.server_inactive`, `database.server_in_use`, `database.node_role_missing`, `database.node_offline`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "description": "`validation.failed` (including `details.require_password`) or `database.driver_unsupported`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4607,7 +4642,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.create` Operation (`202`) to create a managed PostgreSQL database and scoped owner login on an active database server.",
+        "description": "Starts a `database.create` Operation (`202`) to create a managed PostgreSQL or MySQL database and owner login, or a scoped Valkey ACL user, on an active database server.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -4637,7 +4672,7 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 63,
-                    "description": "Slug of an active PostgreSQL database server.",
+                    "description": "Slug of an active PostgreSQL, MySQL, or Valkey database server.",
                     "example": "app-postgres"
                   },
                   "locale": {
@@ -4646,7 +4681,42 @@
                       "C",
                       "C.UTF-8"
                     ],
-                    "description": "Optional PostgreSQL builtin locale (`C` or `C.UTF-8`)."
+                    "description": "Optional PostgreSQL builtin locale (`C` or `C.UTF-8`). Refused on `mysql` and `redis`."
+                  },
+                  "patterns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Required for Valkey (`redis`) servers. Key patterns granted to the ACL user."
+                  },
+                  "allow": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    },
+                    "description": "Required for Valkey (`redis`) servers. Allowed ACL categories (excluding `@all` and `@scripting`) or commands."
+                  },
+                  "database": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 999
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Optional for Valkey (`redis`) servers. Logical Valkey database index (`0` to `999`, default `0`)."
                   },
                   "instance_id": {
                     "type": "integer",
@@ -4765,7 +4835,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database.destroy` Operation (`202`) to drop a managed PostgreSQL database and its logins. Refused while attached to or owned by any Instance.",
+        "description": "Starts a `database.destroy` Operation (`202`) to drop a managed PostgreSQL or MySQL database and its logins, or remove a Valkey ACL user. Refused while attached to or owned by any Instance.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -4927,7 +4997,7 @@
         "tags": [
           "Databases"
         ],
-        "description": "Starts a `database_user.create` Operation to create or update a scoped login on a managed PostgreSQL database.",
+        "description": "Starts a `database_user.create` Operation to create or update a scoped login on a managed PostgreSQL or MySQL database. Valkey (`redis`) connections return `422 database.driver_unsupported`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -7945,11 +8015,11 @@
     "/api/v1/database-connections/{database_connection}/import": {
       "post": {
         "operationId": "database-import",
-        "summary": "Import a PostgreSQL dump",
+        "summary": "Import a SQL dump",
         "tags": [
           "Databases"
         ],
-        "description": "Streams a plain or gzipped PostgreSQL `pg_dump` body (1 byte to 4 GiB, up to 1 hour upload timeout) into the `<prefix>-database-dumps` JetStream object store with its SHA-256, starts a `database.import` Operation, and deletes the object when the load ends.",
+        "description": "Streams a plain or gzipped PostgreSQL or MySQL dump body (1 byte to 4 GiB, up to 1 hour upload timeout) into the `<prefix>-database-dumps` JetStream object store with its SHA-256, starts a `database.import` Operation, and deletes the object when the load ends.",
         "parameters": [
           {
             "$ref": "#/components/parameters/DatabaseConnectionSlug"
@@ -14323,6 +14393,7 @@
           "status",
           "address",
           "bridge_address",
+          "default_open",
           "databases_count",
           "created_at",
           "updated_at"
@@ -14339,9 +14410,11 @@
           "driver": {
             "type": "string",
             "enum": [
-              "pgsql"
+              "pgsql",
+              "mysql",
+              "redis"
             ],
-            "description": "Server engine driver (`pgsql`)."
+            "description": "Server engine driver (`pgsql`, `mysql`, or `redis` for Valkey)."
           },
           "node": {
             "type": "string",
@@ -14349,11 +14422,11 @@
           },
           "tag": {
             "type": "string",
-            "description": "Container image tag (`18`)."
+            "description": "Pinned container image tag (`18`, `8.4`, or `8.1`)."
           },
           "port": {
             "type": "integer",
-            "description": "Published PostgreSQL TCP port."
+            "description": "Published TCP port."
           },
           "status": {
             "type": "string",
@@ -14364,6 +14437,10 @@
               "failed"
             ],
             "description": "Server lifecycle status."
+          },
+          "default_open": {
+            "type": "boolean",
+            "description": "True while a Valkey server's `default` user accepts passwordless connections."
           },
           "databases_count": {
             "type": "integer",
@@ -14422,9 +14499,11 @@
           "driver": {
             "type": "string",
             "enum": [
-              "pgsql"
+              "pgsql",
+              "mysql",
+              "redis"
             ],
-            "description": "Database driver (`pgsql`)."
+            "description": "Database driver (`pgsql`, `mysql`, or `redis`)."
           },
           "server_id": {
             "type": "integer",
@@ -14439,7 +14518,7 @@
           },
           "database": {
             "type": "string",
-            "description": "PostgreSQL database name."
+            "description": "Database name (or Valkey logical DB index)."
           },
           "locale": {
             "type": [
@@ -14450,7 +14529,11 @@
           },
           "username": {
             "type": "string",
-            "description": "Scoped owner login username."
+            "description": "Scoped owner login username (or Valkey ACL username)."
+          },
+          "acl_rules": {
+            "type": "string",
+            "description": "Rendered Valkey ACL rule string (present only on `redis` connections)."
           },
           "status": {
             "type": "string",

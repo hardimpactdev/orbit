@@ -233,6 +233,7 @@ mod tests {
                 locale: None,
                 username: "shop",
                 password: PLAIN[0],
+                acl_rules: None,
             },
             Utc::now(),
         )

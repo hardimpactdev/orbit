@@ -1,0 +1,575 @@
+//! MySQL 8.4 actions over sqlx: admin login and version check, attempt-tagged database and owner
+//! creation, and scoped user creation with exact grants and attestation.
+//!
+//! Ported from Orbit's `apps/agent/crates/host/src/{sql_create,sql_user,mysql}.rs` on
+//! `feat/gateway-rust-migration`.
+
+use sqlx::mysql::MySqlConnection;
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _};
+use zeroize::Zeroizing;
+
+use super::{UserSpec, session};
+
+/// Silences server-side query logging and ensures standard backslash escaping before issuing
+/// credential DDL (from Orbit's `sql_user.rs`).
+const MY_QUIET: &str = "SET SESSION sql_log_off = 1; SET SESSION long_query_time = 31536000; \
+    SET SESSION sql_mode = REPLACE(REPLACE(@@sql_mode, ',NO_BACKSLASH_ESCAPES', ''), 'NO_BACKSLASH_ESCAPES', '')";
+
+/// Escapes MySQL database-grant wildcards so `_` and `%` match only themselves when
+/// `partial_revokes` is `OFF` (Orbit's `mysql.rs::escape_grant_database`).
+pub fn escape_grant_database(database: &str) -> String {
+    let mut escaped = String::with_capacity(database.len());
+    for ch in database.chars() {
+        if matches!(ch, '_' | '%') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// One MySQL string literal under the default SQL mode: backslash and single quote are escaped
+/// (Orbit's `sql_create.rs::mysql_literal`).
+pub fn literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Names MySQL keeps for itself as owner logins (Orbit's `sql_create.rs::reserved`).
+pub fn reserved_owner(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mysql") || matches!(lower.as_str(), "root" | "public")
+}
+
+/// Names MySQL keeps for itself as extra database users (Orbit's `sql_user.rs`).
+pub fn reserved_user(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("mysql")
+        || matches!(
+            lower.as_str(),
+            "root" | "mysql" | "sys" | "public" | "mariadb"
+        )
+}
+
+/// Databases MySQL keeps for itself (Orbit's `sql_create.rs::system_database`).
+pub fn system_database(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mysql" | "sys" | "information_schema" | "performance_schema"
+    )
+}
+
+async fn exec(conn: &mut MySqlConnection, sql: String) -> Result<(), String> {
+    sqlx::raw_sql(AssertSqlSafe(sql))
+        .execute(conn)
+        .await
+        .map(drop)
+        .map_err(|_| "database.query_failed: the MySQL statement failed".to_owned())
+}
+
+async fn quiet(conn: &mut MySqlConnection) -> Result<(), String> {
+    sqlx::raw_sql(MY_QUIET)
+        .execute(conn)
+        .await
+        .map(drop)
+        .map_err(|_| "database.query_failed: failed to prepare quiet MySQL session".to_owned())
+}
+
+/// Whether MySQL holds any account of `name` at a host other than `%`.
+pub async fn user_elsewhere(conn: &mut MySqlConnection, name: &str) -> Result<bool, String> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM mysql.user WHERE User = ? AND Host <> '%'")
+            .bind(name)
+            .fetch_one(conn)
+            .await
+            .map_err(|_| "database.query_failed: failed to inspect MySQL user hosts".to_owned())?;
+    Ok(count != 0)
+}
+
+/// Whether `owner@%` holds `Create_priv` and `Drop_priv` on `database` (`mysql.db`).
+pub async fn database_granted(
+    conn: &mut MySqlConnection,
+    owner: &str,
+    database: &str,
+) -> Result<bool, String> {
+    let escaped = escape_grant_database(database);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mysql.db \
+         WHERE User = ? AND Host = '%' AND Db = ? AND Create_priv = 'Y' AND Drop_priv = 'Y'",
+    )
+    .bind(owner)
+    .bind(&escaped)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| "database.query_failed: failed to inspect MySQL database grants".to_owned())?;
+    Ok(count == 1)
+}
+
+/// Whether `database` exists in `information_schema.SCHEMATA`.
+pub async fn schema_exists(conn: &mut MySqlConnection, database: &str) -> Result<bool, String> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?",
+    )
+    .bind(database)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| "database.query_failed: failed to read MySQL schemas".to_owned())?;
+    Ok(count > 0)
+}
+
+struct OwnerRow {
+    tag: Option<String>,
+    open: bool,
+    credential: bool,
+    plain: bool,
+}
+
+async fn read_owner(conn: &mut MySqlConnection, owner: &str) -> Result<Option<OwnerRow>, String> {
+    let row: Option<(Option<String>, i64, i64, i64)> = sqlx::query_as(
+        "SELECT JSON_UNQUOTE(JSON_EXTRACT(a.ATTRIBUTE, '$.attempt')) AS tag, \
+                CAST(u.account_locked = 'N' AS SIGNED) AS open, \
+                CAST(u.authentication_string <> '' AS SIGNED) AS credential, \
+                CAST(u.Super_priv = 'N' AND u.Create_user_priv = 'N' AND u.Grant_priv = 'N' AND u.Repl_slave_priv = 'N' AS SIGNED) AS plain \
+         FROM mysql.user u \
+         LEFT JOIN information_schema.USER_ATTRIBUTES a \
+           ON BINARY a.USER = BINARY u.User AND a.HOST = u.Host \
+         WHERE u.User = ? AND u.Host = '%'",
+    )
+    .bind(owner)
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| "database.query_failed: failed to read MySQL owner account".to_owned())?;
+    Ok(row.map(|(tag, open, credential, plain)| OwnerRow {
+        tag,
+        open: open == 1,
+        credential: credential == 1,
+        plain: plain == 1,
+    }))
+}
+
+/// Account starts locked with its attempt attribute; opens only after its credential reads back.
+pub fn create_user_sql(owner: &str, attempt: &str, password: &str) -> String {
+    format!(
+        "CREATE USER '{owner}'@'%' IDENTIFIED BY {} ACCOUNT LOCK ATTRIBUTE '{{\"attempt\":\"{attempt}\"}}'",
+        literal(password)
+    )
+}
+
+pub fn alter_locked_sql(owner: &str, password: &str) -> String {
+    format!(
+        "ALTER USER '{owner}'@'%' IDENTIFIED BY {} ACCOUNT LOCK",
+        literal(password)
+    )
+}
+
+pub fn grant_owner_sql(owner: &str, database: &str) -> String {
+    let target = escape_grant_database(database);
+    format!("GRANT ALL PRIVILEGES ON `{target}`.* TO '{owner}'@'%'")
+}
+
+/// Proves that the MySQL server refuses a wrong root password, accepts the admin password over
+/// TLS, and reports the expected release prefix (`tag.`).
+pub async fn check_admin_login(admin: &session::Admin) -> Result<(), String> {
+    let probe = session::probe_password()?;
+    if probe.as_str() == admin.password() {
+        return Err("database.server_login_failed: probe matched admin password".into());
+    }
+    let bad = session::my_options(admin.address, admin.port, "root", &probe, "mysql");
+    match bad.connect().await {
+        Ok(conn) => {
+            let _ = conn.close().await;
+            return Err("database.server_login_failed: server accepted a wrong password".into());
+        }
+        Err(err) if !session::auth_refused(&err) => {
+            return Err("database.server_login_failed: admin login probe failed".into());
+        }
+        Err(_) => {}
+    }
+    let mut conn = admin
+        .my_connect("mysql")
+        .await
+        .map_err(|e| format!("database.server_login_failed: {e}"))?;
+    let who: Result<(String, Option<String>), _> =
+        sqlx::query_as("SELECT CAST(CURRENT_USER() AS CHAR), CAST(DATABASE() AS CHAR)")
+            .fetch_one(&mut conn)
+            .await;
+    let _ = conn.close().await;
+    let (user, db) =
+        who.map_err(|_| "database.server_login_failed: admin identity query failed".to_owned())?;
+    let name = user.split_once('@').map_or("", |(n, _)| n);
+    if name != "root" || db.as_deref() != Some("mysql") {
+        return Err("database.server_login_failed: admin identity mismatch".into());
+    }
+    Ok(())
+}
+
+/// Reads `SELECT VERSION()` from the MySQL server over the admin session.
+pub async fn server_version(admin: &session::Admin) -> Result<String, String> {
+    let mut conn = admin.my_connect("mysql").await?;
+    let version: Result<String, _> = sqlx::query_scalar("SELECT CAST(VERSION() AS CHAR)")
+        .fetch_one(&mut conn)
+        .await;
+    let _ = conn.close().await;
+    version.map_err(|_| "database.query_failed: reading MySQL version failed".to_owned())
+}
+
+/// Creates an attempt-tagged MySQL owner account and its database, grants `ALL PRIVILEGES` on the
+/// escaped database pattern, and verifies TCP owner login (including wrong-password refusal).
+pub async fn create_async(
+    admin: &session::Admin,
+    database: &str,
+    user: &str,
+    password: &str,
+    attempt: &str,
+) -> Result<(), String> {
+    let mut conn = admin.my_connect("mysql").await?;
+    let work = async {
+        quiet(&mut conn).await?;
+        if user_elsewhere(&mut conn, user).await? {
+            return Err(super::create_conflict(database, user));
+        }
+        match read_owner(&mut conn, user).await? {
+            None => exec(&mut conn, create_user_sql(user, attempt, password)).await?,
+            Some(found) if found.tag.as_deref() == Some(attempt) && found.plain => {
+                if !(found.open && found.credential) {
+                    exec(&mut conn, alter_locked_sql(user, password)).await?;
+                }
+            }
+            Some(_) => return Err(super::create_conflict(database, user)),
+        }
+        let locked = read_owner(&mut conn, user).await?;
+        if !locked.is_some_and(|a| a.credential && a.plain && a.tag.as_deref() == Some(attempt)) {
+            return Err("database.query_failed: MySQL owner credential did not install".into());
+        }
+        exec(&mut conn, format!("ALTER USER '{user}'@'%' ACCOUNT UNLOCK")).await?;
+
+        if schema_exists(&mut conn, database).await?
+            && !database_granted(&mut conn, user, database).await?
+        {
+            return Err(super::create_conflict(database, user));
+        }
+        exec(&mut conn, grant_owner_sql(user, database)).await?;
+        exec(
+            &mut conn,
+            format!("CREATE DATABASE IF NOT EXISTS `{database}`"),
+        )
+        .await?;
+        if !schema_exists(&mut conn, database).await?
+            || !database_granted(&mut conn, user, database).await?
+        {
+            return Err(
+                "database.query_failed: MySQL database or owner grant did not apply".into(),
+            );
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let _ = conn.close().await;
+    work?;
+
+    // Prove wrong password is refused and owner logs in over TCP with its credential.
+    let probe = session::probe_password()?;
+    if probe.as_str() == password {
+        return Err("database.owner_login_failed: probe matched owner password".into());
+    }
+    match session::my_options(admin.address, admin.port, user, &probe, database)
+        .connect()
+        .await
+    {
+        Ok(c) => {
+            let _ = c.close().await;
+            return Err("database.owner_login_failed: server accepted a wrong password".into());
+        }
+        Err(err) if !session::auth_refused(&err) => {
+            return Err("database.owner_login_failed: owner login probe failed".into());
+        }
+        Err(_) => {}
+    }
+    let owner_opts = session::my_options(admin.address, admin.port, user, password, database);
+    let mut owner_conn = session::my_connect(&owner_opts).await?;
+    let who: Result<(String, Option<String>), _> =
+        sqlx::query_as("SELECT CAST(CURRENT_USER() AS CHAR), CAST(DATABASE() AS CHAR)")
+            .fetch_one(&mut owner_conn)
+            .await;
+    let _ = owner_conn.close().await;
+    let (found_user, found_db) =
+        who.map_err(|_| "database.owner_login_failed: owner identity query failed".to_owned())?;
+    if found_user != format!("{user}@%") || found_db.as_deref() != Some(database) {
+        return Err(format!(
+            "database.owner_login_failed: login check answered {found_user:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Applies exact read-only (`SELECT`) or read-write (`ALL PRIVILEGES`) grants for one MySQL user
+/// on `database` (Orbit's `sql_user.rs::my_grants`).
+async fn apply_grants(
+    conn: &mut MySqlConnection,
+    database: &str,
+    user: &str,
+    read_only: bool,
+) -> Result<(), String> {
+    let escaped = escape_grant_database(database);
+    let account = format!("'{user}'@'%'");
+    // Ensure a mysql.db grant row exists so REVOKE ALL PRIVILEGES succeeds cleanly.
+    exec(conn, format!("GRANT SELECT ON `{escaped}`.* TO {account}")).await?;
+    exec(
+        conn,
+        format!("REVOKE ALL PRIVILEGES ON `{escaped}`.* FROM {account}"),
+    )
+    .await?;
+    let privilege = if read_only {
+        "SELECT"
+    } else {
+        "ALL PRIVILEGES"
+    };
+    exec(
+        conn,
+        format!("GRANT {privilege} ON `{escaped}`.* TO {account}"),
+    )
+    .await
+}
+
+/// Creates or updates a scoped MySQL user login, checks ownership against foreign accounts,
+/// applies exact grants, and attests login and `SHOW GRANTS` over TCP.
+pub async fn user_create_async(
+    admin: &session::Admin,
+    spec: &UserSpec<'_>,
+    password: &str,
+) -> Result<(), String> {
+    if spec.replication {
+        return Err(
+            "database.driver_unsupported: Replication users require a PostgreSQL Database server."
+                .into(),
+        );
+    }
+    let user = spec.user;
+    let account = format!("'{user}'@'%'");
+    let mut conn = admin.my_connect("mysql").await?;
+
+    let ensure = async {
+        quiet(&mut conn).await?;
+        if user_elsewhere(&mut conn, user).await? {
+            return Err(format!(
+                "database.name_conflict: the server already holds a login named {user}"
+            ));
+        }
+        let existing: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT plugin, CAST(account_locked = 'N' AS SIGNED), \
+                    CAST(Super_priv = 'N' AND Create_user_priv = 'N' AND Grant_priv = 'N' AND Repl_slave_priv = 'N' AS SIGNED) \
+             FROM mysql.user WHERE User = ? AND Host = '%'",
+        )
+        .bind(user)
+        .fetch_optional(&mut conn)
+        .await
+        .map_err(|_| "database.query_failed: failed to inspect MySQL user".to_owned())?;
+
+        let rollback: Option<(String, Zeroizing<String>)> = if let Some((plugin, open, plain)) =
+            &existing
+        {
+            if *plain != 1
+                || !matches!(
+                    plugin.as_str(),
+                    "caching_sha2_password" | "mysql_native_password" | "sha256_password"
+                )
+            {
+                return Err(format!(
+                    "database.name_conflict: the server already holds a login named {user}"
+                ));
+            }
+            if !spec.known {
+                // Allow a retry of an unrecorded user create only when the exact password logs in
+                // to this database (mirroring PostgreSQL's SCRAM verifier match).
+                let probe_opts =
+                    session::my_options(admin.address, admin.port, user, password, spec.database);
+                match probe_opts.connect().await {
+                    Ok(c) => {
+                        let _ = c.close().await;
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "database.name_conflict: the server already holds a login named {user}"
+                        ));
+                    }
+                }
+            }
+            let stored: Option<String> = if spec.known {
+                let auth: String = sqlx::query_scalar(
+                    "SELECT CAST(authentication_string AS CHAR) FROM mysql.user WHERE User = ? AND Host = '%'",
+                )
+                .bind(user)
+                .fetch_one(&mut conn)
+                .await
+                .map_err(|_| "database.query_failed: failed to read stored credential".to_owned())?;
+                Some(auth)
+            } else {
+                None
+            };
+            exec(
+                &mut conn,
+                format!(
+                    "ALTER USER {account} IDENTIFIED WITH {plugin} BY {}",
+                    literal(password)
+                ),
+            )
+            .await?;
+            if *open == 0 {
+                exec(&mut conn, format!("ALTER USER {account} ACCOUNT UNLOCK")).await?;
+            }
+            stored.map(|auth| (plugin.clone(), Zeroizing::new(auth)))
+        } else {
+            exec(
+                &mut conn,
+                format!("CREATE USER {account} IDENTIFIED BY {} ACCOUNT LOCK", literal(password)),
+            )
+            .await?;
+            None
+        };
+
+        let finish = async {
+            apply_grants(&mut conn, spec.database, user, spec.effective_read_only()).await?;
+            if existing.is_none() {
+                exec(&mut conn, format!("ALTER USER {account} ACCOUNT UNLOCK")).await?;
+            }
+            attest_user(admin, spec, password).await
+        }
+        .await;
+
+        if let Err(err) = finish {
+            if let Some((plugin, prior_auth)) = rollback {
+                let _ = exec(
+                    &mut conn,
+                    format!(
+                        "ALTER USER {account} IDENTIFIED WITH {plugin} AS {}",
+                        literal(&prior_auth)
+                    ),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    let _ = conn.close().await;
+    ensure
+}
+
+async fn attest_user(
+    admin: &session::Admin,
+    spec: &UserSpec<'_>,
+    password: &str,
+) -> Result<(), String> {
+    let fail = || {
+        format!(
+            "database.user_login_failed: login or grants check for {} failed",
+            spec.user
+        )
+    };
+    let probe = session::probe_password()?;
+    if probe.as_str() == password {
+        return Err(fail());
+    }
+    match session::my_options(admin.address, admin.port, spec.user, &probe, spec.database)
+        .connect()
+        .await
+    {
+        Err(err) if session::auth_refused(&err) => {}
+        Ok(c) => {
+            let _ = c.close().await;
+            return Err(fail());
+        }
+        Err(_) => return Err(fail()),
+    }
+    let opts = session::my_options(
+        admin.address,
+        admin.port,
+        spec.user,
+        password,
+        spec.database,
+    );
+    let mut user_conn = session::my_connect(&opts).await.map_err(|_| fail())?;
+    let check = async {
+        let identity: (String, Option<String>) =
+            sqlx::query_as("SELECT CAST(CURRENT_USER() AS CHAR), CAST(DATABASE() AS CHAR)")
+                .fetch_one(&mut user_conn)
+                .await
+                .map_err(|_| fail())?;
+        let grants: Vec<String> = sqlx::query_scalar("SHOW GRANTS")
+            .fetch_all(&mut user_conn)
+            .await
+            .map_err(|_| fail())?;
+        let account = format!("`{}`@`%`", spec.user);
+        let expected = if spec.effective_read_only() {
+            "SELECT"
+        } else {
+            "ALL PRIVILEGES"
+        };
+        let escaped = escape_grant_database(spec.database);
+        let ok = identity == (format!("{}@%", spec.user), Some(spec.database.to_owned()))
+            && grants.len() == 2
+            && grants.contains(&format!("GRANT USAGE ON *.* TO {account}"))
+            && grants.contains(&format!("GRANT {expected} ON `{escaped}`.* TO {account}"));
+        if ok { Ok(()) } else { Err(fail()) }
+    }
+    .await;
+    let _ = user_conn.close().await;
+    check
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_database_escapes_wildcards_only() {
+        assert_eq!(escape_grant_database("shop_dev"), r"shop\_dev");
+        assert_eq!(escape_grant_database("a_b%c"), r"a\_b\%c");
+        assert_eq!(escape_grant_database("plain"), "plain");
+    }
+
+    #[test]
+    fn literal_escapes_quotes_and_backslashes() {
+        assert_eq!(literal("plain"), "'plain'");
+        assert_eq!(literal(r"a'b\c"), r"'a''b\\c'");
+    }
+
+    #[test]
+    fn create_and_grant_sql_follow_orbit() {
+        let attempt = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            create_user_sql("shop", attempt, "p'w"),
+            "CREATE USER 'shop'@'%' IDENTIFIED BY 'p''w' ACCOUNT LOCK ATTRIBUTE '{\"attempt\":\"0123456789abcdef0123456789abcdef\"}'"
+        );
+        assert_eq!(
+            grant_owner_sql("shop_dev", "shop_dev"),
+            r"GRANT ALL PRIVILEGES ON `shop\_dev`.* TO 'shop_dev'@'%'"
+        );
+    }
+
+    #[test]
+    fn reserved_and_system_names_match_orbit() {
+        assert!(reserved_owner("root"));
+        assert!(reserved_owner("mysql.sys"));
+        assert!(reserved_owner("public"));
+        assert!(!reserved_owner("shop"));
+        assert!(reserved_user("mariadb"));
+        assert!(reserved_user("sys"));
+        assert!(system_database("information_schema"));
+        assert!(system_database("performance_schema"));
+        assert!(system_database("mysql"));
+        assert!(system_database("sys"));
+        assert!(!system_database("shop"));
+    }
+}

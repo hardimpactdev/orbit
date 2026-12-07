@@ -159,7 +159,7 @@ fn blockers_cover_sessions_replication_subscriptions_and_outside_dependencies() 
 fn the_plan_is_checked() {
     let ok = json!({"database": "shop", "owner": "shop", "users": [{"name": "reader", "replication": false}],
         "attempt": ATTEMPT, "strict": true});
-    let p = Plan::from_params(&ok).unwrap();
+    let p = Plan::from_params(Driver::Pgsql, &ok).unwrap();
     assert_eq!(p.users, [("reader", false)]);
     assert!(p.strict);
     for (key, bad, err) in [
@@ -183,7 +183,11 @@ fn the_plan_is_checked() {
     ] {
         let mut params = ok.clone();
         params[key] = bad;
-        assert_eq!(Plan::from_params(&params).unwrap_err(), err, "{key}");
+        assert_eq!(
+            Plan::from_params(Driver::Pgsql, &params).unwrap_err(),
+            err,
+            "{key}"
+        );
     }
 }
 
@@ -446,7 +450,7 @@ mod pg {
 
     /// A sqlx client holding an open session in `database` until terminated.
     fn hold_session(t: &pg_test::Target, database: &str) -> JoinHandle<()> {
-        let options = t.admin().options(&t.ctx, database, None);
+        let options = t.admin().pg_options(database, None);
         let handle = std::thread::spawn(move || {
             let _ = session::block_on(async {
                 if let Ok(mut conn) = sqlx::ConnectOptions::connect(&options).await {
@@ -488,7 +492,7 @@ mod pg {
         let attempt = attempt();
         created_with_orders(&t, name, &attempt);
         let params = destroy_params(&t, name, &attempt, true);
-        let plan = Plan::from_params(&params).unwrap();
+        let plan = Plan::from_params(Driver::Pgsql, &params).unwrap();
         let admin = t.admin();
         let removal = prepare(&t.ctx, &admin, &plan).unwrap();
         removal.check(&t.ctx, &admin).unwrap();

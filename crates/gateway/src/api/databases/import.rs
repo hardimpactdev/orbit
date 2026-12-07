@@ -218,11 +218,14 @@ pub(super) async fn import(
 ) -> ApiResult<Response> {
     let d = find(&slug).await?;
     let server = settled(&state, &d).await?;
-    if d.status != "active" || server.status != "active" {
+    if !matches!(d.driver.as_str(), "pgsql" | "mysql")
+        || d.status != "active"
+        || server.status != "active"
+    {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "database.import_unsupported",
-            "The connection is not a PostgreSQL database on an active Database server.",
+            "The connection is not a PostgreSQL or MySQL database on an active Database server.",
         ));
     }
     let mut params = super::sql::login(&d, &server)?;
@@ -490,6 +493,44 @@ mod tests {
             "{}",
             res.text()
         );
+        assert!(res.text().contains("database.import_unsupported"));
+
+        // A Valkey connection refuses SQL imports with database.import_unsupported.
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+        let vk_id = ddb::insert_database(
+            &ddb::NewDatabase {
+                slug: "cache",
+                driver: "redis",
+                server_id: vk_server,
+                database: "0",
+                locale: None,
+                username: "cache",
+                password: "vk-secret",
+                acl_rules: Some(
+                    "on ~app:* resetchannels -@all +@read -@admin -@dangerous -function -script",
+                ),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        ddb::set_database_status(vk_id, "active", Utc::now())
+            .await
+            .unwrap();
+        let res = s
+            .app
+            .request(Method::POST, "/api/v1/database-connections/cache/import")
+            .token("t")
+            .body(b"SELECT 1;".as_slice())
+            .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(res.text().contains("database.import_unsupported"));
     }
 }
