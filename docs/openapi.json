@@ -4933,7 +4933,7 @@
         "tags": [
           "MCP"
         ],
-        "description": "Streamable-HTTP JSON-RPC 2.0 endpoint exposing the Gateway's HTTP API operations as `<family>-<verb>` MCP tools.",
+        "description": "Stateless JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) behind the bearer token. Lists core extension switch tools and enabled extensions' tools; disabled extensions' tools are omitted from `tools/list` and return an MCP tool error (`isError: true`, status `409`, `extension.disabled`) when called directly.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4946,7 +4946,7 @@
         },
         "responses": {
           "200": {
-            "description": "JSON-RPC 2.0 response (`tools/list` catalog or `tools/call` tool result).",
+            "description": "JSON-RPC 2.0 response (`initialize`, `tools/list` catalog, or `tools/call` tool result including `isError: true` tool-level refusals such as `409 extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4955,8 +4955,11 @@
               }
             }
           },
+          "202": {
+            "description": "Notification accepted (request had no `id` or `id: null`). Empty body."
+          },
           "400": {
-            "description": "JSON-RPC error such as `-32602` when a tool name is unknown.",
+            "description": "JSON-RPC error: `-32700` for invalid JSON or `-32602` when a tool name is unknown.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4967,6 +4970,26 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "JSON-RPC error `-32601` for an unknown method.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "JSON-RPC error `-32603` on an internal database error while reading the tool catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpJsonRpcResponse"
+                }
+              }
+            }
           }
         }
       }

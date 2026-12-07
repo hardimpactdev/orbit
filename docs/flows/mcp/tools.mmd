@@ -4,43 +4,49 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=control tone=blue
+  %% lane D icon=database pill=records tone=purple
   %% lane H icon=server pill=handlers tone=amber
   participant C as HTTP / MCP<br/>MCP client
   participant G as Gateway<br/>orbit-gateway /mcp
-  participant H as API handlers<br/>route table
-  C->>G: JSON-RPC request<br/>POST /mcp
+  participant D as Database<br/>extension_switches
+  participant H as Tool handlers<br/>core · extensions
+  C->>G: JSON-RPC 2.0 request<br/>POST /mcp
   %%> Request:
-  %%> - sends a JSON-RPC 2.0 request (`initialize`, `tools/list`, or `tools/call`) with a bearer token in `Authorization`
-  %%> Transport:
-  %%> - streamable HTTP on `POST /mcp` only; no `GET` event stream
-  Note over G: Check bearer token<br/>Authorization header
-  %%> Validation:
-  %%> - verifies the bearer token before reading the catalog or dispatching any tool
-  alt token missing or invalid
-    G--xC: 401 unauthorized
-    %%> Result:
-    %%> - returns HTTP `401` with the standard `unauthorized` error envelope
+  %%> - `initialize`, `tools/list`, `tools/call`, or a notification (no `id` -> `202 Accepted`)
+  %%> - requires `Authorization: Bearer <token>` (`401 unauthorized`)
+  Note over G: Check bearer token & JSON<br/>401 · 400 -32700 · 202
+  %%> Checks:
+  %%> - invalid bearer token -> `401 unauthorized`
+  %%> - invalid JSON -> `400` JSON-RPC `-32700`
+  %%> - notification (missing or null `id`) -> `202 Accepted` with no body
+  alt method is initialize
+    G-->>C: 200 JSON-RPC result<br/>protocolVersion · capabilities
+    %%> Returns:
+    %%> - negotiated protocol version (`2025-11-25`, `2025-06-18`, or `2025-03-26`), `tools.listChanged: false`, and `serverInfo`
   else method is tools/list
-    G->>H: Read tool catalog<br/>route table
+    G->>D: Read enabled extensions<br/>extension_switches
+    D-->>G: Enabled slugs
+    Note over G: Filter catalog<br/>omit disabled extensions
     %%> What it does:
-    %%> - builds the tool list from the Gateway's HTTP API route table as `<family>-<verb>` tools
-    %%> - flattens path, query, header, and body parameters into each tool's input schema and marks `GET` as read-only and `DELETE` as destructive
-    H-->>G: Tool definitions<br/>schemas · annotations
-    %%> Returns:
-    %%> - the complete list of public API tools with `tools.listChanged: false`
+    %%> - keeps core tools (`extension-list`, `extension-enable`, `extension-disable`) and tools of enabled extensions
+    %%> - hides tools of disabled extensions from `tools/list`
     G-->>C: 200 JSON-RPC result<br/>tools[]
-    %%> Result:
-    %%> - returns every available tool name, description, input schema, and read-only/destructive hints
   else method is tools/call
-    G->>H: Dispatch matching handler<br/>flattened arguments
-    %%> What it does:
-    %%> - maps the tool name to its API handler and runs the same validation, redaction, and Activity recording as `/api/v1`
-    %%> - unknown tool names are rejected with HTTP `400` JSON-RPC `-32602`
-    H-->>G: API response or error<br/>2xx · 4xx · 5xx
-    %%> Returns:
-    %%> - returns the JSON payload (including `202` Operation handles with `poll_after_seconds`) or an API error envelope
-    G-->>C: 200 MCP tool result<br/>content · isError
-    %%> Result:
-    %%> - returns the API JSON as text content on success
-    %%> - returns `isError: true` with the HTTP status and error envelope when the handler refuses or fails
+    Note over G: Look up tool in catalog<br/>core · extension tools
+    alt unknown tool name
+      G--xC: 400 JSON-RPC -32602<br/>Tool not found
+    else extension tool whose switch is off
+      G->>D: Check extension switch<br/>is_enabled(slug)
+      D-->>G: false
+      G-->>C: 200 MCP tool error<br/>isError: true · 409 extension.disabled
+    else core tool or enabled extension tool
+      G->>H: Run tool handler<br/>arguments
+      H-->>G: JSON payload or refusal
+      G-->>C: 200 MCP tool result<br/>content · isError
+      %%> Result:
+      %%> - success: `isError: false` with API JSON (`{"data": ...}`) as text
+      %%> - refusal: `isError: true` with `{"status", "error": {...}}` as text
+    end
+  else unknown method
+    G--xC: 404 JSON-RPC -32601<br/>Method not found
   end
