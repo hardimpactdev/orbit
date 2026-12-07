@@ -11,6 +11,10 @@ description: "Show Gateway version, uptime, NATS state, database health, and nod
 - **Execution**: Reads Gateway state directly from memory and SQLite. Makes no node contact and starts no Operation.
 - **Response**: Returns `version`, `started_at`, `uptime_secs`, `nats_connected`, `database_ok`, and `nodes` (`total` and `online`, where `online` counts nodes with a heartbeat within the 15-second liveness window). If the SQLite query fails, `database_ok` is `false` and `nodes` is `null`.
 
+## Flow
+
+<div className="flow-at" data-chart="gateway/status"></div>
+
 ## Error codes
 
 | Status | Code | Meaning |
