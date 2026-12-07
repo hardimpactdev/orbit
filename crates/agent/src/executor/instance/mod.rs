@@ -51,6 +51,7 @@ pub use environment::sync_environment;
 pub use machine::{setup, source_read};
 pub use release::{capacity_read, release_environment, release_read, rollback};
 pub use source::project_source;
+mod copy;
 mod power;
 mod rootfs;
 mod transfer;
@@ -299,7 +300,8 @@ fn create_from_image(
 /// Copies the default's seed into the stopped container `name` of Instance `instance_id`: a clone on a ZFS or btrfs pool,
 /// with the seed's own configuration and devices but its own NIC. The NIC names the copy's own ACL, made first and
 /// allowing nothing, never the default's (Orbit's `--device eth0,security.acls=` on the copy). The copy gets its own
-/// machine id before it starts ([`own_machine_id`]), and its first start shifts its files back ([`start_container`]).
+/// machine id and loses the seed's boot links before it starts ([`own_machine_id`], [`copy`]), and its first start
+/// shifts its files back ([`start_container`]).
 fn copy_seed(
     s: &Settings,
     instance_id: u64,

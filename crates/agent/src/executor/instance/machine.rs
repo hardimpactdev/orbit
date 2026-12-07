@@ -12,10 +12,10 @@ use super::render::{self, Names, Web};
 use super::transfer::{SeedArchive, import_seed_archive};
 use super::{
     AGENT_UID, Environment, FLAVOR, Source, UNBORN, WORKSPACE, address, as_agent, bridge_gateway,
-    checkout, container_name, copy_seed, create_from_image, exec, fetch, git_error, in_workspace,
-    incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project, pull_file,
-    push_file, remote_head, snapshot, start_container, valid_branch, valid_seed, wait_active,
-    wait_port, write_env,
+    checkout, container_name, copy, copy_seed, create_from_image, exec, fetch, git_error,
+    in_workspace, incus, mail, mail_path, mark_checkout, mirror, own_machine_id, parse, project,
+    pull_file, push_file, remote_head, snapshot, start_container, valid_branch, valid_seed,
+    wait_active, wait_port, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::instances;
@@ -395,8 +395,16 @@ impl Machine for Container<'_> {
             .ok_or_else(|| format!("container {} not found", self.name))?
             .status
             != "Running";
-        // A copy and an adopted seed carry another container's machine id.
+        // A copy and an adopted seed are still another container's machine: before the first start each gets its own
+        // machine id and starts none of the default's units at boot.
         if (unshift.is_some() || self.seed_archive.is_some()) && stopped {
+            copy::disable_boot_units(
+                &mut copy::Container {
+                    project: &self.project,
+                    name: &self.name,
+                },
+                &self.ctx.roles.prefix,
+            )?;
             own_machine_id(&self.project, &self.name)?;
             // The seed holds its default's unit and proxy port; the copy starts with its own.
             if let Some(conn) = &self.conn {
