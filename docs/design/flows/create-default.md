@@ -96,7 +96,7 @@ sequenceDiagram
   %%> - stops the Processes for a moment and snapshots the container as `seed-<commit>`, which clones copy
   %%> - writes the seed files and /etc/orbit/seed-manifest.json right before the snapshot
   %%> - takes `next-<commit>` and renames it, so a failed take never leaves a half seed under the real name
-  %%> deviation: no php_index phase (Phpactor index) in slice 2
+  %%> deviation: php_index phase (Phpactor index) lands in slice 4 with the Project import; slice 2 seeds have no index
   %%> deviation: no inner volume half; no nested fleet
   alt all orders pass in budget
     A-->>G: last receipt<br/>seed name, commit
@@ -160,7 +160,8 @@ waits for everything.
 - Incus project `omega-instances` and Omega's own pool on Beast (ZFS) and on the nested app-dev (btrfs).
 - One order per deploy step: a failure names its step and a retry resumes there.
 - Route through `route.caddy_converge`: Omega's Route family renders the whole site set.
-- Left out: nested-fleet volume and Club key, development mail, the Phpactor index. None is in slice 2.
+- Left out: nested-fleet volume and Club key, development mail. None is in slice 2.
+- Phpactor index: slice 4, with the Project import (decided below).
 
 ## Review notes on Orbit's chart
 
@@ -177,15 +178,14 @@ waits for everything.
 
 ## Open questions
 
-1. **Long orders over request/reply.** Omega's action is one NATS request with a 20-minute timeout; a Gateway restart loses
-   the wait. Recommendation: Orbit's ADR 0271 shape: orders on a JetStream stream per node, receipts on their own stream, the
-   Gateway advances per receipt, the agent journals results per (Operation, step).
-2. **Primitives or phase actions.** Omega's `AGENTS.md` says the agent carries out whole actions such as `instance.create`;
-   Orbit's ADR 0271 (N3) says one primitive per resource and the Gateway composes them. Recommendation: Orbit's rule, as in the
-   table: the steps reuse Orbit's primitives, and Omega adds only `instance.run_step`, `incus.snapshot.rename`, image source
-   for `incus.instance.ensure`, and `at` for `systemd.manager.ensure` and `posix.acl.ensure`. Update `AGENTS.md` if Nick agrees.
-3. **Phpactor index.** Recommendation: leave it out of slice 2; add it as its own order before the seed when agents work in
-   Omega Instances.
+1. **Long orders over request/reply.** Decided: JetStream orders and receipts as in ADR 0271, one per whole action, with
+   the agent's results journal and progress acknowledgements (see [README](README.md#decided)).
+2. **Primitives or phase actions.** Decided: whole actions. The steps in the table run inside one `instance.create`
+   action on the agent; they are not separate orders. `AGENTS.md` stays as it is.
+3. **Phpactor index.** Decided (Nick, 2026-12-07): port Orbit's Phpactor index for PHP and Laravel Projects. It is built before the seed
+   is taken, at low CPU and I/O priority, and a fingerprint skips the build when nothing changed. It lands in slice 4 with
+   the Project import, not in slice 2. Existing indexes are reused: Instances on Beast that already have one keep it,
+   because existing Instances are adopted, not recreated, when they have the right shape for fast feature-Instance creation.
 
 ## Built code compared
 

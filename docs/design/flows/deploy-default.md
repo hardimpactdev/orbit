@@ -76,7 +76,7 @@ sequenceDiagram
     A->>K: retake seed-<commit>
     %%> - every passed deploy retakes seed-<commit>, also at the same commit, so clones copy current caches and builds
     %%> - deletes older seeds no clone uses; starting the units again restarts workers on the new commit
-    %%> deviation: no php_index phase; no proof-Project seed hold; no inner volume half
+    %%> deviation: php_index phase in slice 4 (Project import); no proof-Project seed hold; no inner volume half
     G->>B: Finish: check
     B->>A: git.worktree.read(at) · systemd.unit.read(at)
     %%> - the branch is checked out at the commit and the units are active, else deployment.branch_changed or deployment.processes_inactive
@@ -128,8 +128,10 @@ sequenceDiagram
 
 - Manual `instance:deploy` first; the automatic policy follows (same admission).
 - HTTP/MCP caller; no node-access check by WireGuard identity.
-- No sleep/wake, asleep marker, app-account swap, `php` phase, nested fleet refresh, proof seed hold or Phpactor index:
-  Omega has none of them in slice 2.
+- No sleep/wake, asleep marker, app-account swap, `php` phase, nested fleet refresh or proof seed hold: Omega has none of
+  them in slice 2.
+- Phpactor index: ported as in Orbit (before the seed retake, low priority, fingerprint skip) in slice 4 with the Project
+  import. Decided by Nick, 2026-12-07; see [create-default](create-default.md#open-questions).
 - One order per deploy step; the Gateway decides the skip list from a read, not a run-folder file.
 
 ## Review notes on Orbit's chart
