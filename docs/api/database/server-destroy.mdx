@@ -1,0 +1,38 @@
+---
+title: "database:server:destroy"
+sidebarTitle: "database:server:destroy"
+openapi: "/openapi.json DELETE /api/v1/database-servers/{database_server}"
+description: "Remove an unused database server's container. The data volume stays on the node."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Guards**:
+  - The server's node holds an active `database` role (`409` `database.node_role_missing`) and is online (`409` `database.node_offline`).
+  - No database lives on the server (`409` `database.server_in_use`). Destroy them with [`database:destroy`](/api/database/destroy) first.
+  - The server is not `pending` or `removing` (`409` `database.server_busy`).
+- **Execution**:
+  1. In one transaction, checks the guards and marks the server `removing`, keeping its previous status. Starts a `database_server.destroy` Operation and returns `202 Accepted`.
+  2. Sends `database_server.destroy` with `{"driver": "pgsql"}` to the node. The agent removes the server container and answers `{"container", "removed", "volume", "backend": "absent"}`. The data volume stays, as in Orbit.
+  3. On success, deletes the server record. On failure (`database.server_remove_failed`, `database.server_remove_incomplete`, or a timeout), restores the previous status.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="database/server-destroy"></div>
+
+<Accordion title="Changes from Orbit">
+- The removal runs as one `database_server.destroy` order over NATS JetStream instead of the executor intent and its Process fence. No `--force` confirmation: the API has no prompt.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database server has this slug, or its node is gone. |
+| `409` | `database.server_in_use` | A database still lives on the server. |
+| `409` | `database.server_busy` | The server is `pending` or `removing`. |
+| `409` | `database.node_role_missing` | The node has no active `database` role. |
+| `409` | `database.node_offline` | The node is offline. |

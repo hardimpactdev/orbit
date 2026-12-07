@@ -1,0 +1,27 @@
+sequenceDiagram
+  %% command: database:tables
+  %% kind: database.read
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Server node<br/>orbit-agent
+  participant PG as PostgreSQL<br/>database role
+  C->>G: database:tables<br/>GET /api/v1/database-connections/{database}/tables
+  %%> Request:
+  %%> - optional `include=columns` for each table's columns
+  Note over G: Authenticate and check guards<br/>active · settled · online node
+  %%> Requirements:
+  %%> - `include` is `columns` when given (`422 validation_failed`)
+  %%> - database exists (`404 not_found`), is not changing (`409 operation.target_busy`) and is `active` (`409 database.connection_inactive`)
+  %%> - its node holds an active `database` role and is online (`409`)
+  G-->>C: 202 Accepted<br/>database.read Operation
+  G->>A: Order database.read<br/>mode tables or schema
+  A->>PG: Read catalog as the owner login<br/>READ ONLY · rolled back
+  A-->>G: Receipt<br/>tables or tables with columns
+  %%> Returns:
+  %%> - `{"tables": [...]}`, or with `include=columns` `{"tables": [{"name", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`
+  Note over G: Operation result<br/>succeeded or failed with the agent's code

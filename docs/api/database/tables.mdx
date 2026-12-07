@@ -1,0 +1,36 @@
+---
+title: "database:tables"
+sidebarTitle: "database:tables"
+openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}/tables"
+description: "List a database's tables, and with include=columns each table's columns."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Query**: `include=columns` adds each table's columns. It replaces Orbit's `database:describe` and `database:schema`. Any other value answers `422`.
+- **Guards**: the database is not changing (`409` `operation.target_busy`) and is `active` (`409` `database.connection_inactive`); its node is online with an active `database` role.
+- **Execution**: starts a `database.read` Operation (`202`) whose input holds `mode` (`tables`, or `schema` with columns). The node's agent reads the catalog as the database's owner login in a `READ ONLY` transaction that it rolls back.
+- **Result**: `{"tables": ["..."]}`, or with columns `{"tables": [{"name", "columns": [{"name", "type", "nullable", "default", "primary"}]}]}`. Values are text or null, and the result is bounded as every `database.read` is (500 rows, 15,000 bytes of JSON).
+
+## Flow
+
+<div className="flow-at" data-chart="database/tables"></div>
+
+<Accordion title="Changes from Orbit">
+- `database:describe` and `database:schema` are folded into `include=columns` (decided 2026-12-03).
+- The read runs as one `database.read` order over NATS JetStream.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing` or importing. |
+| `409` | `database.connection_inactive` | The database is not `active`. |
+| `409` | `database.node_role_missing` · `database.node_offline` | The node cannot run the read. |
+| `422` | `validation_failed` | `include` is not `columns`. |
+
+The Operation fails with the agent's code: `database.connect_failed`, `database.query_failed`.

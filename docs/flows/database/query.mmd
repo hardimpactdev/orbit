@@ -1,0 +1,35 @@
+sequenceDiagram
+  %% command: database:query
+  %% kind: database.read
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane PG icon=database pill=target tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Server node<br/>orbit-agent
+  participant PG as PostgreSQL<br/>database role
+  C->>G: database:query<br/>POST /api/v1/database-connections/{database}/query
+  %%> Request:
+  %%> - `{"sql": "...", "write": false}`; `write` takes true, false, 1, 0, "1" or "0"
+  Note over G: Authenticate and check guards<br/>shape only · SQL not read
+  %%> Requirements:
+  %%> - `sql` is a string and no other field is sent (`422 validation_failed`)
+  %%> - database exists, is not changing and is `active`; its node is online with a `database` role
+  G-->>C: 202 Accepted<br/>database.read or database.write
+  %%> Returns:
+  %%> - the Operation; its input never holds the SQL
+  alt read
+    G->>A: Order database.read<br/>mode query
+    A->>PG: One statement as the owner login<br/>READ ONLY · 25 s · rolled back
+    A-->>G: columns · rows · row_count · truncated
+    %%> Failure:
+    %%> - `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, `database.query_refused`, `database.connect_failed`, `database.query_failed`
+  else write
+    G->>A: Order database.write
+    A->>PG: One statement as the owner login<br/>25 s
+    A-->>G: row_count · truncated false
+    %%> Failure:
+    %%> - the read's validation codes, `database.query_failed`, `database.write_outcome_unknown`
+  end

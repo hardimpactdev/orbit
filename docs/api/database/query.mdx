@@ -1,0 +1,38 @@
+---
+title: "database:query"
+sidebarTitle: "database:query"
+openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/query"
+description: "Run one SQL statement on a database as its owner login: a bounded read, or with write a write."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Body**: `{"sql": "...", "write": false}`. `write` takes `true`, `false`, `1`, `0`, `"1"` or `"0"`, as in Orbit.
+- **Guards**: the database is not changing and is `active`; its node is online with an active `database` role.
+- **SQL rules live on the agent only.** The Gateway does not read the SQL. It passes it to the agent, which refuses empty or too long SQL (16,384 bytes), stacked statements and, without `write`, a statement Orbit's read allowlist does not take. The SQL is never stored: the Operation's input holds the database and `mode` (`query` or `write`) only.
+- **Read** (`database.read`, mode `query`): one statement in a `READ ONLY` transaction that is rolled back, 25-second limit. Result `{"columns", "rows", "row_count", "truncated"}`: at most 500 rows and 15,000 bytes of JSON; values are text or null.
+- **Write** (`database.write`): one statement, 25-second limit. Result `{"row_count", "truncated": false}`; rows never come back.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `failed`.
+
+## Flow
+
+<div className="flow-at" data-chart="database/query"></div>
+
+<Accordion title="Changes from Orbit">
+- The read and the write each run as one order over NATS JetStream; no Idempotency-Key and no write fence.
+- The write result has no `backend` field.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing` or importing. |
+| `409` | `database.connection_inactive` | The database is not `active`. |
+| `409` | `database.node_role_missing` · `database.node_offline` | The node cannot run the statement. |
+| `422` | `validation_failed` | `sql` is missing or not a string, `write` is not a boolean, or another field is sent. |
+
+The Operation fails with the agent's code: `validation.failed`, `database.sql_multiple_statements`, `database.write_required`, `database.query_refused`, `database.connect_failed`, `database.query_failed` or `database.write_outcome_unknown` (the write may have committed).

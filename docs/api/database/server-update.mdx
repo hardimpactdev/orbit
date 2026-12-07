@@ -1,0 +1,30 @@
+---
+title: "database:server:update"
+sidebarTitle: "database:server:update"
+openapi: "/openapi.json PATCH /api/v1/database-servers/{database_server}"
+description: "Require a password for a server's default user. Only an adopted Valkey server has one to close."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Body**: exactly `{"require_password": true}`. A missing or false value answers `422` `database.require_password_required`; another field answers `422` `validation_failed`.
+- **Execution**: Orbit closes the passwordless `default` user of an adopted Valkey server. The database role runs PostgreSQL only, and every PostgreSQL login needs a password, so every server answers `422` `database.driver_unsupported`, as Orbit answers for a server that is not Valkey. No Operation starts.
+
+## Flow
+
+<div className="flow-at" data-chart="database/server-update"></div>
+
+<Accordion title="Changes from Orbit">
+- `database_server.close` is gone with Valkey. The endpoint keeps Orbit's request and refusals, so it works unchanged when a Valkey role comes.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database server has this slug. |
+| `422` | `database.require_password_required` | `require_password` is missing or not `true`. |
+| `422` | `validation_failed` | The body holds another field. |
+| `422` | `database.driver_unsupported` | The server is not a Valkey server. |

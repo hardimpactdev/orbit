@@ -1,0 +1,35 @@
+---
+title: "websocket:app:rotate"
+sidebarTitle: "websocket:app:rotate"
+openapi: "/openapi.json POST /api/v1/websocket-apps/{websocket_app}/rotate"
+description: "Give a WebSocket app a new secret, on every websocket node and in every attached Instance's stored keys."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Guards**: the app is not the reserved `gateway` app (`409` `websocket.app_reserved`), and at least one online node holds an active `websocket` role (`409` `websocket.runtime_unavailable`).
+- **Execution** (Orbit's `ChangeWebSocketRegistryAction` for `rotate`):
+  1. In one transaction: issues a new 40-character secret, increments `credential_generation`, stores the app's `REVERB_*` keys with the new secret in the environment of each attached Instance, and advances the registry revision. The `app_id` and `key` stay.
+  2. Starts a `websocket.app_rotate` Operation (`202`) with `name`, `app_id`, `revision`, `credential_generation` and `instance_ids` in `input`.
+  3. Sends `websocket.app_rotate` with the registry snapshot to each websocket node. The agent publishes the snapshot, hints Reverb, and waits up to 25 seconds until a Pusher request signed with the new secret answers `200` and one signed with the previous secret does not.
+- **Instances**: the new keys are stored at once; each attached Instance's `.env` takes them with its next environment sync, as in Orbit.
+- Secrets never appear in the response or the Operation.
+
+## Flow
+
+<div className="flow-at" data-chart="websocket/app-rotate"></div>
+
+<Accordion title="Changes from Orbit">
+- Reverb's registry pull and runtime reports go to the node's own agent, so the Gateway sends the snapshot with the rotation instead of waiting for a report.
+- No Idempotency-Key.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No WebSocket app has this name. |
+| `409` | `websocket.app_reserved` | The `gateway` app cannot be rotated here. |
+| `409` | `websocket.runtime_unavailable` | No online node has an active `websocket` role. |

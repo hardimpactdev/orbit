@@ -3511,6 +3511,98 @@
             "$ref": "#/components/responses/NotFound"
           }
         }
+      },
+      "patch": {
+        "operationId": "database-server-update",
+        "summary": "Require a password on a database server",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Orbit closes an adopted Valkey server's passwordless default user. The database role runs PostgreSQL only, so every server answers `422 database.driver_unsupported`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "require_password"
+                ],
+                "properties": {
+                  "require_password": {
+                    "type": "boolean",
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "description": "`database.require_password_required`, `validation_failed` or `database.driver_unsupported`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "database-server-destroy",
+        "summary": "Remove a database server",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_server.destroy` Operation that removes the server container; the data volume stays on the node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database_server.destroy` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`database.server_in_use`, `database.server_busy`, `database.node_role_missing` or `database.node_offline`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/database-connections": {
@@ -3760,6 +3852,106 @@
             }
           }
         }
+      },
+      "patch": {
+        "operationId": "database-update",
+        "summary": "Update a database connection",
+        "tags": [
+          "Databases"
+        ],
+        "description": "A managed connection keeps its identity and credentials: a changed field answers `409 database.server_connection_managed`. Matching fields record a succeeded `database.update` without a run.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "driver": {
+                    "type": "string",
+                    "enum": [
+                      "mysql",
+                      "pgsql",
+                      "sqlite",
+                      "redis"
+                    ]
+                  },
+                  "node": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "port": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "database": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "username": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "password": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Compared with the stored password; never stored or returned."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database.update` Operation. It has already succeeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`database.server_connection_managed` or `operation.target_busy`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
       }
     },
     "/api/v1/database-connections/{database_connection}/users": {
@@ -3852,6 +4044,70 @@
                 }
               }
             }
+          }
+        }
+      },
+      "get": {
+        "operationId": "database-user-list",
+        "summary": "List database users",
+        "tags": [
+          "Databases"
+        ],
+        "description": "The users Orbit created for the database, by username. No password is returned.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The users.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "username": {
+                            "type": "string"
+                          },
+                          "database_connection": {
+                            "type": "string"
+                          },
+                          "privileges": {
+                            "type": "string",
+                            "enum": [
+                              "read_only",
+                              "read_write"
+                            ]
+                          },
+                          "read_only": {
+                            "type": "boolean"
+                          },
+                          "replication": {
+                            "type": "boolean"
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -5783,6 +6039,300 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/tables": {
+      "get": {
+        "operationId": "database-tables",
+        "summary": "List a database's tables",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.read` Operation. With `include=columns` each table comes with its columns (replaces `database:describe` and `database:schema`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "columns"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database.read` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`operation.target_busy`, `database.connection_inactive`, `database.node_role_missing` or `database.node_offline`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/query": {
+      "post": {
+        "operationId": "database-query",
+        "summary": "Run one SQL statement",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.read` (or with `write` a `database.write`) Operation. The agent holds every SQL rule; the SQL is never stored.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sql"
+                ],
+                "properties": {
+                  "sql": {
+                    "type": "string",
+                    "description": "One statement of at most 16,384 bytes; the agent checks it."
+                  },
+                  "write": {
+                    "oneOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "integer",
+                        "enum": [
+                          0,
+                          1
+                        ]
+                      },
+                      {
+                        "type": "string",
+                        "enum": [
+                          "0",
+                          "1"
+                        ]
+                      }
+                    ],
+                    "default": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database.read` Operation.` or `database.write",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`operation.target_busy`, `database.connection_inactive`, `database.node_role_missing` or `database.node_offline`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/import": {
+      "post": {
+        "operationId": "database-import",
+        "summary": "Import a PostgreSQL dump",
+        "tags": [
+          "Databases"
+        ],
+        "description": "The body is a `pg_dump` plain-format dump, as SQL or gzipped (1 byte to 4 GiB). The Gateway streams it into the `<prefix>-database-dumps` object store with its SHA-256, starts a `database.import` Operation and deletes the object when the load ends.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseConnectionSlug"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/sql": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "application/gzip": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `database.import` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`database.import_upload_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`operation.target_busy`, `database.node_role_missing` or `database.node_offline`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`database.import_too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`database.import_unsupported`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`database.import_store_unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/websocket-apps/{websocket_app}/rotate": {
+      "post": {
+        "operationId": "websocket-app-rotate",
+        "summary": "Rotate a WebSocket app's secret",
+        "tags": [
+          "Websockets"
+        ],
+        "description": "Issues a new secret, stores the new `REVERB_*` keys for each attached Instance, advances the registry revision and starts a `websocket.app_rotate` Operation on every websocket node.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WebSocketAppName"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `websocket.app_rotate` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "`websocket.app_reserved` or `websocket.runtime_unavailable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

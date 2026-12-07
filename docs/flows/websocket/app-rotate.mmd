@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% command: websocket:app:rotate
+  %% kind: websocket.app_rotate
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  %% lane R icon=server pill=target tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Websocket node<br/>orbit-agent
+  participant R as Reverb<br/>websocket role
+  C->>G: websocket:app:rotate<br/>POST /api/v1/websocket-apps/{app}/rotate
+  Note over G: Authenticate and check guards<br/>not reserved · runtime online
+  %%> Requirements:
+  %%> - app exists (`404 not_found`) and is not `gateway` (`409 websocket.app_reserved`)
+  %%> - at least one online node holds an active `websocket` role (`409 websocket.runtime_unavailable`)
+  Note over G: One transaction<br/>new secret · generation · Instance keys · revision
+  %%> What it does:
+  %%> - issues a new 40-character secret, increments `credential_generation`
+  %%> - stores the app's `REVERB_*` keys with the new secret in the environment of each attached Instance
+  %%> - advances the registry revision
+  G-->>C: 202 Accepted<br/>revision · credential_generation · instance_ids
+  loop each websocket node
+    G->>A: Order websocket.app_rotate<br/>snapshot · new and previous secret
+    A->>R: Publish the snapshot and hint Reverb
+    A->>R: Signed Pusher requests<br/>new secret 200 · previous 401
+    A-->>G: rotated · new_secret_status · previous_secret_status
+  end
+  Note over G: Operation succeeded<br/>Instances pick the keys up on their next env sync

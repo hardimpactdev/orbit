@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% command: database:server:destroy
+  %% kind: database_server.destroy
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane A icon=server pill=executes tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant A as Server node<br/>orbit-agent
+  C->>G: database:server:destroy<br/>DELETE /api/v1/database-servers/{server}
+  %%> Request:
+  %%> - `DELETE` with a bearer token
+  Note over G: Authenticate and check guards<br/>online node · unused · settled
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`)
+  %%> - server exists (`404 not_found`); its node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`)
+  %%> - no database lives on the server (`409 database.server_in_use`)
+  %%> - the server is not `pending` or `removing` (`409 database.server_busy`)
+  alt refused
+    G--xC: Error reply<br/>401 · 404 · 409
+  else admitted
+    Note over G: Mark removing and start Operation<br/>database_server.destroy
+    %%> What it does:
+    %%> - in one transaction checks the guards and marks the server `removing`, keeping its previous status
+    G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    G->>A: Order database_server.destroy<br/>orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - sends `{"driver": "pgsql"}`; the agent removes the server container; the data volume stays, as in Orbit
+    alt removed
+      A-->>G: Receipt<br/>container · removed · volume · backend absent
+      Note over G: Delete server record<br/>succeeded
+    else refused or timed out
+      A--xG: database.server_remove_failed · incomplete
+      Note over G: Restore previous status<br/>failed
+    end
+  end

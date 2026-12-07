@@ -6,7 +6,7 @@ description: "How Orbit runs managed database servers on database nodes, creates
 Orbit manages your application databases on your own hardware without putting admin credentials into scripts, chat logs, or repositories. It splits database management into four parts: **database servers**, **databases**, **database users**, and **Instance attachments**.
 
 <Note>
-  **What is built vs. being built:** `database:server:create/list/show`, `database:create/list/show/destroy`, `database:user:create`, and `instance:database:add/remove` are built for PostgreSQL. Gateway endpoints for server destroy, dump import, SQL read/write, and per-node sealed credentials in orders are being built.
+  **What is built vs. being built:** `database:server:create/list/show/update/destroy`, `database:create/list/show/update/destroy`, `database:user:create/list`, `database:tables`, `database:query`, `database:import` and `instance:database:add/remove` are built for PostgreSQL. Per-node sealed credentials in orders are being built.
 </Note>
 
 ## Database servers

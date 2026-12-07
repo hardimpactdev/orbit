@@ -1,0 +1,15 @@
+sequenceDiagram
+  %% command: database:user:list
+  %% kind: database.user_list
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  C->>G: database:user:list<br/>GET /api/v1/database-connections/{database}/users
+  Note over G: Authenticate and read rows<br/>database_users by username
+  %%> Requirements:
+  %%> - valid bearer token (`401 unauthorized`); database exists (`404 not_found`)
+  G-->>C: 200 OK<br/>username · privileges · replication · created_at
+  %%> Returns:
+  %%> - the users Orbit created for the database; no password and no node contact

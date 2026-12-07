@@ -6,7 +6,7 @@ description: "How Orbit runs one Reverb server per websocket node, isolates one 
 Orbit provides managed realtime messaging by running **one Reverb server per `websocket` node**, serving isolated **websocket apps**—with **one websocket app per Project**.
 
 <Note>
-  **What is built vs. being built:** `websocket:app:create/list/show/destroy` and `instance:websocket:add/remove` are built. Runtime reports, secret rotation endpoints, and public websocket routing are being built.
+  **What is built vs. being built:** `websocket:app:create/list/show/destroy/rotate`, `websocket:registry:show` and `instance:websocket:add/remove` are built. Reverb's registry pulls, boots and runtime reports go to the node's own agent, not the Gateway. Public websocket routing is being built.
 </Note>
 
 ## Websocket nodes and apps

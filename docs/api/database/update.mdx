@@ -1,0 +1,32 @@
+---
+title: "database:update"
+sidebarTitle: "database:update"
+openapi: "/openapi.json PATCH /api/v1/database-connections/{database_connection}"
+description: "Check fields of a managed database connection. A managed connection keeps its identity and credentials."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Body**: a JSON object with at least one of `driver`, `node`, `port`, `database`, `username` and `password`. Any other field, an empty object or a value of the wrong type answers `422` (`validation_failed`).
+- **Guards**: the database exists and is not `pending`, `removing` or importing (`409` `operation.target_busy`).
+- **Execution**: every Omega database lives on a managed PostgreSQL server. As in Orbit (`ManagedSqlConnectionUpdateHook`), a field whose value differs from the stored one answers `409` `database.server_connection_managed`: create a new connection and move its consumers instead. When every field matches, the Gateway records a `database.update` Operation that has already succeeded, with the field names (never the password) in `input` and `{"backend": "active"}` as its result. No node is contacted.
+
+## Flow
+
+<div className="flow-at" data-chart="database/update"></div>
+
+<Accordion title="Changes from Orbit">
+- `node` takes the server's node name instead of `node_id`. `host` and `path` are not accepted: Omega has no external or SQLite connections.
+- No Valkey index change, so no update ever runs on a node.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |
+| `409` | `database.server_connection_managed` | A field differs from the stored value. |
+| `409` | `operation.target_busy` | The database is `pending`, `removing` or importing. |
+| `422` | `validation_failed` | No field, an unknown field, or a value of the wrong type. |

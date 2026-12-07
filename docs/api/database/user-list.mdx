@@ -1,0 +1,27 @@
+---
+title: "database:user:list"
+sidebarTitle: "database:user:list"
+openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}/users"
+description: "List the users Orbit created for a database, with their privileges."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Execution**: reads the Gateway's `database_users` rows for the database, by username, as Orbit's `ListDatabaseUsersAction`. No node is contacted.
+- **Response**: `{"data": [...]}`; each user has `username`, `database_connection`, `privileges` (`read_only` or `read_write`), `read_only`, `replication` and `created_at`. Passwords are never shown.
+
+## Flow
+
+<div className="flow-at" data-chart="database/user-list"></div>
+
+<Accordion title="Changes from Orbit">
+- No `id` or `created_by`: users are keyed by database and username, and the Gateway authenticates a bearer token, not a node.
+</Accordion>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug. |

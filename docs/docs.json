@@ -239,11 +239,18 @@
               "api/database/server-create",
               "api/database/server-list",
               "api/database/server-show",
+              "api/database/server-update",
+              "api/database/server-destroy",
               "api/database/create",
               "api/database/list",
               "api/database/show",
+              "api/database/update",
               "api/database/destroy",
-              "api/database/user-create"
+              "api/database/user-create",
+              "api/database/user-list",
+              "api/database/tables",
+              "api/database/query",
+              "api/database/import"
             ]
           },
           {
@@ -253,7 +260,8 @@
               "api/websocket/app-list",
               "api/websocket/app-show",
               "api/websocket/registry-show",
-              "api/websocket/app-destroy"
+              "api/websocket/app-destroy",
+              "api/websocket/app-rotate"
             ]
           },
           {
