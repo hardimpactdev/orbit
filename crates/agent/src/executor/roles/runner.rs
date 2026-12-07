@@ -191,9 +191,15 @@ impl Run {
 
 fn installed(package: &str) -> bool {
     Command::new("dpkg-query")
-        .args(["-W", "-f=${Status}", package])
+        .args(["-W", "-f=${db:Status-Status}", package])
         .output()
-        .is_ok_and(|o| o.status.success() && o.stdout == b"install ok installed")
+        .is_ok_and(|o| o.status.success() && is_installed_state(&o.stdout))
+}
+
+/// dpkg's package state alone: a package the node holds (`hold ok installed`) is installed too,
+/// and apt would refuse to touch it.
+fn is_installed_state(state: &[u8]) -> bool {
+    state == b"installed"
 }
 
 fn exists_user(name: &str) -> bool {
@@ -404,6 +410,20 @@ fn command_env(argv: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_package_counts_as_installed() {
+        assert!(is_installed_state(b"installed"));
+        assert!(!is_installed_state(b"half-installed"));
+        assert!(!is_installed_state(b"config-files"));
+        assert!(!is_installed_state(b"not-installed"));
+        // A package that is installed, held or not, with dpkg-query's own answer for its state.
+        let out = Command::new("dpkg-query")
+            .args(["-W", "-f=${db:Status-Status}", "dpkg"])
+            .output()
+            .unwrap();
+        assert!(is_installed_state(&out.stdout), "{out:?}");
+    }
 
     #[test]
     fn script_reports_its_last_line() {
