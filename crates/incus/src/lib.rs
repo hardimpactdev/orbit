@@ -8,6 +8,7 @@
 //! - [`network_ensure`]: one managed bridge in one project, or its absence.
 //! - [`acl_ensure`]: one network ACL in one project, with exactly the given rules, or its absence.
 //! - [`instance_create`]: one container made from a local image alias, stopped.
+//! - [`config_ensure`]: selected configuration keys of one instance, merged without clearing omitted keys.
 //! - [`device_ensure`]: one device key of one instance with exactly the given configuration, or absent.
 //! - [`pool_read`]: the driver and configuration of one storage pool, read only; [`pool_ensure`]: one pool that copies by
 //!   clone, made with `btrfs` in a folder when missing.
@@ -25,6 +26,7 @@
 
 mod acl;
 mod api;
+mod config;
 mod create;
 mod device;
 mod exec;
@@ -65,6 +67,7 @@ use serde_json::Value;
 
 pub use acl::acl_ensure;
 pub use api::NodeSystem;
+pub use config::config_ensure;
 pub use create::instance_create;
 pub use device::{device_bind_guarded, device_ensure};
 pub use exec::{plain_path, Executed, Inner, Session};
