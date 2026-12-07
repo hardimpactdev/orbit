@@ -13,7 +13,9 @@
 //!
 //! A production Instance's Route (`site.release`, the Instance's id) imports the Instance's own `upstream.caddy`
 //! (`/var/lib/<prefix>/production/<id>/upstream.caddy`) instead of naming an upstream: the release switch owns that file
-//! and rewrites it under the routing lock, and this render only adds the `import` line (Orbit's production Route).
+//! and rewrites it under the routing lock, and this render only adds the `import` line (Orbit's production Route). Until
+//! the Instance's create writes that file the site is skipped and named in the answer's `skipped`; the node's other sites
+//! are served all the same.
 //!
 //! Behind a Cluster Router (`cluster.rs`) a Route's site carries a Gateway-signed certificate (`"tls": "orbit"`), so the
 //! Router can check it with the Orbit root, and its Router's addresses (`router_sources`): the site then answers only
@@ -289,22 +291,14 @@ pub fn candidate(live: &str, sites: &str, staged: &str) -> Result<String, String
 }
 
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let sites = parse(params)?;
     let certificates = tls::parse_certificates(&params["certificates"])?;
     let s = &ctx.roles;
     let hibernation = caddy::hibernation(s);
     let folder = tls::certificates(s);
     let production = production(s);
+    let (sites, skipped) = ready(parse(params)?, &production);
     let mut desired = BTreeMap::new();
     for site in &sites {
-        if let Upstream::Release(id) = site.upstream
-            && !Path::new(&upstream_file(&production, id)).is_file()
-        {
-            return Err(format!(
-                "site {}: instance {id} has no upstream.caddy; create the production Instance first",
-                site.domain
-            ));
-        }
         if desired
             .insert(
                 file_name(&site.domain),
@@ -325,7 +319,19 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         out["reloaded"] = json!(true);
     }
     out["certificates_changed"] = json!(installed);
+    out["skipped"] = json!(skipped);
     Ok(out)
+}
+
+/// Splits off the sites the node cannot serve yet: a production Route whose Instance has no `upstream.caddy`. Answers
+/// the rest and the skipped Routes' ids, so one Instance that is not ready leaves every other site served.
+fn ready(sites: Vec<Site>, production: &str) -> (Vec<Site>, Vec<i64>) {
+    let (ready, waiting): (Vec<_>, Vec<_>) =
+        sites.into_iter().partition(|site| match site.upstream {
+            Upstream::Release(id) => Path::new(&upstream_file(production, id)).is_file(),
+            Upstream::Url(_) => true,
+        });
+    (ready, waiting.into_iter().map(|site| site.id).collect())
 }
 
 /// Makes the node's Caddy serve exactly `desired` among the site files that start with `prefix`: stages every site
@@ -633,6 +639,23 @@ mod tests {
             }
             assert!(parse(&json!({"sites": [site]})).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_production_site_waits_for_its_upstream_file_without_failing_the_others() {
+        let production = tempfile::tempdir().unwrap();
+        let root = production.path().to_str().unwrap();
+        fs::create_dir_all(production.path().join("12")).unwrap();
+        fs::write(upstream_file(root, 12), "reverse_proxy 10.0.0.2:8080\n").unwrap();
+        let params = json!({"sites": [
+            {"id": 1, "domain": "a.orbit", "publication": "private", "upstream": "http://127.0.0.1:1"},
+            {"id": 2, "domain": "live.orbit", "publication": "private", "release": 12},
+            {"id": 3, "domain": "cloning.orbit", "publication": "private", "release": 13},
+        ]});
+        let (sites, skipped) = ready(parse(&params).unwrap(), root);
+        let served: Vec<_> = sites.iter().map(|s| s.id).collect();
+        assert_eq!(served, vec![1, 2]);
+        assert_eq!(skipped, vec![3]);
     }
 
     #[test]

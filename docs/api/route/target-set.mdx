@@ -11,7 +11,7 @@ description: "Point an existing Instance Route at another active Instance of the
 - **Request body**:
   - `instance_id`: required numeric ID of an `active` Instance belonging to the Route's Project on the Route's serving node. Unknown fields are rejected.
 - **Execution**:
-  1. Validates that the Route exists and serves an Instance (custom proxy Routes are refused), that `instance_id` names an `active` Instance of the same Project whose Project serves web pages and runs on the Route's serving node, and that the serving node has an active web proxy role, is online, and has no other running Route Operation.
+  1. Validates that the Route exists, is `active`, and serves an Instance (custom proxy Routes are refused), that `instance_id` names an `active` Instance of the same Project whose Project serves web pages and runs on the Route's serving node, and that the serving node has an active web proxy role, is online, and has no other running Route Operation.
   2. Starts a `route.target_set` Operation and returns HTTP `202 Accepted`.
   3. If the Route already points at `instance_id`, the Operation succeeds immediately with `changed: false` and makes no node contact.
   4. Otherwise sends a web proxy converge (`route.caddy_converge`) order over NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) with the Route pointed at the new Instance and waits for the journaled receipt (`orbit.agent.<node>.receipts`). On success, updates `instance_id` in SQLite and completes with `changed: true`. On failure, keeps the previous target.
@@ -33,7 +33,7 @@ description: "Point an existing Instance Route at another active Instance of the
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The Route, target Instance, or serving node does not exist. |
-| `409` | `route.target_conflict` | The Route is a custom proxy, the target Instance serves no web pages, or the target Instance runs on another node. |
+| `409` | `route.target_conflict` | The Route is not `active` (remove a `failed` Route with [`route:destroy`](/api/route/destroy)), the Route is a custom proxy, the target Instance serves no web pages, or the target Instance runs on another node. |
 | `409` | `route.target_app_conflict` | The target Instance belongs to another Project. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |

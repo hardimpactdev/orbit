@@ -311,13 +311,13 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["instance_id"].as_i64()?,
             !op.input["changed"].as_bool()?,
         )),
-        kind::CADDY_CONVERGE => Box::pin(async move { converge(&s, &node, None).await }),
+        kind::CADDY_CONVERGE => Box::pin(async move { converge(&s, &node, &[], None).await }),
         _ => return None,
     })
 }
 
 async fn create_job(state: AppState, node: String, id: i64) -> JobResult {
-    let res = converge(&state, &node, None).await;
+    let res = converge(&state, &node, &[id], None).await;
     let status = if res.is_ok() { "active" } else { "failed" };
     rdb::set_status(id, status, Utc::now())
         .await
@@ -423,7 +423,7 @@ async fn destroy_job(
     contact: bool,
 ) -> JobResult {
     let res = if contact {
-        converge(&state, &node, None).await
+        converge(&state, &node, &[], None).await
     } else {
         Ok(json!({"contacted": false}))
     };
@@ -451,6 +451,7 @@ async fn target_set(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let route = find(&id).await?;
+    retargetable(&route)?;
     let target = rdb::instance_target(body.instance_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("instance {} not found", body.instance_id)))?;
@@ -464,6 +465,21 @@ async fn target_set(
     })
     .await?;
     Ok(accepted(op))
+}
+
+/// Only an active Route changes target, as Orbit's `RouteTargetState`: a Route that never went live, or is being removed,
+/// is not on its node's Caddy, so a new target would serve nothing. A failed Route goes with route:destroy.
+fn retargetable(route: &Route) -> ApiResult<()> {
+    if route.status == "active" {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "route.target_conflict",
+        format!(
+            "route {} is {}, not active; remove it with route:destroy",
+            route.id, route.status
+        ),
+    ))
 }
 
 /// An app Route serves an active Instance whose Project serves web pages.
@@ -518,7 +534,7 @@ async fn target_job(
     if unchanged {
         return Ok(json!({"route_id": id, "changed": false}));
     }
-    let caddy = converge(&state, &node, Some((id, instance_id))).await?;
+    let caddy = converge(&state, &node, &[], Some((id, instance_id))).await?;
     rdb::set_instance(id, instance_id, Utc::now())
         .await
         .map_err(db_err)?;
@@ -546,7 +562,7 @@ async fn converge_node(
         &body.node,
         kind::CADDY_CONVERGE,
         json!({"node": body.node}),
-        move |s| async move { converge(&s, &node, None).await },
+        move |s| async move { converge(&s, &node, &[], None).await },
     )
     .await?;
     Ok(accepted(op))
@@ -587,10 +603,26 @@ pub fn site(r: &Route, target: Option<&rdb::InstanceTarget>) -> Result<Option<Va
     })))
 }
 
-/// Sends the node every Route it serves; `retarget` points one Route at another Instance.
-pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>) -> JobResult {
+/// The Routes a converge publishes: every active Route, and the pending ones the Operation publishes now. Another
+/// pending Route (an Instance create or clone that has not reached its Route yet) and a failed one stay off Caddy.
+pub fn published(routes: Vec<Route>, publishing: &[i64]) -> Vec<Route> {
+    routes
+        .into_iter()
+        .filter(|r| r.status == "active" || (r.status == "pending" && publishing.contains(&r.id)))
+        .collect()
+}
+
+/// Sends the node every Route it serves; `publishing` names the pending Routes this converge makes live, and
+/// `retarget` points one Route at another Instance. The node skips a production site whose `upstream.caddy` is not
+/// there yet and serves the rest; a skipped Route this converge must serve fails it.
+pub async fn converge(
+    state: &AppState,
+    node: &str,
+    publishing: &[i64],
+    retarget: Option<(i64, i64)>,
+) -> JobResult {
     let sites = {
-        let mut routes = rdb::served_on(node).await.map_err(db_err)?;
+        let mut routes = published(rdb::served_on(node).await.map_err(db_err)?, publishing);
         if let Some((id, instance)) = retarget {
             for r in routes.iter_mut().filter(|r| r.id == id) {
                 r.instance_id = Some(instance);
@@ -606,13 +638,33 @@ pub async fn converge(state: &AppState, node: &str, retarget: Option<(i64, i64)>
         }
         sites
     };
-    operations::send_action(
+    let out = operations::send_action(
         state,
         node,
         action::ROUTE_CADDY_CONVERGE,
         json!({"sites": sites}),
     )
-    .await
+    .await?;
+    let required: Vec<i64> = publishing
+        .iter()
+        .copied()
+        .chain(retarget.map(|(id, _)| id))
+        .collect();
+    match unserved(&out, &required) {
+        Some(id) => Err(format!(
+            "route.target_not_ready: route {id}'s production Instance has no upstream.caddy on node {node}"
+        )),
+        None => Ok(out),
+    }
+}
+
+/// The first of `required` the node skipped.
+fn unserved(out: &Value, required: &[i64]) -> Option<i64> {
+    out["skipped"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_i64)
+        .find(|id| required.contains(id))
 }
 
 fn db_err(err: laravel::Error) -> String {
@@ -888,6 +940,67 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("route was not deleted");
+    }
+
+    /// A Route that is not active is not on its node's Caddy, so a new target would serve nothing.
+    #[laravel::test(app = crate::app::testing)]
+    async fn target_set_refuses_a_route_that_is_not_active(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        let i =
+            crate::api::instances::tests::instance_on("web", "shop", "laravel-app", "active").await;
+        let id = rdb::insert(
+            &NewRoute {
+                domain: "a.orbit".into(),
+                publication: "private".into(),
+                node: "web".into(),
+                instance_id: Some(i),
+                web_root: None,
+                upstream: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let uri = format!("/api/v1/routes/{id}/target");
+        for status in ["failed", "pending"] {
+            rdb::set_status(id, status, Utc::now()).await.unwrap();
+            let (code, res) = call(&s, Method::PUT, &uri, Some(json!({"instance_id": i}))).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{res}");
+            assert_eq!(res["error"]["code"], "route.target_conflict");
+        }
+        rdb::set_status(id, "active", Utc::now()).await.unwrap();
+        let (code, res) = call(&s, Method::PUT, &uri, Some(json!({"instance_id": i}))).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{res}");
+    }
+
+    #[test]
+    fn a_converge_publishes_active_routes_and_the_pending_ones_it_makes_live() {
+        let route = |id: i64, status: &str| Route {
+            id,
+            domain: format!("r{id}.orbit"),
+            publication: "private".into(),
+            node: "web".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("http://127.0.0.1:9000".into()),
+            status: status.into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let routes = vec![route(1, "active"), route(2, "pending"), route(3, "pending")];
+        let ids = |rs: Vec<Route>| rs.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(published(routes.clone(), &[])), vec![1]);
+        assert_eq!(ids(published(routes, &[3])), vec![1, 3]);
+    }
+
+    #[test]
+    fn a_skipped_route_fails_only_the_converge_that_must_serve_it() {
+        let out = json!({"reloaded": true, "skipped": [7]});
+        assert_eq!(unserved(&out, &[7]), Some(7));
+        assert_eq!(unserved(&out, &[8]), None);
+        assert_eq!(unserved(&json!({}), &[7]), None);
     }
 
     #[laravel::test(app = crate::app::testing)]

@@ -224,7 +224,7 @@ pub(super) async fn publish_routes(
     if ids.is_empty() {
         return Ok(None);
     }
-    crate::api::routes::converge(state, &i.node, None)
+    crate::api::routes::converge(state, &i.node, &ids, None)
         .await
         .map_err(|e| format!("route: {e}"))?;
     for id in ids {
@@ -236,7 +236,9 @@ pub(super) async fn publish_routes(
 }
 
 /// Takes the Instance's Routes off its node's Caddy: `failed` after a failed create, so the domain stays reserved for the
-/// destroy, and deleted when the Instance goes. A failed converge leaves each Route as it was.
+/// destroy, and deleted when the Instance goes. Only an active Route is on Caddy; when none is, or when a failed create's
+/// node is offline, the records change without the node, whose next converge drops any site left. A failed converge
+/// leaves each Route as it was.
 pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), String> {
     let (node, routes) = {
         let Some(i) = idb::get(id).await.map_err(db_err)? else {
@@ -247,15 +249,24 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     if routes.is_empty() {
         return Ok(());
     }
-    require_online(state, &node).await?;
-    {
+    let contact = if !routes.iter().any(|r| r.status == "active") {
+        false
+    } else if delete {
+        require_online(state, &node).await?;
+        true
+    } else {
+        super::online(state, &node).await? == Some(true)
+    };
+    let res = if contact {
         for r in &routes {
             rdb::set_status(r.id, "removing", Utc::now())
                 .await
                 .map_err(db_err)?;
         }
-    }
-    let res = crate::api::routes::converge(state, &node, None).await;
+        crate::api::routes::converge(state, &node, &[], None).await
+    } else {
+        Ok(Value::Null)
+    };
     for r in &routes {
         match (&res, delete) {
             (Ok(_), true) => rdb::delete(r.id).await,
@@ -707,6 +718,57 @@ mod tests {
         ]);
         assert_eq!(best_effort_steps(&steps), json!({"warm": 3}));
         assert_eq!(best_effort_steps(&Value::Null), json!({}));
+    }
+
+    /// A create or clone that fails while its node is offline must not leave a pending Route behind: it fails the Routes
+    /// without the node, and an Instance destroy then deletes Routes that never went live, also offline.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_failed_create_on_an_offline_node_fails_its_routes(app: laravel::Application) {
+        let s = crate::api::tests::state(&app).await;
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let pid = crate::db::instances::tests::project("shop").await;
+        let i = idb::insert(
+            &idb::NewInstance {
+                project_id: pid,
+                node: "n1".into(),
+                name: "default".into(),
+                branch: None,
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let mut ids = Vec::new();
+        for (domain, status) in [("a.orbit", "pending"), ("b.orbit", "active")] {
+            let id = rdb::insert(
+                &rdb::NewRoute {
+                    domain: domain.into(),
+                    publication: "private".into(),
+                    node: "n1".into(),
+                    instance_id: Some(i.id),
+                    web_root: None,
+                    upstream: None,
+                },
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            rdb::set_status(id, status, now).await.unwrap();
+            ids.push(id);
+        }
+        withdraw_routes(&s, i.id, false).await.unwrap();
+        for id in &ids {
+            assert_eq!(rdb::get(*id).await.unwrap().unwrap().status, "failed");
+        }
+        assert!(rdb::served_on("n1").await.unwrap().is_empty());
+        withdraw_routes(&s, i.id, true).await.unwrap();
+        assert!(rdb::for_instance(i.id).await.unwrap().is_empty());
     }
 
     #[laravel::test(app = crate::app::testing)]

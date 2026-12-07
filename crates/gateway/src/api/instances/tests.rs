@@ -468,7 +468,8 @@ async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     assert_eq!(routes[0].domain, "shop.orbit");
     assert_eq!(routes[0].publication, "private");
     assert_eq!(routes[0].node, "dev");
-    // No node answered: the create failed and could not withdraw the Route either, so it stays reserved.
+    // The node is offline: the create failed, and its Route is failed without the node; the domain stays reserved.
+    assert_eq!(routes[0].status, "failed");
     let (_, op) = call(
         &s,
         Method::GET,
@@ -480,7 +481,7 @@ async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     )
     .await;
     assert!(
-        op["data"]["error"]
+        !op["data"]["error"]
             .as_str()
             .unwrap()
             .contains("withdrawing the Route also failed"),

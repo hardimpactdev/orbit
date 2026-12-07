@@ -3634,7 +3634,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.target_set` Operation to point an existing Instance Route at another active Instance of its Project on the same node and run a web proxy converge (`route.caddy_converge`).",
+        "description": "Starts a `route.target_set` Operation to point an existing active Instance Route at another active Instance of its Project on the same node and run a web proxy converge (`route.caddy_converge`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"

@@ -22,6 +22,7 @@ Separating the Route from the underlying container keeps a domain stable across 
 
 Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) to point an existing Route at a different target without removing or recreating the domain.
 
+- Only an `active` Route changes target. A `pending` or `failed` Route is not on the web proxy, so it is refused; remove a `failed` Route with [`route:destroy`](/api/route/destroy).
 - If a target fails validation or the proxy configuration does not validate, the existing Route stays intact so live traffic is not disrupted.
 - During production deploys (being built), traffic switches through the Instance's `upstream.caddy` file imported by its Route.
 
@@ -35,6 +36,8 @@ Whenever a Route is created, retargeted, or removed—or when you call [`route:c
 2. **Send full state to the agent.** The Gateway sends the node's complete set of Routes to `orbit-agent`.
 3. **Render and validate.** The agent's executor writes one site file per Route and validates the entire proxy configuration before touching the live proxy.
 4. **Swap and reload.** Once validation passes, the agent atomically swaps the configuration in place and reloads the web proxy.
+
+A converge publishes `active` Routes, plus the `pending` Route its own Operation makes live. While `instance:create` or `instance:clone` runs, its `pending` Route stays out of every other converge on the node. A production Route whose Instance has no `upstream.caddy` on the node yet is skipped, and the node's other Routes are served. A create or clone that fails marks its Routes `failed`, also when the node is offline; the next converge leaves them out.
 
 If rendering or validation fails, the live proxy keeps serving its previous valid configuration and the [Operation](/concepts/operations) reports the error. Running convergence again produces the exact same configuration.
 

@@ -23,6 +23,8 @@ pub(crate) mod websockets;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]
+mod route_publication_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use axum::{
