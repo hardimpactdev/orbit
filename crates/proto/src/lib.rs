@@ -165,6 +165,11 @@ pub mod action {
     /// Params `{"instance_id"}`. What serves a production Instance (`live`, `old`, address, artifact), checked against
     /// the node's live link and upstream file.
     pub const INSTANCE_RELEASE_READ: &str = "instance.release_read";
+    /// Params `{"flavor": "production", "instance_id", "application", "environment", "restart": [{"process_id",
+    /// "name"}]}`. A production Instance's `env:sync`: the live release gets the rendered `.env` (a secret), its
+    /// configuration cache again when it has one, a web server reload and the restart of the running Processes named.
+    /// Answers `{"live", "runtime": "refreshed" | "uncached", "restarted"}`.
+    pub const INSTANCE_RELEASE_ENVIRONMENT: &str = "instance.release_environment";
     /// Params `{"instance_id"}`. The node's free memory, swap and release pool, and the memory preparation and live hold,
     /// for the Gateway's capacity check before a production deploy.
     pub const INSTANCE_CAPACITY_READ: &str = "instance.capacity_read";

@@ -61,6 +61,9 @@ pub struct ReleaseParams {
     pub environment: String,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// `after_activation` steps, run in the new live after the public check.
+    #[serde(default)]
+    pub after_steps: Vec<Step>,
     /// Each Process as `process.create` takes it; `start` names whether the release runs it.
     #[serde(default)]
     pub processes: Vec<Value>,
@@ -129,7 +132,7 @@ fn check(p: &ReleaseParams) -> Result<(), String> {
     if p.shared_paths.iter().any(|s| !valid_shared(s)) {
         return Err("params.shared_paths must be workspace paths".into());
     }
-    if p.steps.len() > 32
+    if p.steps.len() + p.after_steps.len() > 32
         || p.operation.is_empty()
         || !p
             .operation
@@ -155,6 +158,7 @@ fn release(ctx: &Context, params: &Value, action: flow::Action) -> Result<Value,
         sha: p.commit.clone(),
         expected_live: p.expected_live.clone(),
         steps: p.steps.clone(),
+        after_steps: p.after_steps.clone(),
         digest: digest(params),
     };
     let mut node = Node::new(ctx, p.instance_id, Some(&p))?;
@@ -216,6 +220,50 @@ pub fn release_read(ctx: &Context, params: &Value) -> Result<Value, String> {
     let mut node = Node::new(ctx, p.instance_id, None)?;
     let _lock = node.lock()?;
     flow::readback(&mut node)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentParams {
+    flavor: String,
+    instance_id: u64,
+    application: String,
+    /// The `.env` the Gateway rendered. A secret.
+    environment: String,
+    /// The Processes to restart when they run, `{process_id, name}`.
+    #[serde(default)]
+    restart: Vec<ProcessRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessRef {
+    process_id: u64,
+    name: String,
+}
+
+/// `instance.release_environment`: Orbit's production `env:sync`. The live release gets the Gateway's `.env`, its
+/// configuration cache again when it has one, a web server reload and the restart of its running Processes in
+/// `restart`. Answers `{live, runtime, restarted}`.
+pub fn release_environment(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: EnvironmentParams = parse(params)?;
+    if p.flavor != "production" {
+        return Err("params.flavor must be production".into());
+    }
+    if !in_workspace(&p.application) {
+        return Err("params.application must be inside the workspace".into());
+    }
+    let units = p
+        .restart
+        .iter()
+        .map(|r| {
+            crate::executor::processes::unit::unit_name(&ctx.roles.prefix, r.process_id, &r.name)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("params.restart: {e}"))?;
+    let mut node = Node::new(ctx, p.instance_id, None)?;
+    let _lock = node.lock()?;
+    node.sync_environment(&p.application, &p.environment, &units)
 }
 
 /// `instance.create` of a production Instance: the shared volume and the upstream file. A repeat changes nothing.

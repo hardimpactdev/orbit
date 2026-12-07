@@ -97,6 +97,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
         action::INSTANCE_ROLLBACK => instance::rollback(ctx, &req.params),
         action::INSTANCE_RELEASE_READ => instance::release_read(ctx, &req.params),
+        action::INSTANCE_RELEASE_ENVIRONMENT => instance::release_environment(ctx, &req.params),
         action::INSTANCE_CAPACITY_READ => instance::capacity_read(ctx, &req.params),
         action::INSTANCE_SOURCE_READ => instance::source_read(ctx, &req.params),
         action::INSTANCE_MAILPIT_SETUP => instance::mailpit_setup(ctx, &req.params),

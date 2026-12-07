@@ -39,7 +39,7 @@ use orbit_incus::Session;
 
 pub use attach::connection_environment;
 pub use machine::source_read;
-pub use release::{capacity_read, release_read, rollback};
+pub use release::{capacity_read, release_environment, release_read, rollback};
 mod power;
 mod rootfs;
 mod transfer;

@@ -396,6 +396,71 @@ impl<'a> Node<'a> {
         format!("{}-frankenphp.service", self.s().prefix)
     }
 
+    /// Writes the Gateway's `.env` into the live release and refreshes its runtime (Orbit's production `env:sync`): when
+    /// the release caches its configuration, `php artisan config:cache` again as `agent`; then the web server reloads
+    /// (a fresh PHP worker reads the new values), and the running Processes in `restart` restart. Answers the live commit,
+    /// whether the cache was built, and the restarted units.
+    pub fn sync_environment(
+        &mut self,
+        application: &str,
+        environment: &str,
+        restart: &[String],
+    ) -> Result<Value, String> {
+        let failed = |e: String| format!("env.runtime_refresh_failed: {e}");
+        let live = Releases::inventory(self)?
+            .live
+            .ok_or_else(|| failed("the Instance has no live release".into()))?;
+        let name = self.name(&live);
+        if self.status(&name)?.as_deref() != Some("Running") {
+            return Err("process.target_inactive: the live release is not running".into());
+        }
+        push_file(
+            &self.project,
+            &name,
+            &format!("{application}/.env"),
+            AGENT_UID,
+            APP_GID,
+            "0640",
+            environment.as_bytes(),
+        )?;
+        let cached = format!("{application}/bootstrap/cache/config.php");
+        let cache = pull_file(&self.project, &name, &cached)?.is_some();
+        if cache {
+            as_agent(
+                &self.project,
+                &name,
+                application,
+                120,
+                &[],
+                &["php", "artisan", "config:cache", "--no-interaction"],
+            )
+            .map_err(|e| failed(format!("config:cache: {e}")))?;
+        }
+        exec(
+            &self.project,
+            &name,
+            60,
+            &["systemctl", "reload-or-restart", &self.web_unit()],
+        )
+        .map_err(|e| failed(format!("web server reload: {e}")))?;
+        let mut restarted = Vec::new();
+        for unit in restart {
+            let active = exec(&self.project, &name, 30, &["systemctl", "is-active", unit])
+                .is_ok_and(|o| o.trim() == "active");
+            if !active {
+                continue;
+            }
+            exec(&self.project, &name, 120, &["systemctl", "restart", unit])
+                .map_err(|e| failed(format!("restart {unit}: {e}")))?;
+            restarted.push(unit.clone());
+        }
+        Ok(json!({
+            "live": live,
+            "runtime": if cache { "refreshed" } else { "uncached" },
+            "restarted": restarted,
+        }))
+    }
+
     fn sh(&self, name: &str, secs: u64, script: &str, args: &[&str]) -> Result<String, String> {
         let mut argv = vec!["bash", "-euc", script, "bash"];
         argv.extend_from_slice(args);
@@ -728,7 +793,8 @@ impl Releases for Node<'_> {
         self.install(&self.prep())
     }
 
-    fn run_step(&mut self, step: &Step) -> Result<(), String> {
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String> {
+        let container = release.map_or_else(|| self.prep(), |sha| self.name(sha));
         let p = self.plan()?;
         let id = self.id.to_string();
         let env = [
@@ -750,7 +816,7 @@ impl Releases for Node<'_> {
         ];
         as_agent(
             &self.project,
-            &self.prep(),
+            &container,
             &p.application,
             step.timeout_seconds + 30,
             &env,

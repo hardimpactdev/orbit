@@ -108,8 +108,11 @@ impl Releases for Fake {
             running: true,
         }])
     }
-    fn run_step(&mut self, step: &Step) -> Result<(), String> {
-        self.call(&format!("step:{}", step.name))
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String> {
+        match release {
+            None => self.call(&format!("step:{}", step.name)),
+            Some(sha) => self.call(&format!("step:{}@{sha}", step.name)),
+        }
     }
     fn digest(&mut self, release: Option<&str>) -> Result<String, String> {
         Ok(match release {
@@ -297,6 +300,7 @@ fn plan(m: &mut Fake, op: &str, sha: &str, action: Action) -> Plan {
         sha: sha.into(),
         expected_live: m.inventory.live.clone(),
         steps: steps(),
+        after_steps: Vec::new(),
         digest: format!("digest-{op}"),
     }
 }
@@ -613,4 +617,90 @@ fn readback_checks_the_upstream_against_the_live_address() {
     assert_eq!(out["address"], "10.0.0.1");
     m.upstream = "proxy 10.0.0.9".into();
     assert!(readback(&mut m).unwrap_err().contains("upstream differs"));
+}
+
+fn after_steps() -> Vec<Step> {
+    ["optimize", "warm"]
+        .map(|name| Step {
+            name: name.into(),
+            command: format!("run {name}"),
+            timeout_seconds: 60,
+            inputs: vec![],
+            required: name == "optimize",
+        })
+        .to_vec()
+}
+
+/// After-activation steps run in the new live once the public check passed, before the former live drains.
+#[test]
+fn after_activation_steps_run_in_the_new_live_after_the_public_check() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    m.fail_at = Some("step:warm@c2".into());
+    let mut p = plan(&mut m, "op2", "c2", Action::Deploy);
+    p.after_steps = after_steps();
+    let out = run(&mut m, &p).unwrap();
+    let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
+    assert!(at("save_inventory") < at("step:optimize@c2"));
+    assert!(at("step:warm@c2") < at("stop_web:c1"));
+    assert_eq!(out["phases"]["after"]["state"], "done");
+    assert_eq!(out["best_effort_failed"], json!(["warm"]));
+}
+
+/// A failed required after-activation step fails the Operation; the new live keeps serving and the former live retires.
+#[test]
+fn a_failed_after_activation_step_keeps_the_new_live() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    m.fail_at = Some("step:optimize@c2".into());
+    let mut p = plan(&mut m, "op2", "c2", Action::Deploy);
+    p.after_steps = after_steps();
+    let err = run(&mut m, &p).unwrap_err();
+    assert!(
+        err.starts_with("after: deployment.step_failed: after-activation step 1 (optimize) failed"),
+        "{err}"
+    );
+    assert!(!m.did("step:warm@c2"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c2".into()),
+            old: Some("c1".into())
+        }
+    );
+    assert!(m.did("retire:c1"));
+}
+
+/// An after-activation step a crash cut off ran on traffic: the resent order fails it as interrupted, never twice.
+#[test]
+fn an_interrupted_after_activation_step_never_runs_again() {
+    let mut m = node();
+    m.crash_at = Some("step:optimize@c1".into());
+    let mut p = plan(&mut m, "op1", "c1", Action::Deploy);
+    p.after_steps = after_steps();
+    assert!(catch_unwind(AssertUnwindSafe(|| run(&mut m, &p))).is_err());
+    m.calls.clear();
+    let err = run(&mut m, &p).unwrap_err();
+    assert!(err.contains("(optimize) was interrupted"), "{err}");
+    assert!(!m.did("step:optimize@c1"));
+    assert_eq!(m.inventory.live.as_deref(), Some("c1"));
+}
+
+/// A rollback runs no after-activation steps.
+#[test]
+fn a_rollback_runs_no_after_activation_steps() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    deploy(&mut m, "op2", "c2").unwrap();
+    m.calls.clear();
+    let mut p = plan(&mut m, "op3", "c1", Action::Rollback);
+    p.after_steps = after_steps();
+    let out = run(&mut m, &p).unwrap();
+    assert!(
+        !m.calls.iter().any(|c| c.starts_with("step:")),
+        "{:?}",
+        m.calls
+    );
+    assert!(out["phases"].get("after").is_none());
 }

@@ -37,8 +37,11 @@ pub struct Plan {
     pub sha: String,
     /// The commit the Gateway saw live at admission.
     pub expected_live: Option<String>,
-    /// Setup steps that build the release in preparation (Orbit's `before_activation`).
+    /// Deploy steps that build the release in preparation (Orbit's `before_activation`).
     pub steps: Vec<Step>,
+    /// Deploy steps that run in the new live once the public check passed (Orbit's `after_activation`). A rollback runs
+    /// none.
+    pub after_steps: Vec<Step>,
     /// SHA-256 of the admitted params: a retry with other input is refused.
     pub digest: String,
 }
@@ -87,6 +90,8 @@ pub struct Journal {
     pub completed_steps: Vec<String>,
     /// Steps that are not required and failed.
     pub failed_steps: Vec<String>,
+    /// After-activation steps that started in live; one started and not completed was cut off and never runs again.
+    pub started_steps: Vec<String>,
     pub preparer_awake: bool,
     pub checkout_ready: bool,
     pub built: bool,
@@ -139,7 +144,8 @@ pub trait Releases {
     fn wake_preparation(&mut self) -> Result<(), String>;
     /// Checks the commit out in preparation with its `.env`, shared links, web server and units, all disabled.
     fn prepare_checkout(&mut self) -> Result<Vec<Unit>, String>;
-    fn run_step(&mut self, step: &Step) -> Result<(), String>;
+    /// Runs a deploy step in preparation (`None`) or in the release `sha`.
+    fn run_step(&mut self, release: Option<&str>, step: &Step) -> Result<(), String>;
     /// The content digest of preparation's build (`None`) or of a release.
     fn digest(&mut self, release: Option<&str>) -> Result<String, String>;
     fn build_bytes(&mut self) -> Result<u64, String>;
@@ -349,7 +355,49 @@ fn forward(
     })?;
     phases.run("switch", || switch(m, j))?;
     phases.run("public", || public_ready(m, j))?;
+    if j.action() == Action::Deploy && !plan.after_steps.is_empty() {
+        phases.run("after", || after(m, plan, j))?;
+    }
     Ok(())
+}
+
+/// Orbit's `after`: each `after_activation` step in the new live, which already serves. A failed required step fails the
+/// Operation and the new live keeps serving. Unlike a build step, a step a crash cut off never runs again: it ran on
+/// traffic, so it fails as interrupted.
+fn after(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<()>, String> {
+    let mut ran = false;
+    for (index, step) in plan.after_steps.iter().enumerate() {
+        let key = format!("after-{index}");
+        if j.completed_steps.contains(&key) {
+            continue;
+        }
+        let failed = |e: &str| {
+            format!(
+                "deployment.step_failed: after-activation step {} ({}) {e}; the new release serves",
+                index + 1,
+                step.name
+            )
+        };
+        if j.started_steps.contains(&key) {
+            return Err(failed("was interrupted"));
+        }
+        j.started_steps.push(key.clone());
+        save(m, j)?;
+        ran = true;
+        if let Err(e) = m.run_step(Some(&j.sha.clone()), step) {
+            if step.required {
+                return Err(failed(&format!("failed: {e}")));
+            }
+            j.failed_steps.push(step.name.clone());
+        }
+        j.completed_steps.push(key);
+        save(m, j)?;
+    }
+    Ok(if ran {
+        Outcome::Done(())
+    } else {
+        Outcome::Skipped(())
+    })
 }
 
 /// Orbit's `build`: wake preparation, check out and install, run the build steps, measure and seal.
@@ -372,7 +420,7 @@ fn build(m: &mut impl Releases, plan: &Plan, j: &mut Journal) -> Result<Outcome<
         }
         // Off traffic, so a step a crash cut off runs again, as the development deploy runs it again. A step that is not
         // required may fail: the build goes on (Orbit's best-effort step).
-        if let Err(e) = m.run_step(step) {
+        if let Err(e) = m.run_step(None, step) {
             if step.required {
                 return Err(format!(
                     "deployment.step_failed: build step {} ({}) failed: {e}",
