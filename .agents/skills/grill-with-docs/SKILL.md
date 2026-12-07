@@ -1,0 +1,18 @@
+---
+name: grill-with-docs
+description: Use when shaping an Orbit Omega feature idea through discussion, design decisions, and documentation before implementation.
+---
+
+# Grill With Docs
+
+Turn a feature idea into agreed behavior and documentation under `docs/`.
+
+Read the request, affected documentation, code, and tests. Establish repository facts yourself.
+
+Ask the user about choices that affect the feature. Start with decisions that other choices depend on. Use short rounds, recommend an answer, and explain its main trade-off.
+
+Work through concrete examples. Clarify terms, relationships, ownership, and what happens during normal use, failure, recovery, and removal. Challenge ambiguous language and disagreements with the existing architecture.
+
+As choices settle, update the feature's documentation in the same change. Use the [documentation guide](../writing-documentation/SKILL.md) for writing and Mintlify checks.
+
+Finish with the agreed behavior, updated documentation, check results, and any open questions. Keep the summary brief enough for the user to confirm or correct.

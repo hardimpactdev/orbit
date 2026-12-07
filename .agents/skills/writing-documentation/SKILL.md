@@ -1,0 +1,72 @@
+---
+name: writing-documentation
+description: Use when writing, updating, or auditing Orbit Omega documentation under docs/.
+---
+
+# Writing documentation
+
+Write or audit maintained pages under `docs/` against intended behavior, code, and tests.
+
+## Find and check pages
+
+Check `docs/docs.json` for navigation and `docs/openapi.json` for the HTTP API contract. Check accuracy, missing coverage, terminology, and consistency. During a review, return findings to the author. For requested edits, update the affected pages directly.
+
+- **Verify against code and sibling docs.** Never blindly polish outdated prose. Check every claim, endpoint, field, error code, default, and behavior against the actual Rust code in `crates/` and current sibling pages. When rewriting existing docs, the code is the source of truth for current behavior.
+- **Preserve heading anchors.** Before renaming or removing a heading, search `docs/` for `#<anchor>` references so existing links stay valid.
+
+## Structure pages for the reader
+
+Lead with what the reader wants to do, not how Orbit Omega is built internally.
+
+- Open with a clear, concrete summary of what the feature does and when to use it.
+- Show the common path and a working example early, then cover options, configuration, limits, and error cases.
+- Explain shared rules once on their owning page and link to them.
+- Keep change history in Git and contributor workflow in `AGENTS.md` or `dev/`.
+
+## Writing style
+
+Write clear, direct, natural prose in the present tense: warm, specific, easy to scan, and free of filler. Every sentence should earn its place, without sounding choppy or telegraphic. Vary sentence length naturally.
+
+- **Use plain language.** Choose everyday words over jargon. Introduce a technical or Orbit-specific term only when accuracy requires it and it helps the reader understand. Use the terms in `docs/concepts.mdx` and explain or link unfamiliar ones on first use.
+- **Stay concrete.** Describe what a feature actually does, not what it resembles. Be specific enough that the sentence could not describe any other product. Let real facts speak for themselves.
+- **Keep user docs free of internal machinery.** Name Orbit Omega and the Node, not internal structs, NATS internals, or storage mechanics unless the reader must know them to use or debug the feature.
+- **Be accurate, never speculative.** Never state behavior nobody has decided. Resolve edge cases first. Verify that every example matches the API or MCP contract. Keep required conditions, defaults, limits, and failure behavior intact; never shorten a sentence if it hides a condition or changes the meaning.
+- **Keep docs timeless.** Do not name people or approval dates. Write the decision as a rule and give the reason where it helps.
+
+### Headings
+
+Write headings like email subject lines, not movie trailers. Use sentence case.
+
+- Avoid eyebrow labels above headings.
+- Only number sections when order matters.
+- Avoid rhythmic or contrasting titles (such as "Hard to describe. Easy to recognize."), metaphorical headings, and vague labels ("A closer look", "Why it matters").
+- Do not write a heading that merely restates the list beneath it.
+
+### Unslop and condense pass
+
+Before finishing a draft or rewrite, make a tightening pass to strip AI-sounding patterns and dead weight:
+
+- **Cut slogans, clichés, and puffery:** no marketing copy ("Built for teams that ship", "Unlock your potential"), promotional adjectives ("vibrant", "pivotal", "seamless"), or hollow `-ing` openers ("Leveraging…").
+- **Cut AI vocabulary and inflated verbs:** avoid "delve", "landscape", "tapestry", "underscore", "nuanced", "ecosystem" (metaphorical), "substrate", "flywheel", "leverage" (as a verb). Prefer plain verbs ("is" over "serves as", "use" over "utilize", "help" over "facilitate").
+- **Cut filler and repetition:** remove "in order to" → "to", "it's worth noting that", "not just X, but Y", forced lists of three, synonym cycling, and sentences that restate the previous sentence or summarize the intro.
+- **Keep punctuation and emphasis clean:** use active voice where natural, use bold structurally (such as term definitions) rather than decoratively, never use em dashes, and omit emojis.
+- **Omit obvious recovery advice:** skip "fix the problem and try again"; document recovery only when it requires a specific action or has a non-obvious consequence.
+
+## Formatting and links
+
+- Write each Markdown paragraph on one line.
+- Use tables for request fields, response fields, and error codes.
+- Use root-relative Mintlify links without `.md` or `.mdx` (such as `/concepts`).
+- Use GitHub URLs for repository files outside `docs/`.
+- Keep `##` sections under 5 unbroken paragraphs (break them up with `###` subheadings, lists, tables, or examples), keep bullet lists to at most 8 consecutive items, and lead non-obvious sections with a short prose sentence before a list, table, or code block.
+
+## Check
+
+Register each new page in `docs/docs.json`. From `docs/`, run:
+
+```sh
+npx mint validate
+npx mint broken-links
+```
+
+Preview locally with `npx mint dev --port 5203` when needed. Return the changed pages and check results.
