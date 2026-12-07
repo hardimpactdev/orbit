@@ -35,14 +35,42 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "Remove the Node Database servers first.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role = 'gateway')").await?
+    // Protected roles (`gateway`, `vpn`) forbid removal when the role is `active` or the node has
+    // ever checked in (`Node::has_checked_in`). A failed enrollment on a node that never checked in
+    // can still be cleaned up with `offline` and `force`.
+    if owns(
+        "SELECT EXISTS (
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
+             WHERE r.node = ?1 AND r.role = 'gateway'
+               AND (
+                 r.status = 'active'
+                 OR n.last_seen IS NOT NULL
+                 OR n.seal_key IS NOT NULL
+                 OR n.version IS NOT NULL
+               )
+         )",
+    )
+    .await?
     {
         return Ok(Some(refusal(
             "node.gateway_removal_forbidden",
             "The gateway Node cannot be removed.",
         )));
     }
-    if owns("SELECT EXISTS (SELECT 1 FROM node_roles WHERE node = ?1 AND role = 'vpn')").await? {
+    if owns(
+        "SELECT EXISTS (
+             SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
+             WHERE r.node = ?1 AND r.role = 'vpn'
+               AND (
+                 r.status = 'active'
+                 OR n.last_seen IS NOT NULL
+                 OR n.seal_key IS NOT NULL
+                 OR n.version IS NOT NULL
+               )
+         )",
+    )
+    .await?
+    {
         return Ok(Some(refusal(
             "node.vpn_removal_forbidden",
             "The vpn Node cannot be removed.",

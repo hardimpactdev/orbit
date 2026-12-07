@@ -115,6 +115,24 @@ pub struct Role {
     pub created_at: DateTime<Utc>,
 }
 
+impl Node {
+    /// Whether this node's agent has ever checked in (reported a heartbeat, version, or seal key).
+    pub fn has_checked_in(&self) -> bool {
+        self.last_seen.is_some() || self.seal_key.is_some() || self.version.is_some()
+    }
+
+    /// Whether `node:add` may re-enroll this existing node record (ported from Orbit's
+    /// `ProvisionNodeRequest` re-enrollment rule, scoped to a node whose agent never checked in):
+    /// no agent has ever checked in, it holds no `active` role, it has no WireGuard key, and it is
+    /// a Linux node.
+    pub fn can_reenroll(&self) -> bool {
+        !self.has_checked_in()
+            && self.platform == "linux"
+            && self.wireguard_public_key.is_none()
+            && !self.roles.iter().any(|r| r.status == "active")
+    }
+}
+
 /// Records a new node with its roles as `pending` and its agent Tool. Returns false when the name is taken.
 pub async fn insert_node(
     name: &str,
@@ -151,6 +169,45 @@ pub async fn insert_node(
         .insert()
         .await?;
         Ok(true)
+    })
+    .await
+}
+
+/// Re-enrolls an existing node that has never checked in: updates its host, replaces its non-active
+/// role records with `roles` as `pending`, and ensures its agent Tool record exists.
+pub async fn reenroll_node(
+    name: &str,
+    host: &str,
+    roles: &[String],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = ts(now);
+    laravel::db::transaction(async |_| {
+        sql("UPDATE nodes SET host = ?2, nats_key = NULL WHERE name = ?1")?
+            .bind(name)
+            .bind(host)
+            .update()
+            .await?;
+        sql("DELETE FROM node_roles WHERE node = ?1")?
+            .bind(name)
+            .delete()
+            .await?;
+        for role in roles {
+            sql("INSERT INTO node_roles (node, role, status, created_at) VALUES (?1, ?2, 'pending', ?3)")?
+                .bind(name)
+                .bind(role)
+                .bind(&now)
+                .insert()
+                .await?;
+        }
+        sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             ON CONFLICT (node, manager, package) DO NOTHING")?
+        .bind(name)
+        .bind(&now)
+        .statement()
+        .await?;
+        Ok(())
     })
     .await
 }
@@ -318,13 +375,28 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
         .transpose()
 }
 
-/// Another node holding `role` (in any status), ordered by name, or `None` when no other node holds it.
+/// Another node holding `role`, ordered by name, or `None` when no other node holds it.
+/// Counts every non-`failed` role (including `active`, in-flight `pending`, and `removing`) and
+/// any role on a node that has checked in (`Node::has_checked_in`), so a `failed` role left by a
+/// failed enrollment on a node that never checked in does not block the fleet.
 pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
-    sql("SELECT node FROM node_roles WHERE role = ?1 AND node != ?2 ORDER BY node LIMIT 1")?
-        .bind(role)
-        .bind(exclude_node)
-        .scalar::<String>()
-        .await
+    sql("SELECT r.node
+         FROM node_roles r
+         JOIN nodes n ON n.name = r.node
+         WHERE r.role = ?1
+           AND r.node != ?2
+           AND (
+             r.status != 'failed'
+             OR n.last_seen IS NOT NULL
+             OR n.seal_key IS NOT NULL
+             OR n.version IS NOT NULL
+           )
+         ORDER BY r.node
+         LIMIT 1")?
+    .bind(role)
+    .bind(exclude_node)
+    .scalar::<String>()
+    .await
 }
 
 /// Whether a running node lifecycle, role, or converge Operation already holds `node` (as its
@@ -364,6 +436,19 @@ pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) 
 pub async fn fail_pending_roles(node: &str, roles: &[String]) -> Result<()> {
     for role in roles {
         sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'pending'")?
+            .bind(node)
+            .bind(role)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Marks each `removing` role of `node` in `roles` as `failed` (ported from Orbit's
+/// `NodeRemovalRecords::fail` for roles not yet removed when `node.remove` fails partway).
+pub async fn fail_removing_roles(node: &str, roles: &[String]) -> Result<()> {
+    for role in roles {
+        sql("UPDATE node_roles SET status = 'failed' WHERE node = ?1 AND role = ?2 AND status = 'removing'")?
             .bind(node)
             .bind(role)
             .statement()

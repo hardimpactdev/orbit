@@ -779,30 +779,35 @@ pub async fn role_remove(
 /// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
 const NODE_REMOVE_STEP: &str = "node.remove";
 
+/// Roles protected from node removal on checked-in nodes (`gateway`, `vpn`).
+const PROTECTED_NODE_ROLES: &[&str] = &["gateway", "vpn"];
+
 fn role_remove_step(role: &str) -> String {
     format!("role.remove.{role}")
 }
 
-/// Active roles on a node to remove on the host before `node.remove`, in Orbit's canonical role
-/// order (matching [`crate::converge::plan`]).
+/// Every non-protected role assigned to a node (in any status, including `failed`, matching
+/// Orbit's `NodeRemovalPlan::build`) to remove on the host before `node.remove`, in Orbit's
+/// canonical role order (matching [`crate::converge::plan`]).
 fn removal_roles(roles: &[db::Role]) -> Vec<String> {
     ROLES
         .iter()
         .filter(|role| {
-            roles
-                .iter()
-                .any(|assigned| assigned.role == **role && assigned.status == "active")
+            !PROTECTED_NODE_ROLES.contains(*role)
+                && roles.iter().any(|assigned| assigned.role == **role)
         })
         .map(|role| (*role).to_owned())
         .collect()
 }
 
 /// node.remove: checks Orbit's removal guards again and claims the node in one transaction, so no record can be placed
-/// on it from then on. Without `offline`, it removes each active role on the online agent in Orbit's role order (each
-/// under its own resumable step and stable order id `<op>.role.remove.<role>`) and then sends `node.remove` (which
-/// stops the agent itself); an offline node refuses with `node.unreachable`, and a refusing role removal fails the
-/// node removal, frees the claim, and keeps the node and its records. Then the node is deleted with its own
-/// configuration.
+/// on it from then on. Without `offline`, it claims every non-protected assigned role (`removing`), removes each on
+/// the online agent in Orbit's role order (each under its own resumable step and stable order id
+/// `<op>.role.remove.<role>`, deleting the role and its `websocket_nodes` row in one transaction with its step
+/// record once `role.remove` succeeds), and then sends `node.remove` (which stops the agent itself). An offline node
+/// refuses with `node.unreachable`; a failure after claiming leaves already-removed roles deleted, marks every
+/// remaining claimed role `failed` (matching Orbit's `NodeRemovalRecords::fail`), frees the claim, and keeps the node.
+/// On success, the node is deleted with its own configuration.
 pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
     let Some(record) = load_node(&node).await? else {
         return Err(format!("node {node} not found"));
@@ -816,10 +821,16 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     let (agent, roles_removed) = if offline {
         (None, Vec::new())
     } else {
-        match remove_online_node(&state, &node, &record.roles).await {
+        let roles_to_remove = removal_roles(&record.roles);
+        match remove_online_node(&state, &node, &roles_to_remove).await {
             Ok((agent, roles_removed)) => (Some(agent), roles_removed),
             Err(e) => {
-                db::node_removal::release(&node).await.map_err(db_err)?;
+                laravel::db::transaction(async |_| {
+                    db::fail_removing_roles(&node, &roles_to_remove).await?;
+                    db::node_removal::release(&node).await
+                })
+                .await
+                .map_err(db_err)?;
                 return Err(e);
             }
         }
@@ -837,11 +848,11 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
 async fn remove_online_node(
     state: &AppState,
     node: &str,
-    roles: &[db::Role],
+    roles_to_remove: &[String],
 ) -> Result<(Value, Vec<String>), String> {
     let operation = current_operation();
-    let roles_to_remove = removal_roles(roles);
-    for role in &roles_to_remove {
+    let mut pending_roles = Vec::with_capacity(roles_to_remove.len());
+    for role in roles_to_remove {
         let step = role_remove_step(role);
         let already_done = match operation {
             Some(op) => db::operation_step(op, &step)
@@ -850,9 +861,24 @@ async fn remove_online_node(
                 .is_some(),
             None => false,
         };
-        if already_done {
-            continue;
+        if !already_done {
+            pending_roles.push(role.clone());
         }
+    }
+    if !pending_roles.is_empty() {
+        require_node_remove_online(state, node).await?;
+        let now = Utc::now();
+        laravel::db::transaction(async |_| {
+            for role in &pending_roles {
+                db::set_role(node, role, "removing", now).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    for role in &pending_roles {
+        let step = role_remove_step(role);
         require_node_remove_online(state, node).await?;
         let out = send_step(
             state,
@@ -862,11 +888,15 @@ async fn remove_online_node(
             role_remove_params(role, false),
         )
         .await?;
-        if let Some(op) = operation {
-            db::put_operation_step(op, &step, &out, Utc::now())
-                .await
-                .map_err(db_err)?;
-        }
+        laravel::db::transaction(async |_| {
+            db::delete_role(node, role).await?;
+            if let Some(op) = operation {
+                db::put_operation_step(op, &step, &out, Utc::now()).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(db_err)?;
     }
     let done_agent = match operation {
         Some(op) => db::operation_step(op, NODE_REMOVE_STEP)
@@ -888,7 +918,29 @@ async fn remove_online_node(
             out
         }
     };
-    Ok((agent, roles_to_remove))
+    // Roles deleted before a Gateway restart are no longer in `node_roles`, so include any role
+    // whose `role.remove.<role>` step is recorded on this Operation.
+    let roles_removed = match operation {
+        Some(op) => {
+            let mut removed = Vec::new();
+            for role in ROLES {
+                if PROTECTED_NODE_ROLES.contains(role) {
+                    continue;
+                }
+                if roles_to_remove.iter().any(|r| r == role)
+                    || db::operation_step(op, &role_remove_step(role))
+                        .await
+                        .map_err(db_err)?
+                        .is_some()
+                {
+                    removed.push((*role).to_owned());
+                }
+            }
+            removed
+        }
+        None => roles_to_remove.to_vec(),
+    };
+    Ok((agent, roles_removed))
 }
 
 async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), String> {

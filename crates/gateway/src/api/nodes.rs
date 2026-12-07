@@ -138,9 +138,9 @@ pub(super) fn check_managed_node_eligible(node: &db::Node, message: &str) -> Api
     }
 }
 
-/// Refuses a `node:role:add` for a singleton role already held by another node (in any status).
-/// Matches Orbit's `AssignRoleAction::preflight` wrapped by `NodeRolesController::store`
-/// (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
+/// Refuses a `node:role:add` for a singleton role already held by another node (excluding `failed`
+/// roles on nodes that never checked in). Matches Orbit's `AssignRoleAction::preflight` wrapped by
+/// `NodeRolesController::store` (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
 async fn check_role_add_singleton(node: &str, role: &str) -> ApiResult<()> {
     if is_singleton_role(role)
         && let Some(holder) = db::other_role_holder(role, node).await?
@@ -153,9 +153,9 @@ async fn check_role_add_singleton(node: &str, role: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Refuses a `node:add` requesting a singleton role already held by another node (in any status).
-/// Matches Orbit's `NodeEnrollmentPolicy::prepare` -> `AssignRoleAction::preflight`
-/// (`RoleAssignmentException`, HTTP 422 `node.role_conflict`).
+/// Refuses a `node:add` requesting a singleton role already held by another node (excluding `failed`
+/// roles on nodes that never checked in). Matches Orbit's `NodeEnrollmentPolicy::prepare` ->
+/// `AssignRoleAction::preflight` (`RoleAssignmentException`, HTTP 422 `node.role_conflict`).
 async fn check_requested_roles_singleton(node: &str, roles: &[String]) -> ApiResult<()> {
     for role in roles {
         if is_singleton_role(role)
@@ -388,17 +388,24 @@ async fn add(
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
     let claim = claim_node_operation(&state, std::slice::from_ref(&name))?;
-    // node.add issues the node's NATS key and installs its seed over SSH.
+    // node.add issues the node's NATS key and installs its seed over SSH. A node that never
+    // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
+    // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`).
     let op = super::transaction(async || {
         ensure_no_running_node_operation(&name).await?;
-        if db::get_node(&name).await?.is_some() {
+        let existing = db::get_node(&name).await?;
+        if let Some(ref node) = existing
+            && !node.can_reenroll()
+        {
             return Err(ApiError::conflict(
                 "node.exists",
                 format!("node {name} already exists"),
             ));
         }
         check_requested_roles_singleton(&name, &target.roles).await?;
-        if !db::insert_node(&name, host, &target.roles, now).await? {
+        if existing.is_some() {
+            db::reenroll_node(&name, host, &target.roles, now).await?;
+        } else if !db::insert_node(&name, host, &target.roles, now).await? {
             return Err(ApiError::conflict(
                 "node.exists",
                 format!("node {name} already exists"),

@@ -636,10 +636,11 @@ async fn node_add_validates_and_refuses_duplicates(app: Application) {
     let (status, res) = call(&state, Method::POST, "/api/v1/nodes", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(res["error"]["code"], "operation.target_busy");
-    // Once a node already exists with no running Operation holding it, node:add refuses with 409 node.exists.
+    // Once a checked-in node already exists with no running Operation holding it, node:add refuses with 409 node.exists.
     db::insert_node("existing", "h", &[], Utc::now())
         .await
         .unwrap();
+    heartbeat("existing").await;
     let (status, res) = call(
         &state,
         Method::POST,
@@ -1999,6 +2000,7 @@ async fn role_add_refuses_singleton_role_held_by_another_node(app: Application) 
     db::insert_node("holder", "10.0.0.30", &[], Utc::now())
         .await
         .unwrap();
+    heartbeat("holder").await;
     db::insert_node("candidate", "10.0.0.31", &[], Utc::now())
         .await
         .unwrap();
@@ -2073,6 +2075,7 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
     db::insert_node("holder", "10.0.0.32", &[], Utc::now())
         .await
         .unwrap();
+    heartbeat("holder").await;
 
     for role in orbit_proto::SINGLETON_ROLES {
         for holder_status in ["active", "pending", "removing", "failed"] {
@@ -3054,6 +3057,300 @@ fn websocket_role_add_registry_failure_leaves_role_failed_and_retryable() {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{app_res}");
         assert_eq!(app_res["error"]["code"], "websocket.runtime_unavailable");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 3 (re-enroll): a `node:add` for a `vpn` node that fails during SSH bootstrap before
+/// check-in leaves a failed role with no agent. Re-calling `node:add` re-enrolls the existing
+/// node in place (updating its host and resetting roles to `pending`) and succeeds once the agent
+/// checks in; once checked in, a further `node:add` refuses with `409 node.exists`.
+#[test]
+fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
+    use std::sync::Arc;
+
+    let dir =
+        std::env::temp_dir().join(format!("orbit-node-reenroll-vpn-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
+
+    // 1. First node:add fails at SSH bootstrap before check-in.
+    let failing_bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap {
+        outcome: Some("ssh connection refused".into()),
+        ..Default::default()
+    });
+    let first = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), failing_bootstrap);
+    laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let (status, op1) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub",
+                "host": "10.0.0.10",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op1}");
+        let done1 = finished(&state, op1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done1["status"], "failed", "{done1}");
+        let failed_node = db::get_node("hub").await.unwrap().unwrap();
+        assert!(!failed_node.has_checked_in());
+        assert_eq!(failed_node.roles.len(), 1);
+        assert_eq!(failed_node.roles[0].role, "vpn");
+        assert_eq!(failed_node.roles[0].status, "failed");
+    }));
+
+    // 2. Re-enrolling the never-checked-in vpn node succeeds and updates its host.
+    let ok_bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
+    let second = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), ok_bootstrap);
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        let (status, op2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub",
+                "host": "10.0.0.11",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op2}");
+        let op2_id = op2["data"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..500 {
+            if db::get_node("hub")
+                .await
+                .unwrap()
+                .is_some_and(|n| n.nats_key.is_some())
+            {
+                db::record_seal_key("hub", &agent.seal_key("hub"))
+                    .await
+                    .unwrap();
+                db::record_heartbeat("hub", "0.1.0", Utc::now())
+                    .await
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let done2 = finished(&state, &op2_id).await;
+        assert_eq!(done2["status"], "succeeded", "{done2}");
+        let enrolled = db::get_node("hub").await.unwrap().unwrap();
+        assert_eq!(enrolled.host, "10.0.0.11");
+        assert!(enrolled.has_checked_in());
+        assert_eq!(enrolled.roles[0].status, "active");
+
+        // 3. Once the node has checked in, a further node:add refuses with 409 node.exists.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub",
+                "host": "10.0.0.11",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.exists");
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Finding 3 (cleanup & fleet unblock): a failed never-checked-in `vpn` or `gateway` node
+/// (including after heartbeat timeout when `nats_key` was stored) can be removed with
+/// `offline: true` + `force: true` and does not block another node from taking that singleton
+/// role, while an in-flight `pending` enrollment and any checked-in holder still block the fleet
+/// and forbid removal.
+#[test]
+fn failed_never_checked_in_vpn_and_gateway_can_be_removed_offline_and_do_not_block_fleet() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("orbit-node-unblock-r3-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"ok": true})));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap {
+        gate: Some(Arc::clone(&gate)),
+        ..Default::default()
+    });
+
+    let app = crate::app::testing_on_with(&path, &key, Arc::clone(&agent), bootstrap);
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        // Seed failed never-checked-in `vpn` and `gateway` nodes (simulating bootstrap failure or
+        // heartbeat timeout with `nats_key` set, `last_seen`/`seal_key`/`version` all null).
+        db::insert_node("hub-1", "10.0.0.10", &["vpn".into()], Utc::now())
+            .await
+            .unwrap();
+        db::set_nats_key("hub-1", "NFAKEKEYHUB1").await.unwrap();
+        db::fail_pending_roles("hub-1", &["vpn".into()])
+            .await
+            .unwrap();
+
+        db::insert_node("gw-1", "10.0.0.20", &["gateway".into()], Utc::now())
+            .await
+            .unwrap();
+        db::fail_pending_roles("gw-1", &["gateway".into()])
+            .await
+            .unwrap();
+
+        // 1. Another node can take `vpn` despite failed never-checked-in `hub-1`.
+        let (status, op_hub2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-2",
+                "host": "10.0.0.12",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op_hub2}");
+
+        // While `hub-2`'s enrollment is in flight (`pending`), a third node is still refused.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub-3",
+                "host": "10.0.0.13",
+                "ssh_host_fingerprint": FP,
+                "roles": ["vpn"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "node.role_conflict");
+        assert_eq!(
+            res["error"]["message"],
+            "Role [vpn] is already assigned to node [hub-2]."
+        );
+
+        // 2. Online removal of `hub-1` refuses `node.unreachable`; `offline + force` succeeds.
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/hub-1",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.unreachable");
+
+        let (status, op_del_hub1) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/hub-1",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op_del_hub1}");
+        let done = finished(&state, op_del_hub1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("hub-1").await.unwrap().is_none());
+
+        // 3. Another node can take `gateway` (via node:role:add) despite failed never-checked-in `gw-1`,
+        // and `gw-1` can be removed with `offline + force`.
+        db::insert_node("gw-2", "10.0.0.22", &[], Utc::now())
+            .await
+            .unwrap();
+        db::record_seal_key("gw-2", &agent.seal_key("gw-2"))
+            .await
+            .unwrap();
+        db::record_heartbeat("gw-2", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        let (status, op_gw2) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/gw-2/roles",
+            Some(json!({"role": "gateway"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op_gw2}");
+        let done = finished(&state, op_gw2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let (status, op_del_gw1) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/gw-1",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op_del_gw1}");
+        let done = finished(&state, op_del_gw1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert!(db::get_node("gw-1").await.unwrap().is_none());
+
+        // 4. Contrast: a checked-in node with a `failed` `gateway` or `vpn` role still forbids
+        // offline+force removal and still blocks another node.
+        db::set_role("gw-2", "gateway", "failed", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/gw-2",
+            Some(json!({"offline": true, "force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "node.gateway_removal_forbidden");
+
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "gw-3",
+                "host": "10.0.0.23",
+                "ssh_host_fingerprint": FP,
+                "roles": ["gateway"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "node.role_conflict");
+
+        // Let hub-2 finish so background tasks settle cleanly before removing the temp dir.
+        gate.notify_waiters();
+        for _ in 0..500 {
+            if db::get_node("hub-2")
+                .await
+                .unwrap()
+                .is_some_and(|n| n.nats_key.is_some())
+            {
+                db::record_seal_key("hub-2", &agent.seal_key("hub-2"))
+                    .await
+                    .unwrap();
+                db::record_heartbeat("hub-2", "0.1.0", Utc::now())
+                    .await
+                    .unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let done_hub2 = finished(&state, op_hub2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done_hub2["status"], "succeeded", "{done_hub2}");
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
