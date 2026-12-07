@@ -396,7 +396,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
+            "description": "Another node lifecycle, role or converge Operation holds the node (`operation.target_busy`), `Idempotency-Key` belongs to another `node.remove` request (`operation.idempotency_conflict`), the node still owns records (`node.has_instances` including clone sources, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes` for online removal), has the `gateway` or `vpn` role (`node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`; a node whose such role is not `active` and that never checked in is removed with `offline` and `force`), runs no Linux agent (`node.executor_unavailable`), or is offline without `offline` (`node.unreachable`).",
             "content": {
               "application/json": {
                 "schema": {

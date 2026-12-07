@@ -26,7 +26,7 @@ sequenceDiagram
   %%> - checks that the node exists (`404 not_found`) and that no other node lifecycle, role or converge Operation holds it (`409 operation.target_busy`)
   %%> - a node with roles needs `force` (`422 node.confirmation_required`)
   %%> - refuses while the node owns Instances (including as a clone source), Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
-  %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`)
+  %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`), unless that role is not `active` and the node never checked in (then `offline` and `force` remove it)
   %%> - online: a non-Linux node runs no agent (`409 node.executor_unavailable`), unknown liveness when the heartbeat subscriber is not current returns `503 node.liveness_unknown`, and an offline node is refused (`409 node.unreachable`); `offline` with `force` removes it
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
