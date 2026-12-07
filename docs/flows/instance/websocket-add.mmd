@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/websocket-add.mmd
   %% command: instance:websocket:add
   %% kind: instance.websocket_add
   autonumber
@@ -7,14 +8,20 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
+  %% deviation: plain orbit-gateway, NATS JetStream, and Node agent lanes replace Rust handler and Gateway-only lanes — plain Orbit naming and live node execution
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent · Incus
+  %% not built yet: MCP tool instance-websocket-add in POST /mcp catalog
+  %% not built yet: exact Route domain selector for {instance} path parameter — built handler takes numeric Instance ID only
+  %% not built yet: public body option and public app Route Caddy publication (with Laravel /app and /apps collision inspection)
   C->>G: Attach a WebSocket app<br/>PUT /api/v1/instances/{instance}/websocket-apps/{app}
   %%> Request:
   %%> - `PUT /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token (no request body)
+  %%> - being built: `public` option for public app Route publication, exact Route domain selector, and MCP tool `instance-websocket-add`
+  %% deviation: bearer token check (401 unauthorized) and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · reserved check · Instance · listener
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`)
@@ -26,15 +33,18 @@ sequenceDiagram
     %%> Result:
     %%> - nothing runs on the node; returns the summary with `changed: false` and `key_count` (no secret values)
   else allowed change
+    %% deviation: asynchronous instance.websocket_add Operation (202 Accepted) over NATS JetStream replaces synchronous Gateway-only record write — configures container network ACL, hosts entry, Reverb CA trust, and .env immediately before recording the attachment
     G->>D: Record Operation<br/>instance.websocket_add
     %%> What it does:
     %%> - records `instance.websocket_add` as `running`; does not save the attachment or keys yet
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %% not built yet: NATS authentication and sealed credentials for instance.connection_environment orders
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - chooses Reverb's listener (own node's bridge address if it serves Reverb, else first `websocket` node's private address) and publishes ACL endpoint, hosts line, listener CA, and the seven Reverb keys on NATS JetStream, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
     N->>A: Deliver order<br/>journal check first
+    %% deviation: production Instance branch targets the live release container under the release lock (or defers before the first release) and carries attachment access into every release plan and candidate hosts lines — production releases run in orbit-releases
     alt development Instance
       Note over A: Update ACL, hosts, CA trust, and .env<br/>Incus ACL · /etc/hosts · CA · dotenv edit · reload units
       %%> What it does:
@@ -61,6 +71,12 @@ sequenceDiagram
       G->>D: Save attachment and stored keys<br/>replaces any previous app
       %%> Result:
       %%> - records the attachment and encrypted keys in one transaction and marks `instance.websocket_add` `succeeded`
+      %% not built yet: public app Route Caddy publication when public is true (inspects Laravel /app and /apps routes and converges serving nodes)
+      opt public app Route publication (being built)
+        G->>N: Converge public app Route Caddy sites<br/>being built
+        %%> Being built:
+        %%> - when `public: true`, checks Laravel routes for `/app` and `/apps` collisions (`websocket.route_inspection_failed`) and converges the serving nodes' Caddy sites to proxy only the attached app's Pusher paths (`websocket.route_publication_failed`)
+      end
     else node fails or times out
       G->>D: Mark Operation failed<br/>nothing recorded
       %%> Result:

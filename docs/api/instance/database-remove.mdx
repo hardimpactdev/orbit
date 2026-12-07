@@ -28,7 +28,8 @@ description: "Detach a database connection from an Instance and remove its keys 
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the detach from a synchronous Gateway-only record write into an `instance.database_remove` Operation (`202 Accepted`) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that updates the container's network ACL and removes Orbit-written `.env` lines by SHA-256 fingerprint; NATS authentication and sealed credentials are being built.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while removing the stored keys), and waits for running `instance.clone` and `instance.rollback` Operations.
-- Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`) with `orbit-gateway`.
+- Aligned refusal codes (`database.attachment_missing`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`) with `orbit-gateway`.
+- Being built: exact Route domain selector for `{instance}` and the `instance-database-remove` MCP tool.
 </Accordion>
 
 ## Error codes

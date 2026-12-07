@@ -30,8 +30,9 @@ The `.env` edit updates existing keys in place, appends missing keys at the end,
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write (deferred to `env:sync`) into a short `instance.database_add` Operation (`202 Accepted`, or `200 OK` when unchanged) that sends an `instance.connection_environment` order over NATS JetStream (`orbit.agent.{node}.orders`) with a journaled receipt (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
-- Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), and waits for running `instance.clone` and `instance.rollback` Operations.
-- Omitted `network` and `shared` options and aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, `database.network_unavailable`) with `orbit-gateway`.
+- Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries attachment access into every release plan, and waits for running `instance.clone` and `instance.rollback` Operations.
+- Aligned refusal codes (`env.owner_unavailable`, `instance.lifecycle_busy`, `operation.target_busy`, `database.environment_conflict`, `websocket.runtime_unavailable`, `database.network_unavailable`) with `orbit-gateway`.
+- Being built: `network` (`lan`), `shared` attachments carried to copies, non-PostgreSQL drivers (`mysql`, `sqlite`, `redis`), exact Route domain selector for `{instance}`, and the `instance-database-add` MCP tool.
 </Accordion>
 
 ## Error codes

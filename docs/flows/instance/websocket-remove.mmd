@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/instance/websocket-remove.mmd
   %% command: instance:websocket:remove
   %% kind: instance.websocket_remove
   autonumber
@@ -7,28 +8,37 @@ sequenceDiagram
   %% lane D icon=database pill=state tone=purple
   %% lane N icon=workflow pill=bus tone=green
   %% lane A icon=server pill=executes tone=amber
+  %% deviation: plain orbit-gateway, NATS JetStream, and Node agent lanes replace Rust handler and Gateway-only lanes — plain Orbit naming and live node execution
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   participant N as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent · Incus
+  %% not built yet: MCP tool instance-websocket-remove in POST /mcp catalog
+  %% not built yet: exact Route domain selector for {instance} path parameter — built handler takes numeric Instance ID only
+  %% not built yet: public app Route Caddy withdrawal on detach
   C->>G: Detach a WebSocket app<br/>DELETE /api/v1/instances/{instance}/websocket-apps/{app}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token (no request body)
+  %%> - being built: exact Route domain selector and MCP tool `instance-websocket-remove`
+  %% deviation: bearer token check (401 unauthorized) and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`)
   %%> - WebSocket app exists (`404 not_found`), Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`), and holds this app (`404 websocket.attachment_missing`)
   alt allowed
+    %% deviation: asynchronous instance.websocket_remove Operation (202 Accepted) over NATS JetStream replaces synchronous Gateway-only record write — removes Reverb ACL rule, hosts line, CA trust, and Orbit-written .env lines by SHA-256 fingerprint immediately before deleting the record
     G->>D: Record Operation<br/>instance.websocket_remove
     %%> What it does:
     %%> - records `instance.websocket_remove` as `running`; keeps the attachment until the node answers
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    %% not built yet: NATS authentication and sealed credentials for instance.connection_environment orders
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
     %%> What it does:
     %%> - sends SHA-256 fingerprints of the seven Orbit-written Reverb lines (never secret values) and the remaining attachment access list, adding `flavor: "production"` for production Instances (5 min timeout; NATS auth and sealed credentials are being built)
     N->>A: Deliver order<br/>journal check first
+    %% deviation: production Instance branch targets the live release container under the release lock (or defers before the first release) — production releases run in orbit-releases
     alt development Instance
       Note over A: Remove Reverb access and edit .env<br/>ACL · /etc/hosts · CA · remove matched lines · reload units
       %%> What it does:
@@ -53,6 +63,12 @@ sequenceDiagram
       G->>D: Delete attachment and stored keys<br/>app stays registered
       %%> Result:
       %%> - deletes the attachment and stored keys in one transaction and marks `instance.websocket_remove` `succeeded`; the WebSocket app stays registered
+      %% not built yet: public app Route Caddy withdrawal when the detached app was published on a public Route
+      opt public app Route withdrawal (being built)
+        G->>N: Withdraw public Reverb paths from Caddy<br/>being built
+        %%> Being built:
+        %%> - when the detached app was published on a public app Route, converges the serving nodes' Caddy sites to withdraw its Pusher paths (`websocket.route_publication_failed`)
+      end
     else node fails or times out
       G->>D: Mark Operation failed<br/>attachment stays
       %%> Result:

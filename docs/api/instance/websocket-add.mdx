@@ -29,7 +29,8 @@ Public websocket routing is being built; this endpoint attaches private Reverb a
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
 - Changed the attachment write from a synchronous Gateway-only record write into a short `instance.websocket_add` Operation (`202 Accepted`, or `200 OK` when unchanged) over NATS JetStream (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`) that configures the container's network ACL, hosts entry, and Reverb CA trust; NATS authentication and sealed credentials are being built.
 - Added the production Instance branch: the order carries `flavor: "production"`, updates the live release under the release lock (or returns `status: deferred` before the first release while storing the keys for the next release), carries access into every release plan and candidate hosts lines, and waits for running `instance.clone` and `instance.rollback` Operations.
-- Omitted the `public` body option and public web-proxy publication, and aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`) with `orbit-gateway`.
+- Aligned refusal codes (`websocket.app_reserved`, `env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.runtime_unavailable`) with `orbit-gateway`.
+- Being built: the `public` body option and public app Route Caddy publication (with Laravel `/app` and `/apps` collision inspection), exact Route domain selector for `{instance}`, and the `instance-websocket-add` MCP tool.
 </Accordion>
 
 ## Error codes
