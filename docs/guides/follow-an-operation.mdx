@@ -51,7 +51,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
   </Step>
 
   <Step title="Wait poll_after_seconds and poll operation:show" titleSize="h2">
-    Sleep for `poll_after_seconds` (2 seconds while `running`), then call [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID.
+    Sleep for `poll_after_seconds`, then call [`operation:show`](/api/operation/show) (MCP tool: `operation-show`) with the Operation UUID. While `status` is `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to a maximum of `15` seconds (reached at 140 seconds). Once finished, `poll_after_seconds` is `null`.
 
     ```bash
     curl -sS "https://gateway.orbit/api/v1/operations/4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04" \
@@ -81,7 +81,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     | Status | `finished_at` | `poll_after_seconds` | What to do |
     | --- | --- | --- | --- |
-    | `running` | `null` | `2` | Wait `poll_after_seconds` and call `operation:show` again. |
+    | `running` | `null` | `2`–`15` | Wait `poll_after_seconds` (backs off from `2` to `15` seconds with elapsed time) and call `operation:show` again. |
     | `succeeded` | UTC timestamp | `null` | Stop polling and read `data.result`. |
     | `failed` | UTC timestamp | `null` | Stop polling and read `data.error`. |
 
@@ -89,14 +89,14 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     What you see if `orbit-gateway` experiences downtime while your Operation is `running`:
 
-    - **Resumed Operations (40 kinds).** Most Operations—nodes, roles, Instances, attachments, Processes, Schedules, firewall rules, database lifecycle, websockets, and Routes—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` (`poll_after_seconds: 2`), or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
-    - **Interrupted Operations.** `database.read`, `database.write`, and `database.import` never resume (caller SQL and dumps are never stored), and resume for `node.converge` (single-node and multi-node) and `tool.*` is being built. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `interrupted:`. Stop polling and start the request again.
+    - **Resumed Operations.** Most Operations—nodes, roles, `node.converge`, Projects, Instances, attachments, Processes, Schedules, firewall rules, database lifecycle, websockets, Routes, `tool.*`, and Conn—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` with `poll_after_seconds` backing off from `2` to `15`, or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. While a node's liveness is `unknown` (during the 15-second settling window or heartbeat subscriber recovery), resumed jobs wait rather than judging the node offline. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
+    - **Interrupted Operations.** `database.read`, `database.write`, and `database.import` never resume (caller SQL and dumps are never stored), and `process.update`, `caddy.adopt`, `caddy.site_update`, and `caddy.restore` are not wired to resume yet. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `interrupted:`. Stop polling and start the request again.
 
     See [Operations](/concepts/operations#operation-kinds-and-resume-matrix) for the complete list of resumable and non-resumable kinds.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">
-    When `status` is `succeeded`, `data.result` holds structured JSON output specific to the Operation `kind` (or `null` if the action produces no payload).
+    When `status` is `succeeded`, `data.result` holds structured JSON output specific to the Operation `kind` (or `null` if the action produces no payload). Note that `operation:show` returns a compact public `input` (internal fields removed, secret text redacted, keeping only scalar values and strings up to 512 bytes, so array or nested object inputs such as `roles` are omitted here).
 
     Example `node.role_add` success:
 
@@ -145,8 +145,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
           "login_user": "orbit",
           "http_port": 80,
           "https_port": 443,
-          "harden_ssh": true,
-          "roles": ["app-dev"]
+          "harden_ssh": true
         },
         "status": "succeeded",
         "result": {
@@ -196,7 +195,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     - If `node.add` failed after applying some roles, every unapplied role on the node is marked `failed`; retry each one with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove).
     - For any other execution error, fix the underlying cause before calling the endpoint again.
 
-    **Request or polling error (HTTP `4xx` or `5xx`):** The Gateway rejected the call and returned the standard error envelope with `error.code` and `error.message`:
+    **Request or polling error (HTTP `4xx` or `5xx`):** The Gateway rejected the call and returned the standard error envelope with `error.code`, `error.message`, and optional `error.details`:
 
     ```json
     {
@@ -207,6 +206,8 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     }
     ```
 
+    Invalid requests return `422` `validation.failed` with message `"The request data is invalid."` and per-field messages under `error.details`.
+
     Common error codes:
 
     | Status | Code | Meaning |
@@ -214,8 +215,9 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     | `401` | `unauthorized` | Missing or invalid bearer token. |
     | `404` | `not_found` | Resource does not exist, or the Operation UUID is invalid. |
     | `409` | `<resource>.<reason>` | Resource conflict (such as `node.exists`, `node.busy`, `role.exists`, or `role.busy`). |
-    | `422` | `validation_failed` | Invalid field, filter, limit, or cursor. |
+    | `422` | `validation.failed` | Invalid field, filter, limit, or cursor (`error.details` lists per-field messages). |
     | `500` | `internal` | Internal Gateway error. |
+    | `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is disconnected, stale (> 30 seconds), or still settling, so the node's liveness cannot be confirmed. |
 
     Fix the underlying cause before retrying rather than sending duplicate requests.
   </Step>
@@ -250,7 +252,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     }
     ```
 
-    List rows leave out `input`, `result`, and `progress` so a page stays small. Read one Operation with [`operation:show`](/api/operation/show) for the whole record.
+    List rows are compact summaries (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, and `poll_after_seconds`) that leave out `input`, `result`, and `progress` so a page stays small. `poll_after_seconds` follows the same 2–15 second backoff while `running` (`null` once finished). Read one Operation with [`operation:show`](/api/operation/show) for its compact public `input`, `progress`, and `result`.
 
     To find Operations that were interrupted by Gateway downtime (non-resumable kinds), list `status=failed` and check for `error` values beginning with `interrupted:`.
 

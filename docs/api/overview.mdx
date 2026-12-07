@@ -34,9 +34,17 @@ Single-resource endpoints return a `data` object:
     "roles": [],
     "online": true,
     "health": "healthy",
+    "agent": {
+      "state": "online",
+      "since": null
+    },
     "last_seen": "2026-12-07T09:00:00Z",
     "version": "0.1.0",
-    "created_at": "2026-12-07T08:00:00Z"
+    "created_at": "2026-12-07T08:00:00Z",
+    "nats_key": "U...",
+    "seal_key": "base64...",
+    "platform": "linux",
+    "wireguard_public_key": null
   }
 }
 ```
@@ -81,17 +89,33 @@ Endpoints that change fleet state ([`node:add`](/api/node/add), [`node:remove`](
 
 Operations start only through the HTTP API, MCP, or the Gateway itself; node agents never start Operations. Agent actions run as NATS JetStream orders and receipts so completed orders are answered from the agent's results journal without running twice.
 
-Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`. `operation:show` also includes `progress`, the phases a whole action reported in the order they started. Once finished, `poll_after_seconds` is `null`.
+Poll [`operation:show`](/api/operation/show) after `poll_after_seconds` until `status` is `succeeded` or `failed`. While `running`, `poll_after_seconds` starts at `2` seconds for the first 10 seconds, then grows by `1` second every `10` seconds up to `15` seconds; once finished, `poll_after_seconds` is `null`.
+
+Both `202 Accepted` and [`operation:show`](/api/operation/show) return public `input` with internal execution fields removed and secret text redacted; [`operation:show`](/api/operation/show) trims `input` to a compact view (scalars and strings up to 512 bytes) and includes `progress`, the phases a whole action reported in the order they started. [`operation:list`](/api/operation/list) returns compact summary rows (`id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`), omitting `input`, `result`, and `progress`.
 
 ## Errors
 
-Every error response uses one envelope:
+Every error response uses one envelope (`details` is included when structured fields apply):
 
 ```json
 {
   "error": {
     "code": "not_found",
     "message": "node app-dev not found"
+  }
+}
+```
+
+Invalid requests return HTTP `422` with error code `validation.failed`, message `"The request data is invalid."`, and per-field error arrays in `details`:
+
+```json
+{
+  "error": {
+    "code": "validation.failed",
+    "message": "The request data is invalid.",
+    "details": {
+      "name": ["name must be 1 to 63 letters, digits, - or _"]
+    }
   }
 }
 ```
@@ -104,8 +128,11 @@ Common HTTP statuses and error codes:
 | `404` | `not_found` | Requested resource does not exist. |
 | `405` | `method_not_allowed` | HTTP method is not allowed on this path. |
 | `409` | `<resource>.<reason>` | Conflict with current resource state. |
-| `422` | `validation_failed` | Request body or query parameter is invalid. |
+| `422` | `validation.failed` | Request body or query parameter is invalid (`details` lists per-field messages). |
 | `500` | `internal` | Internal Gateway error. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is disconnected, stale (> 30 seconds), or still settling, so the required node's liveness cannot be confirmed. |
+
+Secret values never appear in stored Activity properties, error text, or live events: one shared key sanitizer redacts values under secret-named keys and `environment` maps while preserving explicit public keys (such as `public_key` and `host_key_fingerprint`) and numeric metrics, and text redaction scrubs secret patterns from strings.
 
 ## Endpoints
 
@@ -113,7 +140,8 @@ Common HTTP statuses and error codes:
 
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
-| [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, database health, and node counts. |
+| [`gateway:status`](/api/gateway/status) | `GET /api/v1/gateway/status` | Show Gateway health, uptime, NATS state, heartbeat subscriber status, database health, and node counts. |
+| [`realtime:show`](/api/realtime/show) | `GET /api/v1/realtime` | Return the live-events WebSocket URL, NATS subject, and event types. |
 
 ### Nodes
 
@@ -286,4 +314,4 @@ Common HTTP statuses and error codes:
 | [`github:app:adopt`](/api/github/app-adopt) | `POST /api/v1/github/app/adopt` | Adopt an existing GitHub App with its current RSA private key after GitHub confirms it (HTTP only). |
 | [`github:app:destroy`](/api/github/app-destroy) | `DELETE /api/v1/github/app` | Delete the Gateway's stored GitHub App credentials and installation list. |
 | [`github:webhook`](/api/github/webhook) | `POST /api/v1/github/webhook` | Receive signed GitHub App webhook deliveries to answer pings and re-sync installations. |
-| [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for repository access (being built). |
+| [`github:token`](/api/github/token) | `GET /api/v1/github/token` | Mint a short-lived GitHub App installation token for a Project's repository. |
