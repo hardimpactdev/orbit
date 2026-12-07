@@ -52,6 +52,8 @@ pub struct Apt<'a, S: System> {
     pub prefix: String,
     /// Restarts and checks a Tool's Processes after a write.
     pub checks: &'a dyn super::Checks,
+    /// The packages no Tool writes ([`super::reserved`]).
+    pub reserved: super::reserved::Reserved,
 }
 
 impl<S: System> Apt<'_, S> {

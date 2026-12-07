@@ -11,6 +11,7 @@
 pub mod apt;
 pub mod release;
 pub mod repository;
+pub mod reserved;
 
 use std::fs;
 use std::io::Write as _;
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use orbit_host::{NodeSystem, System};
+use orbit_proto::version::{Constraint, normalize_debian};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -93,6 +95,9 @@ pub struct ToolInput {
     /// An exact version to install, or `null` for the manager's candidate.
     #[serde(default)]
     pub desired_version: Option<String>,
+    /// A Composer range the installed version and the candidate must meet ([`orbit_proto::version`]). apt only.
+    #[serde(default)]
+    pub version_constraint: Option<String>,
     /// Whether Orbit owns the package on this node: it installed or adopted it.
     #[serde(default)]
     pub package_owned: bool,
@@ -208,6 +213,7 @@ fn node_apt<'a>(
         root: PathBuf::from("/"),
         prefix: ctx.roles.prefix.clone(),
         checks,
+        reserved: reserved::reserved(&ctx.roles),
     }
 }
 
@@ -419,11 +425,52 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
     Ok(json!({"repositories": repositories, "tools": tools, "changed": changed}))
 }
 
+/// The Tool's constraint, checked.
+fn constraint(input: &ToolInput) -> Result<Option<Constraint>, ToolError> {
+    input
+        .version_constraint
+        .as_deref()
+        .map(Constraint::parse)
+        .transpose()
+        .map_err(|e| ToolError::new("tool.constraint_invalid", e.to_string()))
+}
+
+/// Whether the apt version `raw` is inside `constraint` (any version is, without one).
+fn allows(constraint: Option<&Constraint>, raw: &str) -> bool {
+    constraint.is_none_or(|c| normalize_debian(raw).is_some_and(|v| c.allows(&v)))
+}
+
+/// Refuses an installed version outside the constraint; port of `verifyInstalled` in Orbit's `contract.ts`.
+fn verify_installed(
+    constraint: Option<&Constraint>,
+    package: &str,
+    raw: &str,
+) -> Result<(), ToolError> {
+    let Some(c) = constraint else {
+        return Ok(());
+    };
+    let Some(version) = normalize_debian(raw) else {
+        return Err(ToolError::new(
+            "tool.installed_version_unparseable",
+            format!("{package} {raw} cannot be compared with the constraint"),
+        ));
+    };
+    if c.allows(&version) {
+        Ok(())
+    } else {
+        Err(ToolError::new(
+            "tool.installed_version_constraint_violated",
+            format!("{package} {raw} is outside the constraint"),
+        ))
+    }
+}
+
 /// Whether a write must run, from the installed package; port of `before` in Orbit's `write.ts`.
 fn needs_write(
     kind: Kind,
     input: &ToolInput,
     installed: Option<&orbit_host::Installed>,
+    constraint: Option<&Constraint>,
 ) -> Result<bool, ToolError> {
     let package = &input.package;
     if let Some(found) = installed {
@@ -455,11 +502,13 @@ fn needs_write(
     let Some(found) = installed else {
         return Ok(true);
     };
-    // A held package at its desired version needs nothing; any other version needs a write apt refuses.
+    // A held package at its desired version inside the constraint needs nothing; any other version needs a write apt refuses.
     if found.held {
         return match input.desired_version.as_deref() {
-            None => Ok(false),
-            Some(desired) if desired == found.version => Ok(false),
+            None if allows(constraint, &found.version) => Ok(false),
+            Some(desired) if desired == found.version && allows(constraint, &found.version) => {
+                Ok(false)
+            }
             _ => Err(ToolError::new(
                 "tool.package_held",
                 format!(
@@ -469,11 +518,16 @@ fn needs_write(
             )),
         };
     }
-    Ok(match input.desired_version.as_deref() {
-        Some(desired) => desired != found.version,
-        // Install and converge leave a present owned package; update asks apt for a new candidate.
-        None => kind == Kind::Update,
-    })
+    if input
+        .desired_version
+        .as_deref()
+        .is_some_and(|d| d != found.version)
+    {
+        return Ok(true);
+    }
+    verify_installed(constraint, package, &found.version)?;
+    // Install and converge leave a present owned package; update asks apt for a new candidate.
+    Ok(input.desired_version.is_none() && kind == Kind::Update)
 }
 
 /// Installs, updates or converges one Tool. `refresh` runs `apt-get update` first.
@@ -483,12 +537,20 @@ pub fn write<S: System>(
     input: &ToolInput,
     refresh: bool,
 ) -> Result<Value, ToolError> {
+    if input.manager != "apt" && input.version_constraint.is_some() {
+        return Err(ToolError::new(
+            "tool.constraint_invalid",
+            "only an apt Tool takes a version_constraint",
+        ));
+    }
     if input.manager == "release" {
         return release::write(apt, kind, input);
     }
     input.validate()?;
     input.validate_processes(&apt.prefix)?;
     let package = &input.package;
+    reserved::check(&apt.reserved, package)?;
+    let constraint = constraint(input)?;
     let manager_version = apt.manager_version()?;
     let installed = apt.installed(package)?;
     let answer = |outcome: &str, version: Option<String>, held: bool| {
@@ -499,7 +561,7 @@ pub fn write<S: System>(
             "acquired": outcome == "applied",
         })
     };
-    if !needs_write(kind, input, installed.as_ref())? {
+    if !needs_write(kind, input, installed.as_ref(), constraint.as_ref())? {
         let found = installed.expect("a write is skipped only for an installed package");
         return Ok(answer("unchanged", Some(found.version), found.held));
     }
@@ -515,6 +577,30 @@ pub fn write<S: System>(
         apt.refresh(None)?;
     }
     let version = apt.candidate(package, input.desired_version.as_deref(), repository)?;
+    // Port of `candidate` in Orbit's `write_policy.ts`: apt's candidate is checked against the constraint, never chosen
+    // from it. An update without an exact version stops at a candidate outside it; any other write is refused.
+    if let Some(c) = &constraint {
+        let normalized = normalize_debian(&version).ok_or_else(|| {
+            ToolError::new(
+                "tool.candidate_version_unparseable",
+                format!("{package} {version} cannot be compared with the constraint"),
+            )
+        })?;
+        if !c.allows(&normalized) {
+            if kind == Kind::Update && input.desired_version.is_none() {
+                let found = installed.expect("an update needs an installed package");
+                return Ok(answer(
+                    "blocked_by_constraint",
+                    Some(found.version),
+                    found.held,
+                ));
+            }
+            return Err(ToolError::new(
+                "tool.version_constraint_blocked",
+                format!("{package} {version}, apt's candidate, is outside the constraint"),
+            ));
+        }
+    }
     if installed
         .as_ref()
         .is_some_and(|found| found.version == version)
@@ -582,6 +668,9 @@ pub fn remove<S: System>(apt: &Apt<'_, S>, input: &ToolInput) -> Result<Value, T
     }
     input.validate()?;
     let package = &input.package;
+    if input.package_owned {
+        reserved::check(&apt.reserved, package)?;
+    }
     let repin = || -> Result<(), ToolError> {
         if let Some(repository) = &input.repository {
             let remaining: Vec<String> = input

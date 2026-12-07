@@ -77,6 +77,7 @@ pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
         "manager": tool.manager,
         "package": tool.package,
         "desired_version": tool.desired_version,
+        "version_constraint": tool.version_constraint,
         "package_owned": tool.owned,
         "repository": repository,
         "repository_packages": packages,

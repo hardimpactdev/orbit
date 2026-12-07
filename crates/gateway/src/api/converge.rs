@@ -200,6 +200,7 @@ mod tests {
                 roles,
                 tools: BTreeMap::new(),
                 settings: "s".into(),
+                reserved: BTreeMap::new(),
             },
             Utc::now(),
         );

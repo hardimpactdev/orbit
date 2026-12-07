@@ -161,6 +161,7 @@ pub fn desired_tool(tool: &db::tools::Tool) -> Option<DesiredTool> {
         manager: tool.manager.clone(),
         package: tool.package.clone(),
         desired_version: tool.desired_version.clone(),
+        version_constraint: tool.version_constraint.clone(),
     })
 }
 
@@ -317,6 +318,7 @@ mod tests {
             ]),
             tools: BTreeMap::from([("apt".into(), BTreeMap::from([("jq".into(), "1.7".into())]))]),
             settings: "s".into(),
+            reserved: BTreeMap::new(),
         }
     }
 
@@ -326,6 +328,7 @@ mod tests {
                 manager: "apt".into(),
                 package: package.into(),
                 desired_version: version.map(Into::into),
+                version_constraint: None,
             },
             json!({"manager": "apt", "package": package}),
         )

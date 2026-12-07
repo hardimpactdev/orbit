@@ -364,6 +364,7 @@ fn apt<'a>(fake: &'a Fake, root: &Root) -> Apt<'a, Fake> {
         root: root.0.clone(),
         prefix: "orbit".into(),
         checks: &Healthy,
+        reserved: reserved::Reserved::new(),
     }
 }
 
@@ -776,6 +777,7 @@ fn a_tool_from_a_repository_is_preferred_only_once_verified() {
         root: apt.root.clone(),
         prefix: "orbit".into(),
         checks: &Healthy,
+        reserved: reserved::Reserved::new(),
     };
     write(&apt, Kind::Install, &input, true).unwrap_err();
     assert_eq!(
@@ -1194,4 +1196,152 @@ fn a_tool_names_its_processes_by_their_units() {
         write(&apt, Kind::Install, &bad, true).unwrap_err().code,
         "tool.invalid"
     );
+}
+
+/// An apt with the node's real reserved packages.
+fn guarded<'a>(fake: &'a Fake, root: &Root) -> Apt<'a, Fake> {
+    Apt {
+        reserved: reserved::reserved(&crate::executor::roles::tests::settings("orbit")),
+        ..apt(fake, root)
+    }
+}
+
+#[test]
+fn a_tool_never_writes_a_role_owned_package() {
+    let (fake, root) = (Fake::default(), root());
+    fake.has("caddy", "2.11.7");
+    fake.offer("caddy", &["2.11.8"]);
+    let apt = guarded(&fake, &root);
+    for kind in [Kind::Install, Kind::Update, Kind::Converge] {
+        let error = write(
+            &apt,
+            kind,
+            &tool(json!({"package": "caddy", "package_owned": true})),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "tool.package_role_owned", "{kind:?}");
+    }
+    let error = remove(
+        &apt,
+        &tool(json!({"package": "caddy", "package_owned": true})),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.package_role_owned");
+    assert!(
+        fake.calls.borrow().is_empty(),
+        "the refusal comes before any apt read"
+    );
+    assert_eq!(fake.version("caddy").as_deref(), Some("2.11.7"));
+    // A record Orbit never owned is only forgotten: the package stays.
+    let out = remove(&apt, &tool(json!({"package": "caddy"}))).unwrap();
+    assert_eq!(out["outcome"], "record_only");
+}
+
+#[test]
+fn a_tool_never_writes_a_host_protected_package() {
+    let (fake, root) = (Fake::default(), root());
+    fake.offer("openssh-server", &["1:10.0p1-5"]);
+    let apt = guarded(&fake, &root);
+    let error = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"package": "openssh-server"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.package_protected");
+    fake.has("sudo", "1.9.16");
+    let error = remove(
+        &apt,
+        &tool(json!({"package": "sudo", "package_owned": true})),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.package_protected");
+    assert_eq!(fake.installs() + fake.ran("--remove"), 0);
+    // Anything else is a Tool's to write.
+    fake.offer("ripgrep", &["14.1.1-1"]);
+    assert_eq!(
+        write(&apt, Kind::Install, &tool(json!({})), true).unwrap()["outcome"],
+        "applied"
+    );
+}
+
+#[test]
+fn a_constrained_install_takes_the_candidate_only_inside_the_constraint() {
+    let (fake, root) = (Fake::default(), root());
+    fake.offer("ripgrep", &["14.1.1-1", "13.0.0-4"]);
+    let apt = apt(&fake, &root);
+    let error = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"version_constraint": "^13.0"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.version_constraint_blocked");
+    assert_eq!(fake.installs(), 0);
+    let out = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"version_constraint": ">=14.0 <15"})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(out["installed_version"], "14.1.1-1");
+    let error = write(
+        &apt,
+        Kind::Install,
+        &tool(json!({"version_constraint": "^14 ||"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.constraint_invalid");
+}
+
+#[test]
+fn a_constrained_update_stops_at_a_candidate_outside_it() {
+    let (fake, root) = (Fake::default(), root());
+    fake.has("ripgrep", "14.0.0-1");
+    fake.offer("ripgrep", &["15.0.0-1", "14.0.0-1"]);
+    let apt = apt(&fake, &root);
+    let out = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true, "version_constraint": "^14"})),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (out["outcome"].as_str(), out["installed_version"].as_str()),
+        (Some("blocked_by_constraint"), Some("14.0.0-1"))
+    );
+    assert_eq!(fake.installs(), 0);
+    // An exact version outside the constraint is refused, not skipped.
+    let error = write(
+        &apt,
+        Kind::Update,
+        &tool(json!({"package_owned": true, "version_constraint": "^14", "desired_version": "15.0.0-1"})),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.version_constraint_blocked");
+    // An installed version outside the constraint, or one that is not SemVer, is refused before apt runs.
+    let error = write(
+        &apt,
+        Kind::Converge,
+        &tool(json!({"package_owned": true, "version_constraint": "^13"})),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.installed_version_constraint_violated");
+    fake.has("ripgrep", "1:9.6p1-3");
+    let error = write(
+        &apt,
+        Kind::Converge,
+        &tool(json!({"package_owned": true, "version_constraint": "^9"})),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.installed_version_unparseable");
 }

@@ -17,7 +17,11 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
-use orbit_proto::action;
+use orbit_proto::{
+    action,
+    state::{PROTECTED, ROLE_OWNED},
+    version::{Constraint, normalize_debian},
+};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -62,6 +66,7 @@ fn view(t: &Tool) -> Value {
         "error_code": t.error_code,
         "repository": t.repository,
         "desired_version": t.desired_version,
+        "version_constraint": t.version_constraint,
         "release": t.release,
         "owned": t.owned,
         "core": t.is_core(),
@@ -208,6 +213,80 @@ fn check_pin(
     }
 }
 
+/// Checks a Tool's constraint (Orbit's `ToolDefinitionResolver::validate`): apt only, a valid range, and an exact version
+/// inside it.
+fn check_constraint(
+    manager: &str,
+    constraint: Option<&str>,
+    desired_version: Option<&str>,
+) -> ApiResult<Option<Constraint>> {
+    let Some(raw) = constraint else {
+        return Ok(None);
+    };
+    if manager != "apt" {
+        return Err(invalid(
+            "tool.constraint_invalid",
+            "only an apt Tool takes a version_constraint; a release Tool installs its pinned version",
+        ));
+    }
+    let c = Constraint::parse(raw).map_err(|e| {
+        invalid(
+            "tool.constraint_invalid",
+            format!("version_constraint: {e}"),
+        )
+    })?;
+    if let Some(v) = desired_version
+        && !normalize_debian(v).is_some_and(|n| c.allows(&n))
+    {
+        return Err(invalid(
+            "tool.version_constraint_blocked",
+            format!("desired_version {v} is outside the constraint {raw}"),
+        ));
+    }
+    Ok(Some(c))
+}
+
+/// A new constraint on an existing Tool must be the one it has (Orbit's `tool.constraint_conflict`); the answer is the
+/// constraint the Tool keeps.
+fn kept_constraint<'a>(
+    existing: Option<&'a Tool>,
+    asked: Option<&'a str>,
+) -> ApiResult<Option<&'a str>> {
+    let had = existing.and_then(|t| t.version_constraint.as_deref());
+    match (had, asked) {
+        (Some(had), Some(asked)) if had != asked => Err(refuse(
+            "tool.constraint_conflict",
+            format!("the Tool already has the constraint {had}"),
+        )),
+        _ => Ok(asked.or(had)),
+    }
+}
+
+/// The refusal code for a write to `package` on `node`, when the node's agent reports it reserved: a package a node role
+/// installs or one the host needs (`tool.package_role_owned`, `tool.package_protected`).
+fn reserved_code(state: &AppState, node: &str, manager: &str, package: &str) -> Option<String> {
+    if manager != "apt" {
+        return None;
+    }
+    state
+        .node_states
+        .newest(node)
+        .and_then(|(observed, _)| observed.reserved.get(package).cloned())
+}
+
+/// Refuses a Tool write to a reserved package.
+fn check_reserved(state: &AppState, node: &str, manager: &str, package: &str) -> ApiResult<()> {
+    let (code, owner) = match reserved_code(state, node, manager, package) {
+        None => return Ok(()),
+        Some(code) if code == PROTECTED => (PROTECTED, "the host needs it"),
+        Some(_) => (ROLE_OWNED, "a node role installs it"),
+    };
+    Err(refuse(
+        code,
+        format!("{package} is reserved on node {node}: {owner}; Tools never write it"),
+    ))
+}
+
 /// A repository name: lowercase words joined by `-`, at most 63, not `caddy` or `php`.
 fn valid_repository_name(name: &str) -> bool {
     let words_ok = name.split('-').all(|w| {
@@ -318,6 +397,8 @@ struct InstallBody {
     #[serde(default)]
     desired_version: Option<String>,
     #[serde(default)]
+    version_constraint: Option<String>,
+    #[serde(default)]
     repository: Option<String>,
     #[serde(default)]
     release: Option<Release>,
@@ -348,6 +429,10 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     require_node(&b.node).await?;
     check_new(&b.manager, &b.package)?;
     check_pin(&b.manager, b.desired_version.as_deref(), b.release.as_ref())?;
+    check_reserved(&state, &b.node, &b.manager, &b.package)?;
+    let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+    let constraint = kept_constraint(existing.as_ref(), b.version_constraint.as_deref())?;
+    check_constraint(&b.manager, constraint, b.desired_version.as_deref())?;
     let repository = match &b.repository {
         Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
         None => None,
@@ -381,6 +466,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                     now,
                 )
                 .await?;
+                tdb::set_constraint(t.id, constraint).await?;
                 t.id
             }
             None => {
@@ -390,6 +476,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                         manager: &b.manager,
                         package: &b.package,
                         desired_version: b.desired_version.as_deref(),
+                        version_constraint: constraint,
                         apt_repository_id: repository.as_ref().map(|r| r.id),
                         release: b.release.as_ref(),
                         status: "installing",
@@ -406,7 +493,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     })
     .await?;
     let input = json!({"tool_id": tool, "manager": b.manager, "package": b.package,
-        "desired_version": b.desired_version, "repository": b.repository});
+        "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository});
     let op = operations::start(&state, &b.node, jobs::INSTALL, input, move |s| {
         jobs::write(s, tool, "install", previous, claim)
     })
@@ -439,6 +526,12 @@ async fn update(
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
     let release = b.release.or(tool.release.clone());
     check_pin(&tool.manager, desired.as_deref(), release.as_ref())?;
+    check_reserved(&state, &tool.node, &tool.manager, &tool.package)?;
+    check_constraint(
+        &tool.manager,
+        tool.version_constraint.as_deref(),
+        desired.as_deref(),
+    )?;
     let repository_name = b.repository.unwrap_or(tool.repository.clone());
     let repository = match &repository_name {
         Some(name) => Some(usable_repository(&tool.node, &tool.manager, name).await?),
@@ -496,6 +589,10 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
         ));
     }
     let claim = hold(&state, &tool.node)?;
+    // A reserved package is only given up: the agent forgets the record and never removes the package (Orbit's relinquish).
+    if tool.owned && reserved_code(&state, &tool.node, &tool.manager, &tool.package).is_some() {
+        tdb::relinquish(tool.id).await?;
+    }
     tdb::set_status(tool.id, "removing", Utc::now()).await?;
     let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package});
     let id = tool.id;
@@ -576,6 +673,8 @@ struct AdoptBody {
     #[serde(default)]
     desired_version: Option<String>,
     #[serde(default)]
+    version_constraint: Option<String>,
+    #[serde(default)]
     repository: Option<String>,
 }
 
@@ -592,6 +691,23 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
         ));
     }
     check_pin(&b.manager, b.desired_version.as_deref(), None)?;
+    // Orbit: a role's package is the role's; a host package is not adoptable.
+    match reserved_code(&state, &b.node, &b.manager, &b.package) {
+        Some(code) if code == PROTECTED => {
+            return Err(refuse(
+                "tool.adoption_unsupported",
+                format!(
+                    "{} is protected on Orbit hosts; it cannot be adopted",
+                    b.package
+                ),
+            ));
+        }
+        Some(_) => check_reserved(&state, &b.node, &b.manager, &b.package)?,
+        None => {}
+    }
+    let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+    let constraint = kept_constraint(existing.as_ref(), b.version_constraint.as_deref())?;
+    let checked = check_constraint(&b.manager, constraint, b.desired_version.as_deref())?;
     let repository = match &b.repository {
         Some(name) => Some(usable_repository(&b.node, &b.manager, name).await?),
         None => None,
@@ -621,6 +737,23 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
             format!("{} is installed at {version}", b.package),
         ));
     }
+    if let Some(c) = &checked {
+        let normalized = normalize_debian(&version).ok_or_else(|| {
+            refuse(
+                "tool.installed_version_unparseable",
+                format!(
+                    "{} {version} cannot be compared with the constraint",
+                    b.package
+                ),
+            )
+        })?;
+        if !c.allows(&normalized) {
+            return Err(refuse(
+                "tool.installed_version_constraint_violated",
+                format!("{} {version} is outside the constraint", b.package),
+            ));
+        }
+    }
     let _claim = hold(&state, &b.node)?;
     let now = Utc::now();
     let (tool, outcome) = super::transaction(async || {
@@ -637,6 +770,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                     "applied"
                 };
                 tdb::adopt(t.id, b.desired_version.as_deref(), repo, &version, now).await?;
+                tdb::set_constraint(t.id, constraint).await?;
                 Ok((t.id, outcome))
             }
             None => {
@@ -646,6 +780,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                         manager: &b.manager,
                         package: &b.package,
                         desired_version: b.desired_version.as_deref(),
+                        version_constraint: constraint,
                         apt_repository_id: repo,
                         release: None,
                         status: "installed",
@@ -707,6 +842,66 @@ async fn manager_list(
         "tool.manager_list_failed",
     )
     .await
+}
+
+// ---- the Tool a Process runs ----
+
+/// The Tool a Process names with `tool`: its id, or its package on the Process's node. `null` or absent names none. Only a
+/// systemd Process runs a Tool: a docker Process upgrades through its image. The agent Tool restarts its own unit.
+pub(crate) async fn process_tool(
+    node: &str,
+    runtime: &str,
+    raw: Option<&Value>,
+) -> ApiResult<Option<i64>> {
+    let field = |m: String| ApiError::validation(format!("tool: {m}"));
+    let tool = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(_) if runtime != "systemd" => {
+            return Err(field(
+                "only a systemd Process runs a Tool; a docker Process upgrades through its image"
+                    .into(),
+            ));
+        }
+        Some(Value::Number(n)) => {
+            let id = n
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| field("must be a Tool id or package".into()))?;
+            tdb::get(id)
+                .await?
+                .ok_or_else(|| field(format!("tool {id} not found")))?
+        }
+        Some(Value::String(package)) if valid_package(package) => {
+            let mut found: Vec<Tool> = tdb::list(node)
+                .await?
+                .into_iter()
+                .filter(|t| t.package == *package)
+                .collect();
+            match found.len() {
+                0 => return Err(field(format!("node {node} has no Tool {package}"))),
+                1 => found.remove(0),
+                _ => {
+                    return Err(field(format!(
+                        "node {node} has more than one Tool {package}; name it by id"
+                    )));
+                }
+            }
+        }
+        Some(_) => return Err(field("must be a Tool id or package".into())),
+    };
+    if tool.node != node {
+        return Err(field(format!(
+            "tool {} is on node {}, not on the Process's node {node}",
+            tool.id, tool.node
+        )));
+    }
+    if tool.is_core() {
+        return Err(field("the agent Tool restarts its own unit".into()));
+    }
+    if tool.withdrawn() || tool.status == "removing" {
+        return Err(field(format!("tool {} is being removed", tool.id)));
+    }
+    Ok(Some(tool.id))
 }
 
 // ---- apt repositories ----

@@ -55,6 +55,7 @@ const BODY_KEYS: &[&str] = &[
     "required_mount_paths",
     "user",
     "start",
+    "tool",
 ];
 
 const DOCKER_ONLY: &[&str] = &["image", "ports", "volumes"];
@@ -376,6 +377,8 @@ async fn create(
     body: Result<Json<StrictValue>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(StrictValue(body)) = body?;
+    let tool = body.get("tool").cloned();
+    let runtime = body.get("runtime").cloned();
     let mut body = validate_create(body)?;
     let start = body.start;
     // The name check, the Process and its Operation are one transaction.
@@ -417,6 +420,13 @@ async fn create(
             Utc::now(),
         )
         .await?;
+        let tool = super::tools::process_tool(
+            &node,
+            runtime.as_ref().and_then(Value::as_str).unwrap_or_default(),
+            tool.as_ref(),
+        )
+        .await?;
+        crate::db::tools::set_process_tool(p.id, tool).await?;
         let input = json!({
             "process": p.id, "name": p.name, "target_type": target_type,
             "target_id": target_id, "start": body.start,

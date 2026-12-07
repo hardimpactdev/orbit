@@ -54,3 +54,10 @@ pub const INCUS_CLIENT_DEB: Artifact = Artifact {
     url: "https://github.com/hardimpactdev/orbit/releases/download/php-build-mirror/incus-client_4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128.deb",
     sha256: "4b0c96d519e443b8d782558d5100483f434c85a3712fcf46d2d00c6b5b128128",
 };
+
+/// The Debian packages the role steps fetch and install from a pinned `.deb`, by artifact. A Tool never writes them.
+pub const DEB_PACKAGES: &[(&Artifact, &str)] = &[
+    (&CADDY_DEB, "caddy"),
+    (&INCUS_BASE_DEB, "incus-base"),
+    (&INCUS_CLIENT_DEB, "incus-client"),
+];

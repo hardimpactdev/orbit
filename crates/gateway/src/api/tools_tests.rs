@@ -35,6 +35,12 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             roles: BTreeMap::new(),
             tools: map,
             settings: "s".into(),
+            reserved: [
+                ("caddy", "tool.package_role_owned"),
+                ("openssh-server", "tool.package_protected"),
+            ]
+            .map(|(p, c)| (p.to_owned(), c.to_owned()))
+            .into(),
         },
         Utc::now(),
     );
@@ -139,7 +145,7 @@ async fn install_refuses_bad_input_with_orbits_codes(app: Application) {
             "tool.repository_missing",
         ),
         (
-            json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": "^1"}),
+            json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": 1}),
             StatusCode::UNPROCESSABLE_ENTITY,
             "validation_failed",
         ),
@@ -246,6 +252,7 @@ async fn a_tool_a_process_runs_is_not_removed(app: Application) {
             manager: "apt",
             package: "jq",
             desired_version: None,
+            version_constraint: None,
             apt_repository_id: None,
             release: None,
             status: "installed",
@@ -514,6 +521,7 @@ async fn node_converge_compares_tools_and_skips_the_ones_that_match(app: Applica
                 manager,
                 package,
                 desired_version: version,
+                version_constraint: None,
                 apt_repository_id: None,
                 release: None,
                 status: "installed",
@@ -673,6 +681,7 @@ async fn a_rolled_back_upgrade_keeps_the_previous_intent(app: Application) {
             manager: "release",
             package: "conn-server",
             desired_version: Some("1.0"),
+            version_constraint: None,
             apt_repository_id: None,
             release: Some(&pin),
             status: "installed",
@@ -703,4 +712,256 @@ async fn a_rolled_back_upgrade_keeps_the_previous_intent(app: Application) {
     assert_eq!(back.desired_version.as_deref(), Some("1.0"));
     assert_eq!(back.release, Some(pin));
     assert_eq!(back.error_code.as_deref(), Some("tool.upgrade_rolled_back"));
+}
+
+/// An apt Tool on `node`, installed and owned.
+async fn owned(node: &str, package: &str, constraint: Option<&str>) -> tdb::Tool {
+    tdb::insert(
+        &tdb::NewTool {
+            node,
+            manager: "apt",
+            package,
+            desired_version: None,
+            version_constraint: constraint,
+            apt_repository_id: None,
+            release: None,
+            status: "installed",
+            installed_version: Some("1.7.1-3"),
+            owned: true,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_tool_never_writes_a_package_the_node_reserves(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    report(
+        &state,
+        "n1",
+        &[
+            ("apt", "caddy", "2.11.7"),
+            ("apt", "openssh-server", "1:10.0p1-5"),
+        ],
+    );
+    let install = |package: &str| json!({"node": "n1", "manager": "apt", "package": package});
+    for (package, code) in [
+        ("caddy", "tool.package_role_owned"),
+        ("openssh-server", "tool.package_protected"),
+    ] {
+        let (status, answer) = post(&state, "/api/v1/tools", install(package)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], code);
+        assert!(
+            tdb::find("n1", "apt", package).await.unwrap().is_none(),
+            "no record"
+        );
+    }
+    // Adopting: a role's package is the role's; a host package is not adoptable (Orbit's codes).
+    let (_, answer) = post(&state, "/api/v1/tools/adopt", install("caddy")).await;
+    assert_eq!(answer["error"]["code"], "tool.package_role_owned");
+    let (_, answer) = post(&state, "/api/v1/tools/adopt", install("openssh-server")).await;
+    assert_eq!(answer["error"]["code"], "tool.adoption_unsupported");
+    // A record made before the role took the package: never updated, and its removal only gives it up.
+    let caddy = owned("n1", "caddy", None).await;
+    let (status, answer) = post(
+        &state,
+        &format!("/api/v1/tools/{}/update", caddy.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.package_role_owned");
+    let (status, answer) = call(
+        &state,
+        Method::DELETE,
+        &format!("/api/v1/tools/{}", caddy.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    let kept = tdb::get(caddy.id).await.unwrap().unwrap();
+    assert!(
+        !kept.owned,
+        "the agent is told the package is not Orbit's to remove"
+    );
+    // Other packages are a Tool's.
+    let (status, answer) = post(&state, "/api/v1/tools", install("ripgrep")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_constraint_is_checked_kept_and_sent(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    let cases = [
+        (
+            json!({"version_constraint": "^1 ||"}),
+            "tool.constraint_invalid",
+        ),
+        (
+            json!({"version_constraint": "^1.8", "desired_version": "1.7.1-3"}),
+            "tool.version_constraint_blocked",
+        ),
+        (
+            json!({"version_constraint": "^1", "desired_version": "1:9.6p1-3"}),
+            "tool.version_constraint_blocked",
+        ),
+    ];
+    for (extra, code) in cases {
+        let mut body = json!({"node": "n1", "manager": "apt", "package": "jq"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, answer) = post(&state, "/api/v1/tools", body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"]["code"], code);
+    }
+    let (_, answer) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "n1", "manager": "release", "package": "conn-server", "desired_version": "1.0.0",
+            "release": release(), "version_constraint": "^1"}),
+    )
+    .await;
+    assert_eq!(answer["error"]["code"], "tool.constraint_invalid");
+
+    let (status, answer) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": "^1.7"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    finished(&state, answer["data"]["id"].as_str().unwrap()).await;
+    let jq = tdb::find("n1", "apt", "jq").await.unwrap().unwrap();
+    assert_eq!(jq.version_constraint.as_deref(), Some("^1.7"));
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
+    assert_eq!(input["version_constraint"], "^1.7");
+    assert!(
+        crate::converge::desired_tool(&jq)
+            .unwrap()
+            .version_constraint
+            .is_some()
+    );
+    // Another constraint on the same Tool conflicts; leaving it out keeps it.
+    let (status, answer) = post(
+        &state,
+        "/api/v1/tools",
+        json!({"node": "n1", "manager": "apt", "package": "jq", "version_constraint": "^2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.constraint_conflict");
+
+    // An update's exact version stays inside the Tool's constraint.
+    let held = owned("n1", "ripgrep", Some("^14")).await;
+    let (status, answer) = post(
+        &state,
+        &format!("/api/v1/tools/{}/update", held.id),
+        json!({"desired_version": "15.0.0-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["error"]["code"], "tool.version_constraint_blocked");
+
+    // Adopting checks the installed version against the constraint.
+    report(
+        &state,
+        "n1",
+        &[("apt", "fd-find", "9.0.0-1"), ("apt", "bat", "1:9.6p1-3")],
+    );
+    let adopt = |package: &str, constraint: &str| json!({"node": "n1", "manager": "apt", "package": package, "version_constraint": constraint});
+    let (_, answer) = post(&state, "/api/v1/tools/adopt", adopt("fd-find", "^8")).await;
+    assert_eq!(
+        answer["error"]["code"],
+        "tool.installed_version_constraint_violated"
+    );
+    let (_, answer) = post(&state, "/api/v1/tools/adopt", adopt("bat", "^9")).await;
+    assert_eq!(
+        answer["error"]["code"],
+        "tool.installed_version_unparseable"
+    );
+    let (status, answer) = post(&state, "/api/v1/tools/adopt", adopt("fd-find", "^9")).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["data"]["tool"]["version_constraint"], "^9");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_process_names_the_tool_it_runs_on_its_node(app: Application) {
+    let state = state(&app).await;
+    node("n1").await;
+    node("n2").await;
+    let jq = owned("n1", "jq", None).await;
+    let other = owned("n2", "ripgrep", None).await;
+    let create = |name: &str, tool: Value| {
+        json!({"target_type": "node", "target_id": "n1", "name": name, "runtime": "systemd",
+            "command": ["/usr/bin/jq"], "start": false, "tool": tool})
+    };
+    for (tool, why) in [
+        (json!(other.id), "on node n2"),
+        (json!("ripgrep"), "has no Tool ripgrep"),
+        (json!(agent_tool("n1").await.id), "agent Tool"),
+        (json!(true), "a Tool id or package"),
+    ] {
+        let (status, answer) = post(&state, "/api/v1/processes", create("bad", tool)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(answer.to_string().contains(why), "{why}: {answer}");
+    }
+    let err = crate::api::tools::process_tool("n1", "docker", Some(&json!(jq.id)))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("docker"), "{err:?}");
+
+    let (status, answer) = post(&state, "/api/v1/processes", create("by-id", json!(jq.id))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let by_id = answer["data"]["input"]["process"].as_i64().unwrap();
+    let (status, answer) = post(
+        &state,
+        "/api/v1/processes",
+        create("by-package", json!("jq")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let by_package = answer["data"]["input"]["process"].as_i64().unwrap();
+    assert_eq!(tdb::process_tool(by_id).await.unwrap(), Some(jq.id));
+    assert_eq!(tdb::process_tool(by_package).await.unwrap(), Some(jq.id));
+    assert_eq!(
+        tdb::dependents(jq.id).await.unwrap(),
+        vec![by_id, by_package]
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_tool_write_sends_each_process_health_check(app: Application) {
+    let _state = state(&app).await;
+    node("n1").await;
+    let jq = owned("n1", "jq", None).await;
+    let spec = json!({"command": ["/usr/bin/jq"], "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}});
+    let p = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "n1".into(),
+            instance_id: None,
+            project_process_id: None,
+            name: "checked".into(),
+            runtime: "systemd".into(),
+            spec: spec.as_object().unwrap().clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tdb::set_process_tool(p.id, Some(jq.id)).await.unwrap();
+    let input = crate::operations::tools::input(&jq, false).await.unwrap();
+    assert_eq!(
+        input["processes"],
+        json!([{"process_id": p.id, "name": "checked",
+            "health_check": {"command": ["/usr/bin/true"], "timeout_seconds": 5}}])
+    );
 }

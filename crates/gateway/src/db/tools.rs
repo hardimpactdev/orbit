@@ -29,6 +29,8 @@ pub struct Tool {
     pub manager: String,
     pub package: String,
     pub desired_version: Option<String>,
+    /// A Composer range the installed version must meet (`orbit_proto::version`); apt Tools only.
+    pub version_constraint: Option<String>,
     pub apt_repository_id: Option<i64>,
     /// The repository's name, read with the Tool.
     pub repository: Option<String>,
@@ -62,7 +64,8 @@ macro_rules! tool_select {
     ($rest:literal) => {
         concat!(
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
-                t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at
+                t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
+                t.version_constraint
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -77,6 +80,7 @@ fn tool_row(r: &AnyRow) -> Result<Tool> {
         manager: r.try_get(2)?,
         package: r.try_get(3)?,
         desired_version: r.try_get(4)?,
+        version_constraint: r.try_get(15)?,
         apt_repository_id: r.try_get(5)?,
         repository: r.try_get(6)?,
         release: release
@@ -135,6 +139,7 @@ pub struct NewTool<'a> {
     pub manager: &'a str,
     pub package: &'a str,
     pub desired_version: Option<&'a str>,
+    pub version_constraint: Option<&'a str>,
     pub apt_repository_id: Option<i64>,
     pub release: Option<&'a Release>,
     pub status: &'a str,
@@ -149,8 +154,8 @@ fn release_text(release: Option<&Release>) -> Option<String> {
 pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     let id = sql(
         "INSERT INTO tools (node, manager, package, desired_version, apt_repository_id, release, status,
-             installed_version, owned, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) RETURNING id",
+             installed_version, owned, created_at, updated_at, version_constraint)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11) RETURNING id",
     )?
     .bind(t.node)
     .bind(t.manager)
@@ -162,6 +167,7 @@ pub async fn insert(t: &NewTool<'_>, now: DateTime<Utc>) -> Result<Tool> {
     .bind(t.installed_version)
     .bind(i64::from(t.owned))
     .bind(ts(now))
+    .bind(t.version_constraint)
     .insert_returning_id()
     .await?
     .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
@@ -184,6 +190,25 @@ pub async fn set_intent(
         .bind(release_text(release))
         .bind(status)
         .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Records the constraint a Tool keeps from now on (an install names it on a Tool that had none).
+pub async fn set_constraint(id: i64, version_constraint: Option<&str>) -> Result<()> {
+    sql("UPDATE tools SET version_constraint = ?2 WHERE id = ?1")?
+        .bind(id)
+        .bind(version_constraint)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Gives up the ownership of a Tool's package: its removal then only forgets the record.
+pub async fn relinquish(id: i64) -> Result<()> {
+    sql("UPDATE tools SET owned = 0 WHERE id = ?1")?
+        .bind(id)
         .update()
         .await?;
     Ok(())
@@ -279,21 +304,46 @@ pub async fn dependents(id: i64) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// The Processes that run this Tool's program, as the agent's `processes` input takes them.
+/// The Processes that run this Tool's program, as the agent's `processes` input takes them: each
+/// with its `health_check` when its record has one.
 pub async fn dependent_processes(id: i64) -> Result<Vec<Value>> {
-    sql("SELECT id, name, instance_id FROM processes WHERE tool_id = ?1 ORDER BY id")?
-        .bind(id)
-        .select()
+    let mut out = Vec::new();
+    for process in dependents(id).await? {
+        let Some(p) = super::processes::get_process(process).await? else {
+            continue;
+        };
+        let mut entry = serde_json::json!({"process_id": p.id, "name": p.name});
+        if let Some(instance) = p.instance_id {
+            entry["instance_id"] = instance.into();
+        }
+        if let Some(check) = p.spec.get("health_check").filter(|c| !c.is_null()) {
+            entry["health_check"] = check.clone();
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+/// Records the Tool a Process runs, or none.
+pub async fn set_process_tool(process: i64, tool: Option<i64>) -> Result<()> {
+    sql("UPDATE processes SET tool_id = ?2 WHERE id = ?1")?
+        .bind(process)
+        .bind(tool)
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// The Tool a Process runs.
+#[cfg(test)]
+pub async fn process_tool(process: i64) -> Result<Option<i64>> {
+    Ok(sql("SELECT tool_id FROM processes WHERE id = ?1")?
+        .bind(process)
+        .select_one()
         .await?
-        .iter()
-        .map(|r| {
-            let mut out = serde_json::json!({"process_id": r.try_get::<i64>(0)?, "name": r.try_get::<String>(1)?});
-            if let Some(instance) = r.try_get::<Option<i64>>(2)? {
-                out["instance_id"] = instance.into();
-            }
-            Ok(out)
-        })
-        .collect()
+        .map(|r| r.try_get::<Option<i64>>(0))
+        .transpose()?
+        .flatten())
 }
 
 /// The owned packages of a repository on its node, `but` left out.

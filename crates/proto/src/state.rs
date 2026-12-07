@@ -27,7 +27,16 @@ pub struct NodeState {
     pub tools: BTreeMap<String, BTreeMap<String, String>>,
     /// Keyed digest of the agent settings the role steps read (ports, names, proxy).
     pub settings: String,
+    /// The apt packages no Tool may install, update, adopt or remove, each with the refusal's code:
+    /// [`ROLE_OWNED`] for a package a role's steps install, [`PROTECTED`] for one the host needs.
+    #[serde(default)]
+    pub reserved: BTreeMap<String, String>,
 }
+
+/// The refusal of a Tool write to a package a node role installs.
+pub const ROLE_OWNED: &str = "tool.package_role_owned";
+/// The refusal of a Tool write to a package the host needs.
+pub const PROTECTED: &str = "tool.package_protected";
 
 /// One installed role as the observer sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +64,8 @@ pub struct DesiredTool {
     pub package: String,
     /// An exact version, or `None` for any installed version.
     pub desired_version: Option<String>,
+    /// A constraint the installed version must meet ([`crate::version::Constraint`]).
+    pub version_constraint: Option<String>,
 }
 
 impl DesiredTool {
@@ -66,7 +77,11 @@ impl DesiredTool {
             .and_then(|packages| packages.get(&self.package));
         match (installed, &self.desired_version) {
             (None, _) => false,
-            (Some(_), None) => true,
+            (Some(have), None) => self.version_constraint.as_deref().is_none_or(|raw| {
+                let constraint = crate::version::Constraint::parse(raw);
+                let version = crate::version::normalize_debian(have);
+                matches!((constraint, version), (Ok(c), Some(v)) if c.allows(&v))
+            }),
             (Some(have), Some(want)) => have == want,
         }
     }
@@ -86,6 +101,7 @@ mod tests {
                 BTreeMap::from([("jq".into(), "1.7.1-3".into())]),
             )]),
             settings: "s".into(),
+            reserved: BTreeMap::new(),
         }
     }
 
@@ -113,6 +129,7 @@ mod tests {
             manager: "apt".into(),
             package: package.into(),
             desired_version: version.map(Into::into),
+            version_constraint: None,
         };
         assert!(tool("jq", None).met_by(&s));
         assert!(tool("jq", Some("1.7.1-3")).met_by(&s));
@@ -123,6 +140,19 @@ mod tests {
             ..tool("jq", None)
         };
         assert!(!other_manager.met_by(&s));
+    }
+
+    #[test]
+    fn a_tool_with_a_constraint_is_met_only_inside_it() {
+        let s = state();
+        let tool = |constraint: &str| DesiredTool {
+            manager: "apt".into(),
+            package: "jq".into(),
+            desired_version: None,
+            version_constraint: Some(constraint.into()),
+        };
+        assert!(tool("^1.7").met_by(&s));
+        assert!(!tool("^1.8").met_by(&s));
     }
 
     #[test]

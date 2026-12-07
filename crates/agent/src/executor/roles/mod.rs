@@ -240,6 +240,31 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
     }
 }
 
+/// The apt packages the steps of `role` install: every alternative of a [`Step::Packages`] entry and the package of each
+/// pinned `.deb` the role fetches ([`pins::DEB_PACKAGES`]). A Tool never installs, updates, adopts or removes them.
+pub fn packages(role: &str, s: &Settings) -> std::collections::BTreeSet<String> {
+    install(role, s)
+        .iter()
+        .flat_map(|step| match step {
+            Step::Packages(entries) => entries
+                .iter()
+                .flat_map(|entry| entry.split('|'))
+                .map(str::to_owned)
+                .collect(),
+            Step::Script {
+                name: "fetch",
+                args,
+                ..
+            } => pins::DEB_PACKAGES
+                .iter()
+                .filter(|(artifact, _)| args.first().is_some_and(|url| url == artifact.url))
+                .map(|(_, package)| (*package).to_owned())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// The steps that remove `role`. `remaining` are the other roles still on the node: a
 /// shared part stays while one of them uses it. `purge` also deletes kept data.
 pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) -> Vec<Step> {
@@ -411,6 +436,27 @@ pub(crate) mod tests {
             with_ws,
             instances::uninstall(&s, runtime::Flavor::Development)
         );
+    }
+
+    #[test]
+    fn role_packages_come_from_the_role_steps() {
+        let s = settings("orbit");
+        let dev = packages("app-dev", &s);
+        for p in [
+            "caddy",
+            "incus-base",
+            "incus-client",
+            "btrfs-progs",
+            "git",
+            "zstd",
+            "curl",
+        ] {
+            assert!(dev.contains(p), "app-dev owns {p}");
+        }
+        let db = packages("database", &s);
+        assert!(db.contains("docker.io") && db.contains("docker-ce"));
+        assert!(packages("vpn", &s).contains("wireguard-tools"));
+        assert!(packages("gateway", &s).is_empty());
     }
 
     #[test]

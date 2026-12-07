@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub mod seal;
 pub mod state;
+pub mod version;
 
 /// The NATS subject prefix when `ORBIT_SUBJECT_PREFIX` is unset. The Gateway and every agent
 /// must use the same prefix.
