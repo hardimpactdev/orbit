@@ -16,12 +16,12 @@ sequenceDiagram
   participant A as Node agent<br/>orbit-agent · Incus
   %% not built yet: MCP tool instance-database-add in POST /mcp catalog
   %% not built yet: exact Route domain selector for {instance} path parameter — built handler takes numeric Instance ID only
-  %% not built yet: network (lan) and shared body options and mysql, sqlite, and redis drivers — only pgsql on bridge or private address is built
+  %% not built yet: network (lan) and shared body options and sqlite driver — managed pgsql, mysql, and redis on bridge or private address are built
   C->>G: Attach a database connection<br/>PUT /api/v1/instances/{instance}/database-connections/{database}
   %%> Request:
   %%> - `PUT /api/v1/instances/{instance}/database-connections/{database}` with a bearer token and optional `Idempotency-Key` header
   %%> - optional body: `prefix` (`^[A-Z][A-Z0-9_]{0,31}$`, default `DB`) and `replace` (boolean, default `false`)
-  %%> - being built: `network` (`lan`), `shared` (carried to clones), non-PostgreSQL drivers, exact Route domain selector, and MCP tool `instance-database-add`
+  %%> - being built: `network` (`lan`), `shared` (carried to clones), `sqlite` driver, exact Route domain selector, and MCP tool `instance-database-add`
   %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), 503 node.liveness_unknown, and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · Instance · database · prefix
   %%> Guards:
@@ -42,7 +42,7 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
     %%> What it does:
-    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
+    %%> - publishes the container ACL endpoints (bridge address on the same node, else the server node's private address) and the six `<PREFIX>_*` keys (`_CONNECTION` as `pgsql`, `mysql`, or `redis`, `_HOST`, `_PORT`, `_DATABASE`, `_USERNAME`, `_PASSWORD`) as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
     N->>A: Deliver order<br/>journal check first
     %% deviation: production Instance branch targets the live release container under the release lock (or defers before the first release) and carries attachment access into every release plan — production releases run in orbit-releases
     alt development Instance
