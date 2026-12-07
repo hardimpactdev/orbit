@@ -29,7 +29,7 @@ struct Body {
 }
 
 /// The node must be an active app-dev node (Orbit's `instance.node_not_app_dev`) and online.
-async fn app_dev(name: &str, side: &str) -> ApiResult<()> {
+async fn app_dev(state: &AppState, name: &str, side: &str) -> ApiResult<()> {
     let node = db::get_node(name)
         .await?
         .ok_or_else(|| ApiError::validation(format!("node: node {name} not found")))?;
@@ -43,12 +43,12 @@ async fn app_dev(name: &str, side: &str) -> ApiResult<()> {
             format!("The {side} Node has no active app-dev role."),
         ));
     }
-    if !operations::is_online(node.last_seen, chrono::Utc::now()) {
-        return Err(ApiError::conflict(
+    crate::api::require_online_at_request(state, &node, || {
+        ApiError::conflict(
             "instance.node_inactive",
             format!("The {side} Node {name} is offline."),
-        ));
-    }
+        )
+    })?;
     Ok(())
 }
 
@@ -66,8 +66,8 @@ async fn start(
                 "Transfer requires a distinct destination Node.",
             ));
         }
-        app_dev(&i.node, "source").await?;
-        app_dev(&body.node, "destination").await?;
+        app_dev(&state, &i.node, "source").await?;
+        app_dev(&state, &body.node, "destination").await?;
         if i.is_default() && idb::copies(i.id).await? > 0 {
             return Err(ApiError::conflict(
                 "instance.default_has_copies",

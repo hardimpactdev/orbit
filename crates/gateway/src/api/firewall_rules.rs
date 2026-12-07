@@ -33,7 +33,6 @@ use crate::{
     operations::{
         self,
         firewall::{self as jobs, Read, create_kind},
-        is_online,
     },
 };
 
@@ -325,15 +324,9 @@ fn flag(name: &str, value: Option<&str>) -> ApiResult<bool> {
     }
 }
 
-/// The node's agent: `online`, `offline` since its last heartbeat, or `not_seen`.
-fn agent(n: &db::Node) -> Value {
-    match n.last_seen {
-        None => json!({"state": "not_seen", "since": null}),
-        Some(seen) if is_online(Some(seen), Utc::now()) => {
-            json!({"state": "online", "since": null})
-        }
-        Some(seen) => json!({"state": "offline", "since": seen}),
-    }
+/// The node's agent: `online`, `offline` since its last heartbeat, `not_seen`, or `unknown`.
+fn agent(state: &AppState, n: &db::Node) -> Value {
+    state.agents.liveness(n.last_seen, Utc::now()).agent_json()
 }
 
 async fn list(
@@ -358,7 +351,7 @@ async fn list(
     for n in nodes {
         let mut entry = json!({"node": n.name});
         if live {
-            entry["agent"] = agent(&n);
+            entry["agent"] = agent(&state, &n);
             entry["live"] = read_live(&state, &n).await?;
         }
         let rules = firewall::ordered(fdb::list(Some(&n.name)).await?);

@@ -109,7 +109,7 @@ async fn update(
         production_ready(&found).await?;
         found
     } else {
-        settled_instance(&id).await?.0
+        settled_instance(&state, &id).await?.0
     };
     let mut after = i.environment.clone();
     after.insert(key.clone(), Value::String(value));
@@ -160,7 +160,7 @@ async fn sync(
         .await?;
         return production_sync(&state, &i).await;
     }
-    let (i, _) = settled_instance(&id).await?;
+    let (i, _) = settled_instance(&state, &id).await?;
     if i.environment.is_empty() {
         return Err(ApiError::conflict(
             "env.configuration_missing",

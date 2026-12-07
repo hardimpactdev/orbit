@@ -30,7 +30,7 @@ use crate::{
         self, Operation, OperationFilter, Status,
         routes::{self as rdb, NewRoute, Route},
     },
-    operations::{self, Job, JobResult, is_online},
+    operations::{self, Job, JobResult},
 };
 
 /// Operation kinds.
@@ -168,7 +168,7 @@ async fn assert_assignable(instance_id: i64, route: Option<i64>) -> ApiResult<()
 }
 
 /// The node must hold a Caddy role and be online, and no other Route change may be running on it.
-async fn serving_node(_state: &AppState, node: &str) -> ApiResult<db::Node> {
+async fn serving_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     let n = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
@@ -184,12 +184,12 @@ async fn serving_node(_state: &AppState, node: &str) -> ApiResult<db::Node> {
             ),
         ));
     }
-    if !is_online(n.last_seen, Utc::now()) {
-        return Err(ApiError::conflict(
+    super::require_online_at_request(state, &n, || {
+        ApiError::conflict(
             "route.executor_unavailable",
             format!("node {node} is offline"),
-        ));
-    }
+        )
+    })?;
     refuse_held(node).await?;
     Ok(n)
 }

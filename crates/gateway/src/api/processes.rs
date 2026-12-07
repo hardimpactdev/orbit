@@ -837,11 +837,7 @@ async fn logs(
     }
     let id = process_id(&raw)?;
     let p = find(id).await?;
-    let unavailable =
-        |m: String| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m);
-    operations::require_online(&state, &p.node)
-        .await
-        .map_err(unavailable)?;
+    super::require_named_node_online(&state, &p.node, "node.unavailable").await?;
     let values = log_secrets(&p);
     if q.follow == Some(true) {
         if p.instance_id.is_some() {

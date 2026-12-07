@@ -28,7 +28,7 @@ use super::{ApiError, ApiResult, accepted, data, nodes::find_node};
 use crate::{
     AppState,
     db::caddy as cdb,
-    operations::{self, JobResult, db_err, is_online},
+    operations::{self, JobResult, db_err},
 };
 
 /// Operation kinds.
@@ -53,14 +53,14 @@ async fn show(Path(node): Path<String>) -> ApiResult<Json<Value>> {
 }
 
 /// The node is known, online, and no other Caddy change runs on it.
-async fn admit(node: &str) -> ApiResult<()> {
+async fn admit(state: &AppState, node: &str) -> ApiResult<()> {
     let n = find_node(node).await?;
-    if !is_online(n.last_seen, Utc::now()) {
-        return Err(ApiError::conflict(
+    super::require_online_at_request(state, &n, || {
+        ApiError::conflict(
             "caddy.executor_unavailable",
             format!("node {node} is offline"),
-        ));
-    }
+        )
+    })?;
     if cdb::busy(node).await? {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -98,7 +98,7 @@ async fn adopt(
     if !unit_name(&unit) {
         return Err(ApiError::validation("unit must be a systemd service name"));
     }
-    admit(&node).await?;
+    admit(&state, &node).await?;
     if cdb::get(&node)
         .await?
         .is_some_and(|a| a.status == cdb::status::ADOPTED)
@@ -225,7 +225,7 @@ async fn site_update(
             "upstreams must list 1 to 16 http:// or https:// upstreams with no path",
         )
     })?;
-    admit(&node).await?;
+    admit(&state, &node).await?;
     let adoption = cdb::get(&node)
         .await?
         .filter(|a| a.status != cdb::status::RESTORED)
@@ -295,7 +295,7 @@ async fn restore(
     body: Bytes,
 ) -> ApiResult<Response> {
     let body: RestoreBody = super::optional_json(&body)?;
-    admit(&node).await?;
+    admit(&state, &node).await?;
     let backups = cdb::backups(&node).await?;
     let backup = match body.backup {
         Some(b) => backups.into_iter().find(|x| x.backup == b),

@@ -26,7 +26,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{ONLINE_WINDOW_SECS, Order, action};
+use orbit_proto::{Order, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ use crate::{
     AppState,
     bootstrap::Target,
     db::{self, Operation, Status},
+    heartbeats::Liveness,
 };
 
 /// How long the Gateway waits for an agent to answer an action.
@@ -418,8 +419,15 @@ pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     Ok(())
 }
 
-pub fn is_online(last_seen: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    last_seen.is_some_and(|seen| (now - seen).num_seconds() < ONLINE_WINDOW_SECS)
+/// Point-in-time liveness of `node` from the Gateway's single liveness rule; `None` when no node
+/// has that name.
+pub(crate) async fn node_liveness(
+    state: &AppState,
+    node: &str,
+) -> Result<Option<Liveness>, String> {
+    Ok(load_node(node)
+        .await?
+        .map(|n| state.agents.liveness(n.last_seen, Utc::now())))
 }
 
 pub(crate) fn db_err(err: laravel::Error) -> String {
@@ -595,22 +603,17 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
 }
 
 /// Whether the node is online, by the heartbeats this Gateway takes; None when it is not known.
-/// A node with no heartbeat in the online window counts as offline only once heartbeat intake
-/// has run for that window. Before that (right after a Gateway restart) its `last_seen` may be
-/// from before the gap, so the check waits for the node's next heartbeat, at most the window.
+/// While liveness is [`Liveness::Unknown`] (before the 15 s window settles after start/recovery,
+/// or while the heartbeat subscriber is stale or disconnected), the check waits rather than
+/// judging the node offline.
 pub(crate) async fn online(state: &AppState, node: &str) -> Result<Option<bool>, String> {
     loop {
-        let Some(n) = load_node(node).await? else {
-            return Ok(None);
-        };
-        let now = Utc::now();
-        if is_online(n.last_seen, now) {
-            return Ok(Some(true));
+        match node_liveness(state, node).await? {
+            None => return Ok(None),
+            Some(Liveness::Online) => return Ok(Some(true)),
+            Some(Liveness::Offline { .. } | Liveness::NotSeen) => return Ok(Some(false)),
+            Some(Liveness::Unknown) => tokio::time::sleep(HEARTBEAT_POLL).await,
         }
-        if state.agents.settled(now) {
-            return Ok(Some(false));
-        }
-        tokio::time::sleep(HEARTBEAT_POLL).await;
     }
 }
 

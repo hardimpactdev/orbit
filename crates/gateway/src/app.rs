@@ -191,15 +191,9 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 std::process::exit(1);
             });
             // Heartbeats first: a resumed job judges a node's liveness by the heartbeats this
-            // Gateway takes, never by a last_seen from before the restart.
-            let heartbeats = (*state).clone();
-            laravel::task::spawn(async move {
-                // The Gateway cannot work without heartbeats; systemd restarts it.
-                if let Err(err) = heartbeats::run(heartbeats).await {
-                    tracing::error!(%err, "heartbeat listener ended");
-                }
-                std::process::exit(1);
-            });
+            // Gateway takes, never by a last_seen from before the restart. The subscriber restarts
+            // itself on NATS drops or stalls while reporting Unknown liveness until it recovers.
+            laravel::task::spawn(heartbeats::run((*state).clone()));
             operations::resume(&state).await?;
             let runs = (*state).clone();
             laravel::task::spawn(async move {

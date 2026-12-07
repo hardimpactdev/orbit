@@ -111,6 +111,58 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Error returned by request-time checks when the heartbeat subscriber is not current (stale,
+/// disconnected, or still settling), so the Gateway cannot judge whether the node is online.
+pub(crate) fn liveness_unknown(node: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "node.liveness_unknown",
+        format!(
+            "node {node} liveness is unknown: the Gateway's heartbeat subscriber is not current"
+        ),
+    )
+}
+
+/// Checks `node`'s liveness at request time using the Gateway's single liveness rule.
+/// - `Online` -> `Ok(())`
+/// - `Unknown` -> `503 node.liveness_unknown`
+/// - `Offline` / `NotSeen` -> `offline()`
+pub(crate) fn require_online_at_request(
+    state: &AppState,
+    node: &crate::db::Node,
+    offline: impl FnOnce() -> ApiError,
+) -> ApiResult<()> {
+    match state.agents.liveness(node.last_seen, chrono::Utc::now()) {
+        crate::heartbeats::Liveness::Online => Ok(()),
+        crate::heartbeats::Liveness::Unknown => Err(liveness_unknown(&node.name)),
+        crate::heartbeats::Liveness::Offline { .. } | crate::heartbeats::Liveness::NotSeen => {
+            Err(offline())
+        }
+    }
+}
+
+/// Loads `node` and checks its liveness at request time using the Gateway's single liveness rule.
+pub(crate) async fn require_named_node_online(
+    state: &AppState,
+    node: &str,
+    offline_code: &'static str,
+) -> ApiResult<()> {
+    let Some(n) = crate::db::get_node(node).await? else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            offline_code,
+            format!("node {node} not found"),
+        ));
+    };
+    require_online_at_request(state, &n, || {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            offline_code,
+            format!("node {node} is offline"),
+        )
+    })
+}
+
 /// The node's private IPv4 address (its `host`), which the servers it runs for Instances publish on (Orbit's
 /// `Node::addresses`: "Database publication requires private IPv4 addresses").
 pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {

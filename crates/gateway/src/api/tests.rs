@@ -1142,3 +1142,137 @@ async fn an_order_to_a_node_without_a_seal_key_is_not_sent(app: Application) {
         .unwrap_err();
     assert!(err.contains("has no seal key"), "{err}");
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn stalled_subscriber_reports_unknown_and_recovers(app: Application) {
+    let state = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("n1", "10.0.0.5", &[], now).await.unwrap();
+    for role in ["app-dev", "database", "websocket"] {
+        db::set_role("n1", role, "active", now).await.unwrap();
+    }
+    db::insert_node("n2", "10.0.0.6", &[], now).await.unwrap();
+    db::test_heartbeat("n1", now).await.unwrap();
+
+    // Healthy subscriber: n1 is online, n2 is not_seen.
+    let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["online"], true);
+    assert_eq!(body["data"]["agent"]["state"], "online");
+    assert_eq!(body["data"]["agent"]["since"], Value::Null);
+
+    let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["online"], false);
+    assert_eq!(body["data"]["health"], "offline");
+    assert_eq!(body["data"]["agent"]["state"], "not_seen");
+
+    // Stall the subscriber past 30s: every node becomes unknown, never offline.
+    let stalled_at = now - TimeDelta::seconds(crate::heartbeats::SUBSCRIBER_STALE_SECS + 1);
+    db::test_heartbeat("n1", stalled_at).await.unwrap();
+    state.agents.set_subscriber_updated_at(stalled_at);
+
+    for name in ["n1", "n2"] {
+        let (status, body) =
+            call(&state, Method::GET, &format!("/api/v1/nodes/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body["data"]["online"], false, "{name}: {body}");
+        assert_eq!(body["data"]["health"], "unknown", "{name}: {body}");
+        assert_eq!(body["data"]["agent"]["state"], "unknown", "{name}: {body}");
+        assert_eq!(
+            body["data"]["agent"]["since"],
+            Value::Null,
+            "{name}: {body}"
+        );
+    }
+
+    let (status, body) = call(&state, Method::GET, "/api/v1/gateway/status", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["heartbeat_subscriber"]["state"], "stale");
+    assert_eq!(body["data"]["heartbeat_subscriber"]["current"], false);
+    assert_eq!(body["data"]["nodes"], json!({"total": 2, "online": 0}));
+
+    // Live firewall read returns immediately with agent unknown and node.liveness_unknown.
+    let (status, body) = call(
+        &state,
+        Method::GET,
+        "/api/v1/firewall-rules?node=n1&live=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"][0]["agent"]["state"], "unknown");
+    assert_eq!(
+        body["data"][0]["live"]["error_code"],
+        "node.liveness_unknown"
+    );
+
+    // Request-time checks needing an online node answer 503 node.liveness_unknown, never offline.
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({"domain": "docs.orbit", "node": "n1", "upstream": "http://10.0.0.9:8080"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/database-servers",
+            Some(json!({"slug": "pg", "node": "n1"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/websocket-apps",
+            Some(json!({"name": "chat"})),
+        ),
+        (Method::POST, "/api/v1/nodes/n1/caddy/adopt", None),
+        (Method::GET, "/api/v1/tool-inventory?node=n1", None),
+        (Method::GET, "/api/v1/tool-managers?node=n1", None),
+    ] {
+        let (status, res) = call(&state, method, path, body).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: expected 503, got {res}"
+        );
+        assert_eq!(
+            res["error"]["code"], "node.liveness_unknown",
+            "{path}: {res}"
+        );
+    }
+
+    // Recovery: subscriber receives a fresh heartbeat for n1 -> n1 is online immediately while
+    // n2 stays unknown during the 15s recovery window.
+    let recovered = Utc::now();
+    state.agents.record_received(recovered);
+    db::test_heartbeat("n1", recovered).await.unwrap();
+
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(body["data"]["online"], true);
+    assert_eq!(body["data"]["agent"]["state"], "online");
+
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
+    assert_eq!(body["data"]["health"], "unknown");
+    assert_eq!(body["data"]["agent"]["state"], "unknown");
+
+    // Once the recovery window settles, silent nodes report offline/not_seen again.
+    let settled_now = Utc::now();
+    state.agents.set_subscriber_state(
+        settled_now - TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS),
+        settled_now,
+    );
+    db::test_heartbeat(
+        "n1",
+        settled_now - TimeDelta::seconds(orbit_proto::ONLINE_WINDOW_SECS + 1),
+    )
+    .await
+    .unwrap();
+
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
+    assert_eq!(body["data"]["health"], "offline");
+    assert_eq!(body["data"]["agent"]["state"], "offline");
+    assert!(body["data"]["agent"]["since"].is_string());
+
+    let (_, body) = call(&state, Method::GET, "/api/v1/nodes/n2", None).await;
+    assert_eq!(body["data"]["health"], "offline");
+    assert_eq!(body["data"]["agent"]["state"], "not_seen");
+}

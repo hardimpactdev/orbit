@@ -800,10 +800,18 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let tool = tdb::get(tool).await?.expect("adopted tool");
     let mut out = view(&tool);
     out["outcome"] = json!(outcome);
-    let online = operations::is_online(node.last_seen, now);
+    let liveness = state.agents.liveness(node.last_seen, now);
     Ok((
         StatusCode::CREATED,
-        data(json!({"tool": out, "agent": {"online": online, "last_seen": node.last_seen}})),
+        data(json!({
+            "tool": out,
+            "agent": {
+                "online": liveness.is_online(),
+                "state": liveness.state(),
+                "since": liveness.since(),
+                "last_seen": node.last_seen,
+            },
+        })),
     )
         .into_response())
 }
@@ -811,9 +819,7 @@ async fn adopt(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
 /// Asks the node's agent `kind` and answers what it reports.
 async fn ask(state: &AppState, node: &str, kind: &str, failed: &'static str) -> ApiResult {
     require_node(node).await?;
-    operations::require_online(state, node)
-        .await
-        .map_err(|m| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m))?;
+    super::require_named_node_online(state, node, "node.unavailable").await?;
     let out = operations::send_action(state, node, kind, json!({}))
         .await
         .map_err(|m| ApiError::new(StatusCode::BAD_GATEWAY, failed, m))?;

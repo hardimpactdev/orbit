@@ -40,7 +40,8 @@ use crate::{
         self,
         websockets::{self as wdb, App, CreateRefused},
     },
-    operations::{self, Job, JobResult, is_online},
+    heartbeats::Liveness,
+    operations::{self, Job, JobResult},
     secret,
 };
 
@@ -127,24 +128,33 @@ impl Targets {
     }
 }
 
-/// Every node with an active websocket role, online or not. Refused with `websocket.runtime_unavailable` when none is
+/// Every node with an active websocket role, online or not. Refused with `node.liveness_unknown`
+/// when the heartbeat subscriber is not current, or `websocket.runtime_unavailable` when none is
 /// online.
-async fn targets() -> ApiResult<Targets> {
+async fn targets(state: &AppState) -> ApiResult<Targets> {
     let now = Utc::now();
     let mut online = Vec::new();
     let mut offline = Vec::new();
+    let mut any_unknown = false;
     for name in wdb::role_holders().await? {
         let Some(n) = db::get_node(&name).await? else {
             continue;
         };
-        if is_online(n.last_seen, now) {
-            online.push(Runtime {
+        match state.agents.liveness(n.last_seen, now) {
+            Liveness::Online => online.push(Runtime {
                 node: n.name.clone(),
                 address: private_address(&n)?,
-            });
-        } else {
-            offline.push(n.name);
+            }),
+            Liveness::Unknown => any_unknown = true,
+            Liveness::Offline { .. } | Liveness::NotSeen => offline.push(n.name),
         }
+    }
+    if any_unknown {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node.liveness_unknown",
+            "websocket node liveness is unknown: the Gateway's heartbeat subscriber is not current",
+        ));
     }
     if online.is_empty() {
         return Err(ApiError::conflict(
@@ -183,7 +193,7 @@ async fn create(
     if body.name == GATEWAY_APP {
         return Err(ApiError::validation("name gateway is reserved"));
     }
-    let targets = targets().await?;
+    let targets = targets(&state).await?;
     let app_id = secret::random(IDENTIFIER_LENGTH).map_err(internal)?;
     let key = secret::random(IDENTIFIER_LENGTH).map_err(internal)?;
     let secret = secret::random(SECRET_LENGTH).map_err(internal)?;
@@ -309,7 +319,7 @@ async fn destroy(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult
             format!("websocket app {name} is attached to an Instance; detach it first"),
         ));
     }
-    let targets = targets().await?;
+    let targets = targets(&state).await?;
     let version = wdb::delete(&name)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("websocket app {name} not found")))?;
@@ -345,7 +355,7 @@ async fn rotate(state: Inject<AppState>, Path(name): Path<String>) -> ApiResult<
             "the gateway app is reserved",
         ));
     }
-    let targets = targets().await?;
+    let targets = targets(&state).await?;
     let secret = secret::random(SECRET_LENGTH).map_err(internal)?;
     let mut next = app.clone();
     next.secret = db::encrypt(secret.clone()).await?;
@@ -561,7 +571,7 @@ pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
 /// change and no new revision. Each online node confirms once its Reverb reports the revision; an offline node still
 /// owes it. Refused with `websocket.runtime_unavailable` when no websocket node is online.
 async fn sync(state: Inject<AppState>) -> ApiResult<Response> {
-    let targets = targets().await?;
+    let targets = targets(&state).await?;
     let (names, pending) = (targets.online_names(), targets.offline);
     let op = start_sync(&state, names, pending).await?;
     Ok(accepted(op))
@@ -589,7 +599,7 @@ async fn sync_job(state: AppState, nodes: Vec<String>, pending: Vec<String>) -> 
 
 /// The MCP tool `websocket-sync`: the same as `POST /websocket-sync`.
 pub(crate) async fn sync_tool(state: AppState) -> ApiResult<Value> {
-    let targets = targets().await?;
+    let targets = targets(&state).await?;
     let (names, pending) = (targets.online_names(), targets.offline);
     let op = start_sync(&state, names, pending).await?;
     Ok(super::operations::view(op))
@@ -623,7 +633,7 @@ pub(crate) async fn catch_up_once(state: &AppState) -> crate::db::Result<Option<
     let mut online = Vec::new();
     for name in owing {
         if let Some(n) = db::get_node(&name).await?
-            && is_online(n.last_seen, now)
+            && state.agents.liveness(n.last_seen, now).is_online()
             && private_address(&n).is_ok()
         {
             online.push(n.name);

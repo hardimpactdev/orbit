@@ -211,14 +211,11 @@ pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> 
     Ok(nodes)
 }
 
-/// (total, seen since `online_since`).
-pub async fn node_counts(online_since: DateTime<Utc>) -> Result<(i64, i64)> {
-    let r = sql("SELECT COUNT(*), COUNT(*) FILTER (WHERE last_seen >= ?1) FROM nodes")?
-        .bind(ts(online_since))
-        .select_one()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("COUNT returned no row"))?;
-    Ok((r.try_get(0)?, r.try_get(1)?))
+/// `last_seen` of every recorded node, so `/gateway/status` counts online nodes through the single
+/// liveness rule.
+pub async fn node_last_seens() -> Result<Vec<Option<DateTime<Utc>>>> {
+    let rows = sql("SELECT last_seen FROM nodes")?.select().await?;
+    rows.iter().map(|r| opt_time(r, 0)).collect()
 }
 
 /// Deletes a node and (by cascade) its roles.

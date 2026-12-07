@@ -51,9 +51,7 @@ async fn logs(
             format!("instance {} has no container yet", i.id),
         ));
     }
-    operations::require_online(&state, &i.node)
-        .await
-        .map_err(|m| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "node.unavailable", m))?;
+    crate::api::require_named_node_online(&state, &i.node, "node.unavailable").await?;
     let p = project_of(&i).await?;
     let app = application(&i, &p);
     let values = redact::values(Some(&i.environment));

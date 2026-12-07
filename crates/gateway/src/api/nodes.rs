@@ -20,7 +20,7 @@ use crate::{
     converge,
     db::{self, OperationFilter, Status},
     nats_auth,
-    operations::{self, is_online, kind},
+    operations::{self, kind},
     ssh::{self, Endpoint},
 };
 
@@ -45,7 +45,7 @@ pub(super) fn view(
     detail: bool,
 ) -> Value {
     let now = Utc::now();
-    let online = is_online(n.last_seen, now);
+    let liveness = state.agents.liveness(n.last_seen, now);
     let newest = state.node_states.newest(&n.name);
     let fresh = newest
         .as_ref()
@@ -55,8 +55,9 @@ pub(super) fn view(
         "name": n.name,
         "host": n.host,
         "roles": n.roles,
-        "online": online,
-        "health": converge::health(online, &items),
+        "online": liveness.is_online(),
+        "health": converge::health(liveness, &items),
+        "agent": liveness.agent_json(),
         "last_seen": n.last_seen,
         "version": n.version,
         "created_at": n.created_at,

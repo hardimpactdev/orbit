@@ -52,7 +52,7 @@ pub fn routes(route: &mut Router) {
 
 /// The Instance must be active on an online node, with no other lifecycle or attach Operation running (Orbit's
 /// `env.owner_unavailable` and `instance.lifecycle_busy`).
-pub(super) async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
+pub(super) async fn settled_instance(state: &AppState, id: &str) -> ApiResult<(Instance, String)> {
     let i = find(id).await?;
     if i.status != status::ACTIVE {
         return Err(ApiError::conflict(
@@ -60,15 +60,18 @@ pub(super) async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> 
             format!("instance {} is {}, not active", i.id, i.status),
         ));
     }
-    let online = crate::db::get_node(&i.node)
-        .await?
-        .is_some_and(|n| operations::is_online(n.last_seen, Utc::now()));
-    if !online {
+    let Some(n) = crate::db::get_node(&i.node).await? else {
         return Err(ApiError::conflict(
             "env.owner_unavailable",
             format!("node {} of instance {} is offline", i.node, i.id),
         ));
-    }
+    };
+    crate::api::require_online_at_request(state, &n, || {
+        ApiError::conflict(
+            "env.owner_unavailable",
+            format!("node {} of instance {} is offline", i.node, i.id),
+        )
+    })?;
     if idb::busy(i.id, &ops::holding_kinds()).await? {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
@@ -212,7 +215,7 @@ async fn database_add(
 ) -> ApiResult<Response> {
     let body: DatabaseAddBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&id).await?;
+    let (i, application) = settled_instance(&state, &id).await?;
     let (d, server, host) = attachable(&i, &slug).await?;
     let values = attach::database_values(&prefix, &d, &server, host);
     let recorded = ddb::targets(i.id)
@@ -319,7 +322,7 @@ async fn database_remove(
 ) -> ApiResult<Response> {
     let body: DatabaseRemoveBody = crate::api::optional_json(&body)?;
     let prefix = prefix(body.prefix.as_deref())?;
-    let (i, application) = settled_instance(&id).await?;
+    let (i, application) = settled_instance(&state, &id).await?;
     let d = database(&slug).await?;
     let attached = ddb::targets(i.id)
         .await?
@@ -426,7 +429,7 @@ async fn websocket_add(
             format!("websocket app {name} belongs to the Gateway; create an app for the Instance"),
         ));
     }
-    let (i, application) = settled_instance(&id).await?;
+    let (i, application) = settled_instance(&state, &id).await?;
     let values = attach::reverb_values(&a, &state.domain_suffix);
     let held = wdb::target(i.id).await?;
     if held.as_ref().is_some_and(|h| h.id == a.id) && attach::stored(&i.environment, &values) {
@@ -488,7 +491,7 @@ async fn websocket_remove(
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = app(&name).await?;
-    let (i, application) = settled_instance(&id).await?;
+    let (i, application) = settled_instance(&state, &id).await?;
     let held = wdb::target(i.id).await?;
     if !held.is_some_and(|h| h.id == a.id) {
         return Err(ApiError::new(

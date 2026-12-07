@@ -41,7 +41,7 @@ use crate::{
             ServerTaken, User,
         },
     },
-    operations::{self, Job, JobResult, is_online},
+    operations::{self, Job, JobResult},
     secret,
 };
 
@@ -174,7 +174,7 @@ async fn find_server(slug: &str) -> ApiResult<Server> {
 }
 
 /// The node exists, holds an active database role and is online.
-async fn database_node(node: &str) -> ApiResult<db::Node> {
+async fn database_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     let n = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
@@ -188,12 +188,9 @@ async fn database_node(node: &str) -> ApiResult<db::Node> {
             format!("node {node} has no active database role"),
         ));
     }
-    if !is_online(n.last_seen, Utc::now()) {
-        return Err(ApiError::conflict(
-            "database.node_offline",
-            format!("node {node} is offline"),
-        ));
-    }
+    super::require_online_at_request(state, &n, || {
+        ApiError::conflict("database.node_offline", format!("node {node} is offline"))
+    })?;
     Ok(n)
 }
 
@@ -235,7 +232,7 @@ async fn server_create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     validate_server(&body)?;
-    let address = private_address(&database_node(&body.node).await?)?;
+    let address = private_address(&database_node(&state, &body.node).await?)?;
     let port = i64::from(body.port.unwrap_or(5432));
     let id = ddb::upsert_server(
         &body.slug,
@@ -411,7 +408,7 @@ async fn server_update(
 /// Orbit's `database:server:destroy`: removes an unused server's container; its data volume stays on the node.
 async fn server_destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let server = find_server(&slug).await?;
-    database_node(&server.node).await?;
+    database_node(&state, &server.node).await?;
     let previous = ddb::begin_server_removal(server.id, Utc::now())
         .await?
         .map_err(|refused| match refused {
@@ -533,7 +530,7 @@ async fn create(
             format!("database server {} is {}", server.slug, server.status),
         ));
     }
-    database_node(&server.node).await?;
+    database_node(&state, &server.node).await?;
     let database = limited_name(&body.slug, DATABASE_MAX_LENGTH);
     let username = limited_name(&body.slug, USER_MAX_LENGTH);
     if system_database(&database) {
@@ -728,7 +725,7 @@ async fn user_list(Path(slug): Path<String>) -> ApiResult {
 }
 
 /// The server and node of a database that is not changing.
-async fn settled(_state: &AppState, d: &Database) -> ApiResult<Server> {
+async fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
     if matches!(d.status.as_str(), "pending" | "removing") || import::busy(d) {
         return Err(ApiError::conflict(
             "operation.target_busy",
@@ -738,7 +735,7 @@ async fn settled(_state: &AppState, d: &Database) -> ApiResult<Server> {
     let server = ddb::get_server_by_id(d.server_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("database {} has no server", d.slug)))?;
-    database_node(&server.node).await?;
+    database_node(state, &server.node).await?;
     Ok(server)
 }
 

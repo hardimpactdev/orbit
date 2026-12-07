@@ -818,6 +818,57 @@ async fn a_silent_node_is_offline_once_heartbeat_intake_has_run_its_window(app: 
     assert!(db::get_node("lone").await.unwrap().is_none());
 }
 
+/// While the heartbeat subscriber is stale (> 30s), a running or resumed job must wait rather than
+/// judging the node offline, and proceed once the subscriber recovers and a fresh heartbeat arrives.
+#[laravel::test(app = crate::app::testing)]
+async fn a_job_waits_while_the_heartbeat_subscriber_is_stale_and_succeeds_after_recovery(
+    app: Application,
+) {
+    let state = state(&app).await;
+    let agent = Agent::new(answer);
+    let mut live = (*state).clone();
+    live.bus = Arc::new(
+        crate::bus::Bus::new(live.nats.clone(), &live.subject_prefix)
+            .with_agent(Arc::clone(&agent)),
+    );
+    let now = Utc::now();
+    let before = now - TimeDelta::seconds(4 * ONLINE_WINDOW_SECS);
+    // Subscriber started long ago (past the 15s startup window) but has been stale for > 30s.
+    live.agents = Agents::listening_since(now - TimeDelta::seconds(120));
+    live.agents.set_subscriber_updated_at(
+        now - TimeDelta::seconds(crate::heartbeats::SUBSCRIBER_STALE_SECS + 5),
+    );
+    db::insert_node("lone", "10.0.0.9", &[], before)
+        .await
+        .unwrap();
+    db::set_role("lone", "vpn", "active", before).await.unwrap();
+    db::record_seal_key("lone", &agent.seal_key("lone"))
+        .await
+        .unwrap();
+    db::record_heartbeat("lone", "0.1.0", before).await.unwrap();
+
+    let agents = live.agents.clone();
+    laravel::task::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let recovered = Utc::now();
+        agents.record_received(recovered);
+        db::record_heartbeat("lone", "0.1.0", recovered)
+            .await
+            .unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    operations::role_add(live, "lone".into(), "app-prod".into())
+        .await
+        .expect("job should wait for subscriber recovery and succeed");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "job did not wait while subscriber was stale"
+    );
+    let role = db::get_role("lone", "app-prod").await.unwrap().unwrap();
+    assert_eq!(role.status, "active");
+}
+
 /// Node `n` reports its roles in sync and the apt packages `installed`, now.
 fn report(state: &TestState, installed: &[&str]) {
     use orbit_proto::state::{NodeState, RoleState};

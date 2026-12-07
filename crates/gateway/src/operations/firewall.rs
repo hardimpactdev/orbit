@@ -9,11 +9,12 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, db_err, node_liveness, require_online, send_action};
 use crate::{
     AppState,
     db::firewall::{self as fdb, drift, status},
     firewall::{self, Listed},
+    heartbeats::Liveness,
 };
 
 pub const ALLOW: &str = "firewall.allow";
@@ -124,15 +125,20 @@ pub async fn read_and_record(
     state: &AppState,
     node: &str,
 ) -> Result<(std::collections::HashMap<i64, &'static str>, Read), String> {
-    let read = match require_online(state, node).await {
-        Ok(()) => match send_action(state, node, action::FIREWALL_LIST, json!({})).await {
-            Ok(out) => Listed::parse(&out).map_or_else(
-                || Read::Unverifiable("firewall_rule.list_invalid".into()),
-                Read::Listed,
-            ),
-            Err(e) => Read::Unverifiable(firewall::error(&e).0),
-        },
-        Err(_) => Read::Unverifiable("node.offline".into()),
+    let read = match node_liveness(state, node).await? {
+        Some(Liveness::Online) => {
+            match send_action(state, node, action::FIREWALL_LIST, json!({})).await {
+                Ok(out) => Listed::parse(&out).map_or_else(
+                    || Read::Unverifiable("firewall_rule.list_invalid".into()),
+                    Read::Listed,
+                ),
+                Err(e) => Read::Unverifiable(firewall::error(&e).0),
+            }
+        }
+        Some(Liveness::Unknown) => Read::Unverifiable("node.liveness_unknown".into()),
+        None | Some(Liveness::Offline { .. } | Liveness::NotSeen) => {
+            Read::Unverifiable("node.offline".into())
+        }
     };
     let mut drifts = std::collections::HashMap::new();
     if let Read::Listed(listed) = &read {

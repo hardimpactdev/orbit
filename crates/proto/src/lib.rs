@@ -44,7 +44,7 @@ pub fn is_login_user(user: &str) -> bool {
 /// How often the agent publishes a heartbeat.
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
-/// A node counts as online when its last heartbeat is younger than this.
+/// A node counts as online when its last heartbeat is at most this old (Orbit's `FreshSeconds`).
 pub const ONLINE_WINDOW_SECS: i64 = 15;
 
 /// Roles a node can hold.

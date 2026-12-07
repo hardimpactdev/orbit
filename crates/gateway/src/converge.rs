@@ -233,17 +233,24 @@ pub fn items(desired: &Desired, observed: Option<&NodeState>) -> Vec<Item> {
     out
 }
 
-/// One word for a node: `offline` (no heartbeat), `drifted` (an item does not match),
-/// `unverified` (an item cannot be checked) or `healthy`.
-pub fn health(online: bool, items: &[Item]) -> &'static str {
-    if !online {
-        "offline"
-    } else if items.iter().any(|i| !i.matches && !i.unverifiable) {
-        "drifted"
-    } else if items.iter().any(|i| i.unverifiable) {
-        "unverified"
-    } else {
-        "healthy"
+/// One word for a node: `unknown` (heartbeat subscriber unavailable or settling), `offline` (no
+/// fresh heartbeat), `drifted` (an item does not match), `unverified` (an item cannot be checked)
+/// or `healthy`.
+pub fn health(liveness: crate::heartbeats::Liveness, items: &[Item]) -> &'static str {
+    match liveness {
+        crate::heartbeats::Liveness::Unknown => "unknown",
+        crate::heartbeats::Liveness::Offline { .. } | crate::heartbeats::Liveness::NotSeen => {
+            "offline"
+        }
+        crate::heartbeats::Liveness::Online => {
+            if items.iter().any(|i| !i.matches && !i.unverifiable) {
+                "drifted"
+            } else if items.iter().any(|i| i.unverifiable) {
+                "unverified"
+            } else {
+                "healthy"
+            }
+        }
     }
 }
 
@@ -421,8 +428,18 @@ mod tests {
             ]
         );
         assert_eq!(items[2].drift, ["service docker.service"]);
-        assert_eq!(health(true, &items), "drifted");
-        assert_eq!(health(false, &items), "offline");
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Online, &items),
+            "drifted"
+        );
+        assert_eq!(
+            health(crate::heartbeats::Liveness::NotSeen, &items),
+            "offline"
+        );
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Unknown, &items),
+            "unknown"
+        );
     }
 
     #[test]
@@ -436,7 +453,10 @@ mod tests {
             none.iter()
                 .all(|i| i.unverifiable && !i.matches && i.observed.is_none())
         );
-        assert_eq!(health(true, &none), "unverified");
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Online, &none),
+            "unverified"
+        );
 
         // A report without the Tool's manager cannot show that Tool.
         let mut state = observed();
@@ -449,7 +469,10 @@ mod tests {
         let partial = items(&desired, Some(&state));
         assert!(partial[0].matches, "{partial:?}");
         assert!(partial[1].unverifiable);
-        assert_eq!(health(true, &partial), "unverified");
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Online, &partial),
+            "unverified"
+        );
 
         let healthy = items(
             &Desired {
@@ -459,7 +482,10 @@ mod tests {
             Some(&observed()),
         );
         // database is reported but no longer wanted.
-        assert_eq!(health(true, &healthy), "drifted");
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Online, &healthy),
+            "drifted"
+        );
         let mut only_ws = observed();
         only_ws.roles.remove("database");
         let healthy = items(
@@ -469,7 +495,10 @@ mod tests {
             },
             Some(&only_ws),
         );
-        assert_eq!(health(true, &healthy), "healthy");
+        assert_eq!(
+            health(crate::heartbeats::Liveness::Online, &healthy),
+            "healthy"
+        );
     }
 
     #[test]
