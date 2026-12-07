@@ -2,7 +2,7 @@
 title: "node:remove"
 sidebarTitle: "node:remove"
 openapi: "/openapi.json DELETE /api/v1/nodes/{node}"
-description: "Stop an online node's agent, remove its agent unit, config, key, and state, and delete the node record."
+description: "Remove active roles on an online node, stop and remove its agent, and delete the node record."
 ---
 
 ## Request body
@@ -23,17 +23,24 @@ An optional JSON object. Each field is a JSON boolean and defaults to `false`.
   2. Refuses the removal while the node has roles and `force` is not `true` (`422 node.confirmation_required`), while it still owns Instances (including as a clone source for another Instance), database servers, Routes, firewall rules, or Processes, while it has the `gateway` or `vpn` role, while it runs no Linux agent (`platform` other than `linux`) and `offline` is not `true`, and while it is offline (`last_seen` older than 15 seconds) and `offline` is not `true` (`503 node.liveness_unknown` when the heartbeat subscriber is not current). An `offline` removal requires `force: true` and does not count the node's own Processes; it deletes them with the node.
   3. Starts a `node.remove` Operation with `input: {"offline": <bool>, "force": <bool>}` and returns HTTP `202 Accepted`.
   4. Checks the same records again and claims the node in one transaction. From then on, no Instance, database server, Route, firewall rule or Process can be placed on the node. A refused check fails the Operation with its error code and leaves the node, its records and its agent as they were.
-  5. Unless `offline` is `true`, waits while node liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline, and fails with `node.unreachable` when it is not online. Then it publishes a sealed `node.remove` order to NATS JetStream (`orbit.agent.<node>.orders`, order ID `<operation>.node.remove.0`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` validates preconditions (refusing with `node.busy` if an agent update is running), journals the result, publishes the receipt, acknowledges the order, and flushes NATS first. Only after the receipt is stored does a short-lived systemd unit stop the agent, check that it stopped, and remove its unit, config, NATS key, and state folder. If the order fails, the Operation fails and frees the node.
-  6. Deletes the node with its roles, Tools, apt repositories and websocket state, and sets `node` to `null` on any generic Project referencing it. The database refuses to delete a node that still owns any record from step 2, so no removal takes those records along.
-  7. On success, the Operation `result` contains `contacted` (`true` or `false`) and `agent` (agent output or `null`).
+  5. Unless `offline` is `true`, removes each active role on the online node in canonical role order (`app-dev`, `app-prod`, `database`, `websocket`, `ingress`) before stopping the agent. For each active role, Orbit waits while node liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling), fails with `node.unreachable` when the node is offline, publishes a sealed `role.remove` order (`<operation>.role.remove.<role>`, `purge: false`, 30-minute timeout) on `orbit.agent.<node>.orders`, and records the finished step so a Gateway restart resumes at the next unfinished role. If any role removal refuses (for example `instance.host_busy` while an Incus project or storage pool still holds containers) or fails, the Operation fails, frees the node claim, and leaves the node, its records, and its agent intact.
+  6. After every active role is removed, publishes a sealed `node.remove` order (`<operation>.node.remove.0`, 30-second timeout) and waits for its receipt (`orbit.agent.<node>.receipts`). `orbit-agent` validates preconditions (refusing with `node.busy` if an agent update is running), journals the result, publishes the receipt, acknowledges the order, and flushes NATS first. Only after the receipt is stored does a short-lived systemd unit stop the agent, check that it stopped, and remove its unit, config, NATS key, and state folder. If the order fails, the Operation fails and frees the node.
+  7. Deletes the node with its roles, Tools, apt repositories and websocket state, and sets `node` to `null` on any generic Project referencing it. The database refuses to delete a node that still owns any record from step 2, so no removal takes those records along.
+  8. On success, the Operation `result` contains `contacted` (`true` or `false`), `agent` (agent output or `null`), and `roles_removed` (the active roles removed on the node, or `[]` when `offline` is `true` or the node had no active roles).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## What is removed from the node
 
-When `offline` is `false` and `orbit-agent` runs under systemd, the agent answers the `node.remove` order first so the Gateway receives the receipt. A short-lived unit (`orbit-agent-remove.service`, outside the agent's cgroup) then stops `orbit-agent.service` and verifies that its state is `inactive` or `failed` before touching any files.
+When `offline` is `false`, Orbit removes every active role on the node first (the same `role.remove` action as [`node:role:remove`](/api/node/role-remove) with `purge: false`), then sends `node.remove`. Under systemd, the agent answers `node.remove` first so the Gateway receives the receipt; a short-lived unit (`orbit-agent-remove.service`, outside the agent's cgroup) then stops `orbit-agent.service` and verifies that its state is `inactive` or `failed` before touching agent files.
 
-- **If the stop fails**: If `orbit-agent.service` cannot be stopped or stays active, nothing is removed from the node. The agent, its unit, config, NATS key, and state folder stay intact so `node:remove` can be retried.
-- **Removed once stopped**:
+- **Removed before the agent stops (active roles)**:
+  - `app-dev` and `app-prod`: Mailpit (`orbit-mailpit.service`, its config, binary, database, and user), the Incus project (`orbit-instances` or `orbit-releases`), any Orbit-owned storage pool, the container bridge (`orbitinst0`) and its `ufw` rules, and the shared runtime folders (`/opt/orbit-runtime`, `/opt/orbit-production-runtime`, `/var/cache/orbit/runtime-parts`) once no remaining role uses them.
+  - `websocket`: Reverb (`orbit-websocket.service`, its Caddy sites, registry files, releases, config, and TLS files) and the shared runtime folder once no remaining role uses it.
+  - `database`: The managed PostgreSQL container. Its data volume and password stay unless purged earlier with `node:role:remove`.
+  - `ingress` and other Caddy-using roles: `orbit-caddy.service`, `/etc/orbit/caddy`, `/opt/orbit/caddy`, `/var/lib/orbit/caddy`, `/var/cache/orbit/caddy`, and the `orbit-caddy` user once the last Caddy role is removed (an adopted Caddy stays until restored with `caddy:adopt:restore`).
+- **If a role removal refuses or fails**: The Operation stops immediately, releases the node claim, and leaves the node record, its role records, and `orbit-agent` intact.
+- **If stopping the agent fails**: If `orbit-agent.service` cannot be stopped or stays active, nothing in the agent footprint is deleted. The agent, its unit, config, NATS key, and state folder stay intact so `node:remove` can be retried.
+- **Removed once the agent stops**:
   - The agent's systemd unit (`orbit-agent.service` disabled, `/etc/systemd/system/orbit-agent.service` deleted, systemd reloaded).
   - The agent's environment file (`/etc/orbit/agent.env`).
   - The node's NATS key file (`/etc/orbit/nats.nkey`).
@@ -44,7 +51,15 @@ When `offline` is `false` and `orbit-agent` runs under systemd, the agent answer
   - The login user (for example `orbit`).
   - The sudoers rule (`/etc/sudoers.d/orbit-<login_user>`).
   - The SSH hardening configuration.
-- **Offline removal**: When `offline: true` is passed, the node is not contacted and nothing on the host is changed.
+  - Installed `apt` packages, operator-owned Incus storage pools, and kept PostgreSQL data volumes.
+
+### Offline removal
+
+When `offline: true` is passed, Orbit cannot reach the node and performs a record-only removal on the Gateway. Nothing on the host is stopped or deleted, so everything Orbit installed stays on the machine until you discard it or clean it up manually:
+
+- `orbit-agent.service`, `/etc/systemd/system/orbit-agent.service`, `/etc/orbit/agent.env`, `/etc/orbit/nats.nkey`, `/var/lib/orbit/agent`, and `/opt/orbit-agent`.
+- Every role's services and state: Caddy (`orbit-caddy.service`, config, and certificates on ports 80 and 443), Reverb (`orbit-websocket.service` and its files), Mailpit (`orbit-mailpit.service` and its database), the Incus project, storage pool, container bridge, and bridge `ufw` rules, the PostgreSQL container and its data volume, and the runtime folders (`/opt/orbit-runtime`, `/opt/orbit-production-runtime`, `/var/cache/orbit/runtime-parts`).
+- The login user, sudoers rule, SSH hardening configuration, and any node-level Processes deleted from the Gateway record.
 
 ## Flow
 
@@ -52,7 +67,7 @@ When `offline` is `false` and `orbit-agent` runs under systemd, the agent answer
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`; the `--force` / `--offline` CLI flags are the `force` and `offline` body fields.
-- Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`) and a whole-action `node.remove` JetStream order (`<operation>.node.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`); the agent answers first, then a short-lived unit stops `orbit-agent.service`, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder while keeping the binary folder, login user, sudoers rule, and SSH hardening.
+- Replaced WireGuard node access grants and per-primitive planner steps with bearer token authentication (`401 unauthorized`), per-role `role.remove` JetStream orders (`<operation>.role.remove.<role>`, `purge: false`) in canonical role order, and a whole-action `node.remove` JetStream order (`<operation>.node.remove.0` on `orbit.agent.<node>.orders`) and receipt (`orbit.agent.<node>.receipts`); the agent answers `node.remove` first, then a short-lived unit stops `orbit-agent.service`, verifies it stopped, and removes its unit, environment file, NATS key, and `/var/lib/orbit/agent` state folder while keeping the binary folder, login user, sudoers rule, and SSH hardening.
 - Kept SSH management key revocation, VPN hub peer removal, private DNS withdrawal, and Conn held-session withdrawal in the chart as not built yet.
 - Updated error codes and deletion behavior to match the current endpoint (`404 not_found`, `409 operation.target_busy`, `409 operation.idempotency_conflict`, `409 node.has_*` including clone-source Instances, `409 node.gateway_removal_forbidden`, `409 node.vpn_removal_forbidden`, `409 node.executor_unavailable`, `409 node.unreachable`, `422 node.confirmation_required`, `422 validation.failed`, `500 internal`, `503 node.liveness_unknown`, re-checking guards and claiming the node inside the Operation, and clearing `node` on generic Projects referencing the removed node).
 </Accordion>

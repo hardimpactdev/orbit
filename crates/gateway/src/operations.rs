@@ -21,7 +21,7 @@ pub mod transfer;
 use std::{collections::HashMap, future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use chrono::{DateTime, Utc};
-use orbit_proto::{Order, action};
+use orbit_proto::{Order, ROLES, action};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -745,33 +745,48 @@ pub async fn role_remove(
     res
 }
 
+/// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
+const NODE_REMOVE_STEP: &str = "node.remove";
+
+fn role_remove_step(role: &str) -> String {
+    format!("role.remove.{role}")
+}
+
+/// Active roles on a node to remove on the host before `node.remove`, in Orbit's canonical role
+/// order (matching [`crate::converge::plan`]).
+fn removal_roles(roles: &[db::Role]) -> Vec<String> {
+    ROLES
+        .iter()
+        .filter(|role| {
+            roles
+                .iter()
+                .any(|assigned| assigned.role == **role && assigned.status == "active")
+        })
+        .map(|role| (*role).to_owned())
+        .collect()
+}
+
 /// node.remove: checks Orbit's removal guards again and claims the node in one transaction, so no record can be placed
-/// on it from then on. Without `offline`, it sends `node.remove` to the online agent (which stops itself); an offline
-/// node refuses it (`node.unreachable`). Then the node is deleted with its own configuration. A refused guard or a
-/// failed contact leaves the node, its records and its agent as they were.
+/// on it from then on. Without `offline`, it removes each active role on the online agent in Orbit's role order (each
+/// under its own resumable step and stable order id `<op>.role.remove.<role>`) and then sends `node.remove` (which
+/// stops the agent itself); an offline node refuses with `node.unreachable`, and a refusing role removal fails the
+/// node removal, frees the claim, and keeps the node and its records. Then the node is deleted with its own
+/// configuration.
 pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobResult {
-    if load_node(&node).await?.is_none() {
+    let Some(record) = load_node(&node).await? else {
         return Err(format!("node {node} not found"));
-    }
+    };
     if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now())
         .await
         .map_err(db_err)?
     {
         return Err(format!("{}: {}", refused.code, refused.message));
     }
-    let agent = if offline {
-        None
+    let (agent, roles_removed) = if offline {
+        (None, Vec::new())
     } else {
-        let reached = match online(&state, &node).await {
-            Ok(Some(true)) => send_action(&state, &node, action::NODE_REMOVE, json!({})).await,
-            Ok(_) => Err(
-                "node.unreachable: The Node does not answer. Remove it with offline and force."
-                    .to_owned(),
-            ),
-            Err(e) => Err(e),
-        };
-        match reached {
-            Ok(agent) => Some(agent),
+        match remove_online_node(&state, &node, &record.roles).await {
+            Ok((agent, roles_removed)) => (Some(agent), roles_removed),
             Err(e) => {
                 db::node_removal::release(&node).await.map_err(db_err)?;
                 return Err(e);
@@ -781,7 +796,78 @@ pub async fn node_remove(state: AppState, node: String, offline: bool) -> JobRes
     db::node_removal::delete(&node, offline)
         .await
         .map_err(db_err)?;
-    Ok(json!({"contacted": agent.is_some(), "agent": agent}))
+    Ok(json!({
+        "contacted": agent.is_some(),
+        "agent": agent,
+        "roles_removed": roles_removed,
+    }))
+}
+
+async fn remove_online_node(
+    state: &AppState,
+    node: &str,
+    roles: &[db::Role],
+) -> Result<(Value, Vec<String>), String> {
+    let operation = current_operation();
+    let roles_to_remove = removal_roles(roles);
+    for role in &roles_to_remove {
+        let step = role_remove_step(role);
+        let already_done = match operation {
+            Some(op) => db::operation_step(op, &step)
+                .await
+                .map_err(db_err)?
+                .is_some(),
+            None => false,
+        };
+        if already_done {
+            continue;
+        }
+        require_node_remove_online(state, node).await?;
+        let out = send_step(
+            state,
+            node,
+            action::ROLE_REMOVE,
+            role,
+            role_remove_params(role, false),
+        )
+        .await?;
+        if let Some(op) = operation {
+            db::put_operation_step(op, &step, &out, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+    }
+    let done_agent = match operation {
+        Some(op) => db::operation_step(op, NODE_REMOVE_STEP)
+            .await
+            .map_err(db_err)?
+            .map(|done| done.result),
+        None => None,
+    };
+    let agent = match done_agent {
+        Some(done) => done,
+        None => {
+            require_node_remove_online(state, node).await?;
+            let out = send_action(state, node, action::NODE_REMOVE, json!({})).await?;
+            if let Some(op) = operation {
+                db::put_operation_step(op, NODE_REMOVE_STEP, &out, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
+            out
+        }
+    };
+    Ok((agent, roles_to_remove))
+}
+
+async fn require_node_remove_online(state: &AppState, node: &str) -> Result<(), String> {
+    match online(state, node).await? {
+        Some(true) => Ok(()),
+        _ => Err(
+            "node.unreachable: The Node does not answer. Remove it with offline and force."
+                .to_owned(),
+        ),
+    }
 }
 
 /// node.action (debugging): sends any other action kind and returns its output.

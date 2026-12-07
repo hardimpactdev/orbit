@@ -2007,3 +2007,355 @@ fn conn_pairing_revoke_answers_each_instance_from_its_own_step_after_restart() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Seeds online node `n` with the given `(role, status)` entries and the fake agent's seal key.
+async fn seed_online_node_with_roles(agent: &Agent, roles: &[(&str, &str)]) {
+    let now = Utc::now();
+    db::insert_node("n", "10.0.0.7", &[], now).await.unwrap();
+    for (role, status) in roles {
+        db::set_role("n", role, status, now).await.unwrap();
+    }
+    db::record_seal_key("n", &agent.seal_key("n"))
+        .await
+        .unwrap();
+    db::record_heartbeat("n", "0.1.0", now).await.unwrap();
+}
+
+/// Online forced `node:remove` of a node with active `app-dev` and `websocket` roles sends each
+/// role removal in Orbit's order under `<op>.role.remove.<role>`, skips non-active roles, and
+/// then sends `node.remove` before deleting the node.
+#[test]
+fn online_node_remove_removes_active_roles_in_order_before_node_remove() {
+    let dir = std::env::temp_dir().join(format!("orbit-node-remove-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        // Insert in non-canonical order and include a failed role to verify canonical order and active filtering.
+        seed_online_node_with_roles(
+            &agent,
+            &[
+                ("websocket", "active"),
+                ("app-dev", "active"),
+                ("database", "failed"),
+            ],
+        )
+        .await;
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["contacted"], true, "{done}");
+        assert_eq!(
+            done["result"]["roles_removed"],
+            json!(["app-dev", "websocket"]),
+            "{done}"
+        );
+        assert!(db::get_node("n").await.unwrap().is_none());
+        assert!(db::list_roles("n").await.unwrap().is_empty());
+
+        let runs = agent.runs();
+        let summary: Vec<(&str, &str, Value)> = runs
+            .iter()
+            .map(|r| (r.kind.as_str(), r.order.as_str(), r.params.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    action::ROLE_REMOVE,
+                    format!("{id}.role.remove.app-dev").as_str(),
+                    json!({"role": "app-dev", "purge": false}),
+                ),
+                (
+                    action::ROLE_REMOVE,
+                    format!("{id}.role.remove.websocket").as_str(),
+                    json!({"role": "websocket", "purge": false}),
+                ),
+                (
+                    action::NODE_REMOVE,
+                    format!("{id}.node.remove.0").as_str(),
+                    json!({}),
+                ),
+            ],
+            "expected active role removals in Orbit's order before node.remove: {runs:?}"
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// When a role removal refuses (for example `instance.host_busy` from an Incus container still on
+/// the host), online `node:remove` fails, never sends later role removals or `node.remove`,
+/// releases the removal claim, and keeps the node and all its role records.
+#[test]
+fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
+    fn refuse_app_dev(kind: &str, params: &Value) -> Result<Value, String> {
+        if kind == action::ROLE_REMOVE && params["role"] == "app-dev" {
+            return Err(
+                "instance.host_busy: Incus project orbit-instances still holds Instance containers; destroy the Instances first"
+                    .into(),
+            );
+        }
+        answer(kind, params)
+    }
+
+    let dir = std::env::temp_dir().join(format!("orbit-node-remove-busy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(refuse_app_dev);
+
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
+            .await;
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(
+            done["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("instance.host_busy:"),
+            "{done}"
+        );
+
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1, "stopped at the refusing role: {runs:?}");
+        assert_eq!(runs[0].kind, action::ROLE_REMOVE);
+        assert_eq!(runs[0].params["role"], "app-dev");
+        assert_eq!(runs[0].order, format!("{id}.role.remove.app-dev"));
+
+        let node = db::get_node("n")
+            .await
+            .unwrap()
+            .expect("node kept on refusal");
+        let roles: Vec<(&str, &str)> = node
+            .roles
+            .iter()
+            .map(|r| (r.role.as_str(), r.status.as_str()))
+            .collect();
+        assert_eq!(roles, [("app-dev", "active"), ("websocket", "active")]);
+        assert!(
+            !db::node_removal::claimed("n").await.unwrap(),
+            "removal claim released on failure"
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Resuming `node.remove` after a Gateway restart while a `role.remove` is in flight waits for
+/// that role under `<op>.role.remove.<role>`, then removes the remaining roles and sends
+/// `node.remove`.
+#[test]
+fn node_remove_resumes_role_removal_in_flight_and_finishes_remaining_steps() {
+    restart(
+        false,
+        Some(action::ROLE_REMOVE),
+        async |agent, _| {
+            seed_online_node_with_roles(agent, &[("app-dev", "active"), ("websocket", "active")])
+                .await;
+            (
+                Method::DELETE,
+                "/api/v1/nodes/n".into(),
+                Some(json!({"force": true})),
+            )
+        },
+        async |_| {},
+        async |done, runs| {
+            let id = done["id"].as_str().unwrap();
+            assert_eq!(done["result"]["contacted"], true, "{done}");
+            assert_eq!(
+                done["result"]["roles_removed"],
+                json!(["app-dev", "websocket"]),
+                "{done}"
+            );
+            assert!(db::get_node("n").await.unwrap().is_none());
+            let orders: Vec<&str> = runs.iter().map(|r| r.order.as_str()).collect();
+            assert_eq!(
+                orders,
+                [
+                    format!("{id}.role.remove.app-dev"),
+                    format!("{id}.role.remove.websocket"),
+                    format!("{id}.node.remove.0"),
+                ]
+            );
+        },
+    );
+}
+
+/// Resuming `node.remove` after all role removals finished skips every recorded role step and
+/// continues directly at `node.remove`.
+#[test]
+fn node_remove_resumes_at_node_remove_after_role_steps_completed() {
+    let dir =
+        std::env::temp_dir().join(format!("orbit-node-remove-resume-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let id = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
+            .await;
+        agent.hold_kind(action::NODE_REMOVE);
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/n",
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let id = res["data"]["id"].as_str().unwrap().to_owned();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&id) && r.kind == action::NODE_REMOVE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "node.remove was never reached: {:?}",
+            agent.runs()
+        );
+        let op_id: uuid::Uuid = id.parse().unwrap();
+        assert!(
+            db::operation_step(op_id, "role.remove.app-dev")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db::operation_step(op_id, "role.remove.websocket")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        id
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["contacted"], true, "{done}");
+        assert_eq!(
+            done["result"]["roles_removed"],
+            json!(["app-dev", "websocket"]),
+            "{done}"
+        );
+        assert!(db::get_node("n").await.unwrap().is_none());
+        // Neither completed role step was sent again after restart; only node.remove was resent.
+        assert_eq!(agent.resent(), [format!("{id}.node.remove.0")]);
+        let orders: Vec<String> = agent.runs().into_iter().map(|r| r.order).collect();
+        assert_eq!(
+            orders,
+            [
+                format!("{id}.role.remove.app-dev"),
+                format!("{id}.role.remove.websocket"),
+                format!("{id}.node.remove.0"),
+            ]
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Resuming `node.remove` when the first role step already completed continues at the second role
+/// without resending the first role, then finishes with `node.remove`.
+#[test]
+fn node_remove_resumes_at_second_role_when_first_role_step_is_recorded() {
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-node-remove-mid-role-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&app).await;
+        seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
+            .await;
+
+        let op = crate::operations::record(
+            "n",
+            crate::operations::kind::NODE_REMOVE,
+            json!({"offline": false, "force": true}),
+        )
+        .await
+        .unwrap();
+        db::node_removal::claim("n", false, Utc::now())
+            .await
+            .unwrap();
+        db::put_operation_step(
+            op.id,
+            "role.remove.app-dev",
+            &json!({"role": "app-dev", "removed": true}),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+
+        crate::operations::resume(&state).await.unwrap();
+        let id = op.id.to_string();
+        let done = finished(&state, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["contacted"], true, "{done}");
+        assert_eq!(
+            done["result"]["roles_removed"],
+            json!(["app-dev", "websocket"]),
+            "{done}"
+        );
+        assert!(db::get_node("n").await.unwrap().is_none());
+
+        let orders: Vec<String> = agent.runs().into_iter().map(|r| r.order).collect();
+        assert_eq!(
+            orders,
+            [
+                format!("{id}.role.remove.websocket"),
+                format!("{id}.node.remove.0"),
+            ]
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
