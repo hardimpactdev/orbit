@@ -10,6 +10,7 @@ struct Box_ {
     autostart: bool,
     web: bool,
     units: BTreeMap<String, bool>,
+    unstable: bool,
     artifact: String,
     queued: u32,
 }
@@ -266,6 +267,13 @@ impl Releases for Fake {
             Err("deployment.not_ready: a unit is inactive".into())
         }
     }
+    fn units_stable(&mut self, sha: &str, _units: &[Unit]) -> Result<(), String> {
+        self.call(&format!("units_stable:{sha}"))?;
+        if self.release(sha).unstable {
+            return Err(format!("{sha} restarted during stability window (0 -> 1)"));
+        }
+        Ok(())
+    }
     fn drained(&mut self, sha: &str) -> Result<bool, String> {
         let r = self.release(sha);
         if r.queued == 0 {
@@ -382,6 +390,7 @@ fn a_first_deploy_builds_clones_switches_and_parks_preparation() {
             "route_switch:c1",
             "enable:c1",
             "public_probe",
+            "units_stable:c1",
             "save_inventory",
         ]
     );
@@ -790,4 +799,59 @@ fn a_switch_back_restores_the_previous_lives_timers() {
     let c1 = &m.releases["c1"];
     assert!(c1.active(QUEUE) && c1.active(TIMER) && !c1.active(IDLE_TIMER));
     assert!(!m.releases.contains_key("c2"));
+}
+
+/// A deploy whose candidate unit restarts during the stability window switches back to the previous live.
+#[test]
+fn a_deploy_that_fails_stability_switches_back_to_the_previous_live() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    let before = m.upstream.clone();
+    m.fail_at = Some("units_stable:c2".into());
+    let err = deploy(&mut m, "op2", "c2").unwrap_err();
+    assert!(err.contains("deployment.not_ready"), "{err}");
+    assert_eq!(m.upstream, before);
+    assert_eq!(m.link.as_deref(), Some("c1"));
+    assert!(!m.releases.contains_key("c2"));
+    assert!(m.did("units_stable:c1"));
+}
+
+/// A rollback checks stability on the retained release before publishing inventory; a restart switches back.
+#[test]
+fn a_rollback_that_fails_stability_switches_back_and_parks_the_retained_release() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    deploy(&mut m, "op2", "c2").unwrap();
+    let before = m.upstream.clone();
+    m.calls.clear();
+    m.fail_at = Some("units_stable:c1".into());
+    let p = plan(&mut m, "op3", "c1", Action::Rollback);
+    let err = run(&mut m, &p).unwrap_err();
+    assert!(err.contains("deployment.not_ready"), "{err}");
+    assert_eq!(m.upstream, before);
+    assert_eq!(m.link.as_deref(), Some("c2"));
+    assert_eq!(m.inventory.live.as_deref(), Some("c2"));
+    assert!(!m.releases["c1"].running && !m.releases["c1"].autostart);
+    assert!(m.did("units_stable:c2"));
+}
+
+/// When a rollback's switch-back finds the restored live unstable, it still parks the retained release and fails with
+/// `deployment.restore_unstable` (`gw:families/instance/rollback.rs`).
+#[test]
+fn an_unstable_restore_parks_the_retained_release_and_fails_with_restore_unstable() {
+    let mut m = node();
+    deploy(&mut m, "op1", "c1").unwrap();
+    deploy(&mut m, "op2", "c2").unwrap();
+    m.calls.clear();
+    m.release("c1").unstable = true;
+    m.release("c2").unstable = true;
+    let p = plan(&mut m, "op3", "c1", Action::Rollback);
+    let err = run(&mut m, &p).unwrap_err();
+    assert!(err.contains("deployment.restore_unstable"), "{err}");
+    assert!(m.did("units_stable:c1"));
+    assert!(m.did("units_stable:c2"));
+    assert!(
+        !m.releases["c1"].running && !m.releases["c1"].autostart,
+        "retained release is parked even when restore is unstable"
+    );
 }

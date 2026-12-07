@@ -24,7 +24,7 @@ use super::super::render::{self, Names};
 use super::super::{
     AGENT_UID, APP_GID, WORKSPACE, address, as_agent, bridge_gateway, create_from_image, exec,
     fetch, git_error, incus, machine::mirror_has_first_parent, own_machine_id, pull_file,
-    push_file, snapshot, start_container, wait_active, wait_systemd,
+    push_file, snapshot, stability, start_container, wait_active, wait_systemd,
 };
 use super::ReleaseParams;
 use super::flow::{Inventory, Journal, Record, Releases, Unit, UnitState, short};
@@ -1284,6 +1284,11 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
             .map_err(|e| format!("deployment.not_ready: {e}"))
     }
 
+    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String> {
+        let names = stable_service_units(&self.web_unit(), units);
+        stability::check_units(&self.project, &self.name(sha), &names)
+    }
+
     fn drained(&mut self, sha: &str) -> Result<bool, String> {
         let name = self.name(sha);
         if self.status(&name)?.as_deref() != Some("Running") {
@@ -1391,9 +1396,43 @@ for u in "$@"; do case "$u" in *.timer|"$PREFIX"-schedule-*) ;; *) systemctl dis
     }
 }
 
+/// The web unit plus every running `.service` unit from `units`; timers and stopped units have no `NRestarts` pair.
+fn stable_service_units(web_unit: &str, units: &[Unit]) -> Vec<String> {
+    let mut names = vec![web_unit.to_owned()];
+    names.extend(
+        units
+            .iter()
+            .filter(|u| u.running && u.name.ends_with(".service"))
+            .map(|u| u.name.clone()),
+    );
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_service_units_keeps_web_and_running_services_only() {
+        let units = vec![
+            Unit {
+                name: "orbit-process-1-queue.service".into(),
+                running: true,
+            },
+            Unit {
+                name: "orbit-process-2-idle.service".into(),
+                running: false,
+            },
+            Unit {
+                name: "orbit-schedule-1.timer".into(),
+                running: true,
+            },
+        ];
+        assert_eq!(
+            stable_service_units("orbit-frankenphp.service", &units),
+            vec!["orbit-frankenphp.service", "orbit-process-1-queue.service"]
+        );
+    }
 
     #[test]
     fn a_pin_sets_an_own_nic_and_overrides_the_profiles() {

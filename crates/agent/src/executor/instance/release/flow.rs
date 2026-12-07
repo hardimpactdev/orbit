@@ -176,6 +176,9 @@ pub trait Releases {
     fn stop_web(&mut self, sha: &str) -> Result<(), String>;
     fn public_probe(&mut self) -> Result<(), String>;
     fn units_active(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
+    /// Proves that `sha`'s web unit and running service `units` stay active with unchanged `NRestarts` across the
+    /// stability window (`gw:families/instance/stability.rs`).
+    fn units_stable(&mut self, sha: &str, units: &[Unit]) -> Result<(), String>;
     /// Whether the release holds no queued response bytes on its web port.
     fn drained(&mut self, sha: &str) -> Result<bool, String>;
     fn now(&mut self) -> i64;
@@ -531,7 +534,13 @@ fn reverse(m: &mut impl Releases, j: &mut Journal) -> Result<(), String> {
     }
     let saved = j.saved_upstream.clone().ok_or("no saved upstream")?;
     m.route_switch(&saved, j.previous.as_deref())?;
-    verify_restored(m, j)?;
+    if let Err(e) = verify_restored(m, j) {
+        // The retained guest stops either way, so a later rollback can select it again (`gw:families/instance/rollback.rs`).
+        if j.action() == Action::Rollback && j.rollback_awake && !m.parked(&j.sha)? {
+            let _ = m.retire(&j.sha);
+        }
+        return Err(e);
+    }
     j.switched = false;
     j.reversed = true;
     save(m, j)
@@ -549,8 +558,19 @@ fn verify_restored(m: &mut impl Releases, j: &Journal) -> Result<(), String> {
     if Some(m.upstream()?) != j.saved_upstream {
         return Err(invalid("different upstream after switch-back"));
     }
-    if j.previous.is_some() {
-        m.public_probe()
+    if let Some(previous) = &j.previous {
+        m.public_probe()?;
+        let restored: Vec<Unit> = j
+            .previous_work
+            .iter()
+            .filter(|u| u.active && u.name.ends_with(".service"))
+            .map(|u| Unit {
+                name: u.name.clone(),
+                running: true,
+            })
+            .collect();
+        m.units_stable(previous, &restored)
+            .map_err(|e| format!("deployment.restore_unstable: {e}"))
     } else if m.public_statuses()? != j.initial_statuses {
         Err("deployment.switch_failed: the site's earlier answer was not restored".into())
     } else {
@@ -568,6 +588,8 @@ fn public_ready(m: &mut impl Releases, j: &mut Journal) -> Result<Outcome<()>, S
     check_selection(m, Some(&j.sha))?;
     m.public_probe()?;
     m.units_active(&j.sha, &j.units)?;
+    m.units_stable(&j.sha, &j.units)
+        .map_err(|e| format!("deployment.not_ready: {e}"))?;
     let record = Record {
         artifact: j.artifact.clone().ok_or("no artifact")?,
         units: j.units.clone(),
