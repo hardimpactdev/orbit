@@ -311,18 +311,34 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["kind"].as_str()?.to_owned(),
             op.input["params"].clone(),
         )),
-        kind::ROLE_ADD => Box::pin(role_add(
-            s,
-            op.node.clone(),
-            op.input["role"].as_str()?.to_owned(),
-        )),
-        kind::ROLE_REMOVE => Box::pin(role_remove(
-            s,
-            op.node.clone(),
-            op.input["role"].as_str()?.to_owned(),
-            op.input["purge_data"].as_bool()?,
-            op.input["previous"].as_str()?.to_owned(),
-        )),
+        kind::ROLE_ADD => {
+            let role = op.input["role"].as_str()?.to_owned();
+            let claim = state
+                .node_locks
+                .claim(std::slice::from_ref(&op.node))
+                .ok()?;
+            let node = op.node.clone();
+            Box::pin(async move {
+                let res = role_add(s, node, role).await;
+                drop(claim);
+                res
+            })
+        }
+        kind::ROLE_REMOVE => {
+            let role = op.input["role"].as_str()?.to_owned();
+            let purge = op.input["purge_data"].as_bool()?;
+            let previous = op.input["previous"].as_str()?.to_owned();
+            let claim = state
+                .node_locks
+                .claim(std::slice::from_ref(&op.node))
+                .ok()?;
+            let node = op.node.clone();
+            Box::pin(async move {
+                let res = role_remove(s, node, role, purge, previous).await;
+                drop(claim);
+                res
+            })
+        }
         instances::CREATE => Box::pin(instances::create(
             s,
             int("instance_id")?,
@@ -381,12 +397,17 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.node.clone(),
             int("rule_id")?,
         )),
-        relocate::KIND => Box::pin(relocate::job(
-            s,
-            op.input["role"].as_str()?.to_owned(),
-            op.input["from"].as_str()?.to_owned(),
-            op.node.clone(),
-        )),
+        relocate::KIND => {
+            let role = op.input["role"].as_str()?.to_owned();
+            let from = op.input["from"].as_str()?.to_owned();
+            let to = op.node.clone();
+            let claim = state.node_locks.claim(&[from.clone(), to.clone()]).ok()?;
+            Box::pin(async move {
+                let res = relocate::job(s, role, from, to).await;
+                drop(claim);
+                res
+            })
+        }
         environment::KIND => {
             let keys = serde_json::from_value(op.input["keys"].clone()).ok()?;
             Box::pin(environment::job(
@@ -1109,7 +1130,7 @@ mod resume_tests {
             let input = json!({"slug": "shop", "database": "shop", "mode": "query"});
             assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
         }
-        // A converge and a Tool write hold their node; a held node cannot resume beside them.
+        // A converge, a role change and a Tool write hold their node; a held node cannot resume beside them.
         let held = state.node_locks.claim(&["n1".into()]).unwrap();
         assert!(
             resumable(
@@ -1118,8 +1139,35 @@ mod resume_tests {
             )
             .is_none()
         );
+        assert!(resumable(&state, &op(kind::ROLE_ADD, json!({"role": "database"}))).is_none());
+        assert!(
+            resumable(
+                &state,
+                &op(
+                    kind::ROLE_REMOVE,
+                    json!({"role": "database", "purge_data": false, "previous": "active"})
+                )
+            )
+            .is_none()
+        );
+        assert!(
+            resumable(
+                &state,
+                &op(relocate::KIND, json!({"role": "gateway", "from": "n0"}))
+            )
+            .is_none()
+        );
         assert!(resumable(&state, &op(tools::REMOVE, json!({"tool_id": 1}))).is_none());
         drop(held);
+        let held_source = state.node_locks.claim(&["n0".into()]).unwrap();
+        assert!(
+            resumable(
+                &state,
+                &op(relocate::KIND, json!({"role": "gateway", "from": "n0"}))
+            )
+            .is_none()
+        );
+        drop(held_source);
         for (kind, input) in [
             (kind::NODE_CONVERGE, json!({"roles": null, "full": false})),
             (

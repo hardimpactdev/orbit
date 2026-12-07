@@ -328,3 +328,90 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
         assert_eq!(roles[0].status, held_status);
     }
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_refuses_immutable_vpn_role(app: Application) {
+    let state = state(&app).await;
+    node("vpn-src", &["vpn"]).await;
+    node("vpn-dst", &[]).await;
+
+    let (status, res) = relocate(&state, "vpn-dst", "vpn", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert!(
+        db::list_operations(&db::OperationFilter::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(db::list_roles("vpn-dst").await.unwrap().is_empty());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn relocate_enforces_convergence_claim_and_source_active_status(app: Application) {
+    let state = state(&app).await;
+    node("src", &["gateway"]).await;
+    node("dst", &[]).await;
+
+    // Non-active source role refuses with Orbit's 422 validation.failed.
+    for bad_status in ["pending", "removing", "failed"] {
+        db::set_role("src", "gateway", bad_status, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad_status}: {res}"
+        );
+        assert_eq!(res["error"]["code"], "validation.failed");
+        assert_eq!(
+            res["error"]["details"]["role"],
+            json!([format!(
+                "Role [gateway] cannot relocate from status [{bad_status}]."
+            )])
+        );
+    }
+    db::set_role("src", "gateway", "active", Utc::now())
+        .await
+        .unwrap();
+
+    // In-memory node lock on either source or target refuses with 409 operation.target_busy.
+    for held_node in ["src", "dst"] {
+        let claim = state.node_locks.claim(&[held_node.to_owned()]).unwrap();
+        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{held_node}: {res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert_eq!(
+            res["error"]["message"],
+            "Another Operation owns this target."
+        );
+        drop(claim);
+        assert!(db::list_roles("dst").await.unwrap().is_empty());
+    }
+
+    // Durable running role Operation in SQLite on either source or target refuses with 409
+    // operation.target_busy even when in-memory node_locks is empty.
+    for busy_node in ["src", "dst"] {
+        let running = crate::operations::record(
+            busy_node,
+            crate::operations::kind::ROLE_ADD,
+            json!({"role": "websocket"}),
+        )
+        .await
+        .unwrap();
+        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "db {busy_node}: {res}");
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert!(db::list_roles("dst").await.unwrap().is_empty());
+        let mut ended = running;
+        ended.status = db::Status::Succeeded;
+        ended.finished_at = Some(Utc::now());
+        db::finish_operation(&ended).await.unwrap();
+    }
+
+    // Once clear, relocation is admitted.
+    let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+}

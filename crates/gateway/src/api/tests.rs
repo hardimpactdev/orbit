@@ -1583,11 +1583,14 @@ async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(ap
                 res["error"]["message"], "The request data is invalid.",
                 "{held} -> {added}: {res}"
             );
+            let expected = if added == "vpn" {
+                "Role [vpn] is protected from generic mutation.".to_owned()
+            } else {
+                format!("Role [{added}] conflicts with assigned role [{held}].")
+            };
             assert_eq!(
                 res["error"]["details"]["role"],
-                json!([format!(
-                    "Role [{added}] conflicts with assigned role [{held}]."
-                )]),
+                json!([expected]),
                 "{held} -> {added}: {res}"
             );
 
@@ -1613,6 +1616,8 @@ async fn role_add_refuses_every_conflicting_pair_before_starting_an_operation(ap
                 .map(|r| r.role)
                 .collect();
             assert_eq!(roles, vec![held], "{held} -> {added}: roles changed");
+            // Clear the role so singleton holders from earlier pairs do not affect later iterations.
+            db::delete_role(&name, held).await.unwrap();
         }
     }
 }
@@ -1684,7 +1689,7 @@ async fn role_add_admits_compatible_pairs_including_app_prod_and_database(app: A
         ("app-prod", "database"),
         ("database", "app-prod"),
         ("app-dev", "database"),
-        ("gateway", "vpn"),
+        ("vpn", "gateway"),
         ("gateway", "websocket"),
         ("app-prod", "ingress"),
     ]
@@ -1708,6 +1713,8 @@ async fn role_add_admits_compatible_pairs_including_app_prod_and_database(app: A
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{held} -> {added}: {res}");
         finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        db::delete_role(&name, held).await.unwrap();
+        db::delete_role(&name, added).await.unwrap();
     }
 }
 
@@ -1956,4 +1963,388 @@ async fn node_remove_without_an_agent_needs_offline(app: Application) {
     let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert_eq!(done["result"]["contacted"], false);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_refuses_singleton_role_held_by_another_node(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("holder", "10.0.0.30", &[], Utc::now())
+        .await
+        .unwrap();
+    db::insert_node("candidate", "10.0.0.31", &[], Utc::now())
+        .await
+        .unwrap();
+
+    for role in ["gateway", "websocket"] {
+        for holder_status in ["active", "pending", "removing", "failed"] {
+            db::set_role("holder", role, holder_status, Utc::now())
+                .await
+                .unwrap();
+
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes/candidate/roles",
+                Some(json!({"role": role})),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{role} ({holder_status}): {res}"
+            );
+            assert_eq!(res["error"]["code"], "validation.failed");
+            assert_eq!(res["error"]["message"], "The request data is invalid.");
+            assert_eq!(
+                res["error"]["details"]["role"],
+                json!([format!(
+                    "Role [{role}] is already assigned to node [holder]."
+                )])
+            );
+            assert!(db::list_roles("candidate").await.unwrap().is_empty());
+            assert!(
+                db::list_operations(
+                    &db::OperationFilter {
+                        node: Some("candidate"),
+                        kind: None,
+                        status: None,
+                        before: None,
+                    },
+                    10,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        }
+        db::delete_role("holder", role).await.unwrap();
+    }
+
+    // Non-singleton roles remain assignable on a second node.
+    for role in ["app-dev", "app-prod", "database", "ingress"] {
+        db::set_role("holder", role, "active", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/candidate/roles",
+            Some(json!({"role": role})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "non-singleton {role}: {res}");
+        finished(&state, res["data"]["id"].as_str().unwrap()).await;
+        db::delete_role("candidate", role).await.unwrap();
+        db::delete_role("holder", role).await.unwrap();
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("holder", "10.0.0.32", &[], Utc::now())
+        .await
+        .unwrap();
+
+    for role in orbit_proto::SINGLETON_ROLES {
+        for holder_status in ["active", "pending", "removing", "failed"] {
+            db::set_role("holder", role, holder_status, Utc::now())
+                .await
+                .unwrap();
+
+            let (status, res) = call(
+                &state,
+                Method::POST,
+                "/api/v1/nodes",
+                Some(json!({
+                    "name": "joining",
+                    "host": "10.0.0.33",
+                    "ssh_host_fingerprint": FP,
+                    "roles": [role],
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{role} ({holder_status}): {res}"
+            );
+            assert_eq!(res["error"]["code"], "node.role_conflict");
+            assert_eq!(
+                res["error"]["message"],
+                format!("Role [{role}] is already assigned to node [holder].")
+            );
+            assert!(db::get_node("joining").await.unwrap().is_none());
+            assert!(
+                db::list_operations(
+                    &db::OperationFilter {
+                        node: Some("joining"),
+                        kind: None,
+                        status: None,
+                        before: None,
+                    },
+                    10,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+            );
+        }
+        db::delete_role("holder", role).await.unwrap();
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_add_and_remove_refuse_immutable_vpn_role_after_enrollment(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("n1", "10.0.0.34", &[], Utc::now())
+        .await
+        .unwrap();
+
+    // Generic role:add refuses vpn with Orbit's validation.failed message.
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/n1/roles",
+        Some(json!({"role": "vpn"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(res["error"]["message"], "The request data is invalid.");
+    assert_eq!(
+        res["error"]["details"]["role"],
+        json!(["Role [vpn] is protected from generic mutation."])
+    );
+    assert!(db::list_roles("n1").await.unwrap().is_empty());
+
+    // Generic role:remove refuses vpn even when the node already holds it, and also validates unknown roles.
+    db::set_role("n1", "vpn", "active", Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n1/roles/vpn",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(
+        res["error"]["details"]["role"],
+        json!(["Role [vpn] is protected from generic mutation."])
+    );
+    assert_eq!(
+        db::get_role("n1", "vpn").await.unwrap().unwrap().status,
+        "active"
+    );
+
+    let (status, res) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/n1/roles/not-a-role",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert!(
+        db::list_operations(
+            &db::OperationFilter {
+                node: Some("n1"),
+                kind: None,
+                status: None,
+                before: None,
+            },
+            10,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+
+    // Enrollment (node:add) still allows vpn when no other node holds it.
+    db::delete_role("n1", "vpn").await.unwrap();
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "hub",
+            "host": "10.0.0.35",
+            "ssh_host_fingerprint": FP,
+            "roles": ["vpn"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn role_operations_enforce_single_operation_per_node_and_claim_busy(app: Application) {
+    let state = state(&app).await;
+    db::insert_node("busy", "10.0.0.36", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("busy", "database", "active", Utc::now())
+        .await
+        .unwrap();
+
+    // 1. In-memory node lock refuses both role:add and role:remove with 409 operation.target_busy.
+    let held = state.node_locks.claim(&["busy".into()]).unwrap();
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/busy/roles",
+        Some(json!({"role": "websocket"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    assert_eq!(
+        res["error"]["message"],
+        "Another Operation owns this target."
+    );
+
+    let (status, res) = call(
+        &state,
+        Method::DELETE,
+        "/api/v1/nodes/busy/roles/database",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "operation.target_busy");
+    drop(held);
+
+    // 2. Durable running role/converge Operation in SQLite (with empty in-memory node_locks)
+    // refuses both role:add and role:remove with 409 operation.target_busy across all holding kinds.
+    for (op_node, op_kind, op_input) in [
+        (
+            "busy",
+            crate::operations::kind::ROLE_ADD,
+            json!({"role": "app-prod"}),
+        ),
+        (
+            "busy",
+            crate::operations::kind::ROLE_REMOVE,
+            json!({"role": "app-prod", "purge_data": false, "previous": "active"}),
+        ),
+        (
+            "busy",
+            crate::operations::relocate::KIND,
+            json!({"role": "websocket", "from": "other"}),
+        ),
+        (
+            "other",
+            crate::operations::relocate::KIND,
+            json!({"role": "websocket", "from": "busy"}),
+        ),
+        (
+            "busy",
+            crate::operations::kind::NODE_CONVERGE,
+            json!({"roles": null, "full": false}),
+        ),
+        (
+            "*",
+            crate::operations::kind::NODE_CONVERGE,
+            json!({"nodes": ["other", "busy"], "full": false}),
+        ),
+    ] {
+        let mut running = crate::operations::record(op_node, op_kind, op_input)
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/busy/roles",
+            Some(json!({"role": "websocket"})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "{op_kind} on {op_node}: {res}"
+        );
+        assert_eq!(
+            res["error"]["code"], "operation.target_busy",
+            "{op_kind} on {op_node}: {res}"
+        );
+        assert!(db::get_role("busy", "websocket").await.unwrap().is_none());
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/busy/roles/database",
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "remove under {op_kind} on {op_node}: {res}"
+        );
+        assert_eq!(res["error"]["code"], "operation.target_busy");
+        assert_eq!(
+            db::get_role("busy", "database")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "active"
+        );
+
+        running.status = db::Status::Succeeded;
+        running.finished_at = Some(Utc::now());
+        db::finish_operation(&running).await.unwrap();
+    }
+
+    // 3. A non-role Operation (such as firewall.allow) does NOT hold the role convergence lock
+    // (Orbit role-add.cases.yaml:13).
+    let mut fw = crate::operations::record("busy", "firewall.allow", json!({"rule_id": 1}))
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/busy/roles",
+        Some(json!({"role": "websocket"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    finished(&state, res["data"]["id"].as_str().unwrap()).await;
+    fw.status = db::Status::Succeeded;
+    fw.finished_at = Some(Utc::now());
+    db::finish_operation(&fw).await.unwrap();
+
+    // 4. A pending or removing role without an active Operation still refuses with 409 node_role.claim_busy.
+    for changing in ["pending", "removing"] {
+        db::set_role("busy", "websocket", changing, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/busy/roles",
+            Some(json!({"role": "websocket"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "add {changing}: {res}");
+        assert_eq!(res["error"]["code"], "node_role.claim_busy");
+        assert_eq!(res["error"]["details"]["reason"], "claim_active");
+        assert_eq!(res["error"]["details"]["status"], changing);
+
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            "/api/v1/nodes/busy/roles/websocket",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "remove {changing}: {res}");
+        assert_eq!(res["error"]["code"], "node_role.claim_busy");
+        assert_eq!(res["error"]["details"]["reason"], "claim_active");
+        assert_eq!(res["error"]["details"]["status"], changing);
+    }
 }

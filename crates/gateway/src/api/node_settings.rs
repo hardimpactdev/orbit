@@ -17,7 +17,10 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ApiError, ApiResult, accepted,
-    nodes::{assigned_role_conflict, check_role, claim, find_node, valid_name, view},
+    nodes::{
+        assigned_role_conflict, check_role, check_role_mutable, claim, claim_role_operation,
+        ensure_no_running_role_operation, find_node, valid_name, view,
+    },
 };
 use crate::{
     AppState,
@@ -238,6 +241,7 @@ async fn relocate(
             ),
         ));
     }
+    check_role_mutable(&role)?;
     if !force {
         return Err(ApiError::validation(
             "force",
@@ -296,8 +300,8 @@ async fn relocate(
         .find(|(n, _)| *n == source)
         .map(|(_, s)| s.as_str());
     if status != Some("active") {
-        return Err(ApiError::conflict(
-            "role.busy",
+        return Err(ApiError::validation(
+            "role",
             format!(
                 "Role [{role}] cannot relocate from status [{}].",
                 status.unwrap_or("none")
@@ -321,34 +325,47 @@ async fn relocate(
             "Role relocation requires two Linux nodes.",
         ));
     }
-    let claim = state
-        .node_locks
-        .claim(&[source.clone(), node.clone()])
-        .map_err(|held| {
-            ApiError::conflict("node.busy", format!("another Operation holds node {held}"))
-        })?;
-    let current = db::list_roles(&node).await?;
-    if let Some(other) = assigned_role_conflict(&role, &current) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "node.role_conflict",
-            format!("Role [{role}] conflicts with assigned role [{other}]."),
-        ));
-    }
-    db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
-    let (r2, from2, to2) = (role.clone(), source.clone(), node.clone());
-    let op = operations::start(
-        &state,
-        &node,
-        relocate::KIND,
-        json!({"role": role, "from": source}),
-        move |s| async move {
-            let res = relocate::job(s, r2, from2, to2).await;
-            drop(claim);
-            res
-        },
-    )
+    let claim = claim_role_operation(&state, &[source.clone(), node.clone()])?;
+    let op = super::transaction(async || {
+        ensure_no_running_role_operation(&source).await?;
+        ensure_no_running_role_operation(&node).await?;
+        let current = db::list_roles(&node).await?;
+        if current.iter().any(|r| r.role == role) {
+            return Err(ApiError::conflict(
+                "role.exists",
+                format!("node {node} already has role {role}"),
+            ));
+        }
+        if let Some(other) = assigned_role_conflict(&role, &current) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.role_conflict",
+                format!("Role [{role}] conflicts with assigned role [{other}]."),
+            ));
+        }
+        let source_status = db::get_role(&source, &role).await?.map(|r| r.status);
+        if source_status.as_deref() != Some("active") {
+            return Err(ApiError::validation(
+                "role",
+                format!(
+                    "Role [{role}] cannot relocate from status [{}].",
+                    source_status.as_deref().unwrap_or("none")
+                ),
+            ));
+        }
+        db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
+        Ok(
+            operations::record(&node, relocate::KIND, json!({"role": role, "from": source}))
+                .await?,
+        )
+    })
     .await?;
+    let (r2, from2, to2) = (role.clone(), source.clone(), node.clone());
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = relocate::job(s, r2, from2, to2).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 

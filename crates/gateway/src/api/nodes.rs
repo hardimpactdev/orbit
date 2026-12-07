@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::Utc;
 use laravel::{container::Inject, routing::Router};
-use orbit_proto::{ROLES, action, is_role, roles_conflict};
+use orbit_proto::{ROLES, action, is_mutable_role, is_role, is_singleton_role, roles_conflict};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -112,6 +112,68 @@ pub(super) fn check_role(role: &str) -> ApiResult<()> {
     }
 }
 
+/// Refuses generic post-enrollment mutation of protected roles (`vpn`), matching Orbit's
+/// `NodeRolesController::guardMutable` and `AdmitNodeRoleOperationAction::guardMutable`
+/// (HTTP 422 `validation.failed`).
+pub(super) fn check_role_mutable(role: &str) -> ApiResult<()> {
+    if is_mutable_role(role) {
+        Ok(())
+    } else {
+        Err(ApiError::validation(
+            "role",
+            format!("Role [{role}] is protected from generic mutation."),
+        ))
+    }
+}
+
+/// Refuses a `node:role:add` for a singleton role already held by another node (in any status).
+/// Matches Orbit's `AssignRoleAction::preflight` wrapped by `NodeRolesController::store`
+/// (`NodeRoleValidationException`, HTTP 422 `validation.failed`).
+async fn check_role_add_singleton(node: &str, role: &str) -> ApiResult<()> {
+    if is_singleton_role(role)
+        && let Some(holder) = db::other_role_holder(role, node).await?
+    {
+        return Err(ApiError::validation(
+            "role",
+            format!("Role [{role}] is already assigned to node [{holder}]."),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a `node:add` requesting a singleton role already held by another node (in any status).
+/// Matches Orbit's `NodeEnrollmentPolicy::prepare` -> `AssignRoleAction::preflight`
+/// (`RoleAssignmentException`, HTTP 422 `node.role_conflict`).
+async fn check_requested_roles_singleton(node: &str, roles: &[String]) -> ApiResult<()> {
+    for role in roles {
+        if is_singleton_role(role)
+            && let Some(holder) = db::other_role_holder(role, node).await?
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "node.role_conflict",
+                format!("Role [{role}] is already assigned to node [{holder}]."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a role mutation while the role assignment itself is still `pending` or `removing`.
+/// Matches Orbit's `409 node_role.claim_busy` (`AdmitNodeRoleOperationAction` / `roles.rs`).
+fn claim_busy(role: &str, status: &str, removing: bool) -> ApiError {
+    let message = if removing {
+        format!("Role [{role}] is {status}; remove it once that work ends or its claim is stale.")
+    } else {
+        format!("Role [{role}] is {status}; wait for that work to end before changing it.")
+    };
+    ApiError::conflict("node_role.claim_busy", message).with_details(json!({
+        "role": role,
+        "reason": "claim_active",
+        "status": status,
+    }))
+}
+
 /// Returns the first recorded role on the node that conflicts with `role`.
 /// Every recorded status (`active`, `pending`, `removing`, `failed`) counts, matching Orbit's `AssignRoleAction`.
 pub(super) fn assigned_role_conflict<'a>(role: &str, assigned: &'a [db::Role]) -> Option<&'a str> {
@@ -162,10 +224,7 @@ fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult
             "role.exists",
             format!("node {node} already has role {role}"),
         )),
-        Some("pending" | "removing") => Err(ApiError::conflict(
-            "role.busy",
-            format!("role {role} on node {node} is changing"),
-        )),
+        Some(status @ ("pending" | "removing")) => Err(claim_busy(role, status, false)),
         _ => Ok(()),
     }
 }
@@ -299,12 +358,23 @@ async fn add(
 
     let now = Utc::now();
     // node.add issues the node's NATS key and installs its seed over SSH.
-    if !db::insert_node(&body.name, host, &body.roles, now).await? {
-        return Err(ApiError::conflict(
-            "node.exists",
-            format!("node {} already exists", body.name),
-        ));
-    }
+    super::transaction(async || {
+        if db::get_node(&body.name).await?.is_some() {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {} already exists", body.name),
+            ));
+        }
+        check_requested_roles_singleton(&body.name, &body.roles).await?;
+        if !db::insert_node(&body.name, host, &body.roles, now).await? {
+            return Err(ApiError::conflict(
+                "node.exists",
+                format!("node {} already exists", body.name),
+            ));
+        }
+        Ok(())
+    })
+    .await?;
     let deadline = now + state.node_add_timeout;
     let target = Target {
         name: body.name,
@@ -484,25 +554,36 @@ async fn role_add(
     check_role(&body.role)?;
     let n = find_node(&node).await?;
     let role = body.role;
-    check_role_add_state(&node, &role, &n.roles)?;
-    let claim = claim(&state, &node)?;
-    // Re-check under the node lock so concurrent role adds cannot race past conflict or status guards.
-    let current = db::list_roles(&node).await?;
-    check_role_add_state(&node, &role, &current)?;
-    db::set_role(&node, &role, "pending", Utc::now()).await?;
-    let (n2, r2) = (node.clone(), role.clone());
-    let op = operations::start(
-        &state,
-        &node,
-        kind::ROLE_ADD,
-        json!({"role": role}),
-        move |s| async move {
-            let res = operations::role_add(s, n2, r2).await;
-            drop(claim);
-            res
-        },
-    )
+    check_role_mutable(&role)?;
+    check_role_add_singleton(&node, &role).await?;
+    check_role_add_conflict(&role, &n.roles)?;
+    if n.roles
+        .iter()
+        .any(|r| r.role == role && r.status == "active")
+    {
+        return Err(ApiError::conflict(
+            "role.exists",
+            format!("node {node} already has role {role}"),
+        ));
+    }
+    let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
+    // Re-check under the node lock and transaction so concurrent role Operations or cross-node
+    // singleton claims cannot race past admission.
+    let op = super::transaction(async || {
+        ensure_no_running_role_operation(&node).await?;
+        check_role_add_singleton(&node, &role).await?;
+        let current = db::list_roles(&node).await?;
+        check_role_add_state(&node, &role, &current)?;
+        db::set_role(&node, &role, "pending", Utc::now()).await?;
+        Ok(operations::record(&node, kind::ROLE_ADD, json!({"role": role})).await?)
+    })
     .await?;
+    let (n2, r2) = (node.clone(), role.clone());
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::role_add(s, n2, r2).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -554,41 +635,79 @@ async fn role_remove(
 ) -> ApiResult<Response> {
     let purge = purge_data(&body)?;
     find_node(&node).await?;
+    check_role(&role)?;
+    check_role_mutable(&role)?;
     let current = db::get_role(&node, &role)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
     if matches!(current.status.as_str(), "pending" | "removing") {
-        return Err(ApiError::conflict(
-            "role.busy",
-            format!("role {role} on node {node} is changing"),
-        ));
+        return Err(claim_busy(&role, &current.status, true));
     }
     if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
         return Err(ApiError::conflict(refused.code, refused.message));
     }
-    let claim = claim(&state, &node)?;
-    db::set_role(&node, &role, "removing", Utc::now()).await?;
-    let (n2, r2) = (node.clone(), role.clone());
-    let op = operations::start(
-        &state,
-        &node,
-        kind::ROLE_REMOVE,
-        json!({"role": role, "purge_data": purge, "previous": current.status}),
-        move |s| async move {
-            let res = operations::role_remove(s, n2, r2, purge, current.status).await;
-            drop(claim);
-            res
-        },
-    )
+    let claim = claim_role_operation(&state, std::slice::from_ref(&node))?;
+    let (op, previous) = super::transaction(async || {
+        ensure_no_running_role_operation(&node).await?;
+        let current = db::get_role(&node, &role)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("node {node} has no role {role}")))?;
+        if matches!(current.status.as_str(), "pending" | "removing") {
+            return Err(claim_busy(&role, &current.status, true));
+        }
+        if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
+            return Err(ApiError::conflict(refused.code, refused.message));
+        }
+        db::set_role(&node, &role, "removing", Utc::now()).await?;
+        let op = operations::record(
+            &node,
+            kind::ROLE_REMOVE,
+            json!({"role": role, "purge_data": purge, "previous": current.status}),
+        )
+        .await?;
+        Ok((op, current.status))
+    })
     .await?;
+    let (n2, r2) = (node.clone(), role.clone());
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = operations::role_remove(s, n2, r2, purge, previous).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
-/// Holds `node` for a role change, so no converge runs beside it.
+/// Holds `node` for a rename, so no converge or role change runs beside it.
 pub(super) fn claim(state: &AppState, node: &str) -> ApiResult<crate::converge::Claim> {
     state.node_locks.claim(&[node.to_string()]).map_err(|_| {
         ApiError::conflict("node.busy", format!("another Operation holds node {node}"))
     })
+}
+
+/// Holds every node in `nodes` for a role Operation (`node.role_add`, `node.role_remove`,
+/// `node.role_relocate`), matching Orbit's per-node Operation lock (`409 operation.target_busy`).
+pub(super) fn claim_role_operation(
+    state: &AppState,
+    nodes: &[String],
+) -> ApiResult<crate::converge::Claim> {
+    state.node_locks.claim(nodes).map_err(|_| {
+        ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        )
+    })
+}
+
+/// Refuses a role Operation when SQLite already records a running role or converge Operation on
+/// `node`, matching Orbit's per-node `lock_key` (`409 operation.target_busy`).
+pub(super) async fn ensure_no_running_role_operation(node: &str) -> ApiResult<()> {
+    if db::has_running_role_operation(node).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            "Another Operation owns this target.",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

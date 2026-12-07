@@ -721,11 +721,15 @@ fn role_remove_resumes_and_deletes_the_role() {
     restart_during(
         async |agent| {
             fleet(agent).await;
-            (Method::DELETE, "/api/v1/nodes/n/roles/vpn".into(), None)
+            (
+                Method::DELETE,
+                "/api/v1/nodes/db2/roles/database".into(),
+                None,
+            )
         },
         async |_, runs| {
-            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "vpn");
-            assert!(db::get_role("n", "vpn").await.unwrap().is_none());
+            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "database");
+            assert!(db::get_role("db2", "database").await.unwrap().is_none());
         },
     );
 }
@@ -765,11 +769,18 @@ fn role_remove_resumed_after_a_long_gap_waits_for_the_next_heartbeat() {
     restart_after_gap_during(
         async |agent| {
             lone(agent).await;
-            (Method::DELETE, "/api/v1/nodes/lone/roles/vpn".into(), None)
+            db::set_role("lone", "app-prod", "active", Utc::now())
+                .await
+                .unwrap();
+            (
+                Method::DELETE,
+                "/api/v1/nodes/lone/roles/app-prod".into(),
+                None,
+            )
         },
         async |_, runs| {
-            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "vpn");
-            assert!(db::get_role("lone", "vpn").await.unwrap().is_none());
+            assert_eq!(of(&runs, action::ROLE_REMOVE)[0]["role"], "app-prod");
+            assert!(db::get_role("lone", "app-prod").await.unwrap().is_none());
         },
     );
 }

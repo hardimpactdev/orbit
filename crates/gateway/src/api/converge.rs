@@ -308,7 +308,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "node.busy");
+        assert_eq!(body["error"]["code"], "operation.target_busy");
         let (status, body) = post(
             &state,
             "/api/v1/nodes/converge",

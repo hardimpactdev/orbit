@@ -84,6 +84,28 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
             .any(|&(a, b)| (a == first && b == second) || (a == second && b == first))
 }
 
+/// Roles that at most one node in the fleet may hold, ported from Orbit's `RoleRegistry`
+/// (`singleton: true`). `ingress` is per-Cluster in Orbit rather than fleet-wide; Omega has no
+/// Clusters yet.
+pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "websocket"];
+
+/// Whether `role` is a fleet-wide singleton role.
+#[must_use]
+pub fn is_singleton_role(role: &str) -> bool {
+    SINGLETON_ROLES.contains(&role)
+}
+
+/// Roles protected from generic add/remove/relocate after enrollment, ported from Orbit's
+/// `RoleRegistry` (`mutable: false`). `vpn` is assigned during `node:add` enrollment.
+pub const IMMUTABLE_ROLES: &[&str] = &["vpn"];
+
+/// Whether `role` is a known role that may be added or removed after enrollment via generic role
+/// endpoints.
+#[must_use]
+pub fn is_mutable_role(role: &str) -> bool {
+    is_role(role) && !IMMUTABLE_ROLES.contains(&role)
+}
+
 /// Action kinds the Gateway sends to an agent.
 pub mod action {
     /// Answers with the hostname and uptimes.
@@ -817,6 +839,40 @@ mod tests {
         ] {
             assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
             assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
+        }
+    }
+
+    #[test]
+    fn singleton_roles_match_orbit_registry() {
+        for &role in SINGLETON_ROLES {
+            assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
+            assert!(is_singleton_role(role));
+        }
+        for role in ["gateway", "vpn", "websocket"] {
+            assert!(is_singleton_role(role), "{role} should be singleton");
+        }
+        for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {
+            assert!(!is_singleton_role(role), "{role} should not be singleton");
+        }
+    }
+
+    #[test]
+    fn mutable_roles_match_orbit_registry() {
+        for &role in IMMUTABLE_ROLES {
+            assert!(is_role(role), "unknown role {role} in IMMUTABLE_ROLES");
+            assert!(!is_mutable_role(role));
+        }
+        assert!(!is_mutable_role("vpn"));
+        assert!(!is_mutable_role("unknown"));
+        for role in [
+            "gateway",
+            "app-dev",
+            "app-prod",
+            "database",
+            "websocket",
+            "ingress",
+        ] {
+            assert!(is_mutable_role(role), "{role} should be mutable");
         }
     }
 

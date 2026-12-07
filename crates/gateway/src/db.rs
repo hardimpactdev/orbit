@@ -318,6 +318,34 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
         .transpose()
 }
 
+/// Another node holding `role` (in any status), ordered by name, or `None` when no other node holds it.
+pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
+    sql("SELECT node FROM node_roles WHERE role = ?1 AND node != ?2 ORDER BY node LIMIT 1")?
+        .bind(role)
+        .bind(exclude_node)
+        .scalar::<String>()
+        .await
+}
+
+/// Whether a running role or converge Operation already holds `node` (as its target, as a
+/// `node.role_relocate` source, or inside a multi-node `node.converge` batch).
+pub async fn has_running_role_operation(node: &str) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status = 'running'
+           AND (
+             (kind IN ('node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge')
+              AND node = ?1)
+             OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
+             OR (kind = 'node.converge' AND node = '*'
+                 AND EXISTS (SELECT 1 FROM json_each(params, '$.nodes') WHERE value = ?1))
+           )
+         LIMIT 1")?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
 /// Inserts the role or updates its status. A no-op when the node is gone.
 pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
     sql("INSERT INTO node_roles (node, role, status, created_at)
