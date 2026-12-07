@@ -237,11 +237,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
           "id": "4e1d8c2a-7b3f-4c9e-8a10-2b5f6c9d1e04",
           "node": "app-dev",
           "kind": "node.role_add",
-          "input": {
-            "role": "database"
-          },
           "status": "running",
-          "result": null,
           "error": null,
           "created_at": "2026-12-07T09:05:00Z",
           "finished_at": null,
@@ -253,6 +249,8 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
       }
     }
     ```
+
+    List rows leave out `input`, `result`, and `progress` so a page stays small. Read one Operation with [`operation:show`](/api/operation/show) for the whole record.
 
     To find Operations that were interrupted by Gateway downtime (non-resumable kinds), list `status=failed` and check for `error` values beginning with `interrupted:`.
 

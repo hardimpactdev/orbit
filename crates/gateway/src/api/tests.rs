@@ -761,6 +761,24 @@ async fn operation_list_filters_and_pages(app: Application) {
         .map(|o| o["kind"].clone())
         .collect();
     assert_eq!(kinds, ["node.remove", "node.add", "node.add", "node.add"]);
+    // A list row leaves out input, result and progress, so a page stays small; show keeps the whole record.
+    for row in all["data"].as_array().unwrap() {
+        for key in ["input", "result", "steps", "progress"] {
+            assert!(row.get(key).is_none(), "list row carries {key}: {row}");
+        }
+        assert!(row.get("poll_after_seconds").is_some());
+    }
+    let id = all["data"][0]["id"].as_str().unwrap();
+    let (_, shown) = call(
+        &state,
+        Method::GET,
+        &format!("/api/v1/operations/{id}"),
+        None,
+    )
+    .await;
+    for key in ["input", "result", "progress"] {
+        assert!(shown["data"].get(key).is_some(), "show lacks {key}");
+    }
 
     let (_, by_kind) = call(
         &state,

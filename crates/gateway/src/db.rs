@@ -507,13 +507,26 @@ pub struct OperationFilter<'a> {
     pub before: Option<i64>,
 }
 
-/// Newest first.
+/// One row of the Operation list: the record without its input and result, which can be large (a `database.read`
+/// result, a converge log), so a page stays within client reply limits. [`get_operation`] reads the whole record.
+#[derive(Debug, Clone, Serialize)]
+pub struct OperationSummary {
+    pub id: Uuid,
+    pub node: String,
+    pub kind: String,
+    pub status: Status,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// Newest first, without input and result (see [`OperationSummary`]); the rowid backs list cursors.
 pub async fn list_operations(
     f: &OperationFilter<'_>,
     limit: usize,
-) -> Result<Vec<(i64, Operation)>> {
+) -> Result<Vec<(i64, OperationSummary)>> {
     sql(
-        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+        "SELECT rowid, id, node, kind, status, error, created_at, finished_at
          FROM operations
          WHERE (?1 IS NULL OR node = ?1) AND (?2 IS NULL OR kind = ?2)
            AND (?3 IS NULL OR status = ?3) AND (?4 IS NULL OR rowid < ?4)
@@ -527,20 +540,36 @@ pub async fn list_operations(
     .select()
     .await?
     .iter()
-    .map(operation_row)
+    .map(|r| {
+        let id: String = r.try_get(1)?;
+        Ok((
+            r.try_get(0)?,
+            OperationSummary {
+                id: id.parse().unwrap_or_default(),
+                node: r.try_get(2)?,
+                kind: r.try_get(3)?,
+                status: Status::parse(&r.try_get::<String>(4)?).unwrap_or(Status::Failed),
+                error: r.try_get(5)?,
+                created_at: time(r, 6)?,
+                finished_at: opt_time(r, 7)?,
+            },
+        ))
+    })
     .collect()
 }
 
+/// Every running Operation, whole, newest first: a resume rebuilds each job from its input.
 pub async fn running_operations() -> Result<Vec<Operation>> {
-    let filter = OperationFilter {
-        status: Some(Status::Running),
-        ..Default::default()
-    };
-    Ok(list_operations(&filter, 10_000)
-        .await?
-        .into_iter()
-        .map(|(_, op)| op)
-        .collect())
+    sql(
+        "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at
+         FROM operations WHERE status = ?1 ORDER BY rowid DESC",
+    )?
+    .bind(Status::Running.as_str())
+    .select()
+    .await?
+    .iter()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .collect()
 }
 
 #[cfg(test)]

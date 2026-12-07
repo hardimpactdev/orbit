@@ -4698,7 +4698,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination. Omits `progress`; call `operation:show` for phase progress. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
+        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination. Rows omit `input`, `result`, and `progress` so a page stays within client reply limits; call `operation:show` for the whole record. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "node",
@@ -4749,7 +4749,7 @@
                     "data": {
                       "type": "array",
                       "items": {
-                        "$ref": "#/components/schemas/Operation"
+                        "$ref": "#/components/schemas/OperationSummary"
                       }
                     },
                     "meta": {
@@ -9701,6 +9701,65 @@
                 }
               }
             }
+          }
+        }
+      },
+      "OperationSummary": {
+        "type": "object",
+        "description": "One row of `operation:list`: the Operation without `input`, `result`, and `progress`, so a page stays within client reply limits. Call `operation:show` for the whole record.",
+        "required": [
+          "id",
+          "node",
+          "kind",
+          "status",
+          "error",
+          "created_at",
+          "finished_at",
+          "poll_after_seconds"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Operation UUID."
+          },
+          "node": {
+            "type": "string",
+            "description": "Target node name, or `*` for a `node.converge` over several nodes."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/OperationStatus"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Error message if the Operation failed, or null."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC timestamp when the Operation was created."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC timestamp when the Operation finished, or null while running."
+          },
+          "poll_after_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Seconds to wait before polling again while running, or null once finished."
           }
         }
       },

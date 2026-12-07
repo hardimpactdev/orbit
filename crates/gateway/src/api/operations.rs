@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_limit};
-use crate::db::{self, Operation, OperationFilter, Status};
+use crate::db::{self, Operation, OperationFilter, OperationSummary, Status};
 
 /// Seconds a caller waits before reading a running Operation again.
 pub const POLL_AFTER_SECS: u64 = 2;
@@ -20,9 +20,16 @@ pub fn routes(route: &mut Router) {
 /// The Operation as the API shows it: the record plus `poll_after_seconds` (null once finished). `show` adds `progress`,
 /// the phases a whole action reported.
 pub fn view(op: Operation) -> Value {
-    let poll = (op.status == Status::Running).then_some(POLL_AFTER_SECS);
-    let mut v = json!(op);
-    v["poll_after_seconds"] = json!(poll);
+    with_poll(json!(op), op.status)
+}
+
+/// A list row: the [`OperationSummary`] (no input or result) plus `poll_after_seconds`.
+fn row(op: OperationSummary) -> Value {
+    with_poll(json!(op), op.status)
+}
+
+fn with_poll(mut v: Value, status: Status) -> Value {
+    v["poll_after_seconds"] = json!((status == Status::Running).then_some(POLL_AFTER_SECS));
     v
 }
 
@@ -67,7 +74,7 @@ async fn list(query: Result<Query<ListQuery>, QueryRejection>) -> ApiResult {
     } else {
         None
     };
-    let items: Vec<Value> = rows.into_iter().map(|(_, op)| view(op)).collect();
+    let items: Vec<Value> = rows.into_iter().map(|(_, op)| row(op)).collect();
     Ok(page(items, next))
 }
 

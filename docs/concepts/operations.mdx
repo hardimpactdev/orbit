@@ -48,9 +48,9 @@ Every Operation exposes the same structure:
 | `id` | UUID string | Unique identifier of the Operation. |
 | `node` | string | Target node name, or `*` for a `node.converge` over several nodes. |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
-| `input` | object | Recorded request parameters for this Operation. Secrets are never stored here. |
+| `input` | object | Recorded request parameters for this Operation. Secrets are never stored here. Omitted on [`operation:list`](/api/operation/list). |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
-| `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. |
+| `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. Omitted on [`operation:list`](/api/operation/list). |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`. |
 | `progress` | array | Included by [`operation:show`](/api/operation/show) (omitted on [`operation:list`](/api/operation/list)): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. |
 | `created_at` | timestamp | ISO 8601 UTC timestamp when the Operation was admitted. |
@@ -178,7 +178,7 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
 
 ### Listing and filtering history
 
-Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. You can filter by:
+Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. Rows leave out `input`, `result`, and `progress`, so a page stays within client reply limits; read one Operation with [`operation:show`](/api/operation/show) for the whole record. You can filter by:
 
 - `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).
