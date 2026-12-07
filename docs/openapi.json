@@ -3773,7 +3773,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.create` Operation that reserves the domain and runs a web proxy converge (`route.caddy_converge`) on the serving node.",
+        "description": "Starts a `route.create` Operation that reserves the domain, runs a web proxy converge (`route.caddy_converge`) on the serving node, and for an Instance Route records `instances.domain` and `APP_URL` and writes `APP_URL` to the Instance's `.env` (rolling back on `route.app_url_failed`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -3793,8 +3793,8 @@
                   "domain": {
                     "type": "string",
                     "maxLength": 253,
-                    "pattern": "^(\\*\\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
-                    "description": "Fleet-unique hostname normalized to lowercase (optional leading `*.`). Private domains must end in the Gateway's domain suffix (default `.orbit`).",
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. Private domains must end in the Gateway's domain suffix (default `.orbit`). Reserved platform hostnames (`gateway`, `metrics`, `reverb`, `analytics` under the private suffix or `.orbit`) return `409 route.domain_conflict`.",
                     "example": "acme-dev.orbit"
                   },
                   "publication": {
@@ -3848,7 +3848,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route serves it, `route.domain_conflict` when another Route serves the domain or it is a reserved platform hostname, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4099,7 +4099,9 @@
                 "properties": {
                   "domain": {
                     "type": "string",
-                    "maxLength": 253
+                    "maxLength": 253,
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+                    "description": "Fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards. Private domains must end in the Gateway's domain suffix. Reserved platform hostnames return `409 route.domain_conflict`."
                   },
                   "publication": {
                     "type": "string",
@@ -4135,7 +4137,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Route serves the domain (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it or the Route is removing (`route.publication_held`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
+            "description": "Another Route serves the domain or it is a reserved platform hostname (`route.domain_conflict`), the node runs no Caddy or is offline (`route.executor_unavailable`), another Route change runs on it or the Route is removing (`route.publication_held`), or `Idempotency-Key` belongs to another `route.update` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -4167,7 +4169,7 @@
         "tags": [
           "Routes"
         ],
-        "description": "Starts a `route.target_set` Operation to point an existing active Instance Route at another active Instance of its Project on the same node and run a web proxy converge (`route.caddy_converge`).",
+        "description": "Starts a `route.target_set` Operation to point an existing active Instance Route at another active Instance of its Project on the same node, run a web proxy converge (`route.caddy_converge`), and update the new target Instance's recorded `domain` and `APP_URL` (rolling back on `route.app_url_failed`). Refuses detaching a different active prior Instance (`409 route.target_conflict`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/RouteId"
@@ -4216,7 +4218,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_conflict`, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`route.target_conflict` including detaching an active prior Instance, `route.target_app_conflict`, `route.target_inactive`, `route.publication_held`, `route.executor_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

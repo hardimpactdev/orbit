@@ -15,7 +15,7 @@ description: "Create and start a development Instance in an Incus container on a
   - `name`: required Instance name (1 to 63 lowercase letters, digits, or inner hyphens). A name matching `default` or the Project's `default_branch` resolves to `default`.
   - `branch`: optional Git branch name. Defaults to the Project's `default_branch` (or the repository's `HEAD` branch when unset) for `default`, and to the Instance `name` for copies.
   - `root`: optional relative web-root override (validated against the Project type). Defaults to the Project's `root`.
-  - `domain`: optional lowercase DNS domain (at most 253 characters, at least two labels, such as `app-dev.orbit`). Reserves a Route in the same transaction (`private` when it ends with the Gateway's domain suffix, else `public`). Package Projects serve no web pages and cannot set a `domain` (`422`). A domain already served by another Route is refused (`409` `route.domain_conflict`).
+  - `domain`: optional DNS domain of at least two labels with no wildcards, normalized to lowercase (at most 253 characters, such as `app-dev.orbit`). Reserves a Route in the same transaction (`private` when it ends with the Gateway's domain suffix, else `public`). Package Projects serve no web pages and cannot set a `domain` (`422`). A domain already served by another Route or matching a reserved platform hostname (`gateway`, `metrics`, `reverb`, `analytics` under the private suffix or `.orbit`) is refused (`409` `route.domain_conflict`).
   - `seed_archive`: optional `{name, sha256, bytes}` object returned by `POST /api/v1/seed-archives` (allowed only for a Project's `default` Instance; imports an uploaded Incus export in place of the Instance image and keeps its adopted `.env`).
 - **Default vs. copies**:
   - A Project's first Instance must be its `default`. Its Incus container is built from the Instance image (or imported from `seed_archive`) and becomes the Project's seed (`seed-<commit>`).
@@ -69,7 +69,7 @@ description: "Create and start a development Instance in an Incus container on a
 | `409` | `instance.default_seed_in_flight` | The Project's `default` has no seed yet, or a deploy is retaking it. |
 | `409` | `instance.default_elsewhere` | A copy must run on the same node as the Project's `default` Instance. |
 | `409` | `process.target_unsupported` | A `development` Project process does not use the `systemd` runtime. |
-| `409` | `route.domain_conflict` | Another Route already serves the requested `domain`. |
+| `409` | `route.domain_conflict` | Another Route already serves the requested `domain`, or it is a reserved platform hostname. |
 | `409` | `conn.port_unavailable` | The target node has no free Conn Server port in its configured port range. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.create` request. |
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the node. Only checked when the Instance gets a domain and Route. |

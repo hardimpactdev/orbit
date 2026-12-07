@@ -10,7 +10,7 @@ description: "Create a Route and publish it through the node's web proxy."
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `route.create` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**:
-  - `domain`: required fleet-unique hostname (at most 253 characters, normalized to lowercase; a leading `*.` wildcard is allowed). Private domains must end in the Gateway's domain suffix (default `.orbit`).
+  - `domain`: required fleet-unique hostname of at least two labels, normalized to lowercase with no wildcards (at most 253 characters). Private domains must end in the Gateway's domain suffix (default `.orbit`). Reserved platform hostnames (`gateway`, `metrics`, `reverb`, and `analytics` under the Gateway's domain suffix or `.orbit`) are refused with `409 route.domain_conflict`.
   - `publication`: optional, `private` (default) or `public`.
   - Choose one target shape:
     - **Instance app Route**: `instance_id` (required positive integer). The Instance must exist, be `active`, and belong to a Project that serves web pages. The serving node comes from the Instance, and the Route forwards to the Instance's FrankenPHP on port `8080` at its container address. `web_root` is refused because that FrankenPHP serves the Instance's own root.
@@ -19,8 +19,9 @@ description: "Create a Route and publish it through the node's web proxy."
 - **Execution**:
   1. Validates the domain, target shape, Instance state (for app Routes), and serving node guards: the node must exist, hold an active `app-dev`, `app-prod`, `websocket`, or `ingress` role, be online (heartbeat within 15 seconds while the heartbeat subscriber is current; `503 node.liveness_unknown` when liveness cannot be judged), and have no other running Route Operation (`409 route.publication_held`).
   2. Inserts the Route as `pending` (refusing duplicate domains), starts a `route.create` Operation, and returns HTTP `202 Accepted`.
-  3. Runs a web proxy converge ([`route:converge`](/api/route/converge), action `route.caddy_converge`) by publishing a sealed order (order ID `<operation>.route.caddy-converge.0`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waiting for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` renders one site file per `active` Route plus this `pending` Route on the node, validates the staged configuration, swaps changed files atomically, and reloads the web proxy.
-  4. Marks the Route `active` on success or `failed` on failure.
+  3. Runs a web proxy converge ([`route:converge`](/api/route/converge), action `route.caddy_converge`) by publishing a sealed order (order ID `<operation>.route.caddy-converge.forward`) to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waiting for the journaled receipt (`orbit.agent.<node>.receipts`). `orbit-agent` renders one site file per `active` Route plus this `pending` Route on the node, validates the staged configuration, swaps changed files atomically, and reloads the web proxy.
+  4. For an app Route (`instance_id` set), once the web proxy converge succeeds, the Gateway records `instances.domain` and `APP_URL=https://<domain>` and writes `APP_URL` to the Instance's `.env` (`instance.sync_environment` on an active, awake development Instance; the whole `.env` of a production Instance's live release; `app_url_written: false` when asleep, inactive, or without a live release). If writing `APP_URL` fails (`route.app_url_failed`), the Gateway marks the Route `failed`, restores the Instance's previous `domain` and `APP_URL`, withdraws the Route from the web proxy (`<operation>.route.caddy-converge.rollback`), and fails the Operation.
+  5. Marks the Route `active` on success or `failed` on failure. Every step is journaled so `route.create` resumes cleanly across a Gateway restart.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -41,7 +42,7 @@ description: "Create a Route and publish it through the node's web proxy."
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The named Instance or serving node does not exist. |
 | `409` | `route.target_inactive` | The target Instance is not `active`. |
-| `409` | `route.domain_conflict` | Another Route already serves this domain. |
+| `409` | `route.domain_conflict` | Another Route already serves this domain, or the domain is a reserved platform hostname. |
 | `409` | `route.target_conflict` | The target Instance serves no web pages, or another Route already serves it. |
 | `409` | `route.publication_held` | Another Route change already runs on the serving node. |
 | `409` | `route.executor_unavailable` | The serving node is offline or lacks an active `app-dev`, `app-prod`, `websocket`, or `ingress` role. |

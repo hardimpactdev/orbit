@@ -19,7 +19,7 @@ An `app` Route for a production Instance whose first release has not been deploy
 
 | Concept | Role |
 | --- | --- |
-| **Domain** | Fleet-unique hostname (such as `acme-dev.orbit` or `acme.example.com`). Changeable with [`route:update`](/api/route/update) (and [`instance:rename`](/api/instance/rename) for a development Instance's own Route); reserved platform names (`gateway.orbit`, `metrics.orbit`, `reverb.orbit`, `analytics.orbit`) cannot be claimed. |
+| **Domain** | Fleet-unique hostname of at least two labels with no wildcards (such as `acme-dev.orbit` or `acme.example.com`). Changeable with [`route:update`](/api/route/update) (and [`instance:rename`](/api/instance/rename) for a development Instance's own Route); reserved platform names (`gateway`, `metrics`, `reverb`, and `analytics` under the Gateway's private suffix or `.orbit`) cannot be claimed (`409 route.domain_conflict`). |
 | **Publication** | `private` (domains ending in the Gateway's domain suffix, default `.orbit`) or `public`. |
 | **Target** | The destination serving requests for that domain: an Instance on the serving node, a web root, or an upstream URL. |
 | **Status** | Lifecycle state on the Gateway: `pending`, `active`, `removing`, or `failed`. |
@@ -38,6 +38,7 @@ Separating the Route from the underlying container keeps a domain stable across 
 Use [`route:target:set`](/api/route/target-set) (`route.target_set` Operation) to point an existing Route at a different target without removing or recreating the domain.
 
 - Only an `active` Route changes target. A `pending` or `failed` Route is not on the web proxy, so it is refused; remove a `failed` Route with [`route:destroy`](/api/route/destroy).
+- Switching a Route away from a different `active` Instance is refused (`409 route.target_conflict`): an active Instance keeps its Route until it is no longer active. On a permitted target change, Orbit updates the new target Instance's recorded `domain` and `APP_URL` and writes `APP_URL` to its `.env` (rolling back the Route, the new target's records, and the web proxy if writing `APP_URL` fails).
 - If a target fails validation or the proxy configuration does not validate, the existing Route stays intact so live traffic is not disrupted.
 - During [production deploys](/concepts/production-instances#deploy-flow), traffic switches through the Instance's `upstream.caddy` file imported by its Route, without re-converging the node's full Route catalog.
 

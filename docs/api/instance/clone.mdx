@@ -24,7 +24,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | --- | --- | --- |
 | `node` | Yes | An active `app-prod` node. |
 | `name` | Yes | The new Instance's name: 1 to 63 lowercase letters, digits or inner hyphens, not `default`. |
-| `domain` | Yes | The Route's lowercase DNS domain (at most 253 characters, at least two labels). A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. |
+| `domain` | Yes | The Route's DNS domain of at least two labels with no wildcards, normalized to lowercase (at most 253 characters). A domain under the Gateway's suffix (such as `.orbit`) is private, any other is public; TLS follows the [Route](/concepts/routes) rules. Reserved platform hostnames are refused (`409 route.domain_conflict`). |
 
 - **`.env`**: The production Instance gets `APP_NAME`, `APP_ENV=production`, `APP_DEBUG=false`, `APP_URL` from the domain and, for a Laravel app, its own new `APP_KEY`. The values are stored encrypted and never show in the API.
 - **Execution**:
@@ -59,7 +59,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
 | `409` | `instance.exists` | The Project already has an Instance with this name. |
-| `409` | `route.domain_conflict` | Another Route already serves the domain. |
+| `409` | `route.domain_conflict` | Another Route already serves the domain, or it is a reserved platform hostname. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.clone` request. |
 | `409` | `route.publication_held` | Another Route publication or withdrawal is running on the `app-prod` node. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is missing, unknown, or malformed, the target node does not exist, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
