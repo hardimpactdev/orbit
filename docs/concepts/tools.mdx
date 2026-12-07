@@ -21,7 +21,7 @@ A Tool's `status` follows its last action:
 | `removing` | A removal is running. The record is deleted when it succeeds. |
 | `failed` | The last action failed. `failed_operation` says which (`install`, `update`, or `remove`) and `error_code` why. |
 
-A Tool whose removal failed stays `failed` with `failed_operation: "remove"`. Converge leaves it out, and [`tool:install`](/api/tool/install) refuses it until [`tool:remove`](/api/tool/remove) succeeds. A systemd [Process](/concepts/processes) may name the Tool it runs with `tool` on [`process:create`](/api/process/create); such a Tool cannot be removed (`tool.in_use`). A write that changes the Tool restarts and checks each such Process, with the Process's `health_check` when its record has one.
+A Tool whose removal failed stays `failed` with `failed_operation: "remove"`. Converge leaves it out, and [`tool:install`](/api/tool/install) refuses it until [`tool:remove`](/api/tool/remove) succeeds. A systemd [Process](/concepts/processes) may name the Tool it runs with `tool` on [`process:create`](/api/process/create); such a Tool cannot be removed (`tool.in_use`). A write that changes the Tool cycles and checks each such Process, with the Process's `health_check` when its record has one.
 
 An apt repository record has its own `status`: `adding` while it is published, `ready` once the agent has published it, `removing` while its files are deleted, and `failed` with an `error_code` when the last add or remove failed. An apt Tool can name only a `ready` repository.
 
