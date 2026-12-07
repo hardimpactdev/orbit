@@ -702,6 +702,44 @@ fn listed(
         .transpose()
 }
 
+/// The branch an https remote's `HEAD` names (`git ls-remote --symref`), or `None` when it names none, through the
+/// same transport, relay and credential path as [`fetch`]: the service's plain HTTP relay when the Node has one, and an
+/// optional `store` credential line that only the fixed askpass reads, from the environment.
+///
+/// # Errors
+///
+/// `git.input_invalid` for a URL that is not plain https or a credential for another host; `git.fetch_failed` when the
+/// remote cannot be read. No detail holds the credential, and a credentialed call keeps none of Git's own messages.
+pub fn remote_head(
+    system: &NodeSystem,
+    url: &str,
+    credential: Option<&[u8]>,
+) -> Result<Option<String>, Failure> {
+    let url = https(url)?;
+    let credential = credential.map(|line| askpass(line, url)).transpose()?;
+    let source = Checked::Url(url, credential);
+    let (settings, env) = transport(&source);
+    // Outside any repository, in a private empty folder, as the first listing of a new repository.
+    let scratch = Scratch::new(system.identity)?;
+    let ran = system.run(
+        REMOTE_SECONDS,
+        &scratch.0,
+        &settings,
+        &proxy_env(system, &source, env),
+        &["ls-remote", "--symref", "--", url, "HEAD"],
+    )?;
+    if ran.code != Some(0) {
+        return Err(transport_failure(&source, "ls-remote", &ran));
+    }
+    Ok(String::from_utf8_lossy(&ran.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("ref: refs/heads/")
+                .and_then(|rest| rest.strip_suffix("\tHEAD"))
+                .map(str::to_owned)
+        }))
+}
+
 /// Fetches `+<ref>:<into>` and answers what `into` names afterwards.
 fn fetched(
     system: &NodeSystem,

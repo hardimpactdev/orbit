@@ -202,41 +202,18 @@ fn credential_line(url: &str, token: &str) -> Result<String, String> {
     Ok(format!("https://x-access-token:{token}@{host}"))
 }
 
-/// The branch the origin's `HEAD` names (`git ls-remote --symref`; `orbit-git` reads only named refs). With a token,
-/// Git gets it through `orbit-git`'s askpass answers, only when the server asks, never in an argument.
+/// The branch the origin's `HEAD` names, through `orbit-git`'s fetch path: the node's egress relay, and with a token
+/// Git gets it through `orbit-git`'s askpass answers, only when the server asks, never in an argument; as the fetch.
 fn remote_head(url: &str, token: Option<&str>) -> Result<String, String> {
-    if !url.starts_with("https://") {
-        return Err("params.repository_url must be an https URL".into());
-    }
-    let mut cmd = std::process::Command::new("timeout");
-    cmd.args(["60", "git", "ls-remote", "--symref", "--", url, "HEAD"])
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null());
-    if let Some(token) = token {
-        let line = credential_line(url, token)?;
-        for (k, v) in orbit_git::askpass_env(line.as_bytes(), url).map_err(git_error)? {
-            cmd.env(k, v);
-        }
-    }
-    let out = cmd.output().map_err(|e| format!("git ls-remote: {e}"))?;
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        let detail = token.map_or(detail.to_string(), |t| detail.replace(t, "***"));
-        return Err(format!(
-            "git ls-remote exited with {}: {}",
-            out.status,
-            incus::tail(&detail, 3)
-        ));
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("ref: refs/heads/"))
-        .and_then(|l| l.split('\t').next())
-        .filter(|b| valid_branch(b))
-        .map(str::to_owned)
-        .ok_or_else(|| "the origin names no default branch".into())
+    let line = token.map(|t| credential_line(url, t)).transpose()?;
+    orbit_git::remote_head(
+        &orbit_git::NodeSystem::new(),
+        url,
+        line.as_deref().map(str::as_bytes),
+    )
+    .map_err(git_error)?
+    .filter(|b| valid_branch(b))
+    .ok_or_else(|| "the origin names no default branch".into())
 }
 
 /// Fetches `branch` into the node's mirror, a bare repository made on the first fetch. Answers the commit, or `None` when

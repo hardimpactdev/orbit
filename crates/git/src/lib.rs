@@ -37,7 +37,7 @@ use serde::Deserialize;
 pub use blob::blob_read;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
-pub use fetch::{askpass_env, fetch, fetch_with_private};
+pub use fetch::{askpass_env, fetch, fetch_with_private, remote_head};
 pub use read::worktree_read;
 pub use tree::tree_read;
 
