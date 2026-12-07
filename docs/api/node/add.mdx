@@ -66,3 +66,16 @@ description: "Register a node, bootstrap orbit-agent over pinned SSH, run node.s
 | `422` | `node.role_conflict` | Two requested roles cannot share a node (`Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`) is already assigned to another node (`Role [<role>] is already assigned to node [<holder>].`). |
 | `422` | `validation.failed` | `"The request data is invalid."` — `name`, `host`, `ssh_host_fingerprint`, SSH/port/login options, `instance_proxy`, a role name, `Idempotency-Key`, unknown fields, or the JSON body is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
+
+### Bootstrap errors
+
+These codes appear at the start of a failed `node.add` Operation's `error`, read with [`operation:show`](/api/operation/show). They come from the SSH bootstrap or from `node.setup` on the node.
+
+| Code | Meaning |
+| --- | --- |
+| `node.bootstrap_os_unsupported` | The machine does not run Ubuntu 26.04 (`resolute`). Nothing was changed. |
+| `node.bootstrap_failed` | A bootstrap stage failed, or the login user is unsafe (uid `0` or an unsafe home folder). The message names the stage. |
+| `node.bootstrap_unsafe` | A folder or file Orbit must write is a symlink or not a real folder or regular file. |
+| `node.bootstrap_invalid` | The setup order carried an invalid value. |
+| `node.bootstrap_dns_refused` | The machine could not resolve package names, and its DNS is not set up in a way Orbit can safely change. |
+| `node.bootstrap_dns_recovery_failed` | Orbit could not restore its own DNS link after installing packages. |
