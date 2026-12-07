@@ -238,8 +238,10 @@ fn target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
         instance_id: i.id,
         node: i.node.clone(),
         project_id: p.id,
-        environment: PRODUCTION.into(),
+        role: jobs::InstanceRole::Production,
         application: application(i, p),
+        route_domain: None,
+        route_domains: Vec::new(),
     }
 }
 

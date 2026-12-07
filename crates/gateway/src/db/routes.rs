@@ -149,6 +149,9 @@ pub struct InstanceTarget {
     pub domain: Option<String>,
     /// FrankenPHP's port in the container; none for a Project that serves no web pages.
     pub web_port: Option<u16>,
+    /// The container's dev-server port (`5173`) when a development Instance runs a `vp-dev` or
+    /// `vite` preset Process, so Caddy routes `/__orbit/vite/*` to it.
+    pub vite_port: Option<u16>,
     /// A production Instance: its site imports the upstream file its release switch writes.
     pub production: bool,
 }
@@ -158,29 +161,36 @@ pub const WEB_PORT: u16 = 8080;
 
 /// The Instance an app Route would serve, from the instances table.
 pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
-    sql(
+    let row = sql(
         "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type, i.kind
          FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
     )?
     .bind(id)
     .select_one()
-    .await?
-    .as_ref()
-    .map(|r| {
-        let status: String = r.try_get(3)?;
-        let kind: String = r.try_get(6)?;
-        Ok(InstanceTarget {
-            id: r.try_get(0)?,
-            project_id: r.try_get(1)?,
-            node: r.try_get(2)?,
-            active: status == crate::db::instances::status::ACTIVE,
-            address: r.try_get(4)?,
-            domain: r.try_get(5)?,
-            web_port: crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT),
-            production: r.try_get::<String>(7)? == crate::db::instances::kind::PRODUCTION,
-        })
-    })
-    .transpose()
+    .await?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let status: String = r.try_get(3)?;
+    let kind: String = r.try_get(6)?;
+    let production = r.try_get::<String>(7)? == crate::db::instances::kind::PRODUCTION;
+    let web_port = crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT);
+    let vite_port = if !production && web_port.is_some() {
+        crate::db::processes::dev_server_port(id).await?
+    } else {
+        None
+    };
+    Ok(Some(InstanceTarget {
+        id: r.try_get(0)?,
+        project_id: r.try_get(1)?,
+        node: r.try_get(2)?,
+        active: status == crate::db::instances::status::ACTIVE,
+        address: r.try_get(4)?,
+        domain: r.try_get(5)?,
+        web_port,
+        vite_port,
+        production,
+    }))
 }
 
 /// Every Route that serves the Instance.

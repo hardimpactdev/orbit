@@ -417,15 +417,53 @@ pub(super) async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> 
     res.map(|_| ()).map_err(|e| format!("route: {e}"))
 }
 
+/// The Route domains of Instance `i`: primary domain plus every authoritative Route domain
+/// (active Routes, falling back to pending Routes during initial create, as in Orbit's
+/// `SystemdProcessRenderer::environmentProjection`).
+async fn instance_route_domains(i: &Instance) -> Result<(Option<String>, Vec<String>), String> {
+    let all = rdb::for_instance(i.id).await.map_err(db_err)?;
+    let mut routes: Vec<String> = all
+        .iter()
+        .filter(|r| r.status == "active")
+        .map(|r| r.domain.clone())
+        .collect();
+    if routes.is_empty() {
+        routes = all
+            .iter()
+            .filter(|r| r.status == "pending")
+            .map(|r| r.domain.clone())
+            .collect();
+    }
+    let primary = i.domain.clone().or_else(|| routes.first().cloned());
+    let mut domains = Vec::new();
+    if let Some(ref d) = primary {
+        domains.push(d.clone());
+    }
+    for d in routes {
+        if !domains.contains(&d) {
+            domains.push(d);
+        }
+    }
+    Ok((primary, domains))
+}
+
 /// Where the Instance's Processes go.
-fn process_target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
-    jobs::InstanceTarget {
+async fn process_target(i: &Instance, p: &Project) -> Result<jobs::InstanceTarget, String> {
+    let role = if i.is_default() {
+        jobs::InstanceRole::Default
+    } else {
+        jobs::InstanceRole::Copy
+    };
+    let (route_domain, route_domains) = instance_route_domains(i).await?;
+    Ok(jobs::InstanceTarget {
         instance_id: i.id,
         node: i.node.clone(),
         project_id: p.id,
-        environment: DEVELOPMENT.into(),
+        role,
         application: application(i, p),
-    }
+        route_domain,
+        route_domains,
+    })
 }
 
 /// FrankenPHP's root and application folder; none for a Project that serves no web.
@@ -472,7 +510,7 @@ async fn create_phases(
                     .await?
                     .map(|t| t.token);
             let conn = conn_params(&i, &p).await?;
-            let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
+            let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
             let params = json!({
                 "instance_id": i.id,
                 "instance_name": i.name,
@@ -828,7 +866,10 @@ async fn deploy_default(
         crate::github::source_token(&state.github_api, &p, crate::github::Access::Read)
             .await?
             .map(|t| t.token);
-    let plan = jobs::plan_instance_processes(&process_target(&i, &p)).await?;
+    let had_dev_server = crate::db::processes::dev_server_port(id)
+        .await
+        .map_err(db_err)?;
+    let plan = jobs::plan_instance_processes(&process_target(&i, &p).await?).await?;
     let params = json!({
         "instance_id": i.id,
         "instance_name": i.name,
@@ -869,6 +910,20 @@ async fn deploy_default(
     })
     .await
     .map_err(db_err)?;
+    let has_dev_server = crate::db::processes::dev_server_port(id)
+        .await
+        .map_err(db_err)?;
+    if had_dev_server != has_dev_server
+        && rdb::for_instance(id)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .any(|r| r.status == "active")
+    {
+        crate::api::routes::converge_step(state, &i.node, &[], None, "route-dev-server")
+            .await
+            .map_err(|e| format!("route: {e}"))?;
+    }
     Ok(json!({
         "instance_id": i.id,
         "deployed": deployed,
@@ -1188,5 +1243,176 @@ mod tests {
             idb::get(i.id).await.unwrap().unwrap().status,
             status::FAILED
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn default_skips_vite_preset_while_vp_dev_and_copies_get_dev_server_env(
+        app: laravel::Application,
+    ) {
+        let _s = crate::api::tests::state(&app).await;
+        let now = Utc::now();
+        db::insert_node("n1", "h", &[], now).await.unwrap();
+        let pid = crate::db::instances::tests::project("shop").await;
+        let p = pdb::get_project_by_id(pid).await.unwrap().unwrap();
+        let def_inst = idb::insert(
+            &idb::NewInstance {
+                project_id: pid,
+                node: "n1".into(),
+                name: "default".into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: Some("shop.orbit".into()),
+                source_instance_id: None,
+                environment: Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let copy_inst = idb::insert(
+            &idb::NewInstance {
+                project_id: pid,
+                node: "n1".into(),
+                name: "feature".into(),
+                branch: Some("feature".into()),
+                root: None,
+                domain: Some("feature.shop.orbit".into()),
+                source_instance_id: Some(def_inst.id),
+                environment: Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        for (inst, domain) in [(&def_inst, "shop.orbit"), (&copy_inst, "feature.shop.orbit")] {
+            rdb::insert(
+                &rdb::NewRoute {
+                    domain: domain.into(),
+                    publication: "private".into(),
+                    node: "n1".into(),
+                    instance_id: Some(inst.id),
+                    web_root: None,
+                    upstream: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        for (id, name, preset, cmd) in [
+            (
+                "pp-vite",
+                "vite",
+                "vite",
+                crate::presets::definition_command("vite").unwrap(),
+            ),
+            (
+                "pp-vp",
+                "vp-dev",
+                "vp-dev",
+                crate::presets::definition_command("vp-dev").unwrap(),
+            ),
+        ] {
+            pdb::save_project_process(
+                &pdb::ProjectProcess {
+                    id: id.into(),
+                    project_id: pid,
+                    name: name.into(),
+                    environments: vec!["development".into()],
+                    spec: json!({
+                        "runtime": "systemd",
+                        "preset": preset,
+                        "preset_version": 1,
+                        "command": cmd,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Default Instance: skips `vite`, runs `vp-dev` with dev-server env projection.
+        let def_plan = jobs::plan_instance_processes(&process_target(&def_inst, &p).await.unwrap())
+            .await
+            .unwrap();
+        let def_names: Vec<&str> = def_plan.records.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(def_names, vec!["vp-dev"]);
+        let vp_env = &def_plan.records[0].spec["environment"];
+        assert_eq!(vp_env["DEV_SERVER_ORIGIN"], "https://shop.orbit/__orbit/vite");
+        assert_eq!(
+            vp_env["ORBIT_DEV_SERVER_ORIGIN"],
+            "https://shop.orbit/__orbit/vite"
+        );
+        assert_eq!(vp_env["ORBIT_DEV_SERVER_HOST"], "shop.orbit");
+        assert_eq!(vp_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
+        assert_eq!(vp_env["ORBIT_DEV_SERVER_PORT"], "5173");
+        assert_eq!(vp_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"], "shop.orbit");
+        // Applied: db::routes::instance_target now reports vite_port = 5173.
+        jobs::apply_instance_plan(&def_plan, &json!([])).await.unwrap();
+        assert_eq!(
+            rdb::instance_target(def_inst.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .vite_port,
+            Some(crate::presets::CONTAINER_PORT)
+        );
+
+        // Copy Instance: runs both `vite` and `vp-dev`; `vite` gets VITE_APP_URL and allowed hosts.
+        let copy_plan =
+            jobs::plan_instance_processes(&process_target(&copy_inst, &p).await.unwrap())
+                .await
+                .unwrap();
+        let vite_rec = copy_plan
+            .records
+            .iter()
+            .find(|r| r.name == "vite")
+            .expect("copy gets vite preset");
+        let vite_env = &vite_rec.spec["environment"];
+        assert_eq!(vite_env["VITE_APP_URL"], "https://feature.shop.orbit");
+        assert_eq!(
+            vite_env["ORBIT_DEV_SERVER_ORIGIN"],
+            "https://feature.shop.orbit/__orbit/vite"
+        );
+        assert_eq!(vite_env["ORBIT_DEV_SERVER_HOST"], "feature.shop.orbit");
+        assert_eq!(vite_env["ORBIT_DEV_SERVER_PATH"], "/__orbit/vite");
+        assert_eq!(
+            vite_env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+            "feature.shop.orbit"
+        );
+        assert!(vite_env.get("DEV_SERVER_ORIGIN").is_none());
+        assert!(vite_env.get("ORBIT_DEV_SERVER_PORT").is_none());
+
+        // An earlier `vite` copy on a default Instance is scheduled for removal on next deploy.
+        let stale_vite = crate::db::processes::insert_process(
+            &crate::db::processes::NewProcess {
+                node: "n1".into(),
+                instance_id: Some(def_inst.id),
+                project_process_id: Some("pp-vite".into()),
+                name: "vite".into(),
+                runtime: "systemd".into(),
+                spec: json!({"command": ["/srv/workspace/node_modules/.bin/vite"], "preset": "vite"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                desired_state: jobs::RUNNING.into(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let next_def = jobs::plan_instance_processes(&process_target(&def_inst, &p).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            next_def.removing.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![stale_vite.id]
+        );
+        jobs::apply_instance_plan(&next_def, &json!([])).await.unwrap();
+        assert!(crate::db::processes::get_process(stale_vite.id).await.unwrap().is_none());
     }
 }

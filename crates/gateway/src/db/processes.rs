@@ -111,6 +111,15 @@ pub async fn list_processes(
          ORDER BY id LIMIT ?4")?.bind(node).bind(instance).bind(after).bind(limit as i64).select().await?.iter().map(row).collect()
 }
 
+/// The dev-server port (`5173`) of Instance `instance_id` when it has a recorded `vp-dev` or
+/// `vite` preset Process, or `None` when it has none.
+pub async fn dev_server_port(instance_id: i64) -> Result<Option<u16>> {
+    let all = list_processes(&Owner::Instance(instance_id), None, usize::MAX >> 1).await?;
+    Ok(all
+        .iter()
+        .find_map(|p| crate::presets::dev_server_port(&p.spec)))
+}
+
 /// Every Process in id order, on one node when given, whatever owns it.
 pub async fn list_all(
     node: Option<&str>,

@@ -1374,6 +1374,11 @@ pub fn site(
     });
     if let (None, Some(id)) = (&r.upstream, r.instance_id) {
         site["wake"] = json!({"instance_id": id, "activation_origin": activation_origin});
+        if let Some(t) = target
+            && let (Some(address), Some(port)) = (&t.address, t.vite_port)
+        {
+            site["vite_upstream"] = json!(format!("http://{address}:{port}"));
+        }
     }
     Ok(Some(site))
 }
@@ -2046,19 +2051,26 @@ mod tests {
             address: Some("10.253.0.20".into()),
             domain: Some("a.orbit".into()),
             web_port: Some(rdb::WEB_PORT),
+            vite_port: None,
             production: false,
         };
         let app = site(&r, Some(&t), origin).unwrap().unwrap();
         assert_eq!(app["upstream"], "http://10.253.0.20:8080");
+        assert!(app.get("vite_upstream").is_none());
         // Its visits wake the sleeping Instance through the Gateway first.
         assert_eq!(
             app["wake"],
             json!({"instance_id": 1, "activation_origin": "http://10.0.0.1:8080"})
         );
+        // When the development Instance runs a dev-server preset, the site proxies /__orbit/vite/* to it.
+        t.vite_port = Some(crate::presets::CONTAINER_PORT);
+        let with_vite = site(&r, Some(&t), origin).unwrap().unwrap();
+        assert_eq!(with_vite["vite_upstream"], "http://10.253.0.20:5173");
         // A production Instance's site imports its upstream file, also before its first release has an address.
         let mut prod = t.clone();
         prod.production = true;
         prod.address = None;
+        prod.vite_port = None;
         assert_eq!(
             site(&r, Some(&prod), origin).unwrap(),
             Some(json!({"id": 4, "domain": "a.orbit", "publication": "private", "release": 1}))

@@ -205,6 +205,9 @@ mod tests {
                 "source": "10.253.2.1/32",
             })]
         );
+        // No destination_port restriction on ingress, so Caddy on the bridge gateway reaches both
+        // FrankenPHP (8080) and dev-server ports (5173-5199).
+        assert!(ingress[0].get("destination_port").is_none());
     }
 
     #[test]

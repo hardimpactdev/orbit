@@ -277,9 +277,12 @@ pub fn docker_outcome(res: &JobResult) -> (&'static str, bool) {
     }
 }
 
-/// process.destroy: the agent removes the unit; then the record goes.
+/// process.destroy: the agent removes the unit; then the record goes. If a dev-server preset
+/// Process was removed from an Instance with an active Route, Caddy converges so `/__orbit/vite`
+/// follows the Instance's remaining Processes.
 pub async fn destroy(state: AppState, id: i64) -> JobResult {
     let p = load(id).await?;
+    let had_dev_server = p.instance_id.is_some() && presets::dev_server_port(&p.spec).is_some();
     let at = placement(&p).await?;
     let out = if at == Placement::Pending {
         json!({"removed": false, "release": "pending"})
@@ -294,7 +297,48 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
         .await?
     };
     pdb::delete_process(id).await.map_err(db_err)?;
+    if had_dev_server
+        && let Some(instance_id) = p.instance_id
+        && pdb::dev_server_port(instance_id).await.map_err(db_err)?.is_none()
+        && db::routes::for_instance(instance_id)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .any(|r| r.status == "active")
+    {
+        crate::api::routes::converge_step(&state, &p.node, &[], None, "route-dev-server")
+            .await
+            .map_err(|e| format!("route: {e}"))?;
+    }
     Ok(out)
+}
+
+/// Which kind of Instance receives a Project process plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceRole {
+    /// The Project's default development Instance: excluded from the `vite` preset (Orbit's
+    /// `servesVite`), while `vp-dev` still runs on it.
+    Default,
+    /// A non-default development Instance (copy/clone): receives both `vite` and `vp-dev`.
+    Copy,
+    /// A production release Instance: receives `production` definitions, no dev-server projection.
+    Production,
+}
+
+impl InstanceRole {
+    /// The Project process environment name (`development` or `production`).
+    pub fn environment(self) -> &'static str {
+        match self {
+            Self::Default | Self::Copy => "development",
+            Self::Production => "production",
+        }
+    }
+
+    /// Whether the Instance accepts the `vite` preset (Orbit's `servesVite`: false for a container
+    /// default so its `public/hot` never breaks the default's own site).
+    pub fn serves_vite(self) -> bool {
+        self == Self::Copy
+    }
 }
 
 /// Where an Instance's Processes go.
@@ -303,11 +347,14 @@ pub struct InstanceTarget {
     pub instance_id: i64,
     pub node: String,
     pub project_id: i64,
-    /// `development` or `production`.
-    pub environment: String,
+    pub role: InstanceRole,
     /// The working directory of a Process whose Project process names none: the application
     /// folder in the container.
     pub application: String,
+    /// The Instance's primary Route domain, when it has one, for dev-server environment projection.
+    pub route_domain: Option<String>,
+    /// All active (or reserved pending) Route domains serving the Instance, for Vite's allowed hosts.
+    pub route_domains: Vec<String>,
 }
 
 /// Places an Instance Process's spec in its container, as Orbit's `ContainerProcesses::placed`
@@ -330,17 +377,25 @@ pub struct Planned {
     pub spec: Map<String, Value>,
 }
 
-/// The Project processes an Instance of `environment` gets, as Process specs placed in its
-/// container ([`place_in_container`]). Docker Processes are not built yet, so a matching docker
-/// Project process refuses the whole install before anything changes.
+/// The Project processes an Instance of `role` gets, as Process specs placed in its container
+/// ([`place_in_container`]) with Orbit's development-server environment projection when `role` is
+/// development. Container defaults skip the `vite` preset (Orbit's `servesVite`), while keeping
+/// `vp-dev`. Docker Processes are not built yet, so a matching docker Project process refuses the
+/// whole install before anything changes.
 pub fn plan(
     definitions: &[ProjectProcess],
-    environment: &str,
+    role: InstanceRole,
     application: &str,
+    route_domain: Option<&str>,
+    route_domains: &[String],
 ) -> Result<Vec<Planned>, String> {
+    let environment = role.environment();
     let matching: Vec<&ProjectProcess> = definitions
         .iter()
-        .filter(|d| d.environments.iter().any(|e| e == environment))
+        .filter(|d| {
+            d.environments.iter().any(|e| e == environment)
+                && (role.serves_vite() || presets::preset_of(&d.spec) != Some(presets::VITE))
+        })
         .collect();
     let docker: Vec<&str> = matching
         .iter()
@@ -353,6 +408,9 @@ pub fn plan(
             docker.join(", ")
         ));
     }
+    let has_vp_dev = matching
+        .iter()
+        .any(|d| presets::preset_of(&d.spec) == Some(presets::VP_DEV));
     matching
         .into_iter()
         .map(|d| {
@@ -367,6 +425,23 @@ pub fn plan(
                 .collect();
             place_preset(d, &mut spec, application)?;
             place_in_container(&mut spec, application);
+            if role != InstanceRole::Production {
+                let mut env = spec
+                    .get("environment")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                presets::project_environment(
+                    presets::preset_of(&d.spec),
+                    has_vp_dev,
+                    route_domain,
+                    route_domains,
+                    &mut env,
+                );
+                if !env.is_empty() {
+                    spec.insert("environment".into(), Value::Object(env));
+                }
+            }
             Ok(Planned {
                 project_process_id: d.id.clone(),
                 name: d.name.clone(),
@@ -393,6 +468,10 @@ fn place_preset(
     ) {
         (Some(canonical), Some(placed)) if d.spec.get("command") == Some(&canonical) => {
             spec.insert("command".into(), placed);
+            spec.insert("preset".into(), json!(preset));
+            if let Some(version) = d.spec.get("preset_version").filter(|v| !v.is_null()) {
+                spec.insert("preset_version".into(), version.clone());
+            }
             Ok(())
         }
         _ => Err(format!(
@@ -428,7 +507,13 @@ pub async fn plan_instance_processes(target: &InstanceTarget) -> Result<Instance
         db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
             .await
             .map_err(db_err)?;
-    let planned = plan(&definitions, &target.environment, &target.application)?;
+    let planned = plan(
+        &definitions,
+        target.role,
+        &target.application,
+        target.route_domain.as_deref(),
+        &target.route_domains,
+    )?;
     laravel::db::transaction(async |_| {
         let existing = pdb::list_processes(&owner, None, usize::MAX >> 1).await?;
         // Check own-Process name collisions before inserting anything so planning is all-or-nothing.
@@ -669,7 +754,7 @@ mod tests {
                 json!({"runtime": "docker", "image": "r", "command": ["x"]}),
             ),
         ];
-        let planned = plan(&defs, "development", "/srv/workspace").unwrap();
+        let planned = plan(&defs, InstanceRole::Default, "/srv/workspace", None, &[]).unwrap();
         assert_eq!(planned.len(), 2);
         assert_eq!(planned[0].name, "queue");
         assert_eq!(planned[0].project_process_id, "id-queue");
@@ -687,7 +772,7 @@ mod tests {
             planned[1].spec["environment_file"],
             json!("/srv/workspace/.env")
         );
-        let err = plan(&defs, "production", "/srv/workspace").unwrap_err();
+        let err = plan(&defs, InstanceRole::Production, "/srv/workspace", None, &[]).unwrap_err();
         assert!(err.starts_with("process.target_unsupported"), "{err}");
         assert!(err.contains("prod-only"));
     }
@@ -700,7 +785,14 @@ mod tests {
             &["production"],
             json!({"runtime": "systemd", "command": ["/usr/local/bin/worker"]}),
         )];
-        let planned = plan(&defs, "production", "/srv/workspace/app").unwrap();
+        let planned = plan(
+            &defs,
+            InstanceRole::Production,
+            "/srv/workspace/app",
+            Some("shop.orbit"),
+            &["shop.orbit".into()],
+        )
+        .unwrap();
         assert_eq!(
             Value::Object(planned[0].spec.clone()),
             json!({"command": ["/usr/local/bin/worker"],
@@ -725,11 +817,27 @@ mod tests {
                    "command": ["vp", "dev", "--host=0.0.0.0", "--port=${ORBIT_DEV_SERVER_PORT}",
                                "--strictPort", "--base=/__orbit/vite/"]}),
         );
-        let planned = plan(&[vite.clone(), vp], "development", "/srv/workspace").unwrap();
+        let planned = plan(
+            &[vite.clone(), vp.clone()],
+            InstanceRole::Copy,
+            "/srv/workspace",
+            Some("shop.orbit"),
+            &["shop.orbit".into()],
+        )
+        .unwrap();
         assert_eq!(
             Value::Object(planned[0].spec.clone()),
             json!({"command": ["/srv/workspace/node_modules/.bin/vite", "--host=0.0.0.0",
                                "--port=5173", "--strictPort"],
+                   "preset": "vite",
+                   "preset_version": 1,
+                   "environment": {
+                       "VITE_APP_URL": "https://shop.orbit",
+                       "ORBIT_DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
+                       "ORBIT_DEV_SERVER_HOST": "shop.orbit",
+                       "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
+                       "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
+                   },
                    "environment_file": "/srv/workspace/.env",
                    "working_directory": "/srv/workspace"})
         );
@@ -737,16 +845,37 @@ mod tests {
             Value::Object(planned[1].spec.clone()),
             json!({"command": ["vp", "dev", "--host=0.0.0.0", "--port=5173", "--strictPort",
                                "--base=/__orbit/vite/"],
+                   "preset": "vp-dev",
+                   "preset_version": 1,
+                   "environment": {
+                       "DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
+                       "ORBIT_DEV_SERVER_ORIGIN": "https://shop.orbit/__orbit/vite",
+                       "ORBIT_DEV_SERVER_HOST": "shop.orbit",
+                       "ORBIT_DEV_SERVER_PATH": "/__orbit/vite",
+                       "ORBIT_DEV_SERVER_PORT": "5173",
+                       "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS": "shop.orbit"
+                   },
                    "restart_policy": "on-failure",
                    "environment_file": "/srv/workspace/apps/.env",
                    "working_directory": "/srv/workspace"})
         );
+        // Default Instance excludes vite and keeps vp-dev.
+        let default_planned = plan(
+            &[vite.clone(), vp],
+            InstanceRole::Default,
+            "/srv/workspace",
+            Some("shop.orbit"),
+            &["shop.orbit".into()],
+        )
+        .unwrap();
+        assert_eq!(default_planned.len(), 1);
+        assert_eq!(default_planned[0].name, "vp-dev");
         let mut custom = vite;
         custom
             .spec
             .insert("command".into(), json!(["vite", "--port=1"]));
         assert!(
-            plan(&[custom], "development", "/srv/workspace")
+            plan(&[custom], InstanceRole::Copy, "/srv/workspace", None, &[])
                 .unwrap_err()
                 .starts_with("process.container_command_unsupported")
         );
@@ -827,8 +956,10 @@ mod tests {
             instance_id: 9,
             node: "n1".into(),
             project_id: 1,
-            environment: "development".into(),
+            role: InstanceRole::Default,
             application: "/srv/workspace".into(),
+            route_domain: None,
+            route_domains: Vec::new(),
         };
         let get = |id: i64| async move { pdb::get_process(id).await.unwrap() };
         // A new Process is recorded `creating` for its id; an abandoned plan takes it away again.
@@ -1013,8 +1144,10 @@ mod tests {
             instance_id: 9,
             node: "n1".into(),
             project_id: 1,
-            environment: "development".into(),
+            role: InstanceRole::Default,
             application: "/srv/workspace".into(),
+            route_domain: None,
+            route_domains: Vec::new(),
         };
 
         // Deploy initial `worker` (uuid-1).
@@ -1138,8 +1271,10 @@ mod tests {
             instance_id: 9,
             node: "n1".into(),
             project_id: 1,
-            environment: "development".into(),
+            role: InstanceRole::Default,
             application: "/srv/workspace".into(),
+            route_domain: None,
+            route_domains: Vec::new(),
         };
         let err = plan_instance_processes(&target).await.unwrap_err();
         assert!(err.starts_with("process.name_taken"), "{err}");

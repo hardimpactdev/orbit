@@ -168,10 +168,11 @@ pub mod action {
     /// order, skipping a role whose state is in sync unless `full`. Answers each role's outcome
     /// and the node's fresh state digest.
     pub const NODE_CONVERGE: &str = "node.converge";
-    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "wake"?, "tls"?, "router_sources"?}],
-    /// "certificates"?: [{"domain", "certificate"}]}`: every Route the node's Caddy serves. The agent installs the
-    /// certificates, writes one site file per Route, validates, swaps and reloads. A site with `"tls": "orbit"` serves
-    /// its Gateway-signed certificate; with `router_sources` it answers only the Cluster Router.
+    /// Params `{"sites": [{"id", "domain", "publication", "upstream", "vite_upstream"?, "wake"?, "tls"?,
+    /// "router_sources"?}], "certificates"?: [{"domain", "certificate"}]}`: every Route the node's Caddy serves. The
+    /// agent installs the certificates, writes one site file per Route, validates, swaps and reloads. A site with
+    /// `"vite_upstream"` proxies `/__orbit/vite` and `/__orbit/vite/*` to the Instance's dev server; a site with
+    /// `"tls": "orbit"` serves its Gateway-signed certificate; with `router_sources` it answers only the Cluster Router.
     pub const ROUTE_CADDY_CONVERGE: &str = "route.caddy_converge";
     /// Params `{"domains"}`. Makes each domain's key once (it never leaves the node) and answers
     /// `{"requests": [{"domain", "csr"}]}` for the Gateway to sign with the Orbit CA.
