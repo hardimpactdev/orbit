@@ -28,10 +28,10 @@ sequenceDiagram
   alt unauthorized
     %% path: access-refused
     GW--xC: Refused<br/>401 unauthorized
-  else unknown node or no node
+  else unknown node
     %% path: unknown-node
     GW--xC: Refused<br/>404 not_found
-  else invalid body or unassigned role
+  else invalid body, unassigned role, or no node
     %% path: unassigned-role
     GW--xC: Refused<br/>422 validation_failed
   else node busy
