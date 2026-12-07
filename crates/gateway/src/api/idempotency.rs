@@ -173,6 +173,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/instances", "instance.create"),
     endpoint("DELETE", "/api/v1/instances/{}", "instance.destroy"),
     endpoint("POST", "/api/v1/instances/{}/deploy", "instance.deploy"),
+    endpoint("POST", "/api/v1/instances/{}/setup", "instance.setup"),
     endpoint("POST", "/api/v1/instances/{}/clone", "instance.clone"),
     endpoint("POST", "/api/v1/instances/{}/rollback", "instance.rollback"),
     endpoint("POST", "/api/v1/instances/{}/sleep", "instance.sleep"),
@@ -260,6 +261,8 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         secret_inputs: &[],
         streaming: true,
     },
+    // Projects
+    endpoint("POST", "/api/v1/projects/{}/source", "project.detect"),
     // WebSocket apps
     endpoint("POST", "/api/v1/websocket-apps", "websocket.app_create"),
     endpoint(
@@ -272,6 +275,7 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/websocket-apps/{}/rotate",
         "websocket.app_rotate",
     ),
+    endpoint("POST", "/api/v1/websocket-sync", "websocket.sync"),
     // Processes
     secret_endpoint(
         "POST",

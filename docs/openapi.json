@@ -5172,6 +5172,11 @@
           "Websockets"
         ],
         "description": "Starts a `websocket.sync` Operation that sends the current registry snapshot to every online `websocket` node at once, with no app change and no new revision. Each node confirms once its Reverb reports that epoch at that revision or a later one. An offline `websocket` node still owes the revision; the Operation names it and fails `websocket.registry_pending`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
         "responses": {
           "202": {
             "description": "Accepted. Returns the running `websocket.sync` Operation.",
@@ -11626,6 +11631,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "requestBody": {
@@ -11707,6 +11715,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
         "responses": {

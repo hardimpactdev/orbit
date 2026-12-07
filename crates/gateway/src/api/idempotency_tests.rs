@@ -215,10 +215,11 @@ async fn websocket_app_create_replays_and_refuses_conflicts_and_cross_kind_reuse
     assert_eq!(conflict["error"]["code"], "operation.idempotency_conflict");
     assert!(wdb::get("ws-other").await.unwrap().is_none());
 
-    // Reusing the create key on destroy or rotate returns 409 websocket.idempotency_conflict and keeps the app.
+    // Reusing the create key on destroy, rotate, or sync returns 409 websocket.idempotency_conflict and keeps the app.
     for (method, uri) in [
         (Method::DELETE, "/api/v1/websocket-apps/ws-replay"),
         (Method::POST, "/api/v1/websocket-apps/ws-replay/rotate"),
+        (Method::POST, "/api/v1/websocket-sync"),
     ] {
         let (status, cross) = keyed(&s, method, uri, "ws-create-key", None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{uri}: {cross}");
