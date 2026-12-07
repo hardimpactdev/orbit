@@ -27,6 +27,9 @@ pub const STATIC_PHP: Artifact = Artifact {
     url: "https://github.com/hardimpactdev/orbit/releases/download/static-php-8.5.13-d69ff4238198/static-php-8.5.13-d69ff4238198-linux-x86_64.tar.gz",
     sha256: "d164b4031250e4d08fef5be9d94da22ff72d65b9f21e84c9450a713140dac450",
 };
+/// Whether [`STATIC_PHP`] was built with `mbregex` (`mb_split`). Flip to `true` when the
+/// mbregex static PHP pin lands on main.
+pub const STATIC_PHP_HAS_MBREGEX: bool = false;
 
 /// Composer 2.9.5.
 pub const COMPOSER: Artifact = Artifact {

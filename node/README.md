@@ -9,9 +9,7 @@ What the agent installs on a node. The agent embeds these files in its binary; `
 | `systemd/caddy.service` | app-dev, app-prod, websocket | `<prefix>-caddy.service` |
 | `systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service` |
 | `systemd/websocket.service` | websocket | `<prefix>-websocket.service` |
-| `scripts/fetch.sh` | all downloads | a pinned file in `/var/cache/<prefix>/`, checked by SHA-256 |
 | `scripts/caddy-binary.sh` | Caddy | `/opt/<prefix>/caddy/<version>/caddy`, from Caddy's pinned `.deb` |
-| `scripts/runtime-build.sh` | app-dev, app-prod, websocket | `/opt/<prefix>-runtime` and `/opt/<prefix>-production-runtime` |
 | `scripts/reverb-release.sh` | websocket | `/opt/<prefix>/websocket` and its release folder |
 | `scripts/registry-cert.sh` | websocket | the registry endpoint's self-signed certificate in `/etc/<prefix>/websocket-registry/` |
 | `scripts/caddy-reload.sh` | websocket removal | reloads a running Caddy after the registry and listener sites went |
@@ -53,11 +51,11 @@ The agent's whole actions call the executor crates ported from the old Orbit age
 | Crate | Used for |
 | --- | --- |
 | `crates/incus` | Containers, snapshots, devices, commands in a container, the pool, bridge, project and default profile, through the Incus REST API on its socket |
-| `crates/host` | Files, folders, links and units on the node and files inside containers (`incus file`), and the role lock `/var/lib/<prefix>/agent/roles.lock` |
+| `crates/host` | Files, folders, links, in-process digest-pinned HTTPS downloads and units on the node and files inside containers (`incus file`), and the role lock `/var/lib/<prefix>/agent/roles.lock` |
 | `crates/git` | The node's mirror of an Instance's repository, its bundle, and the fetch and checkout in the workspace as `agent` |
 | `crates/docker` | The PostgreSQL container, image and volume, through the Docker Engine API |
 
-Packages, users, the Instance image build, the container host's removal, the downloads and the runtime builds stay scripts.
+Packages, users, the Instance image build and the container host's removal stay scripts. Downloads run in-process through `crates/host` (`download_ensure`), and runtime builds run in Rust (`roles/runtime.rs`) with artifact, layout, module and rollback checks.
 
 ## Agent settings
 

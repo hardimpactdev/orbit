@@ -22,6 +22,6 @@ mod tests {
         assert!(steps.iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-caddy.service")));
         assert!(steps.iter().any(|st| matches!(st,
-            Step::Link { path, .. } if path == "/opt/orbit-production-runtime/current")));
+            Step::RuntimeBuild(b) if b.root == "/opt/orbit-production-runtime")));
     }
 }
