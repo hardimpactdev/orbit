@@ -33,6 +33,7 @@ Every mutating Route endpoint ([`route:create`](/api/route/create), [`route:dest
 - Replaced Swamp, `cfgmgmt`, SSH, and the Gateway-only `orbit:caddy-build NODE` command with the `POST /api/v1/routes/converge` HTTP/MCP endpoint and a `route.caddy_converge` order over NATS JetStream (`orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`).
 - Stages one managed site file per Route alongside non-route site files, atomically swaps changed files, removes stale Route files, and reloads the web proxy only when files or certificates changed (matching `orbit-agent`).
 - Added bearer token authentication (`401 unauthorized`), admission refusal branches (`404`, `409`, `422`), and `operation:show` polling.
+- Leaves another Operation's `pending` Routes and all `failed` Routes out of the site set, and skips production sites whose upstream is not ready instead of failing the whole converge.
 </Accordion>
 
 ## Error codes
