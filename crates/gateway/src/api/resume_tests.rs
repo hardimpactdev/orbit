@@ -29,10 +29,28 @@ fn answer(kind: &str, params: &Value) -> Result<Value, String> {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
         }
         action::WEBSOCKET_REGISTRY_APPLY => json!({
-            "epoch": "e1", "revision": params["snapshot"]["revision"],
+            "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
             "listener": {"bridge_address": "10.253.0.1", "certificate": "CERT"},
+            "runtime": {
+                "boot_id": "00000000-0000-4000-8000-000000000001",
+                "epoch": params["snapshot"]["epoch"],
+                "applied_revision": params["snapshot"]["revision"],
+                "report_sequence": 10,
+                "state": "serving",
+                "reported_at": Utc::now().to_rfc3339(),
+            },
         }),
-        action::WEBSOCKET_APP_ROTATE => json!({"revision": params["snapshot"]["revision"]}),
+        action::WEBSOCKET_APP_ROTATE => json!({
+            "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
+            "runtime": {
+                "boot_id": "00000000-0000-4000-8000-000000000001",
+                "epoch": params["snapshot"]["epoch"],
+                "applied_revision": params["snapshot"]["revision"],
+                "report_sequence": 10,
+                "state": "serving",
+                "reported_at": Utc::now().to_rfc3339(),
+            },
+        }),
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             json!({"environment": {"status": "changed"}, "access": {"changed": true}})
         }
@@ -259,7 +277,7 @@ async fn fleet(agent: &Agent) -> i64 {
     let registry = wdb::version().await.unwrap();
     wdb::record_node(&wdb::NodeRecord {
         node: "n".into(),
-        epoch: registry.epoch,
+        epoch: registry.epoch.clone(),
         revision: registry.revision,
         address: "10.0.0.7".into(),
         bridge_address: Some("10.253.0.1".into()),
@@ -268,6 +286,9 @@ async fn fleet(agent: &Agent) -> i64 {
     })
     .await
     .unwrap();
+    wdb::test_runtime("n", &registry.epoch, registry.revision, now)
+        .await
+        .unwrap();
     crate::api::instances::tests::instance_on("n", "shop", "laravel-app", idb::status::ACTIVE).await
 }
 

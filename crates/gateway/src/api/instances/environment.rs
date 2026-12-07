@@ -161,6 +161,12 @@ async fn sync(
         return production_sync(&state, &i).await;
     }
     let (i, _) = settled_instance(&id).await?;
+    if i.power != idb::power::AWAKE {
+        return Err(ApiError::conflict(
+            "process.target_inactive",
+            format!("instance {} is asleep; env:sync does not wake it", i.id),
+        ));
+    }
     if i.environment.is_empty() {
         return Err(ApiError::conflict(
             "env.configuration_missing",

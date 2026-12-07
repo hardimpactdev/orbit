@@ -234,6 +234,14 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 // Automatic deployment of production Instances, every minute at second 30.
                 operations::auto_deploy::run(deploys).await;
             });
+            let ws_runtimes = (*state).clone();
+            laravel::task::spawn(async move {
+                // Without Reverb runtime reports websocket admission and immediate catch-up cannot work; systemd restarts it.
+                if let Err(err) = crate::websocket_runtimes::run(ws_runtimes).await {
+                    tracing::error!(%err, "websocket runtime listener ended");
+                }
+                std::process::exit(1);
+            });
             // Websocket nodes that missed a registry change take it once they are online.
             laravel::task::spawn(crate::api::websockets::catch_up((*state).clone()));
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");

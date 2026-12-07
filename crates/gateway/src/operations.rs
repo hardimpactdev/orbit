@@ -109,7 +109,7 @@ pub fn action_timeout(kind: &str) -> Duration {
             ATTACH_ACTION_TIMEOUT
         }
         action::DATABASE_SERVER_CREATE => DATABASE_SERVER_ACTION_TIMEOUT,
-        action::WEBSOCKET_REGISTRY_APPLY => REGISTRY_ACTION_TIMEOUT,
+        action::WEBSOCKET_REGISTRY_APPLY | action::WEBSOCKET_APP_ROTATE => REGISTRY_ACTION_TIMEOUT,
         _ => ACTION_TIMEOUT,
     }
 }

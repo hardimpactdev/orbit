@@ -337,14 +337,36 @@ pub fn registry_apply(ctx: &Context, params: &Value) -> Result<Value, String> {
         }
     })?;
     let listener = converge_listener(ctx, &listener)?;
-    Ok(json!({
+    let mut out = json!({
         "epoch": snapshot["epoch"],
         "revision": snapshot["revision"],
         "app_id": check.app_id,
         "served": present,
         "status": status,
         "listener": listener,
-    }))
+    });
+    attach_confirmed_runtime(&ctx.roles, snapshot, &mut out);
+    Ok(out)
+}
+
+/// Attaches the node's confirmed Reverb runtime report (without boot history) when Reverb already
+/// reports serving `snapshot`'s epoch and revision.
+fn attach_confirmed_runtime(s: &super::roles::Settings, snapshot: &Value, out: &mut Value) {
+    let Some(epoch) = snapshot["epoch"].as_str() else {
+        return;
+    };
+    let Some(revision) = snapshot["revision"].as_i64() else {
+        return;
+    };
+    let runtime = crate::observer::websocket_runtime::load(s);
+    if runtime.confirms(epoch, revision, chrono::Utc::now())
+        && let Ok(mut value) = serde_json::to_value(&runtime)
+    {
+        if let Some(map) = value.as_object_mut() {
+            map.remove("boots");
+        }
+        out["runtime"] = value;
+    }
 }
 
 /// The registry without an app check: done once Reverb reports the snapshot's epoch at its revision or later.
@@ -363,12 +385,14 @@ fn confirm_revision(ctx: &Context, snapshot: &Value, listener: &Listener) -> Res
         })
     })?;
     let listener = converge_listener(ctx, listener)?;
-    Ok(json!({
+    let mut out = json!({
         "epoch": snapshot["epoch"],
         "revision": snapshot["revision"],
         "confirmed": true,
         "listener": listener,
-    }))
+    });
+    attach_confirmed_runtime(&ctx.roles, snapshot, &mut out);
+    Ok(out)
 }
 
 /// Whether the snapshot lists the app with the check's key and secret.
@@ -429,13 +453,16 @@ pub fn app_rotate(ctx: &Context, params: &Value) -> Result<Value, String> {
             ))
         }
     })?;
-    Ok(json!({
+    let mut out = json!({
+        "epoch": snapshot["epoch"],
         "revision": snapshot["revision"],
         "app_id": check.app_id,
         "rotated": true,
         "new_secret_status": statuses.0,
         "previous_secret_status": statuses.1,
-    }))
+    });
+    attach_confirmed_runtime(&ctx.roles, snapshot, &mut out);
+    Ok(out)
 }
 
 /// `websocket.runtime_read`: the runtime state the node keeps from Reverb's boots and reports.

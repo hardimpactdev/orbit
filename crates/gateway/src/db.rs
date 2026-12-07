@@ -356,6 +356,9 @@ pub async fn delete_role(node: &str, role: &str) -> Result<()> {
         .bind(role)
         .delete()
         .await?;
+    if role == "websocket" {
+        websockets::delete_node_records(node).await?;
+    }
     Ok(())
 }
 

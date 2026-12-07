@@ -71,16 +71,39 @@ pub fn routes(route: &mut Router) {
     route.post("/websocket-sync", sync);
 }
 
-/// The registry's epoch and revision, the revision each websocket node applied, and the nodes that still owe the
-/// current revision.
+/// The registry's epoch and revision, the revision each websocket node applied, each node's
+/// Reverb runtime report, and the nodes that still owe the current revision.
 async fn registry() -> ApiResult {
     let version = wdb::version().await?;
     let nodes = wdb::node_records().await?;
     let pending = wdb::owing().await?;
+    let now = Utc::now();
+    let runtimes: Vec<Value> = wdb::runtime_records()
+        .await?
+        .into_iter()
+        .map(|rt| {
+            let fresh = rt.is_fresh(now);
+            let serving = rt.is_serving(now);
+            json!({
+                "node": rt.node,
+                "boot_id": rt.boot_id,
+                "epoch": rt.epoch,
+                "applied_revision": rt.applied_revision,
+                "report_sequence": rt.report_sequence,
+                "state": rt.state,
+                "error": rt.error,
+                "app_count": rt.app_count,
+                "reported_at": rt.reported_at,
+                "fresh": fresh,
+                "serving": serving,
+            })
+        })
+        .collect();
     Ok(data(json!({
         "epoch": version.epoch,
         "revision": version.revision,
         "nodes": nodes,
+        "runtimes": runtimes,
         "pending": pending,
     })))
 }
@@ -127,8 +150,11 @@ impl Targets {
     }
 }
 
-/// Every node with an active websocket role, online or not. Refused with `websocket.runtime_unavailable` when none is
-/// online.
+/// Every node with an active websocket role, split into those whose agent is online AND whose
+/// Reverb runtime reported serving within [`wdb::RUNTIME_FRESH_SECONDS`] (15 s), and the rest
+/// (`offline`, which still owe the change). Refused with 409 `websocket.runtime_unavailable`
+/// (`details.reason = "no_runtime"`) before anything is stored when no serving Reverb runtime is
+/// reporting (ported from Orbit's `websocket_admission::runtime_serves`).
 async fn targets() -> ApiResult<Targets> {
     let now = Utc::now();
     let mut online = Vec::new();
@@ -137,7 +163,10 @@ async fn targets() -> ApiResult<Targets> {
         let Some(n) = db::get_node(&name).await? else {
             continue;
         };
-        if is_online(n.last_seen, now) {
+        let serving = wdb::runtime_for(&name)
+            .await?
+            .is_some_and(|rt| rt.is_serving(now));
+        if is_online(n.last_seen, now) && serving {
             online.push(Runtime {
                 node: n.name.clone(),
                 address: private_address(&n)?,
@@ -149,10 +178,31 @@ async fn targets() -> ApiResult<Targets> {
     if online.is_empty() {
         return Err(ApiError::conflict(
             "websocket.runtime_unavailable",
-            "no online node has an active websocket role",
-        ));
+            "No Reverb process serves the registry. Nothing was stored; repeat when Reverb runs.",
+        )
+        .with_details(json!({"reason": "no_runtime"})));
     }
     Ok(Targets { online, offline })
+}
+
+/// Records the verified Reverb `runtime` object returned by `websocket.registry_apply` or
+/// `websocket.app_rotate`, when present.
+async fn record_runtime_from_output(node: &str, out: &Value) -> Result<(), String> {
+    let Some(rt_value) = out.get("runtime").filter(|v| v.is_object()) else {
+        return Ok(());
+    };
+    let Ok(mut incoming) =
+        serde_json::from_value::<crate::websocket_runtimes::IncomingReport>(rt_value.clone())
+    else {
+        return Ok(());
+    };
+    if incoming.reported_at.is_none() && incoming.state.as_deref() == Some("serving") {
+        incoming.reported_at = Some(Utc::now().to_rfc3339());
+    }
+    crate::websocket_runtimes::record_incoming(node, incoming, Utc::now())
+        .await
+        .map_err(db_err)?;
+    Ok(())
 }
 
 fn internal(err: std::io::Error) -> ApiError {
@@ -416,6 +466,7 @@ async fn rotate_job(
                     record.applied_at = Utc::now();
                     wdb::record_node(&record).await.map_err(db_err)?;
                 }
+                record_runtime_from_output(&runtime.node, &out).await?;
                 rotated.push(json!({"node": runtime.node, "result": out}));
             }
             Err(e) => failed.push((runtime.node.clone(), e)),
@@ -430,7 +481,13 @@ async fn rotate_job(
     let mut instances = Vec::new();
     for (id, out) in rolled {
         match out {
-            Ok(out) => instances.push(json!({"instance_id": id, "changed": out["changed"]})),
+            Ok(out) => {
+                if out["status"] == "skipped" {
+                    instances.push(out);
+                } else {
+                    instances.push(json!({"instance_id": id, "changed": out["changed"]}));
+                }
+            }
             Err(e) => {
                 instances.push(json!({"instance_id": id, "error": e}));
                 failed.push((format!("instance {id}"), e));
@@ -444,10 +501,11 @@ async fn rotate_job(
     )
 }
 
-/// Orbit's `instance_rollout` after a rotation: each Instance that attaches `app` gets the app's keys (with the new
-/// secret, already stored) written into `.env` and its running units restarted, through the same node action as
-/// `instance:websocket:add` (`instance.connection_environment`), all at once. Answers each Instance's outcome; one
-/// that failed keeps the stored keys, which its next environment sync writes.
+/// Orbit's `instance_rollout` after a rotation: each running attached Instance gets the app's keys
+/// (with the new secret, already stored) written into `.env` and its running units restarted,
+/// through the same node action as `instance:websocket:add` (`instance.connection_environment`),
+/// all at once. An asleep, inactive, or offline development Instance is recorded as skipped without
+/// blocking revocation; its next `env:sync` writes the stored keys once awake/online.
 async fn rollout(state: &AppState, app: &App) -> Result<Vec<(i64, JobResult)>, String> {
     let ids = wdb::attached_instance_ids(app.id).await.map_err(db_err)?;
     let values = crate::operations::attach::reverb_values(app, &state.domain_suffix);
@@ -468,6 +526,27 @@ async fn rollout_one(
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {id} was removed"))?;
+    if !i.is_production() {
+        if i.status != db::instances::status::ACTIVE {
+            return Ok(json!({
+                "instance_id": id, "status": "skipped", "changed": false, "reason": "not_active",
+            }));
+        }
+        if i.power != db::instances::power::AWAKE {
+            return Ok(json!({
+                "instance_id": id, "status": "skipped", "changed": false, "reason": "asleep",
+            }));
+        }
+        let online = db::get_node(&i.node)
+            .await
+            .map_err(db_err)?
+            .is_some_and(|n| is_online(n.last_seen, Utc::now()));
+        if !online {
+            return Ok(json!({
+                "instance_id": id, "status": "skipped", "changed": false, "reason": "node_offline",
+            }));
+        }
+    }
     let application = crate::operations::instances::application_of(id)
         .await
         .map_err(db_err)?
@@ -681,9 +760,13 @@ async fn apply(
     let mut applied = Vec::new();
     let mut failed = Vec::new();
     for (runtime, out) in nodes.iter().zip(outs) {
+        let raw = out.as_ref().ok().cloned();
         match node_outcome(runtime, out) {
             Ok(record) => {
                 wdb::record_node(&record).await.map_err(db_err)?;
+                if let Some(raw) = &raw {
+                    record_runtime_from_output(&runtime.node, raw).await?;
+                }
                 applied.push(json!({"node": record.node, "revision": record.revision,
                     "addresses": [record.address, record.bridge_address]}));
             }
@@ -736,23 +819,44 @@ mod tests {
     use crate::api::tests::{TestState, call, finished, state};
 
     async fn runtime() {
-        db::insert_node("ws", "10.0.0.7", &["websocket".into()], Utc::now())
+        let now = Utc::now();
+        db::insert_node("ws", "10.0.0.7", &["websocket".into()], now)
             .await
             .unwrap();
-        db::set_role("ws", "websocket", "active", Utc::now())
+        db::set_role("ws", "websocket", "active", now)
             .await
             .unwrap();
-        db::test_heartbeat("ws", Utc::now()).await.unwrap();
+        db::test_heartbeat("ws", now).await.unwrap();
+        let v = wdb::version().await.unwrap();
+        wdb::test_runtime("ws", &v.epoch, v.revision, now)
+            .await
+            .unwrap();
     }
 
-    /// The registry answer of a websocket agent: the revision it was sent, and its listener.
+    /// The registry answer of a websocket agent: the revision it was sent, its listener and its
+    /// confirmed Reverb runtime report.
     fn registry_answer(kind: &str, params: &Value) -> Result<Value, String> {
+        let rt = || {
+            json!({
+                "boot_id": "00000000-0000-4000-8000-000000000001",
+                "epoch": params["snapshot"]["epoch"],
+                "applied_revision": params["snapshot"]["revision"],
+                "report_sequence": params["snapshot"]["revision"].as_i64().unwrap_or(1) + 10,
+                "state": "serving",
+                "reported_at": Utc::now().to_rfc3339(),
+            })
+        };
         match kind {
             action::WEBSOCKET_REGISTRY_APPLY => Ok(json!({
                 "epoch": params["snapshot"]["epoch"], "revision": params["snapshot"]["revision"],
                 "listener": {"bridge_address": null, "certificate": "PEM"},
+                "runtime": rt(),
             })),
-            action::WEBSOCKET_APP_ROTATE => Ok(json!({"revision": params["snapshot"]["revision"]})),
+            action::WEBSOCKET_APP_ROTATE => Ok(json!({
+                "epoch": params["snapshot"]["epoch"],
+                "revision": params["snapshot"]["revision"],
+                "runtime": rt(),
+            })),
             action::INSTANCE_CONNECTION_ENVIRONMENT => {
                 Ok(json!({"environment": {"status": "changed"}, "access": {"changed": false}}))
             }
@@ -799,7 +903,12 @@ mod tests {
             .await
             .unwrap();
         if online {
-            db::test_heartbeat(name, Utc::now()).await.unwrap();
+            let now = Utc::now();
+            db::test_heartbeat(name, now).await.unwrap();
+            let v = wdb::version().await.unwrap();
+            wdb::test_runtime(name, &v.epoch, v.revision, now)
+                .await
+                .unwrap();
         }
     }
 
@@ -1277,5 +1386,224 @@ mod tests {
             wdb::get("gateway").await.unwrap().unwrap().secret.as_str(),
             "old-secret"
         );
+    }
+
+    /// Finding 3: rotate, create, destroy and sync refuse with 409 `websocket.runtime_unavailable`
+    /// (`reason: no_runtime`) BEFORE mutating any app, revision or Instance environment when agent
+    /// heartbeats are online but Reverb has no fresh serving runtime report.
+    #[laravel::test(app = crate::app::testing)]
+    async fn mutations_refuse_when_reverb_is_not_serving_before_changing_anything(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("ws", "10.0.0.7", &["websocket".into()], now)
+            .await
+            .unwrap();
+        db::set_role("ws", "websocket", "active", now)
+            .await
+            .unwrap();
+        // Agent heartbeat is online, but Reverb has reported nothing.
+        db::test_heartbeat("ws", now).await.unwrap();
+        wdb::create("chat", "chat-id", "chat-key", "old-secret", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let chat = wdb::get("chat").await.unwrap().unwrap();
+        let attached = crate::api::instances::tests::instance_on(
+            "ws",
+            "shop",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        wdb::set_target(attached, chat.id, now).await.unwrap();
+        let mut env = db::instances::get(attached)
+            .await
+            .unwrap()
+            .unwrap()
+            .environment;
+        env.extend(crate::operations::attach::reverb_values(&chat, "orbit"));
+        db::instances::set_environment(attached, &env, now)
+            .await
+            .unwrap();
+        let rev_before = wdb::version().await.unwrap().revision;
+
+        for (method, uri, body) in [
+            (Method::POST, "/api/v1/websocket-apps/chat/rotate", None),
+            (
+                Method::POST,
+                "/api/v1/websocket-apps",
+                Some(json!({"name": "news"})),
+            ),
+            (Method::POST, "/api/v1/websocket-sync", None),
+        ] {
+            let (status, res) = call(&s, method, uri, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {res}");
+            assert_eq!(res["error"]["code"], "websocket.runtime_unavailable");
+            assert_eq!(res["error"]["details"]["reason"], "no_runtime");
+        }
+
+        // A stale Reverb report (> 15 s) is also refused.
+        wdb::record_runtime(&wdb::RuntimeRecord {
+            node: "ws".into(),
+            boot_id: Some("boot-1".into()),
+            epoch: Some(wdb::version().await.unwrap().epoch),
+            applied_revision: Some(rev_before),
+            report_sequence: 1,
+            state: Some("serving".into()),
+            error: None,
+            app_count: Some(1),
+            reported_at: Some(now - chrono::TimeDelta::seconds(wdb::RUNTIME_FRESH_SECONDS + 5)),
+        })
+        .await
+        .unwrap();
+        let (status, res) =
+            call(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "websocket.runtime_unavailable");
+
+        // Nothing changed in the database.
+        let after = wdb::get("chat").await.unwrap().unwrap();
+        assert_eq!(after.secret.as_str(), "old-secret");
+        assert_eq!(after.credential_generation, 1);
+        assert_eq!(wdb::version().await.unwrap().revision, rev_before);
+        assert_eq!(
+            db::instances::environment(attached).await.unwrap()["REVERB_APP_SECRET"],
+            "old-secret"
+        );
+    }
+
+    /// Finding 2 (rotate with an offline websocket node): rotate does NOT report `succeeded` while
+    /// one websocket node is offline (it fails `websocket.registry_pending` naming that node); once
+    /// the node comes back online and reports its older revision, catch-up pushes the rotated
+    /// registry and clears `pending`.
+    #[laravel::test(app = serving)]
+    async fn rotate_does_not_succeed_while_a_websocket_node_is_offline_until_it_catches_up(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        websocket_node(&s, "ws-a", "10.0.0.7", true).await;
+        websocket_node(&s, "ws-b", "10.0.0.8", true).await;
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            Some(json!({"name": "chat"})),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Take ws-b offline.
+        db::test_heartbeat("ws-b", Utc::now() - chrono::TimeDelta::minutes(10))
+            .await
+            .unwrap();
+        let done = run(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        let err = done["error"].as_str().unwrap_or_default();
+        assert!(
+            err.starts_with("websocket.registry_pending") && err.contains("ws-b"),
+            "{err}"
+        );
+        let (_, reg) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
+        assert_eq!(reg["data"]["pending"], json!(["ws-b"]));
+
+        // Bring ws-b back online and deliver its stale Reverb report: catch-up syncs ws-b at once.
+        let now = Utc::now();
+        db::test_heartbeat("ws-b", now).await.unwrap();
+        let v = wdb::version().await.unwrap();
+        crate::websocket_runtimes::handle_report(
+            &s,
+            "ws-b",
+            crate::websocket_runtimes::IncomingReport {
+                boot_id: Some("00000000-0000-4000-8000-000000000002".into()),
+                epoch: Some(v.epoch.clone()),
+                applied_revision: Some(v.revision - 1),
+                report_sequence: 1,
+                state: Some("serving".into()),
+                error: None,
+                app_count: Some(1),
+                reported_at: Some(now.to_rfc3339()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let syncs = db::list_operations(
+            &db::OperationFilter {
+                node: None,
+                kind: Some(kind::SYNC),
+                status: None,
+                before: None,
+            },
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(syncs.len(), 1);
+        let synced = finished(&s, &syncs[0].1.id.to_string()).await;
+        assert_eq!(synced["status"], "succeeded", "{synced}");
+        assert!(wdb::owing().await.unwrap().is_empty());
+        let (_, reg) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
+        assert_eq!(reg["data"]["pending"], json!([]));
+    }
+
+    /// Finding 1 (asleep dev Instance during rotate + env:sync refusal while asleep): rotate skips
+    /// an asleep attached dev Instance without failing revocation, while pushing the new secret to
+    /// running ones; `env:sync` refuses the asleep dev Instance with `process.target_inactive`.
+    #[laravel::test(app = serving)]
+    async fn rotate_skips_asleep_dev_instance_without_failing_and_sync_refuses_while_asleep(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        websocket_node(&s, "ws", "10.0.0.7", true).await;
+        let done = run(
+            &s,
+            Method::POST,
+            "/api/v1/websocket-apps",
+            Some(json!({"name": "chat"})),
+        )
+        .await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let awake = crate::api::instances::tests::instance_on(
+            "ws",
+            "shop",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        let asleep = crate::api::instances::tests::instance_on(
+            "ws",
+            "blog",
+            "laravel-app",
+            db::instances::status::ACTIVE,
+        )
+        .await;
+        db::instances::set_power(asleep, db::instances::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let chat = wdb::get("chat").await.unwrap().unwrap();
+        wdb::set_target(awake, chat.id, Utc::now()).await.unwrap();
+        wdb::set_target(asleep, chat.id, Utc::now()).await.unwrap();
+
+        let done = run(&s, Method::POST, "/api/v1/websocket-apps/chat/rotate", None).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            done["result"]["instance_rollout"],
+            json!([
+                {"instance_id": awake, "changed": true},
+                {"instance_id": asleep, "status": "skipped", "changed": false, "reason": "asleep"},
+            ])
+        );
+        // env:sync refuses while asleep without waking it.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{asleep}/environment/sync"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "process.target_inactive");
     }
 }
