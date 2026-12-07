@@ -48,5 +48,5 @@ Send at least one change. Unknown fields (including `name`) are rejected with `4
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `404` | `deploy_step.not_found` | No deploy step with this name exists on the Instance. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
-| `422` | `validation_failed` | No change was sent, a field is unknown or invalid, both `before` and `after` are set, a placement target is not in the target phase, or the 3,600-second total timeout is exceeded. |
+| `422` | `validation.failed` | `"The request data is invalid."` — no change was sent, a field is unknown or invalid, both `before` and `after` are set, a placement target is not in the target phase, or the 3,600-second total timeout is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

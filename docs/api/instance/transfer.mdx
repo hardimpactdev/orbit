@@ -20,7 +20,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 ## Behavior
 
-The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted`. Then:
+The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted` with `poll_after_seconds` starting at `2` seconds, growing by `1` second every `10` seconds after the first `10` seconds, capping at `15`, and becoming `null` once finished.
+
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.transfer` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
+
+Then:
 
 1. The source exports the container (it stops) into the Gateway's transfer store.
 2. The destination imports and starts it, and checks the export's size and SHA-256.
@@ -39,8 +43,9 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 <Accordion title="Changes from Orbit">
 - Replaced CLI downtime confirmation (`--force`) and WireGuard access grants with HTTP / MCP bearer token authentication and a `{node}` JSON body.
 - Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through the NATS JetStream object store (`<prefix>-transfers`): the container carries its checkout, `.env`, Processes, and installed dependencies.
-- Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders and NATS authentication are being built.
-- Destination rename (`--name`), `--sqlite-source-path`, `--idempotency-key`, pausing and re-registering Instance Schedules across transfer, and Route-node publication holds across concurrent Route writes are kept in the flow as not built yet.
+- Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
+- Accepts `Idempotency-Key` via HTTP header (`409 operation.idempotency_conflict` on mismatch) and answers `503 node.liveness_unknown` when the Gateway cannot judge source or destination node liveness.
+- Destination rename (`--name`), `--sqlite-source-path`, pausing and re-registering Instance Schedules across transfer, and Route-node publication holds across concurrent Route writes are kept in the flow as not built yet.
 </Accordion>
 
 ## Error codes
@@ -55,6 +60,9 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `instance.default_has_copies` | The Instance is a default that still has copies. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
-| `422` | `validation_failed` | The body is invalid or names an unknown node. |
+| `409` | `conn.port_unavailable` | The Instance runs a Conn Server and the destination node has no free Conn Server port. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.transfer` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, names an unknown node, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `503` | `node.liveness_unknown` | The Gateway cannot judge whether the source or destination node is online (for example, while NATS is unreachable or right after Gateway startup). |
 
 On the node, a transfer can fail with `instance.transfer_destination_exists`, `instance.transfer_archive_mismatch` or `instance.transfer_too_large` (more than 16 GiB).

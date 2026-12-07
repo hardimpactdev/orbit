@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate, check Instance, and validate<br/>bearer token · unique name · phase · budget
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
-  %%> - validates `name`, `command` (1 to 16 KiB, non-blank, no NUL), `phase`, `timeout_seconds` (`1` to `900`), mutually exclusive same-phase `before`/`after`, max 32 steps, max 3,600 s total (`422 validation_failed`)
+  %%> - validates `name`, `command` (1 to 16 KiB, non-blank, no NUL), `phase`, `timeout_seconds` (`1` to `900`), mutually exclusive same-phase `before`/`after`, max 32 steps, max 3,600 s total (`422 validation.failed`)
   alt allowed
     G->>D: Insert step in phase order<br/>instance_deploy_steps (encrypted command)
     %%> What it does:

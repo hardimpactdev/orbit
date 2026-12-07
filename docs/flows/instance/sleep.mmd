@@ -10,7 +10,7 @@ sequenceDiagram
   %% not built yet: task liveness guard and last read of T3 threads before sleep
   %% not built yet: quiesce container systemd schedule timers before sleep
   %% not built yet: production Instance live release container sleep
-  %% not built yet: signed orders and NATS authentication
+  %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -24,25 +24,25 @@ sequenceDiagram
   participant I as Target node<br/>Incus · cgroups · Caddy
   C->>GW: Request sleep<br/>POST /api/v1/instances/{instance}/sleep
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/sleep` with a bearer token
+  %%> - `POST /api/v1/instances/{instance}/sleep` with a bearer token and optional `Idempotency-Key` header
   %%> Not built yet:
   %%> - automatic idle sweep and Conn callers
   GW->>DB: Check access and state<br/>active · no lifecycle Operation
   %%> Guards:
-  %%> - bearer token (`401 unauthorized`), Instance exists (`404 not_found`)
+  %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
   %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   %%> Not built yet:
   %%> - task liveness guard and last read of T3 threads before sleep
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
     GW->>DB: Record Operation<br/>instance.sleep
-    GW-->>C: 202 Accepted<br/>Operation handle
+    GW-->>C: 202 Accepted<br/>Operation handle · poll_after_seconds
     %% not built yet: quiesce container systemd schedule timers before sleep
     opt Container schedules (not built yet)
       GW->>A: Quiesce container timers
     end
-    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders
+    GW->>A: Publish instance.sleep order<br/>orbit.agent.{node}.orders · <op>.instance.sleep.0
     A->>I: Lock target · check wake route<br/>marker · freeze or stop · reclaim memory
     %%> What it does:
     %%> - checks Caddy's loaded configuration for the wake handler (`instance.sleep_route_unready` if missing)
@@ -50,21 +50,21 @@ sequenceDiagram
     I-->>A: Report state and counters
     A-->>GW: Journal and send receipt<br/>orbit.agent.{node}.receipts
     opt instance.sleep_route_unready
-      GW->>A: route.caddy_converge<br/>render every Route of the node with wake
+      GW->>A: route.caddy_converge<br/><op>.route.caddy-converge.0 · render Routes with wake
       A-->>GW: Receipt
-      GW->>A: Retry instance.sleep order once
+      GW->>A: Retry instance.sleep order once<br/><op>.instance.sleep.1
       A-->>GW: Receipt
     end
     alt slept
       GW->>DB: Record power: asleep<br/>Operation succeeded
     else instance.container_sleep_incomplete
-      GW->>A: instance.wake order<br/>do not leave container unavailable
+      GW->>A: instance.wake order<br/><op>.instance.wake.0 · do not leave unavailable
       A-->>GW: Receipt
       GW->>DB: Operation failed<br/>power stays awake
     else other failure or offline
       GW->>DB: Operation failed<br/>power stays awake
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

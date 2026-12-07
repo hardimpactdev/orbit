@@ -5,8 +5,8 @@ sequenceDiagram
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
   %% deviation: NATS JetStream orders (route.caddy_converge, instance.destroy) and journaled receipts replace Swamp, Ansible, and ssh steps
   %% deviation: covers both development (teardown steps + container/ACL/mirror/sleep cleanup) and production (flavor=production release containers + shared volume + release dir) in one chart
-  %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy and instance.default_has_copies
-  %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
+  %% deviation: failed destroy marks Instance failed for retry; admission uses operation.target_busy, instance.default_has_copies, and Idempotency-Key safe retries
+  %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
   %% not built yet: owned database drops, inner volumes, and CI runner holds on destroy
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -21,14 +21,14 @@ sequenceDiagram
   participant A as Node agent<br/>orbit-agent · Incus
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token and numeric Instance `id` (no request body)
+  %%> - `DELETE /api/v1/instances/{instance}` with a bearer token, optional `Idempotency-Key` header, and numeric Instance `id` (no request body)
     Note over G: Authenticate and check guards<br/>bearer token · busy · copies
     %%> Requirements:
-    %%> - valid bearer token (`401 unauthorized`)
+    %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
     %%> - Instance exists (`404 not_found`), is not `creating`, `destroying`, or held by a running lifecycle/attach Operation (`409 operation.target_busy`)
     %%> - a `default` Instance cannot be destroyed while copied Instances remain (`409 instance.default_has_copies`)
     opt Not built yet (Orbit destroy admission and cleanup)
-      %% not built yet: --force guard, Conn unsaved-work acknowledgement and idempotency key, and cancelling/waiting behind a running create
+      %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
       %% not built yet: owned database drops, inner volumes, and CI runner holds on destroy
       Note over G,A: --force · Conn unsaved-work · owned DB drops · CI holds<br/>not built yet
     end
@@ -39,12 +39,12 @@ sequenceDiagram
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.destroy` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.destroy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     opt Instance has Routes
       G->>D: Mark Routes removing
       G->>N: Publish route.caddy_converge order<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - confirms the node is online and withdraws the Instance's Routes from the node's web server before removing the container
+      %%> - confirms the node is online and withdraws the Instance's Routes (`<op>.route.caddy-converge.0`) from the node's web server before removing the container
       N->>A: Converge web server sites
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
@@ -52,7 +52,7 @@ sequenceDiagram
     end
     G->>N: Publish instance.destroy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes a sealed `instance.destroy` order on NATS JetStream (30 min timeout)
+    %%> - confirms the node is online and publishes a sealed `instance.destroy` order (`<op>.instance.destroy.0`) on NATS JetStream (30 min timeout)
     %%> - sends teardown steps for a development Instance, or `flavor: "production"` for a production Instance
     N->>A: Deliver order<br/>journal check first
     alt development Instance
@@ -81,12 +81,12 @@ sequenceDiagram
       %%> Result:
       %%> - sets Instance `status` to `failed` so the destroy can be retried, and marks `instance.destroy` as `failed`
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, `409 instance.default_has_copies`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:setup-step:update
   %% kind: instance.setup_step.update
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
-  %% deviation: adds inputs field and aligns rebalance ([{name, timeout_seconds}]) and error codes (404 setup_step.not_found, 422 setup_step.update_required, 422 validation_failed) without PHP/Rust proxy contrast
+  %% deviation: adds inputs field and aligns rebalance ([{name, timeout_seconds}]) and error codes (404 setup_step.not_found, 422 validation.failed) without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -18,14 +18,14 @@ sequenceDiagram
   Note over G: Authenticate and validate fields<br/>bearer token · non-empty · fields
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - requires at least one change (`422 setup_step.update_required`) and validates `command`, `timeout_seconds`, `inputs`, and JSON shape (`422 validation_failed`)
+  %%> - requires at least one change and validates `command`, `timeout_seconds`, `inputs`, and JSON shape (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_setup_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and locates the named step (`404 setup_step.not_found`) in one transaction
   D-->>G: Project and step list
   Note over G: Update, move, rebalance, check budget<br/>max 32 steps · max 540 s total
   %%> Checks:
-  %%> - applies field edits, moves the step if `before` or `after` is given, applies `rebalance` timeouts, and enforces the 540-second budget (`422 validation_failed`)
+  %%> - applies field edits, moves the step if `before` or `after` is given, applies `rebalance` timeouts, and enforces the 540-second budget (`422 validation.failed`)
   alt valid
     G->>D: Write the record<br/>project_setup_steps
     %%> What it does:
@@ -39,5 +39,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` or `setup_step.not_found`, `422 setup_step.update_required` or `validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found` or `setup_step.not_found`, `422 validation.failed`, or `500 internal`
   end

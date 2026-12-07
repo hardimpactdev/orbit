@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:setup-step:create
   %% kind: instance.setup_step.create
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
-  %% deviation: adds inputs field, aligns rebalance ([{name, timeout_seconds}]), returns 200 OK, and uses 422 validation_failed without PHP/Rust proxy contrast
+  %% deviation: adds inputs field, aligns rebalance ([{name, timeout_seconds}]), returns 200 OK, and uses 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -18,14 +18,14 @@ sequenceDiagram
   Note over G: Authenticate and validate fields<br/>bearer token · name · command · timeout · inputs
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - rejects unknown JSON fields, invalid `name`, `command`, `timeout_seconds`, or `inputs` (`422 validation_failed`)
+  %%> - rejects unknown JSON fields, invalid `name`, `command`, `timeout_seconds`, or `inputs` (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_setup_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found` if absent) and reads the existing ordered step list in one transaction
   D-->>G: Project and step list
   Note over G: Place step, rebalance, check budget<br/>max 32 steps · max 540 s total
   %%> Checks:
-  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step, valid `rebalance` targets, at most 32 steps, and total timeout within 540 s (or not raising an existing larger total) (`422 validation_failed`)
+  %%> - enforces unique `name`, mutually exclusive `before`/`after` naming an existing step, valid `rebalance` targets, at most 32 steps, and total timeout within 540 s (or not raising an existing larger total) (`422 validation.failed`)
   alt valid
     G->>D: Write the record<br/>project_setup_steps
     %%> What it does:
@@ -39,5 +39,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `422 validation.failed`, or `500 internal`
   end

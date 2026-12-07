@@ -18,7 +18,7 @@ sequenceDiagram
   Note over G: Authenticate, check Instance, and validate<br/>bearer token · step exists · phase · budget
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`), numeric Instance ID (`404 not_found`), production Instance `creating` or `active` with branch (`409 deployment_config.unavailable`)
-  %%> - requires at least one change and valid fields/same-phase placement/3,600 s total timeout (`422 validation_failed`); missing step returns `404 deploy_step.not_found`
+  %%> - requires at least one change and valid fields/same-phase placement/3,600 s total timeout (`422 validation.failed`); missing step returns `404 deploy_step.not_found`
   alt allowed
     G->>D: Update and reorder step<br/>instance_deploy_steps
     %%> What it does:

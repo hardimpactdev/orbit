@@ -8,18 +8,19 @@ description: "Remove a development or production Instance along with its contain
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.destroy` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Request body**: None.
 - **Execution**:
-  1. Checks that the numeric Instance ID exists, that the Instance is not `creating`, `destroying`, or held by a running lifecycle or attachment Operation, and that a `default` Instance has no remaining copied Instances (`409` `instance.default_has_copies`).
+  1. Checks that the numeric Instance ID exists, that the Instance is not `creating`, `destroying`, or held by a running lifecycle or attachment Operation (`409 operation.target_busy`), and that a `default` Instance has no remaining copied Instances (`409` `instance.default_has_copies`).
   2. Marks the Instance `destroying`, starts an `instance.destroy` Operation, and returns HTTP `202 Accepted`.
-  3. If the Instance has Routes, withdraws them from the node's web server via `route.caddy_converge` on NATS JetStream (`orbit.agent.{node}.orders`) and deletes the Route records before touching any container.
-  4. Publishes a sealed `instance.destroy` order on NATS JetStream (`orbit.agent.{node}.orders`).
+  3. If the Instance has Routes, withdraws them from the node's web server via `route.caddy_converge` (order ID `<operation>.route.caddy-converge.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and deletes the Route records before touching any container.
+  4. Publishes a sealed `instance.destroy` order (order ID `<operation>.instance.destroy.0`) on NATS JetStream (`orbit.agent.{node}.orders`).
      - **Development Instance**: sends the Project's [teardown steps](/concepts/projects-and-instances#teardown-steps). On the node, `orbit-agent` runs the teardown steps in order as `agent` in `/srv/workspace` (starting a stopped container; an Instance whose workspace was never checked out runs none). A failed step stops the removal with `instance.teardown_step_failed`, `instance.teardown_step_unavailable` (exit 127), or `command.deadline_exceeded` (exit 124). Then it force-deletes `instance-<id>` and its snapshots, removes its container network ACL, removes the bare Git mirror, and clears sleep state, asleep marker, and access logs.
      - **Production Instance**: sends `flavor: "production"` and runs no teardown steps. On the `app-prod` node, `orbit-agent` force-deletes `prepare-instance-<id>` and every `instance-<id>-<sha12>` release container in `orbit-releases`, deletes the Instance's own network ACL, deletes the custom volume `instance-<id>-shared` with its data, removes the bare mirror, and deletes `/var/lib/orbit/production/<id>/`.
      - Publishes a journaled receipt on `orbit.agent.{node}.receipts`.
   5. On success, deletes the Instance record from the Gateway database (cascading its Processes, Schedules, Conn Server environment record, stored `.env`, and database/WebSocket attachments) and marks `instance.destroy` `succeeded`. On failure, marks the Instance `failed` so the destroy can be called again.
-  6. `instance.destroy` resumes across Gateway stops using deterministic order IDs.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  6. `instance.destroy` resumes across Gateway stops using deterministic `<operation>.<kind>.<step>` order IDs.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -29,8 +30,8 @@ description: "Remove a development or production Instance along with its contain
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
 - Replaced Swamp, Ansible, and ssh removal steps with sealed JetStream orders (`route.caddy_converge` and `instance.destroy` on `orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - Added the production branch (`flavor: "production"`) removing preparation, live, and old release containers, the `instance-<id>-shared` custom volume, and `/var/lib/orbit/production/<id>/`, alongside development teardown steps and Conn environment record removal.
-- The `--force` guard, Conn unsaved-work acknowledgement and idempotency key, cancelling/waiting behind a running create, owned database drops, inner volumes, and CI runner holds are kept in the flow as not built yet.
-- Aligned admission guards (`instance.default_has_copies`, `operation.target_busy`) and failure state (`failed` for retry) with `orbit-gateway`.
+- The `--force` guard, Conn unsaved-work acknowledgement, cancelling/waiting behind a running create, owned database drops, inner volumes, and CI runner holds are kept in the flow as not built yet.
+- Aligned admission guards (`instance.default_has_copies`, `operation.target_busy`), `Idempotency-Key` safe retries, and failure state (`failed` for retry) with `orbit-gateway`.
 </Accordion>
 
 ## Error codes
@@ -41,4 +42,6 @@ description: "Remove a development or production Instance along with its contain
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `operation.target_busy` | The Instance is `creating`, `destroying`, or held by another running Operation. |
 | `409` | `instance.default_has_copies` | Destroy the Instances copied from this `default` Instance first. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.destroy` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -16,6 +16,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.clone` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 - **Path parameter**: Numeric candidate Instance ID (`{instance}`).
 - **Request body** (unknown fields are rejected with `422`):
 
@@ -29,13 +30,13 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 - **Execution**:
   1. Checks in one transaction that the numeric candidate is an `active` development Instance of a Project that serves web pages, that the target node exists and has an active `app-prod` role, that the Project has no production Instance on that node, and that `name` and `domain` are free.
   2. Records the Instance as `creating` (`kind: "production"`, linked to `candidate_instance_id`) with its Route reserved (`pending`), starts an `instance.clone` Operation, and returns HTTP `202 Accepted`.
-  3. Sends `instance.source_read` on NATS JetStream (`orbit.agent.{candidate_node}.orders`) to read the candidate's workspace: its branch, its `HEAD` commit, and whether the working tree is clean. Uncommitted changes, a detached `HEAD`, or an empty repository fail the clone. NATS authentication and sealed credentials for agent orders are being built.
-  4. Sends `instance.create` (`flavor: "production"`) on NATS JetStream (`orbit.agent.{node}.orders`) to the `app-prod` node. `orbit-agent` creates the empty custom filesystem volume `instance-<id>-shared` and writes `/var/lib/orbit/production/<id>/upstream.caddy` with `respond "Orbit Route unavailable" 503`.
-  5. Publishes the Route via `route.caddy_converge` so the Caddy site imports `upstream.caddy`, and marks the Route and Instance `active` with no release yet.
-  6. `instance.clone` resumes across Gateway stops using deterministic order IDs.
+  3. Sends a sealed `instance.source_read` order (order ID `<operation>.instance.source-read.0`) on NATS JetStream (`orbit.agent.{candidate_node}.orders`) to read the candidate's workspace: its branch, its `HEAD` commit, and whether the working tree is clean. Uncommitted changes, a detached `HEAD`, or an empty repository fail the clone.
+  4. Sends a sealed `instance.create` (`flavor: "production"`, order ID `<operation>.instance.create.0`) on NATS JetStream (`orbit.agent.{node}.orders`) to the `app-prod` node. `orbit-agent` creates the empty custom filesystem volume `instance-<id>-shared` and writes `/var/lib/orbit/production/<id>/upstream.caddy` with `respond "Orbit Route unavailable" 503`.
+  5. Publishes the Route via `route.caddy_converge` (order ID `<operation>.route.caddy-converge.0`) so the Caddy site imports `upstream.caddy`, and marks the Route and Instance `active` with no release yet.
+  6. `instance.clone` resumes across Gateway stops using deterministic `<operation>.<kind>.<step>` order IDs.
 - **Retry**: A failed clone leaves the Instance `failed` and withdraws its Route (marking it `failed` while keeping the domain reserved); destroy the Instance and clone again.
 - **Being built**: Copying a SQLite database during clone, copying Project schedules to production Instances, and standalone [`process:*`](/concepts/processes) operations on production Instances are being built.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`. The result reports `instance_id`, `candidate_instance_id`, `branch`, `commit`, `volume`, `route`, `phases` (`candidate`, `volume`, `route`), and `seconds`.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`. The result reports `instance_id`, `candidate_instance_id`, `branch`, `commit`, `volume`, `route`, `phases` (`candidate`, `volume`, `route`), and `seconds`.
 
 ## Flow
 
@@ -43,7 +44,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`), and accepted `domain` directly instead of `--preview-name` plus node TLD.
-- Replaced Swamp, Ansible, ssh, and CSR signing steps with NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`); NATS authentication and sealed credentials are being built.
+- Replaced Swamp, Ansible, ssh, and CSR signing steps with sealed NATS JetStream orders (`instance.source_read`, `instance.create` with `flavor: "production"`, and `route.caddy_converge`) and journaled receipts (`orbit.agent.{node}.receipts`).
 - `--branch`, `--sqlite-source-path`, and Schedule copies on clone are kept in the flow as not built yet.
 - On failure, marks the Instance `failed` and withdraws the Route (keeping its domain reserved until destroy) instead of reusing the reserved Instance record on retry (`instance.clone_retry_conflict`).
 </Accordion>
@@ -59,7 +60,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/jso
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |
 | `409` | `instance.exists` | The Project already has an Instance with this name. |
 | `409` | `route.domain_conflict` | Another Route already serves the domain. |
-| `422` | `validation_failed` | A field is missing, unknown, or malformed, or the target node does not exist. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.clone` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is missing, unknown, or malformed, the target node does not exist, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
 A clone that fails on a node reports `instance.clone_source_dirty`, `instance.clone_source_detached`, or `instance.clone_source_empty` (the candidate's workspace) in the Operation's `error`.

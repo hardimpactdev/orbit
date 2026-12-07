@@ -5,10 +5,11 @@ sequenceDiagram
   %% deviation: HTTP/MCP caller with {node} body replaces CLI downtime confirmation (--force) and WireGuard access grants
   %% deviation: Incus container export/import over NATS JetStream object store (<prefix>-transfers) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
-  %% not built yet: --name destination rename, --sqlite-source-path, and --idempotency-key on transfer
+  %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch) and answers 503 node.liveness_unknown when source or destination liveness cannot be judged
+  %% not built yet: --name destination rename and --sqlite-source-path on transfer
   %% not built yet: pause and re-register Instance Schedules across transfer
   %% not built yet: coordinate Route publication hold across concurrent Route writes on source and destination nodes
-  %% not built yet: signed orders and NATS authentication
+  %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -20,38 +21,39 @@ sequenceDiagram
   participant D as Destination node<br/>orbit-agent
   C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}` and a bearer token
+  %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, a bearer token, and optional `Idempotency-Key` header
   %%> Not built yet:
-  %%> - `--name`, `--sqlite-source-path`, and `--idempotency-key`
+  %%> - `--name` and `--sqlite-source-path`
   Note over GW: Preflight and admit<br/>both nodes online app-dev · distinct · settled
   %%> Requirements:
-  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
-  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), and no copies when it is a default (`409 instance.default_has_copies`)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
+  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`; `503 node.liveness_unknown` when liveness cannot be judged)
+  %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default (`409 instance.default_has_copies`), and a free Conn Server port on destination if Conn is attached (`409 conn.port_unavailable`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
   else admitted
     %% not built yet: pause Instance Schedules before transfer and hold Route-serving nodes
     opt Pause Schedules & hold Route nodes (not built yet)
       Note over GW: Pause Schedule triggers<br/>hold source and destination Route writes
     end
-    GW-->>C: 202 Accepted<br/>instance.transfer Operation
-    GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders
+    GW-->>C: 202 Accepted<br/>instance.transfer Operation · poll_after_seconds
+    GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
     %%> What it does:
     %%> - wakes if frozen, stops container (downtime starts), discards power plan and marker
     %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) to JetStream object store `<prefix>-transfers`
     S-->>GW: Receipt · sha256 · bytes
-    GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders
+    GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
     %%> What it does:
     %%> - reads object from `<prefix>-transfers`, verifies SHA-256 and byte length, imports and starts container
     D-->>GW: Receipt · container · address
-    GW->>D: instance.wake order<br/>wait up to 120 s until it serves
+    GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
     D-->>GW: Receipt · ready
     Note over GW: Move records<br/>Instance · Processes · Routes to destination
-    GW->>D: route.caddy_converge<br/>publish Routes on destination with wake
+    GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
     D-->>GW: Receipt
-    GW->>S: route.caddy_converge<br/>withdraw Routes on source
+    GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
     S-->>GW: Receipt
-    GW->>S: instance.destroy order<br/>retire old container
+    GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container
     S-->>GW: Receipt
     alt every step succeeded
       Note over GW: Operation succeeded
@@ -64,13 +66,13 @@ sequenceDiagram
       opt the import made a container
         GW->>D: instance.destroy order
       end
-      GW->>S: instance.transfer_restore order<br/>start source container
-      GW->>S: instance.wake order<br/>wait until source serves
+      GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · start source container
+      GW->>S: instance.wake order<br/><op>.instance.wake.1 · wait until source serves
       Note over GW: Operation failed<br/>Instance stays on source
     else only cleanup failed
       Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

@@ -8,7 +8,7 @@ sequenceDiagram
   %% not built yet: wait up to 30 s for T3 server environment endpoint (instance.t3_unready)
   %% not built yet: post-wake Conn session renewal (conn.environment_renew), held session renewals/revokes, and dated session extension
   %% not built yet: production Instance live release container wake
-  %% not built yet: signed orders and NATS authentication
+  %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -20,17 +20,17 @@ sequenceDiagram
   participant N as app-dev Node<br/>Instance container · Caddy
   C->>GW: instance:wake<br/>POST /api/v1/instances/{instance}/wake
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/wake` with a bearer token
+  %%> - `POST /api/v1/instances/{instance}/wake` with a bearer token and optional `Idempotency-Key` header
   %%> - a visitor hitting a sleeping Route uses `GET /api/v1/runtime-activations/app-instance/{instance}` instead
   Note over GW: Admit<br/>active · no lifecycle Operation
   %%> Guards:
-  %%> - bearer token (`401 unauthorized`), Instance exists (`404 not_found`)
+  %%> - bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch), Instance exists (`404 not_found`)
   %%> - Instance is `active` (`409 instance.lifecycle_conflict`) and no lifecycle Operation holds it (`409 instance.lifecycle_busy`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422
   else admitted
-    GW-->>C: 202 Accepted<br/>instance.wake Operation
-    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · web · 30 s
+    GW-->>C: 202 Accepted<br/>instance.wake Operation · poll_after_seconds
+    GW->>A: Publish instance.wake order<br/>orbit.agent.{node}.orders · <op>.instance.wake.0 · 30 s
     A->>N: Lock target · restore pages · unfreeze<br/>or boot if stopped · probe web · drop marker
     %%> What it does:
     %%> - validates boot id, cgroup and Incus incarnation against the recorded plan, restores pages through the restore pool, unfreezes, and closes swap limits
@@ -49,7 +49,7 @@ sequenceDiagram
       A-->>GW: Failed receipt<br/>marker stays
       Note over GW: Operation failed<br/>power stays asleep
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end

@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: instance.deployment_source.checks
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: returns {gate: null, checks: []} immediately when no merge_check is configured; otherwise reads check runs exclusively through the stored GitHub App (checks:read) and evaluates RequiredCheckState (passed, pending, missing, failed) for github-actions runs on that commit
-  %% deviation: validates commit query param (422 validation_failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
+  %% deviation: validates commit query param (422 validation.failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -21,7 +21,7 @@ sequenceDiagram
   %%> - MCP: `tools/call instance-deployment-source-checks`
   Note over G: Authenticate, validate, and check Instance<br/>bearer token · commit · production
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), valid `commit` (`422 validation_failed`), and numeric Instance ID (`404 not_found`)
+  %%> - valid bearer token (`401 unauthorized`), valid `commit` (`422 validation.failed`), and numeric Instance ID (`404 not_found`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500

@@ -18,7 +18,7 @@ sequenceDiagram
   %%> - body: `{"merge_check": "<check-run-name>" | null}` (unknown fields refused with `422`)
   Note over G: Authenticate, validate, and check gate<br/>bearer token · merge_check · GitHub App
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`) and `merge_check` (1 to 255 trimmed non-control chars, or `null`) (`422 validation_failed`)
+  %%> - valid bearer token (`401 unauthorized`) and `merge_check` (1 to 255 trimmed non-control chars, or `null`) (`422 validation.failed`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   %%> - when `merge_check` is non-null, Project uses `github_app` on `github.com/` (`409 instance.auto_deploy_gate_unreadable`)
   alt allowed

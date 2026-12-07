@@ -18,13 +18,13 @@ sequenceDiagram
   %% not built yet: exact Route domain selector for {instance} path parameter — built handler takes numeric Instance ID only
   C->>G: Detach a database connection<br/>DELETE /api/v1/instances/{instance}/database-connections/{database}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}` with a bearer token and optional `prefix` (default `DB`)
+  %%> - `DELETE /api/v1/instances/{instance}/database-connections/{database}` with a bearer token, optional `Idempotency-Key` header, and optional `prefix` (default `DB`)
   %%> - being built: exact Route domain selector and MCP tool `instance-database-remove`
-  %% deviation: bearer token check (401 unauthorized) and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
+  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), 503 node.liveness_unknown, and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`) and valid `prefix` / JSON body (`422 validation_failed`)
-  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)
+  %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
   %%> - database exists (`404 not_found`) and is attached to this Instance under `prefix` (`404 database.attachment_missing`)
   alt allowed
     %% deviation: asynchronous instance.database_remove Operation (202 Accepted) over NATS JetStream replaces synchronous Gateway-only record write — removes Orbit-written .env lines by SHA-256 fingerprint and updates the container network ACL immediately before deleting the record
@@ -33,7 +33,7 @@ sequenceDiagram
     %%> - records `instance.database_remove` as `running`; keeps the attachment until the node answers
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
+    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
     %%> What it does:
     %%> - sends SHA-256 fingerprints of the Orbit-written `<PREFIX>_*` lines (never secret values) and the remaining attachment access list as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
     N->>A: Deliver order<br/>journal check first
@@ -67,12 +67,12 @@ sequenceDiagram
       %%> Result:
       %%> - leaves the attachment recorded and marks `instance.database_remove` `failed`
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` or `database.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, or `websocket.runtime_unavailable`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found` or `database.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, `websocket.registry_pending`, or `operation.idempotency_conflict`, `422 validation.failed`, `503 node.liveness_unknown`, or `500 internal`
   end

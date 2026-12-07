@@ -22,11 +22,11 @@ sequenceDiagram
   participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Create an Instance<br/>POST /api/v1/instances
   %%> Request:
-  %%> - `POST /api/v1/instances` with a bearer token
+  %%> - `POST /api/v1/instances` with a bearer token and optional `Idempotency-Key` header
   %%> - body: `project`, `node`, `name` (a name matching the Project's `default_branch` resolves to `default`), optional `branch`, `root`, and `domain`
   Note over G: Validate, reserve Instance and Route<br/>bearer token · guards · .env
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
   %%> - Project exists (`422`), holds a repository (`409 project.repository_required`), target node exists (`422`) with active `app-dev` role (`409 instance.host_unavailable`), and name is free (`409 instance.exists`)
   %%> - for a copy: Project has an active seeded `default` on the same node (`409 instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`) with no running deploy
   %%> - every `development` Project process uses `systemd` (`409 process.target_unsupported`); `domain` requires a web-serving Project (`422`) and an unused Route domain (`409 route.domain_conflict`)
@@ -37,11 +37,11 @@ sequenceDiagram
     D-->>G: Instance ID · Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.create` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.create` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Record the Instance's Processes<br/>one per development Project process
     G->>N: Publish instance.create order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
+    %%> - confirms the target node is online and publishes one sealed whole-action `instance.create` order (`<op>.instance.create.0`, 30 min timeout; runs Orbit's `instance.run_steps` and `instance.start` as its `steps` and `start` phases, and configures Conn Server on loopback published via Incus proxy device `conn`)
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · access · checkout · environment · steps · processes · start · seed
     %%> What it does:
@@ -69,7 +69,7 @@ sequenceDiagram
       G->>D: Save container, Processes, and seed<br/>address · branch · starting_commit · seed
       G->>N: Install Project schedules<br/>schedule.install_instance_definitions · timers disabled
       %%> What it does:
-      %%> - records one Schedule per Project schedule that names `development` (timers disabled) and sends `schedule.install_instance_definitions` (also when empty, removing any inherited seed Schedules)
+      %%> - records one Schedule per Project schedule that names `development` (timers disabled) and sends `schedule.install_instance_definitions` (`<op>.schedule.install-instance-definitions.0`; also when empty, removing any inherited seed Schedules)
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
@@ -96,12 +96,12 @@ sequenceDiagram
       %%> Result:
       %%> - marks the Instance `failed`, withdraws any published Route, and records the error on `instance.create`
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
     G--xC: Error reply<br/>401 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `409` eligibility or conflict codes, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

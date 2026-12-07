@@ -13,9 +13,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 ## Behavior
 
-- **Admission**: as for [`instance:sleep`](/api/instance/sleep): the Instance is `active` and no other lifecycle Operation holds it.
-- **Execution**: starts an `instance.wake` Operation and returns `202 Accepted`. The node resumes a frozen container or boots a stopped one, restores its memory plan, and waits up to 30 seconds until the web answers (Projects that serve web pages).
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.wake` with the same target replays the stored Operation (`202 Accepted`); reusing it with a different target returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
+- **Admission**: as for [`instance:sleep`](/api/instance/sleep): the Instance is `active` and no other lifecycle Operation holds it (`409 instance.lifecycle_busy`).
+- **Execution**: starts an `instance.wake` Operation and returns `202 Accepted`. Publishes a sealed `instance.wake` order (`<operation>.instance.wake.0`). The node resumes a frozen container or boots a stopped one, restores its memory plan, and waits up to 30 seconds until the web answers (Projects that serve web pages).
 - **Result**: on success the Instance's `power` is `awake`; the result holds `wake` (`resumed` or `booted`) and `restore`. Waking an awake Instance is safe.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
 
@@ -23,7 +25,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 
 <Accordion title="Changes from Orbit">
 - Replaced CLI and WireGuard node access checks with HTTP / MCP bearer token authentication (`401 unauthorized`); Caddy visits wake through the separate [runtime activation](/api/instance/runtime-activation) endpoint.
-- Replaced signed WebSocket wake plus Swamp fallback for stopped containers with a whole-action `instance.wake` order on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); `orbit-agent` boots a stopped container itself when `instance.container_stopped` occurs. Signed orders and NATS authentication are being built.
+- Replaced signed WebSocket wake plus Swamp fallback for stopped containers with a sealed whole-action `instance.wake` order (`<operation>.instance.wake.0`) on NATS JetStream (`orbit.agent.{node}.orders`) and journaled receipts (`orbit.agent.{node}.receipts`); `orbit-agent` boots a stopped container itself when `instance.container_stopped` occurs.
 - Container `ldconfig -X` and `update-ca-certificates` updates on wake, waiting up to 30 s for a T3 server (`instance.t3_unready`), post-wake Conn session renewal and extension, and production Instance wake are kept in the flow as not built yet.
 </Accordion>
 
@@ -35,5 +37,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/in
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active`. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.wake` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `500` | `internal` | Internal database error. |
 
 A wake that fails on the node reports `instance.web_unready` (the web did not answer in time) or `instance.restore_readers_busy` in the Operation's `error`.

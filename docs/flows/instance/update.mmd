@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:update
   %% kind: instance.update
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
-  %% deviation: enforces cloning/active production Instance guard (409 deployment_config.unavailable), validates Git branch syntax and Orbit shared path rules (422 validation_failed), and removes the PHP/Rust proxy contrast
+  %% deviation: enforces cloning/active production Instance guard (409 deployment_config.unavailable), validates Git branch syntax and Orbit shared path rules (422 validation.failed), and removes the PHP/Rust proxy contrast
   %% not built yet: never_sleep flag on Instances (idle sleep override)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -15,13 +15,13 @@ sequenceDiagram
   C->>G: Update deployment settings<br/>PATCH /api/v1/instances/{instance}
   %%> Request:
   %%> - `PATCH /api/v1/instances/{instance}` with a bearer token and JSON body holding at least one of `branch` or `shared_paths`
-  %%> - unknown fields are refused with `422 validation_failed`
+  %%> - unknown fields are refused with `422 validation.failed`
   %%> - MCP: `tools/call instance-update`
   Note over G: Authenticate, validate, and check Instance<br/>bearer token · branch · shared_paths · production
   %%> Guards:
   %%> - valid bearer token (`401 unauthorized`) and numeric Instance ID (`404 not_found`)
   %%> - `branch`: valid Git branch name up to 255 bytes (remote existence is checked at deploy time)
-  %%> - `shared_paths`: up to 32 distinct, non-overlapping relative directory paths, `[]` to disable sharing, or `null` to restore the Project-type default (`422 validation_failed`)
+  %%> - `shared_paths`: up to 32 distinct, non-overlapping relative directory paths, `[]` to disable sharing, or `null` to restore the Project-type default (`422 validation.failed`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt allowed
     G->>D: Update deployment_branch and shared_paths<br/>instances (one transaction)

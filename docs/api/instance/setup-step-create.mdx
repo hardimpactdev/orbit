@@ -23,7 +23,7 @@ description: "Add a named setup step to a Project."
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Added the `inputs` field and aligned `rebalance` (`[{name, timeout_seconds}]`), status code (`200 OK`), and validation errors (`422 validation_failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
+- Added the `inputs` field and aligned `rebalance` (`[{name, timeout_seconds}]`), status code (`200 OK`), and validation errors (`422 validation.failed` for duplicate names, unknown target steps, and budget overflows) with `orbit-gateway`.
 - Removed the PHP/Rust proxy contrast from the chart notes.
 </Accordion>
 
@@ -33,5 +33,5 @@ description: "Add a named setup step to a Project."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Project has this slug. |
-| `422` | `validation_failed` | A field is invalid or unknown, `name` is already taken on this Project, `before` and `after` are both set, a referenced `before`/`after`/`rebalance` step is unknown, or the 32-step or 540-second budget is exceeded. |
+| `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid or unknown, `name` is already taken on this Project, `before` and `after` are both set, a referenced `before`/`after`/`rebalance` step is unknown, or the 32-step or 540-second budget is exceeded (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

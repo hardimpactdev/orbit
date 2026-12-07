@@ -46,5 +46,5 @@ Unknown fields are rejected with `422`.
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
 | `409` | `instance.auto_deploy_gate_unreadable` | `merge_check` is set, but the Project does not use the GitHub App on a `github.com/` repository. |
-| `422` | `validation_failed` | `merge_check` is missing, malformed, or the body holds unknown fields. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `merge_check` is missing, malformed, or the body holds unknown fields (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

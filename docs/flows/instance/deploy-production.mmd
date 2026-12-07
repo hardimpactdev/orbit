@@ -22,19 +22,19 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Deploy a production Instance<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional full lowercase hex `commit` (40 or 64 chars)
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - first deploy defaults to the clone's recorded commit; later deploys resolve the deployment branch's head when `commit` is omitted
   %%> - also started automatically by the Gateway's per-minute auto-deploy policy when enabled on the Instance
   Note over G: Authenticate, hold Instance, check commit<br/>bearer token · active · busy
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `commit` if given (`422 validation_failed`, unknown fields refused)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
   %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     Note over G: Resolve commit and refuse live or old<br/>source::head · deployment.selection_invalid
     %%> What it does:
     %%> - confirms the target node is online and records a Deployment history row
@@ -51,7 +51,7 @@ sequenceDiagram
     G->>D: Prepare production Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.deploy order<br/>flavor: production · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - sends one sealed whole-action `instance.deploy` order (90 min timeout; deterministic order IDs)
+    %%> - sends one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout; capacity read is `<op>.instance.capacity-read.0` and readback is `<op>.instance.release-read.0`)
     N->>A: Deliver order<br/>journal check · .release/lock
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
@@ -109,12 +109,12 @@ sequenceDiagram
     %%> - updates `container`, `address`, `release_live`, `release_old`, and `release_artifact` from the readback (a failed readback reports `deployment.selection_unconfirmed`)
     %%> - settles the Deployment history row (a manual deploy pauses automatic deployment until re-enabled)
     %%> - updates Process records and marks `instance.deploy` `succeeded` or `failed`
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

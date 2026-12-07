@@ -4,7 +4,7 @@ sequenceDiagram
   %% kind: instance.deployment_source.commits
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
   %% deviation: Gateway reads GitHub's commits and compare APIs (ORBIT_GITHUB_API_URL) with a GitHub App contents:read installation token when installed, or anonymously for public repositories (60 req/hr); gh_cli and non-github.com projects return 409 instance.auto_deploy_gate_unreadable
-  %% deviation: validates base commit query param (422 validation_failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
+  %% deviation: validates base commit query param (422 validation.failed), enforces cloning/active production guard (409 deployment_config.unavailable), and removes the PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -21,7 +21,7 @@ sequenceDiagram
   %%> - MCP: `tools/call instance-deployment-source-commits`
   Note over G: Authenticate, validate, and check source<br/>bearer token · base · production · github_app
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`), valid `base` (`422 validation_failed`), and numeric Instance ID (`404 not_found`)
+  %%> - valid bearer token (`401 unauthorized`), valid `base` (`422 validation.failed`), and numeric Instance ID (`404 not_found`)
   %%> - production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   %%> - Project uses `source_access: "github_app"` on a `github.com/` repository (`409 instance.auto_deploy_gate_unreadable`)
   alt allowed

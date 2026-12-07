@@ -30,5 +30,5 @@ description: "List Instances with optional filters and cursor pagination."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | The filtered `project` slug does not exist. |
-| `422` | `validation_failed` | `limit` is outside `1` to `200` or `cursor` is invalid. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `limit` is outside `1` to `200` or `cursor` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

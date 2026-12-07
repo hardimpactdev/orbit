@@ -29,7 +29,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI lane with `HTTP / MCP` and replaced WireGuard node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp native schedule publication and vault read-token sync with the Gateway's own per-minute tick (`orbit-gateway` reads branch heads and Required checks from GitHub's REST API and starts `instance.deploy` over NATS JetStream); NATS authentication and sealed credentials are being built.
+- Replaced Swamp native schedule publication and vault read-token sync with the Gateway's own per-minute tick (`orbit-gateway` reads branch heads and Required checks from GitHub's REST API and starts `instance.deploy` over NATS JetStream).
 - Returns an optional `warning` field in `data` when no `merge_check` is set.
 - Activity entries (`auto_deploy.<result>`) and release alerts on failure, stalled commits, or pauses, the 5-minute recheck cooldown for a failed gate, and a rollback superseding a queued deploy are kept in the flow as not built yet.
 </Accordion>

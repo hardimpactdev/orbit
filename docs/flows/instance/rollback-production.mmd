@@ -8,7 +8,6 @@ sequenceDiagram
   %% deviation: pre-verification failure runs release_unused to restore live and stop old again; unconditional readback records verified state
   %% not built yet: Schedule handover on switch and guest-loopback SQL listeners
   %% not built yet: rollback superseding a queued deploy
-  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -22,10 +21,10 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Roll back a production Instance<br/>POST /api/v1/instances/{instance}/rollback
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/rollback` with a bearer token and numeric Instance ID (no request body)
+  %%> - `POST /api/v1/instances/{instance}/rollback` with a bearer token, optional `Idempotency-Key` header, and numeric Instance ID (no request body)
   Note over G: Authenticate, hold Instance, confirm old<br/>bearer token · production · active · retained
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
   %%> - Instance exists (`404 not_found`), is a production Instance (`409 instance.rollback_unsupported`), is `active` with no other running Operation (`409 operation.target_busy`), and has a retained `old` release (`409 rollback.release_not_retained`)
   opt Not built yet (queued deploy)
     %% not built yet: rollback superseding a queued deploy
@@ -36,11 +35,11 @@ sequenceDiagram
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.rollback` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.rollback` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Prepare production Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.rollback order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes one whole-action `instance.rollback` order with no build steps (30 min timeout; no capacity check; never restores database data; NATS authentication is being built)
+    %%> - confirms the node is online and publishes one sealed whole-action `instance.rollback` order (`<op>.instance.rollback.0`, 30 min timeout; no build steps; no capacity check; never restores database data; readback uses `<op>.instance.release-read.0`)
     N->>A: Deliver order<br/>journal check · .release/lock
     Note over A: Confirm live and old, then wake old<br/>record check · start old · .env · config:cache · units
     %%> What it does:
@@ -81,12 +80,12 @@ sequenceDiagram
     %%> Result:
     %%> - records the verified `live`, `old`, `container`, `address`, and `artifact` from readback (`deployment.selection_unconfirmed` if readback fails), updates Process records, and finishes `instance.rollback`
     %%> - records the rollback Deployment history row, pausing automatic deployment until re-enabled and blocking the commit rolled away from
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 instance.rollback_unsupported`, `409 operation.target_busy`, `409 rollback.release_not_retained`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409 instance.rollback_unsupported`, `409 operation.target_busy`, `409 rollback.release_not_retained`, `409 operation.idempotency_conflict`, `422 validation.failed`, or `500 internal`
   end

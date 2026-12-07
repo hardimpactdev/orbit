@@ -21,11 +21,11 @@ sequenceDiagram
   participant A as app-prod agent<br/>orbit-agent · Incus
   C->>G: Clone a production Instance<br/>POST /api/v1/instances/{instance}/clone
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/clone` with a bearer token and numeric candidate Instance ID
+  %%> - `POST /api/v1/instances/{instance}/clone` with a bearer token, optional `Idempotency-Key` header, and numeric candidate Instance ID
   %%> - body: `node` (active `app-prod` node), `name` (1 to 63 lowercase letters, digits or inner hyphens, not `default`), and `domain` (private under the Gateway suffix, else public)
   Note over G: Validate, reserve Instance<br/>render .env · Route
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid JSON fields (`422 validation_failed`, unknown fields refused)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid JSON fields (`422 validation.failed`, unknown fields refused)
   %%> - candidate exists (`404 not_found`) and is an `active` development Instance of a web-serving Project (`409 instance.candidate_unavailable`)
   %%> - target node exists (`422`) with active `app-prod` role (`409 instance.host_unavailable`), the Project has no production Instance on it (`409 instance.production_exists`), and `name` (`409 instance.exists`) and `domain` (`409 route.domain_conflict`) are free
   %%> Records:
@@ -37,10 +37,10 @@ sequenceDiagram
     D-->>G: Instance ID · Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.clone` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.clone` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>N: Check candidate source<br/>instance.source_read · orbit.agent.{candidate_node}.orders
     %%> What it does:
-    %%> - confirms both candidate and target nodes are online and sends sealed `instance.source_read` to the candidate's node
+    %%> - confirms both candidate and target nodes are online and sends sealed `instance.source_read` (`<op>.instance.source-read.0`) to the candidate's node
     N->>S: Deliver order
     Note over S: Read candidate workspace<br/>branch · commit · clean tree
     %%> What it does:
@@ -52,7 +52,7 @@ sequenceDiagram
     G->>D: Record candidate branch and commit<br/>starting_commit
     G->>N: Create storage volume and upstream file<br/>instance.create (flavor: production) · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes `instance.create` with `flavor: "production"` on NATS JetStream (30 min timeout)
+    %%> - publishes `instance.create` (`<op>.instance.create.0`) with `flavor: "production"` on NATS JetStream (30 min timeout)
     N->>A: Deliver order<br/>journal check first
     Note over A: Prepare release storage<br/>custom volume · upstream.caddy (503)
     %%> What it does:
@@ -68,7 +68,7 @@ sequenceDiagram
     N-->>G: Deliver receipt
     G->>N: Publish the Route<br/>route.caddy_converge · orbit.agent.{node}.orders
     %%> What it does:
-    %%> - renders the node's Caddy sites so the production Route imports `/var/lib/orbit/production/{id}/upstream.caddy` with TLS per the Route rules
+    %%> - renders the node's Caddy sites (`<op>.route.caddy-converge.0`) so the production Route imports `/var/lib/orbit/production/{id}/upstream.caddy` with TLS per the Route rules
     N->>A: Converge web server sites
     A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
     N-->>G: Deliver receipt
@@ -91,12 +91,12 @@ sequenceDiagram
       %%> Result:
       %%> - leaves the Instance `failed` with its domain reserved; destroy it and clone again
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409` eligibility or conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

@@ -20,11 +20,11 @@ sequenceDiagram
   participant A as app-dev agent<br/>orbit-agent · Incus
   C->>G: Deploy a Project's default<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional full lowercase hex `commit` (40 or 64 chars)
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token, optional `Idempotency-Key` header, and optional full lowercase hex `commit` (40 or 64 chars)
   %%> - when `commit` is omitted, deploys the head of the default's branch
   Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`) and valid `commit` if given (`422 validation_failed`, unknown fields refused)
+  %%> - valid bearer token (`401 unauthorized`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `commit` if given (`422 validation.failed`, unknown fields refused)
   %%> - Instance exists (`404 not_found`), is a Project's `default` or a production Instance (`409 instance.deploy_unsupported`), is `active` with no other running lifecycle or attach Operation (`409 operation.target_busy`), and its Project holds a repository (`409 project.repository_required`)
   alt allowed
     G->>D: Record Operation<br/>instance.deploy
@@ -33,11 +33,11 @@ sequenceDiagram
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
-    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation
+    %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
     G->>D: Prepare Instance Processes<br/>removed Project processes marked removing
     G->>N: Publish instance.deploy order<br/>orbit.agent.{node}.orders
     %%> What it does:
-    %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (90 min timeout)
+    %%> - confirms the node is online and publishes one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout)
     N->>A: Deliver order<br/>journal check first
     Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
     %%> What it does:
@@ -77,12 +77,12 @@ sequenceDiagram
       %%> Result:
       %%> - keeps the previous seed so copies continue starting from the last deployed commit; marks `instance.deploy` `failed`
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
   end

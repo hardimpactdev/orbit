@@ -3,7 +3,7 @@ sequenceDiagram
   %% command: instance:teardown-step:update
   %% kind: instance.teardown_step.update
   %% deviation: bearer token authentication (401 unauthorized) replaces WireGuard peer and node access checks (403)
-  %% deviation: aligns rebalance ([{name, timeout_seconds}]), 404 teardown_step.not_found, and 422 teardown_step.update_required without PHP/Rust proxy contrast
+  %% deviation: aligns rebalance ([{name, timeout_seconds}]), 404 teardown_step.not_found, and 422 validation.failed without PHP/Rust proxy contrast
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -19,8 +19,8 @@ sequenceDiagram
   Note over G: Authenticate and validate fields<br/>token · change required · rules
   %%> Guards:
   %%> - requires a valid bearer token (`401 unauthorized`)
-  %%> - requires at least one change (`422 teardown_step.update_required`)
-  %%> - rejects unknown JSON fields (including `inputs`) and validates `command` and `timeout_seconds` (`422 validation_failed`)
+  %%> - requires at least one change (`422 validation.failed`)
+  %%> - rejects unknown JSON fields (including `inputs`) and validates `command` and `timeout_seconds` (`422 validation.failed`)
   G->>D: Load Project and current steps<br/>projects · project_teardown_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found`) and finds the step by `name` (`404 teardown_step.not_found`) in one transaction
@@ -28,7 +28,7 @@ sequenceDiagram
   Note over G: Apply changes, move if requested, rebalance, check budget<br/>max 32 steps · max 540 s total
   %%> Checks:
   %%> - keeps the step's current position when both `before` and `after` are omitted; otherwise enforces mutually exclusive `before`/`after` naming another existing step
-  %%> - applies `rebalance` adjustments and checks total timeout stays within 540 s (or does not raise an existing larger total) (`422 validation_failed`)
+  %%> - applies `rebalance` adjustments and checks total timeout stays within 540 s (or does not raise an existing larger total) (`422 validation.failed`)
   alt valid
     G->>D: Save ordered teardown steps<br/>project_teardown_steps (command encrypted)
     %%> What it does:
@@ -40,5 +40,5 @@ sequenceDiagram
   else refused
     G--xC: Error reply<br/>401 · 404 · 422 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `404 teardown_step.not_found`, `422 teardown_step.update_required`, `422 validation_failed`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found`, `404 teardown_step.not_found`, `422 validation.failed`, or `500 internal`
   end

@@ -6,7 +6,6 @@ sequenceDiagram
   %% deviation: Peer check verifies caller IP against the Instance's node addresses and returns 503 text/plain instead of 403 — Caddy returns the 503 text directly to the visitor
   %% deviation: Sends instance.wake over NATS JetStream orders and receipts (node agent lane added) and answers 204 No Content instead of 307 Location — forward_auth lets Caddy proxy the original visit without a redirect
   %% not built yet: production Instance live release container wake on visit (development Instances only today)
-  %% not built yet: NATS authentication and sealed credentials for agent orders
   autonumber
   %% lane V icon=terminal pill=caller tone=gray
   %% lane N icon=server pill=route tone=amber

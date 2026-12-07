@@ -45,7 +45,7 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer and node access checks (`403`) with bearer token authentication (`401 unauthorized`).
-- Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), validates Git branch syntax and shared path rules (`422 validation_failed`), and removed the PHP/Rust proxy contrast from the chart notes.
+- Enforces the cloning/active production Instance guard (`409 deployment_config.unavailable`), validates Git branch syntax and shared path rules (`422 validation.failed`), and removed the PHP/Rust proxy contrast from the chart notes.
 - Kept the `never_sleep` idle-sleep override flag in the flow as not built yet.
 </Accordion>
 
@@ -56,5 +56,5 @@ Each entry in `shared_paths` must follow these rules (the whole request is rejec
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance has this numeric ID. |
 | `409` | `deployment_config.unavailable` | The Instance is not a production Instance that is `creating` or `active` with a deployment branch. |
-| `422` | `validation_failed` | Neither `branch` nor `shared_paths` was provided, a field is unknown, `branch` is not a valid Git branch name, or `shared_paths` breaks a path rule. |
+| `422` | `validation.failed` | `"The request data is invalid."` — neither `branch` nor `shared_paths` was provided, a field is unknown, `branch` is not a valid Git branch name, or `shared_paths` breaks a path rule (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

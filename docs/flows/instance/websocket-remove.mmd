@@ -19,13 +19,13 @@ sequenceDiagram
   %% not built yet: public app Route Caddy withdrawal on detach
   C->>G: Detach a WebSocket app<br/>DELETE /api/v1/instances/{instance}/websocket-apps/{app}
   %%> Request:
-  %%> - `DELETE /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token (no request body)
+  %%> - `DELETE /api/v1/instances/{instance}/websocket-apps/{app}` with a bearer token and optional `Idempotency-Key` header (no request body)
   %%> - being built: exact Route domain selector and MCP tool `instance-websocket-remove`
-  %% deviation: bearer token check (401 unauthorized) and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
+  %% deviation: bearer token check (401 unauthorized), Idempotency-Key safe retries (409 operation.idempotency_conflict), 503 node.liveness_unknown, and Gateway refusal codes replace WireGuard peer and node access check (403) — bearer auth on orbit-gateway
   Note over G: Authenticate and check guards<br/>bearer token · Instance · attachment
   %%> Guards:
-  %%> - valid bearer token (`401 unauthorized`)
-  %%> - WebSocket app exists (`404 not_found`), Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`), and holds this app (`404 websocket.attachment_missing`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target, `409 operation.idempotency_conflict` on mismatch)
+  %%> - WebSocket app exists (`404 not_found`), Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`), and holds this app (`404 websocket.attachment_missing`)
   alt allowed
     %% deviation: asynchronous instance.websocket_remove Operation (202 Accepted) over NATS JetStream replaces synchronous Gateway-only record write — removes Reverb ACL rule, hosts line, CA trust, and Orbit-written .env lines by SHA-256 fingerprint immediately before deleting the record
     G->>D: Record Operation<br/>instance.websocket_remove
@@ -33,7 +33,7 @@ sequenceDiagram
     %%> - records `instance.websocket_remove` as `running`; keeps the attachment until the node answers
     D-->>G: Operation ID
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders
+    G->>N: Publish instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
     %%> What it does:
     %%> - sends SHA-256 fingerprints of the seven Orbit-written Reverb lines (never secret values) and the remaining attachment access list as a sealed NATS JetStream order, adding `flavor: "production"` for production Instances (5 min timeout)
     N->>A: Deliver order<br/>journal check first
@@ -73,12 +73,12 @@ sequenceDiagram
       %%> Result:
       %%> - leaves the attachment recorded and marks `instance.websocket_remove` `failed`
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>G: operation:show<br/>GET /api/v1/operations/{id}
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
-    G--xC: Error reply<br/>401 · 404 · 409 · 500
+    G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503 · 500
     %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found` or `websocket.attachment_missing`, `409 env.owner_unavailable` or `instance.lifecycle_busy`, or `500 internal`
+    %%> - `401 unauthorized`, `404 not_found` or `websocket.attachment_missing`, `409 env.owner_unavailable`, `instance.lifecycle_busy`, or `operation.idempotency_conflict`, `422 validation.failed`, `503 node.liveness_unknown`, or `500 internal`
   end

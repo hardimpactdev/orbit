@@ -3,9 +3,9 @@ sequenceDiagram
   %% command: instance:rename
   %% kind: route.update
   %% deviation: HTTP/MCP bearer auth replaces CLI and WireGuard node access checks
-  %% deviation: domain rename is implemented via route.update (202 Accepted + route.caddy_converge) instead of returning operation.kind_unavailable
+  %% deviation: domain rename is implemented via route.update (202 Accepted + route.caddy_converge) instead of returning operation.kind_unavailable, with Idempotency-Key safe retries and 503 node.liveness_unknown
   %% not built yet: node agent Git checkout observation loop and live HEAD verification before recording branch (instance.branch_not_checked_out)
-  %% not built yet: signed orders and NATS authentication
+  %% not built yet: signed orders
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -22,24 +22,24 @@ sequenceDiagram
   end
   C->>GW: instance:rename<br/>POST /api/v1/instances/{instance}/rename {branch, domain}
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/rename` with `branch`, `domain`, or both
-  %%> - empty body or unsupported fields return `422 validation_failed`
+  %%> - `POST /api/v1/instances/{instance}/rename` with `branch`, `domain`, or both, and optional `Idempotency-Key` header (applies when changing `domain`)
+  %%> - empty body, unsupported fields, or invalid `Idempotency-Key` return `422 validation.failed`
   Note over GW: Validate and admit<br/>branch name · domain · active · settled
   %%> Requirements:
-  %%> - at least one of `branch` and `domain` (`422 validation_failed`)
+  %%> - at least one of `branch` and `domain` (`422 validation.failed`); valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same domain change, `409 operation.idempotency_conflict` on mismatch)
   %%> - `active` Instance (`409 instance.rename_inactive`) with no lifecycle Operation (`409 instance.lifecycle_busy`)
-  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`) and a free domain (`409 route.domain_conflict`)
+  %%> - a new `domain` needs the Instance's own Route (`409 instance.rename_unsupported`), an online serving node (`409 route.executor_unavailable`; `503 node.liveness_unknown` when liveness cannot be judged), no concurrent Route write (`409 route.publication_held`), and a free domain (`409 route.domain_conflict`)
   %%> Not built yet:
   %%> - checking symbolic `HEAD`, checkout identity, and report recency from the agent (`instance.branch_not_checked_out`)
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
   else branch only
     Note over GW: Record the branch<br/>without changing Git HEAD
     GW-->>C: 200 OK<br/>the Instance
   else new domain (with optional branch)
     Note over GW: Start route.update<br/>record branch when provided
-    GW-->>C: 202 Accepted<br/>route.update Operation
-    GW->>A: route.caddy_converge order<br/>orbit.agent.{node}.orders
+    GW-->>C: 202 Accepted<br/>route.update Operation · poll_after_seconds
+    GW->>A: route.caddy_converge order<br/>orbit.agent.{node}.orders · <op>.route.caddy-converge.0
     A->>N: Validate and swap Caddy's configuration
     A-->>GW: Journaled receipt<br/>orbit.agent.{node}.receipts
     alt rendered
@@ -47,7 +47,7 @@ sequenceDiagram
     else failed
       Note over GW: Route and Instance keep the old domain<br/>Operation failed
     end
-    loop every 2 s until terminal
+    loop poll_after_seconds (2–15 s) until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
       GW-->>C: status + result
     end
