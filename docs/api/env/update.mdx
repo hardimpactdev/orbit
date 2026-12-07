@@ -30,6 +30,21 @@ description: "Store one encrypted environment variable for an Instance and write
 
 <div className="flow-at" data-chart="env/update"></div>
 
+<Accordion title="Changes from Orbit">
+- Replaced WireGuard peer identity and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
+- Combined storing the encrypted value with starting `instance.sync_environment` immediately (`202 Accepted`) instead of requiring a separate `env:sync` call.
+</Accordion>
+
+### instance.sync_environment
+
+<div className="flow-at" data-chart="env/sync"></div>
+
+<Accordion title="Changes from Orbit">
+- Replaced the CLI caller lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication, and removed the PHP/Rust admission split and Swamp references.
+- Routed `orbit-agent` execution explicitly over NATS (`orbit.agent.{node}.action`).
+- Scoped the Operation to single-key in-place `.env` updates triggered by `env:update` (no separate `env:sync`/`env:import`, `--force` foreign-key check, `.env.testing` render, or host runtime reload).
+</Accordion>
+
 ## Error codes
 
 | Status | Code | Meaning |
