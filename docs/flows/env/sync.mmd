@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit:feat/gateway-rust-migration:docs/cli/env/sync.mmd
   %% command: instance.sync_environment
   %% kind: instance.sync_environment
   autonumber
@@ -6,41 +7,85 @@ sequenceDiagram
   %% lane GW icon=gateway pill=executes tone=blue
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label and single Rust admission instead of PHP/Rust split — plain Orbit naming
   participant GW as Gateway<br/>orbit-gateway
-  participant B as NATS<br/>message bus
+  %% deviation: NATS JetStream whole-action orders (orbit.agent.{node}.orders) and journaled receipts (orbit.agent.{node}.receipts) replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
+  participant B as NATS JetStream<br/>orders · receipts
   participant N as Instance node<br/>orbit-agent
-  Note over GW: Render the updated key<br/>instance.sync_environment · lock Instance
-  %%> Requirements:
-  %%> - started by `env:update` after storing the key encrypted in SQLite
-  %%> - holds the per-Instance lock while the sync runs
-  %%> Renders:
-  %%> - expands `{{instance.domain}}` from the Instance's Route and `{{instance.environment}}` from the Instance environment
-  %%> - keeps the value out of Operation inputs, results, logs, and Activity
-  GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-  %%> What you get:
-  %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds`
-  GW->>B: Request instance.sync_environment<br/>orbit.agent.{node}.action
-  %%> What it does:
-  %%> - sends a signed single-key update action over NATS to `orbit-agent` on the serving node
-  B->>N: Deliver sync action
-  Note over N: Update .env in place<br/>single line · keep other lines
-  %%> What it does:
-  %%> - replaces the matching key line in the Instance's `.env` or appends it at the end if absent
-  %%> - leaves every other line, file permission, and owner unchanged
-  alt every step succeeds
-    N-->>B: ActionResult reply<br/>changed · key_count
-    B-->>GW: Deliver ActionResult
-    Note over GW: Record result<br/>status: succeeded · no values
-    %%> Result:
-    %%> - marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, and key name status (`written`, `added`, or `unchanged`)
-  else a step fails
-    N--xB: ActionResult error
-    B--xGW: Deliver failure
-    Note over GW: Keep stored value<br/>status: failed · rerun is safe
-    %%> Result:
-    %%> - marks `instance.sync_environment` as `failed` with the error message
-    %%> - the stored encrypted value stays in SQLite; retrying `env:update` is safe
+  alt Serving production release container
+    C->>GW: env:update or env:sync<br/>POST /api/v1/instances/{instance}/environment/sync
+    %%> Request:
+    %%> - started by `PUT /api/v1/instances/{instance}/environment/{key}` or `POST /api/v1/instances/{instance}/environment/sync`
+    %%> - requires bearer token (`401 unauthorized`), active Instance with a live release (`409 process.target_inactive`), and no busy lifecycle Operation (`409 instance.lifecycle_busy`)
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    GW->>B: Publish sealed order<br/>instance.release_environment · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - seals the rendered `.env` and list of running `restart_on_deploy` Processes to the node's public seal key
+    %%> - values never appear in Operation inputs, results, logs, or Activity
+    B->>N: Pull order<br/>durable consumer node-{node}
+    %% not built yet: production pre-write check for foreign .env keys (env.keys_not_observed / env.sync_would_drop_keys), untracked .env.testing, and database endpoint drift (deployment.database_endpoint_changed)
+    Note over N: Check live release & container<br/>live link · running container · .env safety
+    %%> What it checks:
+    %%> - verifies the live release serves and the container is running; foreign-key observation, `.env.testing` tracking, and database endpoint drift checks are being built
+    Note over N: Write .env in live release<br/>orbit 0600 · optional .env.testing
+    %%> What it does:
+    %%> - writes `.env` in the live release's application folder; `.env.testing` rendering for owned MySQL/PostgreSQL databases is being built
+    %% not built yet: .env.testing rendering for owned MySQL/PostgreSQL databases
+    Note over N: Refresh the runtime<br/>config cache · web reload · Processes
+    %%> What it does:
+    %%> - runs `laravel.config.cache` when cached, reloads the web server, and cycles each running Process with `restart_on_deploy`
+    Note over N: Check the release again<br/>same live release still serves
+    %%> On failure:
+    %%> - nothing is rolled back; a rerun converges
+    N-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts
+    B-->>GW: Deliver receipt
+    Note over GW: Record result<br/>status: succeeded or failed
+  else Development Instance
+    C->>GW: env:update or env:sync<br/>PUT …/environment/{key} · POST …/environment/sync
+    %%> Request:
+    %%> - `PUT /api/v1/instances/{instance}/environment/{key}` syncs one key in place
+    %%> - `POST /api/v1/instances/{instance}/environment/sync` with optional `{"force": true}` syncs all stored keys (`force: true` drops unlisted lines)
+    %% deviation: bearer token check replaces WireGuard node-access check — bearer auth only
+    Note over GW: Validate & prepare stored keys<br/>instance.sync_environment · lock Instance
+    %%> Requirements:
+    %%> - Instance is active and settled (`409 instance.lifecycle_busy`), container is running (`409 process.target_inactive`), and serving node is online (`409 node.offline`)
+    %%> - Operation input stores key names and `force` only; the job reads encrypted values from SQLite when it runs (including after recovery)
+    %%> - placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`) and `.env.testing` rendering are being built
+    %% not built yet: foreign-key observation check at admission (env.keys_not_observed / env.sync_would_drop_keys via orbit-env 0640 group)
+    opt keys not observed, or .env holds foreign keys
+      GW--xC: Refused (being built)<br/>env.keys_not_observed · env.sync_would_drop_keys
+      %%> Status:
+      %%> - being built: observed `.env` key-name comparison before sync when `force` is false
+    end
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
+    %%> What you get:
+    %%> - the Operation ID at once; poll `operation:show` after `poll_after_seconds`
+    GW->>B: Publish sealed order<br/>instance.sync_environment · orbit.agent.{node}.orders
+    %%> What it does:
+    %%> - sends a sealed whole-action order with `set` (named keys and rendered values) and `replace: force`
+    B->>N: Pull order<br/>durable consumer node-{node}
+    %% not built yet: orbit-env group (0640) creation and readback SHA-256 verification on dev .env
+    Note over N: Ensure group & update .env<br/>in-place merge or replace (force)
+    %%> What it does:
+    %%> - updates each named key line in place inside the Instance's `.env` (or appends it if absent); when `force` is true, writes only the stored keys
+    %%> - leaves other lines, file permissions, and owner unchanged on non-force updates
+    %%> - `orbit-env` group `0640` setup, `.env.testing` write, and SHA-256 readback check are being built
+    alt order succeeds
+      N-->>B: Publish journaled receipt<br/>orbit.agent.{node}.receipts · changed · key_count
+      B-->>GW: Deliver receipt
+      Note over GW: Record result<br/>status: succeeded · no values
+      %%> Result:
+      %%> - marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, `keys`, `environment`, and `restarted`; never includes values
+    else order fails
+      N--xB: Failure receipt<br/>orbit.agent.{node}.receipts
+      B--xGW: Deliver failure
+      Note over GW: Keep stored values<br/>status: failed · rerun is safe
+      %%> Result:
+      %%> - marks `instance.sync_environment` as `failed` with the error message
+      %%> - stored encrypted values stay in SQLite; retrying is safe
+    end
   end
   loop every 2 s until terminal
     C->>GW: operation:show<br/>GET /api/v1/operations/{id}
@@ -48,5 +93,5 @@ sequenceDiagram
     %%> - polls `operation:show` until the Operation reaches `succeeded` or `failed`
     GW-->>C: 200 Operation<br/>status + result
     %%> Returns:
-    %%> - current status, and non-secret `result` (`changed`, `key_count`) once finished
+    %%> - current status, and non-secret `result` once finished
   end

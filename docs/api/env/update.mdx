@@ -5,24 +5,19 @@ openapi: "/openapi.json PUT /api/v1/instances/{instance}/environment/{key}"
 description: "Store one encrypted environment variable for an Instance and write that line to its .env file."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
-
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Validation**:
   - `instance`: Instance ID or name.
-  - `key`: uppercase environment variable name matching `^[A-Z][A-Z0-9_]*$`, 1 to 255 characters.
-  - `value`: required JSON string, at most 65,535 bytes. Empty strings, multiline strings, and placeholders are stored verbatim.
-  - **Placeholders**: `{{instance.domain}}` resolves to the Instance's Route domain and `{{instance.environment}}` resolves to `development` or `production` when written. Unknown placeholders or broken rules (such as a Laravel `APP_URL` other than `https://{{instance.domain}}`) fail with `422` (`env.configuration_invalid`).
+  - `key`: environment variable name starting with an ASCII letter or `_` followed by ASCII letters, digits, or `_`, 1 to 255 characters.
+  - `value`: required single-line JSON string (no `\0`, `\n`, or `\r`), at most 65,536 bytes. The whole configuration is capped at 1,024 keys and 1 MiB rendered file size; violations fail with `422` (`env.configuration_invalid`). Values are stored verbatim; placeholder expansion (`{{instance.domain}}`, `{{instance.environment}}`) is being built.
 - **Execution (`instance.sync_environment`)**:
-  1. Verifies the Instance exists, its container is running, no other lifecycle or environment sync Operation holds it, and its serving node is online.
+  1. Verifies the Instance exists, is active with no other lifecycle or environment sync Operation holding it, has a running container (dev) or live release (production), and its serving node is online.
   2. Stores the key encrypted in the Gateway database, starts an `instance.sync_environment` Operation, and returns HTTP `202 Accepted`.
-  3. Renders the updated key and sends a signed action over NATS (`orbit.agent.<node>.action`) to `orbit-agent` on the serving node.
-  4. `orbit-agent` updates only that key in place inside the Instance's `.env` (replacing the existing line or appending it if absent), leaving every other line, file permission, and owner unchanged.
-  5. On success, marks `instance.sync_environment` as `succeeded` with `changed`, `key_count`, and the updated key name in `result`. If writing fails, the Operation is marked `failed` while the stored encrypted value stays in SQLite so retrying is safe.
+  3. Sends a sealed NATS JetStream whole-action order (`orbit.agent.<node>.orders`) to `orbit-agent` on the serving node (`instance.sync_environment` on development Instances; `instance.release_environment` on production Instances) and waits for the journaled receipt (`orbit.agent.<node>.receipts`).
+  4. On development Instances, `orbit-agent` updates only that key in place inside the Instance's `.env` (replacing the existing line or appending it if absent), leaving every other line, file permission, and owner unchanged. On production Instances, `orbit-agent` writes `.env` into the live release, runs `laravel.config.cache` when cached, reloads the web server, and cycles running Processes that have `restart_on_deploy`. (`POST /api/v1/instances/{instance}/environment/sync` syncs all stored keys, with optional `{"force": true}` to drop unlisted lines on development Instances.)
+  5. On success, marks `instance.sync_environment` as `succeeded` with non-secret key names and counts in `result`. If writing fails, the Operation is marked `failed` while the stored encrypted value stays in SQLite so retrying is safe.
 - **Secrets**: Environment values never appear in HTTP responses, Operation inputs or results, logs, or Activity records.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
 
@@ -32,7 +27,8 @@ description: "Store one encrypted environment variable for an Instance and write
 
 <Accordion title="Changes from Orbit">
 - Replaced WireGuard peer identity and node access checks (`403`) with bearer token authentication (`401 unauthorized`) and removed the PHP/Rust handler contrast.
-- Combined storing the encrypted value with starting `instance.sync_environment` immediately (`202 Accepted`) instead of requiring a separate `env:sync` call.
+- Combined storing the encrypted value with starting `instance.sync_environment` immediately (`202 Accepted`) instead of returning `200 OK` without contacting the node.
+- Values are stored verbatim as single-line strings; `{{instance.domain}}` and `{{instance.environment}}` placeholder expansion is not built yet.
 </Accordion>
 
 ### instance.sync_environment
@@ -41,8 +37,8 @@ description: "Store one encrypted environment variable for an Instance and write
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP`, replaced WireGuard node access checks with bearer token authentication, and removed the PHP/Rust admission split and Swamp references.
-- Routed `orbit-agent` execution explicitly over NATS (`orbit.agent.{node}.action`).
-- Scoped the Operation to single-key in-place `.env` updates triggered by `env:update` (no separate `env:sync`/`env:import`, `--force` foreign-key check, `.env.testing` render, or host runtime reload).
+- Replaced per-primitive planner steps with sealed NATS JetStream whole-action orders (`instance.sync_environment` for development Instances and `instance.release_environment` for production Instances) and journaled receipts (`orbit.agent.{node}.orders` / `orbit.agent.{node}.receipts`).
+- Kept Orbit's foreign-key observation refusal (`env.keys_not_observed` / `env.sync_would_drop_keys`), `orbit-env` `0640` group check, `.env.testing` render, and production database-endpoint drift check in the chart as not built yet.
 </Accordion>
 
 ## Error codes

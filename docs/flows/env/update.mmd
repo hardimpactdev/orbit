@@ -1,4 +1,5 @@
 sequenceDiagram
+  %% source: hardimpactdev/orbit-omega-panel-old:feat/migration-map:charts/target/env/update.mmd
   %% command: env:update
   %% kind: env.update
   autonumber
@@ -6,25 +7,29 @@ sequenceDiagram
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=server pill=target tone=amber
   participant C as HTTP / MCP<br/>API · MCP tools
+  %% deviation: plain orbit-gateway label instead of Rust handler / PHP passthrough — plain Orbit naming
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
   C->>G: Store an env key<br/>PUT /api/v1/instances/{instance}/environment/{key}
   %%> Request:
-  %%> - `PUT /api/v1/instances/{instance}/environment/{key}`, parameters `instance`, `key`, body `value`
+  %%> - `PUT /api/v1/instances/{instance}/environment/{key}`, parameters `instance`, `key`, body `{"value": "..."}`
   %%> - MCP: `tools/call env-update`
+  %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer and access check (403) — bearer auth only
+  %% not built yet: {{instance.domain}} and {{instance.environment}} placeholder expansion in stored env values
   Note over G: Check token, guards, and validation<br/>Authorization · key · value · state
   %%> Validation:
-  %%> - verifies bearer token (`401 unauthorized`), Instance lookup (`404 not_found`), key format and value length (`422 validation_failed`), and placeholders or rules (`422 env.configuration_invalid`)
-  %%> - refuses when another sync or lifecycle Operation holds the Instance (`409 instance.lifecycle_busy`), the container is stopped (`409 process.target_inactive`), or the serving node is offline (`409 node.offline`)
+  %%> - verifies bearer token (`401 unauthorized`), Instance lookup (`404 not_found`), body shape (`422 validation_failed`), and whole-configuration rules (`422 env.configuration_invalid`: key format, max 1024 keys, max 64 KiB single-line value, max 1 MiB file size)
+  %%> - refuses when another sync or lifecycle Operation holds the Instance (`409 instance.lifecycle_busy`), a production Instance has no live release or a dev Instance is stopped (`409 process.target_inactive`), or the serving node is offline (`409 node.offline`)
   alt allowed
+    %% deviation: starts instance.sync_environment Operation immediately (202 Accepted) instead of returning 200 OK without node contact — env:update applies the updated key at once
     G->>D: Write the record and start Operation<br/>encrypted value · instance.sync_environment
     %%> What it does:
-    %%> - stores one key encrypted in SQLite; the value never appears in responses, logs, or Activity
-    %%> - starts an `instance.sync_environment` Operation to write that line into the Instance's `.env` at once
+    %%> - stores one key encrypted in SQLite inside one transaction with the Operation row; the value never appears in responses, logs, or Activity
+    %%> - starts an `instance.sync_environment` Operation (dev in-place update or production live-release sync) to apply the key at once
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the `instance.sync_environment` Operation handle; never echoes `value`
-    %%> - poll `operation:show` until `succeeded` or `failed` (`changed`, `key_count`)
+    %%> - poll `operation:show` until `succeeded` or `failed`
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 500
     %%> Result:
