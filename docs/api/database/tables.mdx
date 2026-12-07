@@ -34,7 +34,7 @@ description: "List a database's tables, or include each table's column definitio
 
 <Accordion title="Changes from Orbit">
 - Folded `database:describe` and `database:schema` into `include=columns` on `database:tables`.
-- Replaced WireGuard peer access checks and plain NATS request/reply with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and a sealed `database.read` NATS JetStream order (`<operation>.database.read.0` on `orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), dialing PostgreSQL on the server's private address in a `READ ONLY` transaction.
+- Replaced WireGuard peer access checks and plain NATS request/reply with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and a sealed `database.read` NATS JetStream order (`<operation>.database.read.0` on `orbit.agent.{node}.orders`) answered with a journaled receipt (`orbit.agent.{node}.receipts`), dialing PostgreSQL or MySQL (TLS required) on the server's private address in a `READ ONLY` transaction; Valkey (`redis`) returns `422 database.driver_unsupported`.
 - Kept the inline `200` fast-path branch and `operation.updated` follow in the chart as not built yet: the current handler always returns `202 Accepted` for polling via `operation:show`.
 </Accordion>
 

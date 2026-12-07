@@ -32,7 +32,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
   5. During the load, `orbit-agent` streams the object (gunzipping `.sql.gz`) while verifying size and SHA-256 and splits statements without running `psql` or `mysql`. For PostgreSQL, the entire dump executes in one transaction (accepting `COPY ... FROM stdin` and `\restrict`/`\unrestrict` while rejecting other meta-commands and explicit transaction control) and verifies database OID and postmaster start before committing. For MySQL, statements (including `DELIMITER` and conditional comments) execute on the session while verifying `@@server_uuid`, `@@max_allowed_packet`, and `SQL_MODE` escaping.
 - **Result**:
   - On success: `{"exit_code": 0, "bytes_read", "tables"}`. No table names or row data are returned.
-  - On failure: the Operation's `error` begins with a failure code and ends with `database_state` (for `database.import_failed`, it also includes `exit_code`, `bytes_read`, `tables`, and only the SQLSTATE code and line number such as `ERROR 42P01 at line 7`, never row data):
+  - On failure: the Operation's `error` begins with a failure code and ends with `database_state` (for `database.import_failed`, it also includes `exit_code`, `bytes_read`, `tables`, and only the SQLSTATE/error code and line number such as `ERROR 42P01 at line 7` on PostgreSQL or `ERROR 1146 (42S02) at line 7` on MySQL, never row data):
 
 | Code | `database_state` | Meaning |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ description: "Stream a plain or gzipped PostgreSQL or MySQL dump into an empty m
 
 <Accordion title="Changes from Orbit">
 - Replaced `--file=PATH` (reading a file owned by the node's SSH user) with uploading the dump directly as the HTTP request body; the Gateway streams it through a JetStream object store (`orbit-database-dumps`) with SHA-256 verification, removing `database.import_path_invalid` and host file ownership checks.
-- PostgreSQL only (no MySQL `DELIMITER`, `sql_mode`, or per-table commits).
+- Supports both PostgreSQL (`pg_dump` in a single transaction with `COPY ... FROM stdin`) and MySQL (`mysqldump` over TLS with `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking); Valkey (`redis`) returns `422 database.import_unsupported`.
 - Replaced the CLI lane, WireGuard peer access checks, and `docker.container.read` with bearer token authentication (`401 unauthorized`), optional `Idempotency-Key` safe retries, `503 node.liveness_unknown`, and sealed `database.import` (`<operation>.database.import.0`) / `database.import_read` (`<operation>.database.import-read.<step>`) orders over NATS JetStream (`orbit.agent.{node}.orders`) dialing the server's private address, answered with journaled receipts (`orbit.agent.{node}.receipts`).
 </Accordion>
 

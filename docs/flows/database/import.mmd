@@ -14,20 +14,20 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   participant O as Object store<br/>{prefix}-database-dumps
   participant A as Server node<br/>orbit-agent
-  %% not built yet: MySQL dump import (DELIMITER, sql_mode, per-table commits)
-  participant PG as PostgreSQL<br/>database role
+  participant PG as Database server<br/>PostgreSQL · MySQL
   C->>G: database:import<br/>POST /api/v1/database-connections/{database}/import
   %%> Request:
   %%> - `POST /api/v1/database-connections/{database}/import` with a bearer token in `Authorization`
   %%> Body:
-  %%> - raw PostgreSQL `pg_dump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
+  %%> - raw PostgreSQL `pg_dump` or MySQL `mysqldump` plain-format dump (`.sql` or gzipped), 1 byte to 4 GiB, up to 1 hour upload timeout
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard peer access check (node_access.required) — bearer auth with optional Idempotency-Key
-  Note over G: Authenticate, check guards and take hold<br/>active · one import at a time
+  Note over G: Authenticate, check guards and take hold<br/>SQL driver · active · one import at a time
   %%> Requirements:
-  %%> - valid bearer token (`401 unauthorized`); database, server, and node exist (`404 not_found`)
+  %%> - valid bearer token (`401 unauthorized`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409 operation.idempotency_conflict` on mismatch)
+  %%> - database, server, and node exist (`404 not_found`)
   %%> - database is not `pending`, `removing`, or importing (`409 operation.target_busy`)
   %%> - node holds an active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`)
-  %%> - database and server are `active` (`422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
+  %%> - engine is `pgsql` or `mysql` and both database and server are `active` (Valkey `redis` or inactive returns `422 database.import_unsupported`); server has a private address (`409 database.server_inactive`)
   alt refused before upload
     G--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Failure:
@@ -48,17 +48,21 @@ sequenceDiagram
       %%> - HTTP `202 Accepted` with the Operation record; poll `operation:show` until terminal
       G->>A: Order database.import<br/>&lt;op&gt;.database.import.0 on orbit.agent.{node}.orders
       %%> What it does:
-      %%> - publishes a JetStream order with `import`, server private address, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (30 s timeout)
-      A->>PG: Verify login, identity and emptiness<br/>private address · owner role
+      %%> - publishes a sealed JetStream order with `driver`, `import`, server private `address`, `port`, owner login, and `dump` metadata (`bucket`, `name`, `size`, `sha256`) (30 s timeout)
+      A->>PG: Verify login, identity and emptiness<br/>PG: owner & OID · MySQL TLS: UUID & sql_mode
       %%> Checks:
-      %%> - proves unprivileged database ownership, zero tables outside system schemas (`database.not_empty`), and matching dump object size (`database.import_file_refused`)
+      %%> - PostgreSQL: proves unprivileged database ownership, records `oid:postmaster_start` binding, and confirms zero relations outside system schemas (`database.not_empty`)
+      %%> - MySQL (TLS required): proves `CURRENT_USER()` matches `'<owner>@%'`, `DATABASE()` matches, zero global privileges or roles, records `@@server_uuid`, `@@max_allowed_packet`, and `@@SESSION.sql_mode`, and confirms zero tables/views (`database.not_empty`)
+      %%> - opens the dump object in JetStream verifying its admitted size (`database.import_file_refused`)
       A-->>G: Receipt on orbit.agent.{node}.receipts<br/>loading · or finished refusal
       loop every 2 s until finished or lost
         G->>A: Order database.import_read<br/>&lt;op&gt;.database.import-read.&lt;step&gt; on orbit.agent.{node}.orders
         A->>O: Stream dump through statement splitter<br/>gunzip · verify size and SHA-256
-        A->>PG: Load in one transaction<br/>3,600 s limit · recheck binding before commit
+        A->>PG: Load statements<br/>PG: 1 tx + COPY · MySQL: DELIMITER + sql_mode
         %%> Rules:
-        %%> - accepts `COPY ... FROM stdin` and `pg_dump` `\restrict`/`\unrestrict`; refuses other meta-commands and transaction control; rolls back and recounts on error
+        %%> - 3,600 s hard limit including rollback/recount; never shells out to `psql` or `mysql`
+        %%> - PostgreSQL: runs the whole dump in one transaction, accepts `COPY ... FROM stdin` and `\restrict`/`\unrestrict`, refuses other meta-commands and explicit transaction control, rechecks OID/postmaster binding before commit, and rolls back and recounts on error
+        %%> - MySQL: runs statements on the session (supporting `DELIMITER`, conditional comments, and `SQL_MODE` escape tracking; refusing client commands and `USE` of another database) and recounts tables on error
         A-->>G: Receipt on orbit.agent.{node}.receipts<br/>running · finished · lost
       end
       G->>O: Delete dump object and release hold

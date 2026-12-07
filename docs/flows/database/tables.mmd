@@ -17,7 +17,8 @@ sequenceDiagram
   Note over G: Authorize connection<br/>admit database.read
   %%> Requirements:
   %%> - valid bearer token (`401 unauthorized`); `include` is `columns` if set (`422 validation.failed`)
-  %%> - connection, server, and node exist (`404 not_found`); connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
+  %%> - connection, server, and node exist (`404 not_found`); engine is `pgsql` or `mysql` (Valkey `redis` returns `422 database.driver_unsupported`)
+  %%> - connection settled (`409 operation.target_busy`) and `active` (`409 database.connection_inactive`)
   %%> - node has active `database` role (`409 database.node_role_missing`) and is online (`409 database.node_offline`, `503 node.liveness_unknown`); server has private address (`409 database.server_inactive`)
   %%> - starts `database.read` Operation (`mode: tables` or `schema`, never stores the password)
   alt refused
@@ -25,12 +26,11 @@ sequenceDiagram
     %%> Failure:
     %%> - starts no Operation
   else admitted
-    %% deviation: NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL on server private address in READ ONLY tx (25 s)
-    %% not built yet: sealed credentials for database.read orders (owner login currently travels inside the order until per-node sealing is built)
+    %% deviation: sealed NATS JetStream whole-action order (orbit.agent.{node}.orders) and journaled receipt (orbit.agent.{node}.receipts) instead of plain NATS request/reply; agent dials PostgreSQL or MySQL (TLS) on server private address in READ ONLY tx (25 s)
     G->>E: Order database.read<br/>&lt;op&gt;.database.read.0 on orbit.agent.{node}.orders
     %%> What it does:
-    %%> - publishes JetStream order `database.read` (30 s timeout) with server private address, owner login, and `mode`
-    %%> - agent runs fixed catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
+    %%> - publishes sealed JetStream order `database.read` (30 s timeout) with `driver`, server private `address`, `port`, owner login, and `mode`
+    %%> - agent runs fixed PostgreSQL or MySQL (TLS) catalog query in a `READ ONLY` transaction (25 s timeout), rolls back, caps at 500 rows / 64 KiB values / 15,000 B JSON, redacts owner password, and journals receipt on `orbit.agent.{node}.receipts` (`database.connect_failed` or `database.query_failed` on error)
     alt read ends during wait
       %% not built yet: inline 200 wait when read finishes quickly (built handler always returns 202 Accepted immediately)
       E-->>G: Return catalog result<br/>orbit.agent.{node}.receipts
