@@ -20,13 +20,13 @@ sequenceDiagram
   %%> - `DELETE /api/v1/nodes/{node}/roles/{role}`
   %%> - optional body `{"force": true, "purge_data": true}`: `purge_data` also deletes kept role data (the database volume and root password; the `vpn` WireGuard private key) and needs `force: true`
   %% deviation: bearer token check (401 unauthorized) and node lock (409 node.busy) replace WireGuard node-access grants — bearer auth only
-  %% not built yet: dependent-resource refusal checks (Route targets, Instances, Database servers) before role removal
   Note over GW: Validate and hold node<br/>token · body · node · role · lock
   %%> Requirements:
   %%> - verifies the bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - a body holds only `force` and `purge_data`, as JSON booleans (`422 validation.failed` with message `The request data is invalid.` and per-field `details`); `purge_data: true` without `force: true` is refused with `details.force`: `The force field must be true when purge data is requested.`
   %%> - checks that the node exists and holds the role (`404 not_found`), that the role is not `pending` or `removing` (`409 role.busy`), and claims the node lock (`409 node.busy`)
-  %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; refusing removal while Route targets, Instances, or Database servers depend on the role is being built; database errors return `500` (`internal`)
+  %%> - both `active` and `failed` roles (including roles marked `failed` by `node:add` or `node:role:add`) can be removed; database errors return `500` (`internal`)
+  %%> - refuses while the role serves records, checked again before the order: app-dev with development Instances and app-prod with production Instances (`409 instance.host_busy`), database with its server recorded (`409 node.has_database_servers`), the node's last Caddy role (app-dev, app-prod, websocket, ingress) while it serves Routes (`409 node.has_routes`)
   alt refused
     GW--xC: Error reply<br/>401 · 404 · 409 · 422
     %%> Errors:
@@ -73,7 +73,7 @@ sequenceDiagram
         B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
         Note over GW: Delete the role<br/>status: succeeded
         %%> Result:
-        %%> - deletes the role assignment from SQLite, releases the node lock, and marks `node.role_remove` as `succeeded`
+        %%> - deletes the role assignment from SQLite (for websocket, with its applied registry and Reverb listener record), releases the node lock, and marks `node.role_remove` as `succeeded`
       else a step fails or times out
         N--xB: Error receipt or timeout
         B--xGW: Deliver failure

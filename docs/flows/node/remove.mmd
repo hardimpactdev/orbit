@@ -8,7 +8,7 @@ sequenceDiagram
   %% lane B icon=workflow pill=bus tone=green
   %% lane N icon=server pill=target tone=amber
   %% lane P icon=server pill=target tone=purple
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane (no --force or --offline CLI flags) — Orbit has no CLI
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; --force and --offline are the `force` and `offline` body fields — Orbit has no CLI
   participant C as HTTP / MCP<br/>API · MCP tools
   %% deviation: plain orbit-gateway and whole-action JetStream order/receipt replace per-primitive planner steps — whole-action JetStream orders (ADR 0271)
   participant GW as Gateway<br/>orbit-gateway
@@ -17,33 +17,40 @@ sequenceDiagram
   participant P as Fleet nodes<br/>hub · DNS
   C->>GW: node:remove<br/>DELETE /api/v1/nodes/{node}
   %%> Request:
-  %%> - `DELETE /api/v1/nodes/{node}`
+  %%> - `DELETE /api/v1/nodes/{node}` with an optional body `{"force": bool, "offline": bool}`; `offline` needs `force`
   %% deviation: bearer token check (401 unauthorized) replaces WireGuard node-access grant check — bearer auth only
-  %% not built yet: protected-node guard (gateway/vpn), dependent-resource checks (Instances, Database servers, Schedules, Routes, Processes, firewall rules), and requiring force for offline removal or nodes with roles on node:remove
+  %% deviation: no self-removal or control-node guard — the API has no caller node and Orbit has no control node
   Note over GW: Validate and record Operation<br/>node.remove · status: running
   %%> Requirements:
   %%> - requires a valid bearer token in `Authorization` (`401 unauthorized`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - checks that the node exists (`404 not_found`) and has no `node.remove` Operation currently `running` (`409 node.busy`)
-  %%> - protecting Gateway/VPN nodes, refusing removal while Instances, Database servers, Schedules, Routes, Processes, or firewall rules remain, and requiring `force` for offline removal or nodes with roles are being built
+  %%> - a node with roles needs `force` (`422 node.confirmation_required`)
+  %%> - refuses while the node owns Instances, Database servers, Routes or firewall rules, or (online) Processes: `409 node.has_instances`, `node.has_database_servers`, `node.has_routes`, `node.has_firewall_rules`, `node.has_processes`; a Schedule lives on an Instance
+  %%> - the gateway and vpn nodes are protected (`409 node.gateway_removal_forbidden`, `node.vpn_removal_forbidden`)
+  %%> - online: a non-Linux node runs no agent (`409 node.executor_unavailable`), unknown liveness when the heartbeat subscriber is not current returns `503 node.liveness_unknown`, and an offline node is refused (`409 node.unreachable`); `offline` with `force` removes it
   %%> - returns `500` (`internal`) on a database error
   %%> Result:
-  %%> - starts a `node.remove` Operation with `input: {}` and spawns the background job
+  %%> - starts a `node.remove` Operation with `input: {"offline", "force"}` and spawns the background job
   alt refused
-    GW--xC: Error reply<br/>401 · 404 · 409 · 422
+    GW--xC: Error reply<br/>401 · 404 · 409 · 422 · 503
     %%> Errors:
-    %%> - `401` (`unauthorized`), `404` (`not_found`), `409` (`node.busy` or `operation.idempotency_conflict`), or `422` (`validation.failed` for invalid `Idempotency-Key`); no Operation starts
+    %%> - `401`, `404`, `409` (`node.busy`, `operation.idempotency_conflict`, or a guard above), `422` (`validation.failed` or `node.confirmation_required`), or `503` (`node.liveness_unknown`); no Operation starts
   else admitted
     GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Next:
     %%> - poll `operation:show` after `poll_after_seconds` (starts at `2` s, backs off to `15` s while `running`, `null` once finished)
-    Note over GW: Check node liveness<br/>wait if unknown · 15 s window
+    Note over GW: Check the guards again and claim the node<br/>one transaction
     %%> What it does:
-    %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline
-    opt online (last_seen within 15 s)
+    %%> - a refused guard fails the Operation with its code; nothing changes
+    %%> - while claimed, the node takes no new Instance, Database server, Route, firewall rule or Process, so the delete cannot fail
+    opt not offline (the node answers)
+      Note over GW: Check node liveness<br/>wait if unknown · 15 s window
+      %%> What it does:
+      %%> - waits while liveness is `unknown` (heartbeat subscriber unavailable, stale, or still settling) rather than falsely judging the node offline
       GW->>B: Publish node.remove order<br/>orbit.agent.{node}.orders
       %%> What it does:
       %%> - publishes a sealed JetStream `Order` (`node.remove`, 30-second timeout) with deterministic order ID `<operation-id>.<step>` when `last_seen` is within 15 seconds
-      %%> - an offline node skips contact and proceeds directly to record deletion
+      %%> - a node that is not online fails the Operation with `node.unreachable` and frees the claim
       B->>N: Pull node.remove order
       %% not built yet: revoking Orbit SSH management keys and removing role units/rules on node:remove
       Note over N: Revoke management keys & stop agent<br/>systemctl disable --now
@@ -59,10 +66,11 @@ sequenceDiagram
       %%> Status:
       %%> - being built: removing the departing node's WireGuard hub peer, withdrawing its private DNS records and fleet rules, and withdrawing held Conn sessions before deleting the node record
     end
-    alt contact succeeded or node offline
+    alt contact succeeded or offline removal
       Note over GW: Delete the node record<br/>succeeded · contacted · agent
       %%> Result:
-      %%> - deletes the node and its role assignments from SQLite, and sets `node` to `null` on any generic Project referencing it
+      %%> - deletes the node with its roles, Tools, apt repositories and websocket state (an offline removal also its own Processes), and sets `node` to `null` on any generic Project referencing it
+      %%> - the database refuses to delete a node that still owns any record above, so no removal takes them along
       %%> - marks `node.remove` as `succeeded` with `contacted` (`true` or `false`) and `agent` output (or `null`)
     else online agent fails or times out
       B--xGW: Receipt error or timeout
@@ -70,7 +78,7 @@ sequenceDiagram
       %%> - the online agent returns an error receipt or does not answer within 30 seconds
       Note over GW: Keep the node, mark failed<br/>status: failed
       %%> Result:
-      %%> - marks `node.remove` as `failed` and leaves the node record in SQLite
+      %%> - marks `node.remove` as `failed`, frees the claim and leaves the node and its records
     end
     loop poll after poll_after_seconds until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}
