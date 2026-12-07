@@ -9921,6 +9921,188 @@
           }
         }
       }
+    },
+    "/api/v1/vpn": {
+      "get": {
+        "operationId": "vpn-show",
+        "summary": "Show the VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "The hub settings, the vpn node and its public key, every peer (nodes and hub peers that are no node yet), the split DNS domains every peer routes to the hub, and the private DNS zone the hub serves.",
+        "responses": {
+          "200": {
+            "description": "The VPN.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "vpn-update",
+        "summary": "Update the VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Changes the hub address (with the VPN prefix), listen port, endpoint or VPN domain. A new network must keep every address already given out (`vpn.address_in_use`). With a vpn node, starts a `vpn.converge` Operation, named in `meta.vpn_operation`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "address": {
+                    "type": "string",
+                    "example": "10.44.0.1/24"
+                  },
+                  "listen_port": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65535
+                  },
+                  "endpoint": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "example": "vpn.example.net:51820"
+                  },
+                  "domain": {
+                    "type": "string",
+                    "example": "orbit"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The VPN after the change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict."
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/vpn/converge": {
+      "post": {
+        "operationId": "vpn-converge",
+        "summary": "Converge the vpn node",
+        "tags": [
+          "VPN"
+        ],
+        "description": "Starts a `vpn.converge` Operation on the vpn node: it gets every peer and the private DNS zone again. `vpn.hub_missing` (409) when no node holds the vpn role.",
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `vpn.converge` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict."
+          }
+        }
+      }
+    },
+    "/api/v1/vpn/import": {
+      "post": {
+        "operationId": "vpn-import",
+        "summary": "Import the old Gateway's VPN",
+        "tags": [
+          "VPN"
+        ],
+        "description": "One-time import of the old Gateway's hub settings, WireGuard peers and private DNS, as `dev/vpn-import/vpn-import.py` gathers them. Nodes Orbit knows by name take their address and key; every other old node becomes a hub peer. No private key is part of the input. `vpn.import_invalid` (422), `vpn.import_conflict` (409), and `vpn.import_closed` (409) once the vpn node took a zone from this Gateway.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "hub",
+                  "nodes",
+                  "catalog",
+                  "domains"
+                ],
+                "properties": {
+                  "hub": {
+                    "type": "object"
+                  },
+                  "nodes": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "catalog": {
+                    "type": "object"
+                  },
+                  "domains": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What the import wrote: counts, matched nodes and what it left out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Conflict."
+          },
+          "422": {
+            "description": "Validation failed."
+          }
+        }
+      }
     }
   },
   "components": {

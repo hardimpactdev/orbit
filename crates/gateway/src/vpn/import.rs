@@ -142,7 +142,11 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
         return invalid("hub.endpoint must be host:port".into());
     }
     // The hub is the vpn node, or the old Gateway node when no node holds vpn (Orbit's private DNS rule).
-    let live: Vec<&OldNode> = body.nodes.iter().filter(|n| n.status != "removing").collect();
+    let live: Vec<&OldNode> = body
+        .nodes
+        .iter()
+        .filter(|n| n.status != "removing")
+        .collect();
     let holders = |role: &str| -> Vec<&OldNode> {
         live.iter()
             .copied()
@@ -161,7 +165,8 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
         if n.id == hub.id {
             continue;
         }
-        let (Some(ip), Some(key)) = (n.wireguard_ip.as_deref(), n.wireguard_public_key.as_deref()) else {
+        let (Some(ip), Some(key)) = (n.wireguard_ip.as_deref(), n.wireguard_public_key.as_deref())
+        else {
             skipped.push(format!("node {}: no WireGuard address or key", n.name));
             continue;
         };
@@ -169,7 +174,10 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
             return invalid(format!("node {}: WireGuard address", n.name));
         };
         if !hub_address.subnet.usable(address) {
-            return invalid(format!("node {}: WireGuard address outside {}", n.name, hub_address.subnet));
+            return invalid(format!(
+                "node {}: WireGuard address outside {}",
+                n.name, hub_address.subnet
+            ));
         }
         if !crate::api::canonical_wireguard_key(key) {
             return invalid(format!("node {}: WireGuard public key", n.name));
@@ -178,7 +186,10 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
             return invalid(format!("node name {:?}", n.name));
         }
         if !seen_addresses.insert(address) || !seen_keys.insert(key.to_owned()) {
-            return invalid(format!("node {}: WireGuard address or key repeated", n.name));
+            return invalid(format!(
+                "node {}: WireGuard address or key repeated",
+                n.name
+            ));
         }
         peers.push(Peer {
             name: n.name.clone(),
@@ -191,20 +202,24 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
         .clone()
         .filter(|k| crate::api::canonical_wireguard_key(k) && !seen_keys.contains(k));
 
-    let names_by_id: BTreeMap<i64, &str> = body.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
+    let names_by_id: BTreeMap<i64, &str> =
+        body.nodes.iter().map(|n| (n.id, n.name.as_str())).collect();
     let mut records = Vec::new();
-    let mut take = |kind: &str, name: &str, address: &str, requester: String, skipped: &mut Vec<String>| {
-        let name = normalize(name);
-        match (valid_name(&name), address.parse::<Ipv4Addr>()) {
-            (true, Ok(address)) => records.push(Imported {
-                kind: kind.into(),
-                name,
-                address,
-                requester,
-            }),
-            _ => skipped.push(format!("{kind} {name}: not a DNS name with an IPv4 address")),
-        }
-    };
+    let mut take =
+        |kind: &str, name: &str, address: &str, requester: String, skipped: &mut Vec<String>| {
+            let name = normalize(name);
+            match (valid_name(&name), address.parse::<Ipv4Addr>()) {
+                (true, Ok(address)) => records.push(Imported {
+                    kind: kind.into(),
+                    name,
+                    address,
+                    requester,
+                }),
+                _ => skipped.push(format!(
+                    "{kind} {name}: not a DNS name with an IPv4 address"
+                )),
+            }
+        };
     for (name, address) in &body.catalog.records {
         take("record", name, address, String::new(), &mut skipped);
     }
@@ -223,7 +238,11 @@ pub fn plan(body: &Body) -> Result<Plan, String> {
         };
         for (name, address) in &answers.0 {
             // An override answers a name or one of the suffixes, as the old listener read it.
-            let kind = if suffixes.contains(&normalize(name)) { "suffix" } else { "record" };
+            let kind = if suffixes.contains(&normalize(name)) {
+                "suffix"
+            } else {
+                "record"
+            };
             take(kind, name, address, (*requester).to_owned(), &mut skipped);
         }
     }
@@ -287,13 +306,26 @@ mod tests {
                 .find(|r| r.kind == kind && r.name == name && r.requester == requester)
                 .map(|r| r.address.to_string())
         };
-        assert_eq!(find("record", "gateway.orbit", "").as_deref(), Some("10.44.0.2"));
+        assert_eq!(
+            find("record", "gateway.orbit", "").as_deref(),
+            Some("10.44.0.2")
+        );
         assert_eq!(find("suffix", "test", "").as_deref(), Some("10.44.0.5"));
         // `node:5` is beast: its overrides follow its name.
-        assert_eq!(find("suffix", "test", "beast").as_deref(), Some("192.168.6.20"));
-        assert_eq!(find("record", "shop.example.com", "beast").as_deref(), Some("192.168.6.20"));
+        assert_eq!(
+            find("suffix", "test", "beast").as_deref(),
+            Some("192.168.6.20")
+        );
+        assert_eq!(
+            find("record", "shop.example.com", "beast").as_deref(),
+            Some("192.168.6.20")
+        );
         // Left out, by reason only.
-        assert!(p.skipped.iter().any(|s| s.starts_with("overrides of node:99")));
+        assert!(
+            p.skipped
+                .iter()
+                .any(|s| s.starts_with("overrides of node:99"))
+        );
         assert!(p.skipped.iter().any(|s| s.starts_with("record _acme")));
         let text = format!("{p:?}");
         assert!(!text.contains("PrivateKey"));
@@ -319,24 +351,45 @@ mod tests {
             let b: Body = serde_json::from_value(v).unwrap();
             plan(&b).unwrap_err()
         };
-        assert!(refuse(|v| v["hub"]["address"] = "10.44.0.0/24".into()).starts_with("vpn.import_invalid"));
+        assert!(
+            refuse(|v| v["hub"]["address"] = "10.44.0.0/24".into())
+                .starts_with("vpn.import_invalid")
+        );
         assert!(refuse(|v| v["hub"]["endpoint"] = "vpn.example.net".into()).contains("endpoint"));
         assert!(refuse(|v| v["nodes"][1]["wireguard_ip"] = "10.45.0.3".into()).contains("outside"));
-        assert!(refuse(|v| v["nodes"][2]["wireguard_ip"] = "10.44.0.2".into()).contains("repeated"));
+        assert!(
+            refuse(|v| v["nodes"][2]["wireguard_ip"] = "10.44.0.2".into()).contains("repeated")
+        );
         assert!(refuse(|v| v["nodes"][1]["wireguard_public_key"] = "short".into()).contains("key"));
-        assert!(refuse(|v| v["nodes"][1]["roles"] = serde_json::json!(["vpn"])).contains("vpn role"));
+        assert!(
+            refuse(|v| v["nodes"][1]["roles"] = serde_json::json!(["vpn"])).contains("vpn role")
+        );
         // Without a vpn node the old Gateway node was the hub.
         let mut v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         v["nodes"][0]["status"] = "removing".into();
-        assert_eq!(plan(&serde_json::from_value(v).unwrap()).unwrap().hub_node, "gateway");
+        assert_eq!(
+            plan(&serde_json::from_value(v).unwrap()).unwrap().hub_node,
+            "gateway"
+        );
     }
 
     #[test]
     fn endpoints_are_host_and_port() {
-        for ok in ["vpn.example.net:51820", "192.0.2.10:51820", "[2001:db8::10]:51820"] {
+        for ok in [
+            "vpn.example.net:51820",
+            "192.0.2.10:51820",
+            "[2001:db8::10]:51820",
+        ] {
             assert!(valid_endpoint(ok), "{ok}");
         }
-        for bad in ["vpn.example.net", "2001:db8::10:51820", "a b:1", "x:0", "x:65536", ":51820"] {
+        for bad in [
+            "vpn.example.net",
+            "2001:db8::10:51820",
+            "a b:1",
+            "x:0",
+            "x:65536",
+            ":51820",
+        ] {
             assert!(!valid_endpoint(bad), "{bad}");
         }
     }

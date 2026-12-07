@@ -49,7 +49,9 @@ impl FromStr for Subnet {
         let (address, prefix) = s.split_once('/').ok_or(())?;
         let address: Ipv4Addr = address.parse().map_err(|_| ())?;
         let prefix: u8 = prefix.parse().map_err(|_| ())?;
-        if !(8..=30).contains(&prefix) || prefix.to_string().len() != s.len() - address.to_string().len() - 1 {
+        if !(8..=30).contains(&prefix)
+            || prefix.to_string().len() != s.len() - address.to_string().len() - 1
+        {
             return Err(());
         }
         let subnet = Self {
@@ -122,7 +124,14 @@ mod tests {
         assert!(!s.usable("10.44.0.0".parse().unwrap()));
         assert!(!s.usable("10.44.0.255".parse().unwrap()));
         assert!(!s.contains("10.44.1.1".parse().unwrap()));
-        for bad in ["10.44.0.1/24", "10.44.0.0/7", "10.44.0.0/31", "10.44.0.0", "10.44.0.0/024", "x/24"] {
+        for bad in [
+            "10.44.0.1/24",
+            "10.44.0.0/7",
+            "10.44.0.0/31",
+            "10.44.0.0",
+            "10.44.0.0/024",
+            "x/24",
+        ] {
             assert!(bad.parse::<Subnet>().is_err(), "{bad}");
         }
     }

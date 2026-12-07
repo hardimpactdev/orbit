@@ -110,8 +110,10 @@ pub async fn node_by_wireguard_ip(address: Ipv4Addr) -> Result<Option<String>> {
 
 /// Every address a node or hub peer has.
 pub async fn used_addresses() -> Result<Vec<Ipv4Addr>> {
-    let rows = sql("SELECT wireguard_ip FROM nodes WHERE wireguard_ip IS NOT NULL
-                    UNION SELECT address FROM vpn_peers")?
+    let rows = sql(
+        "SELECT wireguard_ip FROM nodes WHERE wireguard_ip IS NOT NULL
+                    UNION SELECT address FROM vpn_peers",
+    )?
     .select()
     .await?;
     Ok(rows
@@ -240,6 +242,13 @@ pub async fn cluster_answers() -> Result<Vec<ClusterAnswer>> {
     .collect()
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "crate::vpn::cluster_dns_switch, which the cluster family calls"
+    )
+)]
 pub async fn set_cluster_answer(a: &ClusterAnswer, now: DateTime<Utc>) -> Result<()> {
     sql("INSERT INTO vpn_cluster_answers (cluster_id, tld, names, router_address, router_lan, lan_members, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -259,12 +268,21 @@ pub async fn set_cluster_answer(a: &ClusterAnswer, now: DateTime<Utc>) -> Result
 }
 
 /// Deletes a Cluster's answers. Returns false when it had none.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "crate::vpn::cluster_dns_switch, which the cluster family calls"
+    )
+)]
 pub async fn delete_cluster_answer(cluster_id: i64) -> Result<bool> {
-    Ok(sql("DELETE FROM vpn_cluster_answers WHERE cluster_id = ?1")?
-        .bind(cluster_id)
-        .delete()
-        .await?
-        > 0)
+    Ok(
+        sql("DELETE FROM vpn_cluster_answers WHERE cluster_id = ?1")?
+            .bind(cluster_id)
+            .delete()
+            .await?
+            > 0,
+    )
 }
 
 /// The domains of the Routes nodes serve (pending or active) with their node, and whether each is private.

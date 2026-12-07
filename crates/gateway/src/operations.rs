@@ -442,7 +442,7 @@ async fn add_node(
         apply_role(state, &name, &role.role).await?;
         roles.push(role.role.clone());
     }
-    let vpn = join_vpn(&state, &name).await?;
+    let vpn = join_vpn(state, &name).await?;
     let ms = |at: DateTime<Utc>| (at - started).num_milliseconds();
     Ok(json!({
         "version": node.version,
@@ -571,7 +571,12 @@ pub async fn node_remove(state: AppState, node: String) -> JobResult {
     } else {
         None
     };
-    let was_hub = db::vpn::settings().await.map_err(db_err)?.hub_node.as_deref() == Some(node.as_str());
+    let was_hub = db::vpn::settings()
+        .await
+        .map_err(db_err)?
+        .hub_node
+        .as_deref()
+        == Some(node.as_str());
     db::delete_node(&node).await.map_err(db_err)?;
     if was_hub {
         db::vpn::set_hub_node(None, Utc::now())

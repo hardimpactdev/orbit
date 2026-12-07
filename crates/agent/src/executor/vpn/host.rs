@@ -157,27 +157,6 @@ impl Host {
         )
     }
 
-    /// A tool fed `input` on standard input: how a key reaches `wg pubkey`, never as an argument.
-    pub fn read_with_input(&self, name: &str, arguments: &[&str], input: &[u8]) -> Option<String> {
-        let mut child = self
-            .tool(name)
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let wrote = child
-            .stdin
-            .take()
-            .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
-        let output = child.wait_with_output().ok()?;
-        if !wrote || !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
-    }
-
     /// A new private key, base64: 32 random bytes clamped as `wg genkey` clamps them. Tests take the stub `wg genkey`'s.
     fn new_private(&self) -> Option<Zeroizing<String>> {
         if self.bin.is_some() {
@@ -237,7 +216,10 @@ impl Host {
                 _ => None,
             };
         }
-        let listing = self.read("ip", &["-4", "-o", "address", "show", "dev", &self.interface])?;
+        let listing = self.read(
+            "ip",
+            &["-4", "-o", "address", "show", "dev", &self.interface],
+        )?;
         parse_address(&listing)
     }
 

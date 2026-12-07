@@ -48,7 +48,12 @@ async fn nodes_get_the_lowest_free_address_and_the_hub_its_own(_app: Application
     assert_eq!(ensure_address("b").await.unwrap(), ip("10.44.0.3"));
     with_hub("hub").await;
     assert_eq!(
-        db::get_node("hub").await.unwrap().unwrap().wireguard_ip.as_deref(),
+        db::get_node("hub")
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_ip
+            .as_deref(),
         Some("10.44.0.1")
     );
     // A node that had a peer address before it became the hub moves to the hub address.
@@ -129,7 +134,10 @@ async fn a_peer_gets_its_address_the_hub_and_split_dns(_app: Application) {
     assert_eq!(peer_input(&dev).await.unwrap(), Err("vpn.hub_key_unknown"));
     sdb::set_wireguard_key("hub", &key(1)).await.unwrap();
     let hub_node = db::get_node("hub").await.unwrap().unwrap();
-    assert_eq!(peer_input(&hub_node).await.unwrap(), Err("wireguard.node_is_hub"));
+    assert_eq!(
+        peer_input(&hub_node).await.unwrap(),
+        Err("wireguard.node_is_hub")
+    );
     crate::db::routes::insert(
         &crate::db::routes::NewRoute {
             domain: "shop.example.com".into(),
@@ -153,9 +161,15 @@ async fn a_peer_gets_its_address_the_hub_and_split_dns(_app: Application) {
         })
     );
     // A recorded endpoint wins over the hub's host.
-    vdb::set_settings("10.44.0.1/24", 51820, Some("vpn.example.net:51820"), "orbit", Utc::now())
-        .await
-        .unwrap();
+    vdb::set_settings(
+        "10.44.0.1/24",
+        51820,
+        Some("vpn.example.net:51820"),
+        "orbit",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     let input = peer_input(&dev).await.unwrap().unwrap();
     assert_eq!(input["hub"]["endpoint"], "vpn.example.net:51820");
 }
@@ -163,7 +177,16 @@ async fn a_peer_gets_its_address_the_hub_and_split_dns(_app: Application) {
 #[test]
 fn peer_dns_lists_each_domain_once_without_its_children() {
     assert_eq!(
-        peer_domains(["omega", "orbit", "Shop.Omega.", "test", "a.test", "example.com", "bad_name"]).unwrap(),
+        peer_domains([
+            "omega",
+            "orbit",
+            "Shop.Omega.",
+            "test",
+            "a.test",
+            "example.com",
+            "bad_name"
+        ])
+        .unwrap(),
         ["example.com", "omega", "orbit", "test"]
     );
     let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.example")).collect();
@@ -177,11 +200,17 @@ fn peer_dns_lists_each_domain_once_without_its_children() {
 #[laravel::test(app = crate::app::testing)]
 async fn without_a_hub_nothing_is_sent(app: Application) {
     let s = state(&app).await;
-    assert_eq!(publish(&s).await.unwrap(), json!({"skipped": "vpn.hub_missing"}));
+    assert_eq!(
+        publish(&s).await.unwrap(),
+        json!({"skipped": "vpn.hub_missing"})
+    );
     // A vpn role being removed still names the node, but without the role no hub exists.
     node("hub", &[]).await;
     vdb::set_hub_node(Some("hub"), Utc::now()).await.unwrap();
-    assert_eq!(publish(&s).await.unwrap(), json!({"skipped": "vpn.hub_missing"}));
+    assert_eq!(
+        publish(&s).await.unwrap(),
+        json!({"skipped": "vpn.hub_missing"})
+    );
     assert!(request(&s).await.unwrap().is_none());
     let answer = ClusterAnswer {
         cluster_id: 3,
@@ -199,7 +228,10 @@ async fn without_a_hub_nothing_is_sent(app: Application) {
     );
     // Nothing was recorded for the refused switch, and a withdraw of nothing changes nothing.
     assert!(vdb::cluster_answers().await.unwrap().is_empty());
-    assert_eq!(cluster_dns_withdraw(&s, 3).await.unwrap(), json!({"changed": false}));
+    assert_eq!(
+        cluster_dns_withdraw(&s, 3).await.unwrap(),
+        json!({"changed": false})
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -217,10 +249,16 @@ async fn a_cluster_switch_records_the_router_answers_before_it_publishes(app: Ap
         lan_members: vec!["member".into()],
     };
     assert!(
-        cluster_dns_switch(&s, ClusterAnswer { tld: Some("Bad TLD".into()), ..answer.clone() })
-            .await
-            .unwrap_err()
-            .starts_with("cluster.dns_invalid")
+        cluster_dns_switch(
+            &s,
+            ClusterAnswer {
+                tld: Some("Bad TLD".into()),
+                ..answer.clone()
+            }
+        )
+        .await
+        .unwrap_err()
+        .starts_with("cluster.dns_invalid")
     );
     // NATS is down, so the send fails; the answers are recorded and the next publish carries them.
     assert!(cluster_dns_switch(&s, answer.clone()).await.is_err());

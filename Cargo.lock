@@ -2919,8 +2919,10 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "crypto_box",
  "flate2",
  "futures",
+ "getrandom 0.3.4",
  "hickory-server",
  "hmac 0.12.1",
  "libc",
@@ -2993,6 +2995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]

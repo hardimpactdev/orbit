@@ -55,10 +55,12 @@ impl Hub {
 }
 
 fn hub_address(settings: &vdb::Settings) -> Result<HubAddress, String> {
-    settings
-        .address
-        .parse()
-        .map_err(|()| format!("vpn.configuration_invalid: stored hub address {}", settings.address))
+    settings.address.parse().map_err(|()| {
+        format!(
+            "vpn.configuration_invalid: stored hub address {}",
+            settings.address
+        )
+    })
 }
 
 /// The vpn node, when one holds the role (being added or active).
@@ -88,11 +90,14 @@ pub async fn hub() -> Result<Option<Hub>, String> {
 /// Gives `node` its VPN address once: the hub's own address for the vpn node, the address of the hub peer with the
 /// same name (imported from the old Gateway, which the node takes over with its key), else the next free one.
 pub async fn ensure_address(node: &str) -> Result<Ipv4Addr, String> {
-    let assigned = laravel::db::transaction(async |_| {
+    laravel::db::transaction(async |_| {
         let n = db::get_node(node)
             .await?
             .ok_or_else(|| laravel::Error::msg(format!("node {node} not found")))?;
-        let current = n.wireguard_ip.as_deref().and_then(|a| a.parse::<Ipv4Addr>().ok());
+        let current = n
+            .wireguard_ip
+            .as_deref()
+            .and_then(|a| a.parse::<Ipv4Addr>().ok());
         let settings = vdb::settings().await?;
         let Ok(hub) = settings.address.parse::<HubAddress>() else {
             return Ok(Err(format!(
@@ -137,8 +142,7 @@ pub async fn ensure_address(node: &str) -> Result<Ipv4Addr, String> {
         Ok(Ok(next))
     })
     .await
-    .map_err(db_err)?;
-    assigned
+    .map_err(db_err)?
 }
 
 /// The split DNS domains every peer routes to the hub (Orbit's `PeerDnsPolicy::domains`): the VPN domain, `orbit`,
@@ -193,7 +197,10 @@ async fn facts(settings: &vdb::Settings) -> Result<(zone::Facts, Vec<db::Node>),
             .into_iter()
             .map(|p| (p.name, p.address))
             .collect(),
-        routes: routes.iter().map(|(d, n, _)| (d.clone(), n.clone())).collect(),
+        routes: routes
+            .iter()
+            .map(|(d, n, _)| (d.clone(), n.clone()))
+            .collect(),
         clusters: vdb::cluster_answers().await.map_err(db_err)?,
         imported: vdb::imported().await.map_err(db_err)?,
     };
@@ -214,7 +221,12 @@ pub async fn current_domains(settings: &vdb::Settings) -> Result<Vec<String>, St
         [settings.domain.as_str(), "orbit"]
             .into_iter()
             .chain(clusters.iter().filter_map(|c| c.tld.as_deref()))
-            .chain(routes.iter().filter(|(_, _, private)| *private).map(|(d, _, _)| d.as_str()))
+            .chain(
+                routes
+                    .iter()
+                    .filter(|(_, _, private)| *private)
+                    .map(|(d, _, _)| d.as_str()),
+            )
             .chain(settings.imported_domains.iter().map(String::as_str)),
     )
 }
@@ -227,8 +239,10 @@ pub async fn hub_input(hub: &Hub) -> Result<Value, String> {
         .iter()
         .filter(|n| n.name != hub.node.name)
         .filter_map(|n| {
-            Some(json!({"name": n.name, "public_key": n.wireguard_public_key.as_ref()?,
-                        "address": n.wireguard_ip.as_ref()?}))
+            Some(
+                json!({"name": n.name, "public_key": n.wireguard_public_key.as_ref()?,
+                        "address": n.wireguard_ip.as_ref()?}),
+            )
         })
         .collect();
     for p in vdb::peers().await.map_err(db_err)? {
@@ -313,7 +327,11 @@ pub async fn peer_input(node: &db::Node) -> Result<Result<Value, &'static str>, 
     let Some(hub_key) = hub.node.wireguard_public_key.clone() else {
         return Ok(Err("vpn.hub_key_unknown"));
     };
-    let address = match node.wireguard_ip.as_deref().and_then(|a| a.parse::<Ipv4Addr>().ok()) {
+    let address = match node
+        .wireguard_ip
+        .as_deref()
+        .and_then(|a| a.parse::<Ipv4Addr>().ok())
+    {
         Some(a) => a,
         None => ensure_address(&node.name).await?,
     };
@@ -404,6 +422,13 @@ pub async fn request(state: &AppState) -> Result<Option<Operation>, laravel::Err
 /// domains with its Router — the Router's LAN address for the members in `lan_members`, its WireGuard address for
 /// everyone else. Answers only after the vpn node serves the new zone (TTL 30 s), so the caller's grace starts from a
 /// served change.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the cluster family's DNS switch (dev/cluster-contract.md) calls it"
+    )
+)]
 pub async fn cluster_dns_switch(state: &AppState, answer: ClusterAnswer) -> JobResult {
     if let Some(tld) = answer.tld.as_deref()
         && !zone::valid_name(&zone::normalize(tld))
@@ -428,6 +453,13 @@ pub async fn cluster_dns_switch(state: &AppState, answer: ClusterAnswer) -> JobR
 
 /// Drops a Cluster's Router answers (unset, deactivate): its names answer as the rest of the zone does again. Answers
 /// after the vpn node serves the new zone.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the cluster family's DNS switch (dev/cluster-contract.md) calls it"
+    )
+)]
 pub async fn cluster_dns_withdraw(state: &AppState, cluster_id: i64) -> JobResult {
     let removed = vdb::delete_cluster_answer(cluster_id)
         .await

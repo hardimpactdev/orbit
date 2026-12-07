@@ -252,7 +252,11 @@ mod tests {
             domain: "orbit".into(),
             nodes: vec![
                 node("gw", "10.44.0.2", &[("gateway", "active")]),
-                node("dev", "10.44.0.3", &[("app-dev", "active"), ("websocket", "active")]),
+                node(
+                    "dev",
+                    "10.44.0.3",
+                    &[("app-dev", "active"), ("websocket", "active")],
+                ),
                 node("router", "10.44.0.4", &[("app-prod", "active")]),
                 node("member", "10.44.0.5", &[("app-prod", "active")]),
                 NodeFacts {
@@ -314,9 +318,13 @@ mod tests {
         );
         // An override for a name nobody resolves from is dropped (the agent refuses it).
         assert!(!z.overrides.contains_key("not-a-node"));
-        // The Route under the Cluster TLD gives the Router's address to everyone and the member its suffix override:
-        // the record says nothing the suffix does not.
-        assert!(!z.records.contains_key("router-site.test"));
+        // A Route the Router node serves itself keeps its record: without it the member would get the Router's LAN
+        // address from its suffix override, which the record does not give (Orbit's `withoutAnsweredRecords`).
+        assert_eq!(z.records["router-site.test"], ip("10.44.0.4"));
+        // A Route elsewhere under the TLD at the Router's address for everyone, members included, adds nothing.
+        let mut f2 = f.clone();
+        f2.clusters[0].lan_members.clear();
+        assert!(!build(&f2).records.contains_key("router-site.test"));
     }
 
     #[test]
@@ -326,13 +334,48 @@ mod tests {
             domain: "orbit".into(),
             nodes: vec![node("seven", "10.0.0.2", &[])],
             imported: vec![
-                Imported { kind: "suffix".into(), name: "example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
-                Imported { kind: "suffix".into(), name: "specific.example.test".into(), address: ip("10.0.0.3"), requester: String::new() },
-                Imported { kind: "record".into(), name: "omit.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
-                Imported { kind: "record".into(), name: "keep.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
-                Imported { kind: "record".into(), name: "specific.example.test".into(), address: ip("10.0.0.1"), requester: String::new() },
-                Imported { kind: "suffix".into(), name: "example.test".into(), address: ip("192.168.0.1"), requester: "seven".into() },
-                Imported { kind: "record".into(), name: "omit.example.test".into(), address: ip("192.168.0.1"), requester: "seven".into() },
+                Imported {
+                    kind: "suffix".into(),
+                    name: "example.test".into(),
+                    address: ip("10.0.0.1"),
+                    requester: String::new(),
+                },
+                Imported {
+                    kind: "suffix".into(),
+                    name: "specific.example.test".into(),
+                    address: ip("10.0.0.3"),
+                    requester: String::new(),
+                },
+                Imported {
+                    kind: "record".into(),
+                    name: "omit.example.test".into(),
+                    address: ip("10.0.0.1"),
+                    requester: String::new(),
+                },
+                Imported {
+                    kind: "record".into(),
+                    name: "keep.example.test".into(),
+                    address: ip("10.0.0.1"),
+                    requester: String::new(),
+                },
+                Imported {
+                    kind: "record".into(),
+                    name: "specific.example.test".into(),
+                    address: ip("10.0.0.1"),
+                    requester: String::new(),
+                },
+                Imported {
+                    kind: "suffix".into(),
+                    name: "example.test".into(),
+                    address: ip("192.168.0.1"),
+                    requester: "seven".into(),
+                },
+                Imported {
+                    kind: "record".into(),
+                    name: "omit.example.test".into(),
+                    address: ip("192.168.0.1"),
+                    requester: "seven".into(),
+                },
             ],
             ..Facts::default()
         };
@@ -354,7 +397,8 @@ mod tests {
     #[test]
     fn later_sources_win_and_an_active_platform_holder_beats_a_pending_one() {
         let mut f = facts();
-        f.nodes.push(node("gw2", "10.44.0.7", &[("gateway", "pending")]));
+        f.nodes
+            .push(node("gw2", "10.44.0.7", &[("gateway", "pending")]));
         f.imported.push(Imported {
             kind: "record".into(),
             name: "shop.omega".into(),

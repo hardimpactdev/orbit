@@ -146,12 +146,22 @@ async fn update(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
                 if !hub.subnet.usable(a) || a == hub.address {
                     return Err(ApiError::conflict(
                         "vpn.address_in_use",
-                        format!("{name} has {a}, which the new network {} cannot keep", hub.subnet),
+                        format!(
+                            "{name} has {a}, which the new network {} cannot keep",
+                            hub.subnet
+                        ),
                     ));
                 }
             }
         }
-        vdb::set_settings(&address, listen_port, endpoint.as_deref(), &domain, Utc::now()).await?;
+        vdb::set_settings(
+            &address,
+            listen_port,
+            endpoint.as_deref(),
+            &domain,
+            Utc::now(),
+        )
+        .await?;
         Ok(())
     })
     .await?;

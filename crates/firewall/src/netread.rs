@@ -25,11 +25,15 @@ struct InterfaceInput {
 }
 
 fn interface_name(name: &str) -> bool {
-    (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
 fn input(raw: &serde_json::Value) -> Result<String, Failure> {
-    let parsed: InterfaceInput = serde_json::from_value(raw.clone()).map_err(|e| invalid(e.to_string()))?;
+    let parsed: InterfaceInput =
+        serde_json::from_value(raw.clone()).map_err(|e| invalid(e.to_string()))?;
     if interface_name(&parsed.interface) {
         Ok(parsed.interface)
     } else {
@@ -38,7 +42,10 @@ fn input(raw: &serde_json::Value) -> Result<String, Failure> {
 }
 
 fn invalid(detail: impl Into<String>) -> Failure {
-    Failure { code: "network.input_invalid", detail: detail.into() }
+    Failure {
+        code: "network.input_invalid",
+        detail: detail.into(),
+    }
 }
 
 /// One address of a link.
@@ -131,8 +138,12 @@ fn family_name(family: u8) -> Option<&'static str> {
 
 fn ip(family: u8, bytes: &[u8]) -> Option<String> {
     match i32::from(family) {
-        2 => <[u8; 4]>::try_from(bytes).ok().map(|b| Ipv4Addr::from(b).to_string()),
-        10 => <[u8; 16]>::try_from(bytes).ok().map(|b| Ipv6Addr::from(b).to_string()),
+        2 => <[u8; 4]>::try_from(bytes)
+            .ok()
+            .map(|b| Ipv4Addr::from(b).to_string()),
+        10 => <[u8; 16]>::try_from(bytes)
+            .ok()
+            .map(|b| Ipv6Addr::from(b).to_string()),
         _ => None,
     }
 }
@@ -144,10 +155,18 @@ fn address(payload: &[u8], index: u32) -> Result<Option<Address>, &'static str> 
     if u32::from_ne_bytes(header[4..8].try_into().map_err(|_| "short ifaddrmsg")?) != index {
         return Ok(None);
     }
-    let Some(family) = family_name(header[0]) else { return Ok(None) };
+    let Some(family) = family_name(header[0]) else {
+        return Ok(None);
+    };
     let attrs = nl::attrs(&payload[8..])?;
-    let local = nl::find(&attrs, 2).or_else(|| nl::find(&attrs, 1)).and_then(|bytes| ip(header[0], bytes));
-    Ok(local.map(|address| Address { family, address, prefix: header[1] }))
+    let local = nl::find(&attrs, 2)
+        .or_else(|| nl::find(&attrs, 1))
+        .and_then(|bytes| ip(header[0], bytes));
+    Ok(local.map(|address| Address {
+        family,
+        address,
+        prefix: header[1],
+    }))
 }
 
 /// One route of an `RTM_GETROUTE` dump, when its output interface is `index`. `rtmsg`: family, dst length, src length, tos,
@@ -159,15 +178,25 @@ fn route(payload: &[u8], index: u32) -> Result<Option<Route>, &'static str> {
     if nl::find(&attrs, 4).and_then(ne32) != Some(index) {
         return Ok(None);
     }
-    let Some(family) = family_name(header[0]) else { return Ok(None) };
-    let unspecified = if family == "inet" { IpAddr::from(Ipv4Addr::UNSPECIFIED) } else { IpAddr::from(Ipv6Addr::UNSPECIFIED) };
-    let destination = nl::find(&attrs, 1).and_then(|bytes| ip(header[0], bytes)).unwrap_or_else(|| unspecified.to_string());
+    let Some(family) = family_name(header[0]) else {
+        return Ok(None);
+    };
+    let unspecified = if family == "inet" {
+        IpAddr::from(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::from(Ipv6Addr::UNSPECIFIED)
+    };
+    let destination = nl::find(&attrs, 1)
+        .and_then(|bytes| ip(header[0], bytes))
+        .unwrap_or_else(|| unspecified.to_string());
     Ok(Some(Route {
         family,
         destination: format!("{destination}/{}", header[1]),
         gateway: nl::find(&attrs, 5).and_then(|bytes| ip(header[0], bytes)),
         preferred_source: nl::find(&attrs, 7).and_then(|bytes| ip(header[0], bytes)),
-        table: nl::find(&attrs, 15).and_then(ne32).unwrap_or_else(|| u32::from(header[4])),
+        table: nl::find(&attrs, 15)
+            .and_then(ne32)
+            .unwrap_or_else(|| u32::from(header[4])),
         scope: header[6],
         protocol: header[5],
         kind: header[7],
@@ -180,7 +209,12 @@ fn route(payload: &[u8], index: u32) -> Result<Option<Route>, &'static str> {
 /// # Errors
 ///
 /// A malformed message.
-pub fn link_from<P: AsRef<[u8]>>(name: &str, links: &[P], addresses: &[P], routes: &[P]) -> Result<LinkRead, &'static str> {
+pub fn link_from<P: AsRef<[u8]>>(
+    name: &str,
+    links: &[P],
+    addresses: &[P],
+    routes: &[P],
+) -> Result<LinkRead, &'static str> {
     let mut found = None;
     for payload in links {
         let (index, link_name, flags, mtu, kind) = link(payload.as_ref())?;
@@ -188,7 +222,9 @@ pub fn link_from<P: AsRef<[u8]>>(name: &str, links: &[P], addresses: &[P], route
             found = Some((index, flags, mtu, kind));
         }
     }
-    let Some((index, flags, mtu, kind)) = found else { return Ok(LinkRead::Absent) };
+    let Some((index, flags, mtu, kind)) = found else {
+        return Ok(LinkRead::Absent);
+    };
     let mut owned = Vec::new();
     for payload in addresses {
         owned.extend(address(payload.as_ref(), index)?);
@@ -202,7 +238,13 @@ pub fn link_from<P: AsRef<[u8]>>(name: &str, links: &[P], addresses: &[P], route
     }
     owned.sort();
     through.sort();
-    Ok(LinkRead::Present { kind, mtu, up: flags & 1 == 1, addresses: owned, routes: through })
+    Ok(LinkRead::Present {
+        kind,
+        mtu,
+        up: flags & 1 == 1,
+        addresses: owned,
+        routes: through,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -247,7 +289,11 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i <= chunk.len() {
@@ -270,8 +316,14 @@ fn endpoint(value: &[u8]) -> Option<String> {
     let family = u16::from_ne_bytes(value.get(..2)?.try_into().ok()?);
     let port = u16::from_be_bytes(value.get(2..4)?.try_into().ok()?);
     match i32::from(family) {
-        2 => Some(format!("{}:{port}", Ipv4Addr::from(<[u8; 4]>::try_from(value.get(4..8)?).ok()?))),
-        10 => Some(format!("[{}]:{port}", Ipv6Addr::from(<[u8; 16]>::try_from(value.get(8..24)?).ok()?))),
+        2 => Some(format!(
+            "{}:{port}",
+            Ipv4Addr::from(<[u8; 4]>::try_from(value.get(4..8)?).ok()?)
+        )),
+        10 => Some(format!(
+            "[{}]:{port}",
+            Ipv6Addr::from(<[u8; 16]>::try_from(value.get(8..24)?).ok()?)
+        )),
         _ => None,
     }
 }
@@ -279,10 +331,18 @@ fn endpoint(value: &[u8]) -> Option<String> {
 /// One allowed IP (`WGALLOWEDIP_A_*`: `FAMILY` 1, `IPADDR` 2, `CIDR_MASK` 3).
 fn allowed_ip(value: &[u8]) -> Result<Option<String>, &'static str> {
     let attrs = nl::attrs(value)?;
-    let family = nl::find(&attrs, 1).and_then(|v| v.get(..2)).and_then(|v| v.try_into().ok()).map(u16::from_ne_bytes);
+    let family = nl::find(&attrs, 1)
+        .and_then(|v| v.get(..2))
+        .and_then(|v| v.try_into().ok())
+        .map(u16::from_ne_bytes);
     let mask = nl::find(&attrs, 3).and_then(|v| v.first().copied());
-    let address = family.and_then(|family| u8::try_from(family).ok()).zip(nl::find(&attrs, 2)).and_then(|(family, bytes)| ip(family, bytes));
-    Ok(address.zip(mask).map(|(address, mask)| format!("{address}/{mask}")))
+    let address = family
+        .and_then(|family| u8::try_from(family).ok())
+        .zip(nl::find(&attrs, 2))
+        .and_then(|(family, bytes)| ip(family, bytes));
+    Ok(address
+        .zip(mask)
+        .map(|(address, mask)| format!("{address}/{mask}")))
 }
 
 /// The device from the payloads of one `WG_CMD_GET_DEVICE` dump, after their `genlmsghdr`. A large device spans several
@@ -306,21 +366,31 @@ pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'stati
             public_key = key(value);
         }
         if let Some(value) = nl::find(&attrs, 6) {
-            listen_port = value.get(..2).and_then(|v| v.try_into().ok()).map_or(0, u16::from_ne_bytes);
+            listen_port = value
+                .get(..2)
+                .and_then(|v| v.try_into().ok())
+                .map_or(0, u16::from_ne_bytes);
         }
         if let Some(value) = nl::find(&attrs, 7) {
             fwmark = ne32(value).unwrap_or(0);
         }
-        let Some(list) = nl::find(&attrs, 8) else { continue };
+        let Some(list) = nl::find(&attrs, 8) else {
+            continue;
+        };
         for (_, peer) in nl::attrs(list)? {
             let peer = nl::attrs(peer)?;
-            let id = nl::find(&peer, 1).and_then(key).ok_or("WireGuard peer without a public key")?;
+            let id = nl::find(&peer, 1)
+                .and_then(key)
+                .ok_or("WireGuard peer without a public key")?;
             let entry = peers.entry(id).or_default();
             if let Some(value) = nl::find(&peer, 4) {
                 entry.endpoint = endpoint(value);
             }
             if let Some(value) = nl::find(&peer, 5) {
-                entry.keepalive = value.get(..2).and_then(|v| v.try_into().ok()).map_or(0, u16::from_ne_bytes);
+                entry.keepalive = value
+                    .get(..2)
+                    .and_then(|v| v.try_into().ok())
+                    .map_or(0, u16::from_ne_bytes);
             }
             if let Some(ips) = nl::find(&peer, 9) {
                 for (_, ip) in nl::attrs(ips)? {
@@ -336,7 +406,12 @@ pub fn device_from<P: AsRef<[u8]>>(payloads: &[P]) -> Result<DeviceRead, &'stati
     for peer in peers.values_mut() {
         peer.allowed_ips.sort();
     }
-    Ok(DeviceRead::Present { public_key, listen_port, fwmark, peers })
+    Ok(DeviceRead::Present {
+        public_key,
+        listen_port,
+        fwmark,
+        peers,
+    })
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -348,9 +423,9 @@ mod kernel {
 
     use zeroize::Zeroizing;
 
-    use super::{device_from, input, link_from, DeviceRead, LinkRead};
-    use crate::nl::{self, Socket, Writer};
+    use super::{DeviceRead, LinkRead, device_from, input, link_from};
     use crate::Failure;
+    use crate::nl::{self, Socket, Writer};
 
     const NETLINK_ROUTE: i32 = 0;
     const NETLINK_GENERIC: i32 = 16;
@@ -413,7 +488,10 @@ mod kernel {
     }
 
     fn failed(code: &'static str, detail: impl std::fmt::Display) -> Failure {
-        Failure { code, detail: detail.to_string() }
+        Failure {
+            code,
+            detail: detail.to_string(),
+        }
     }
 
     fn route_dump(kind: u16, header: &[u8]) -> Result<Vec<Payload>, Failure> {
@@ -446,13 +524,21 @@ mod kernel {
         const GENL_ID_CTRL: u16 = 0x10;
         let mut w = Writer::new();
         // CTRL_CMD_GETFAMILY (3), version 1, by CTRL_ATTR_FAMILY_NAME (2); the answer's CTRL_ATTR_FAMILY_ID (1) is a host-order u16.
-        w.begin(GENL_ID_CTRL, nl::F_REQUEST | nl::F_ACK, seq(), &[3, 1, 0, 0]);
+        w.begin(
+            GENL_ID_CTRL,
+            nl::F_REQUEST | nl::F_ACK,
+            seq(),
+            &[3, 1, 0, 0],
+        );
         w.string(2, name);
         w.end();
-        let answers = dump(NETLINK_GENERIC, &w.finish()).map_err(|e| failed("wireguard.read_failed", e))?;
+        let answers =
+            dump(NETLINK_GENERIC, &w.finish()).map_err(|e| failed("wireguard.read_failed", e))?;
         Ok(answers.unwrap_or_default().iter().find_map(|(_, payload)| {
             let attrs = nl::attrs(payload.get(4..)?).ok()?;
-            Some(u16::from_ne_bytes(nl::find(&attrs, 1)?.get(..2)?.try_into().ok()?))
+            Some(u16::from_ne_bytes(
+                nl::find(&attrs, 1)?.get(..2)?.try_into().ok()?,
+            ))
         }))
     }
 
@@ -464,17 +550,24 @@ mod kernel {
     /// `network.input_invalid` for a bad interface name, `wireguard.read_failed` for a failed or malformed dump.
     pub fn device_read(raw: &serde_json::Value) -> Result<DeviceRead, Failure> {
         let name = input(raw)?;
-        let Some(id) = family("wireguard")? else { return Ok(DeviceRead::Absent) };
+        let Some(id) = family("wireguard")? else {
+            return Ok(DeviceRead::Absent);
+        };
         let mut w = Writer::new();
         // WG_CMD_GET_DEVICE (0), version 1, a dump by WGDEVICE_A_IFNAME (2).
         w.begin(id, nl::F_REQUEST | nl::F_DUMP, seq(), &[0, 1, 0, 0]);
         w.string(2, &name);
         w.end();
-        let Some(answers) = dump(NETLINK_GENERIC, &w.finish()).map_err(|e| failed("wireguard.read_failed", e))? else {
+        let Some(answers) =
+            dump(NETLINK_GENERIC, &w.finish()).map_err(|e| failed("wireguard.read_failed", e))?
+        else {
             return Ok(DeviceRead::Absent);
         };
         // Parsed in place after each `genlmsghdr`: no further copy of a key exists, and `answers` zeroes its payloads on drop.
-        let payloads: Vec<&[u8]> = answers.iter().filter_map(|(_, payload)| payload.get(4..)).collect();
+        let payloads: Vec<&[u8]> = answers
+            .iter()
+            .filter_map(|(_, payload)| payload.get(4..))
+            .collect();
         device_from(&payloads).map_err(|e| failed("wireguard.read_failed", e))
     }
 }
@@ -513,7 +606,10 @@ mod tests {
 
     #[test]
     fn a_link_answers_its_own_addresses_and_routes_only() {
-        let links = vec![ifinfo(1, 0x1, "lo", 65_536, "loopback"), ifinfo(5, 0x1 | 0x40, "orbit", 1420, "wireguard")];
+        let links = vec![
+            ifinfo(1, 0x1, "lo", 65_536, "loopback"),
+            ifinfo(5, 0x1 | 0x40, "orbit", 1420, "wireguard"),
+        ];
         let mut address = vec![2u8, 24, 0, 0];
         address.extend_from_slice(&5u32.to_ne_bytes());
         address.extend(attrs(|w| w.bytes(2, &[10, 44, 0, 4])));
@@ -527,12 +623,34 @@ mod tests {
             w.bytes(15, &254u32.to_ne_bytes());
         }));
         let read = link_from("orbit", &links, &[address, other], &[via]).unwrap();
-        let LinkRead::Present { kind, mtu, up, addresses, routes } = read else { panic!("orbit is present") };
+        let LinkRead::Present {
+            kind,
+            mtu,
+            up,
+            addresses,
+            routes,
+        } = read
+        else {
+            panic!("orbit is present")
+        };
         assert_eq!((kind.as_deref(), mtu, up), (Some("wireguard"), 1420, true));
-        assert_eq!(addresses, vec![Address { family: "inet", address: "10.44.0.4".to_owned(), prefix: 24 }]);
+        assert_eq!(
+            addresses,
+            vec![Address {
+                family: "inet",
+                address: "10.44.0.4".to_owned(),
+                prefix: 24
+            }]
+        );
         assert_eq!(routes.len(), 1);
-        assert_eq!((routes[0].destination.as_str(), routes[0].table), ("10.44.0.0/16", 254));
-        assert_eq!(link_from("wg9", &links, &[], &[]).unwrap(), LinkRead::Absent);
+        assert_eq!(
+            (routes[0].destination.as_str(), routes[0].table),
+            ("10.44.0.0/16", 254)
+        );
+        assert_eq!(
+            link_from("wg9", &links, &[], &[]).unwrap(),
+            LinkRead::Absent
+        );
     }
 
     #[test]
@@ -579,23 +697,45 @@ mod tests {
         });
         let read = device_from(&[first, second]).unwrap();
         let text = serde_json::to_string(&read).unwrap();
-        assert!(!text.contains(&base64(&[1u8; 32])) && !text.contains(&base64(&[2u8; 32])), "no private or preshared key: {text}");
-        let DeviceRead::Present { public_key, listen_port, peers, .. } = read else { panic!("present") };
+        assert!(
+            !text.contains(&base64(&[1u8; 32])) && !text.contains(&base64(&[2u8; 32])),
+            "no private or preshared key: {text}"
+        );
+        let DeviceRead::Present {
+            public_key,
+            listen_port,
+            peers,
+            ..
+        } = read
+        else {
+            panic!("present")
+        };
         assert_eq!((public_key, listen_port), (Some(base64(&public)), 51_820));
         let entry = &peers[&base64(&peer)];
-        assert_eq!(entry.allowed_ips, vec!["10.44.0.9/32".to_owned(), "10.45.0.0/16".to_owned()]);
-        assert_eq!((entry.keepalive, entry.endpoint.as_deref()), (25, Some("192.0.2.9:51820")));
+        assert_eq!(
+            entry.allowed_ips,
+            vec!["10.44.0.9/32".to_owned(), "10.45.0.0/16".to_owned()]
+        );
+        assert_eq!(
+            (entry.keepalive, entry.endpoint.as_deref()),
+            (25, Some("192.0.2.9:51820"))
+        );
     }
 
     #[test]
     fn base64_matches_wireguard_keys() {
-        assert_eq!(base64(&[0u8; 32]), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        assert_eq!(
+            base64(&[0u8; 32]),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
         assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
     }
 
     #[test]
     fn interface_names_are_kernel_names() {
         assert!(interface_name("orbit") && interface_name("wg-quick.0"));
-        assert!(!interface_name("") && !interface_name("sixteen-bytes-xx") && !interface_name("a b"));
+        assert!(
+            !interface_name("") && !interface_name("sixteen-bytes-xx") && !interface_name("a b")
+        );
     }
 }

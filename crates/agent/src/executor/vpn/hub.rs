@@ -6,11 +6,7 @@
 //! (every peer, so a reboot brings them back), keeps IPv4 forwarding on, and changes the running interface with
 //! `wg set` peer by peer: only what differs, so other peers keep their tunnel.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    net::Ipv4Addr,
-};
+use std::{collections::BTreeSet, fs, net::Ipv4Addr};
 
 use serde::Deserialize;
 use serde_json::{Value, json};

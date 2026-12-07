@@ -3,8 +3,8 @@
 //! nothing), plus the per-peer live changes Orbit's Swamp hub converge made.
 
 use super::super::fixture::{Fixture, OTHER_PRIVATE, OTHER_PUBLIC, PUBLIC};
-use super::*;
 use super::super::host::{parse_address, parse_allowed_ips};
+use super::*;
 
 fn key(c: char) -> String {
     format!("{}=", c.to_string().repeat(43))
@@ -240,10 +240,22 @@ use std::os::unix::fs::PermissionsExt;
 fn the_public_key_is_derived_in_process() {
     use super::super::fixture::PRIVATE;
     use super::super::host::public_key;
-    assert_eq!(public_key(format!("{PRIVATE}\n").as_bytes()).as_deref(), Some(PUBLIC));
-    assert_eq!(public_key(OTHER_PRIVATE.as_bytes()).as_deref(), Some(OTHER_PUBLIC));
+    assert_eq!(
+        public_key(format!("{PRIVATE}\n").as_bytes()).as_deref(),
+        Some(PUBLIC)
+    );
+    assert_eq!(
+        public_key(OTHER_PRIVATE.as_bytes()).as_deref(),
+        Some(OTHER_PUBLIC)
+    );
     // Not a key: too short, not base64, all zero.
     assert_eq!(public_key(b"AAAA"), None);
-    assert_eq!(public_key(b"not base64 at all, not base64 at all, not!!"), None);
-    assert_eq!(public_key(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="), None);
+    assert_eq!(
+        public_key(b"not base64 at all, not base64 at all, not!!"),
+        None
+    );
+    assert_eq!(
+        public_key(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        None
+    );
 }

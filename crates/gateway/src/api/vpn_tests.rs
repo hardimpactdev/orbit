@@ -41,7 +41,8 @@ async fn update_checks_each_field_and_keeps_given_addresses(app: Application) {
         let (status, res) = patch(bad.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {res}");
     }
-    let (status, res) = patch(json!({"address": "10.66.0.1/24", "endpoint": "vpn.example.net:51820"})).await;
+    let (status, res) =
+        patch(json!({"address": "10.66.0.1/24", "endpoint": "vpn.example.net:51820"})).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["data"]["address"], "10.66.0.1/24");
     assert_eq!(res["data"]["endpoint"], "vpn.example.net:51820");
@@ -87,7 +88,12 @@ async fn the_import_maps_the_old_gateway_once(app: Application) {
     let beast = db::get_node("beast").await.unwrap().unwrap();
     assert_eq!(beast.wireguard_ip.as_deref(), Some("10.44.0.5"));
     assert_eq!(beast.wireguard_public_key, Some(key(5)));
-    let peers: Vec<String> = vdb::peers().await.unwrap().into_iter().map(|p| p.name).collect();
+    let peers: Vec<String> = vdb::peers()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
     assert_eq!(peers, ["gateway", "nicks-mac", "prod-1"]);
     let settings = vdb::settings().await.unwrap();
     assert_eq!(settings.endpoint.as_deref(), Some("vpn.example.net:51820"));
@@ -112,7 +118,9 @@ async fn the_import_maps_the_old_gateway_once(app: Application) {
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(vdb::peers().await.unwrap().len(), 3);
     // Once the hub took a zone from this Gateway the import is closed.
-    vdb::set_converged(Some("digest"), Utc::now()).await.unwrap();
+    vdb::set_converged(Some("digest"), Utc::now())
+        .await
+        .unwrap();
     let (status, res) = call(&s, Method::POST, "/api/v1/vpn/import", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{res}");
     assert_eq!(res["error"]["code"], "vpn.import_closed");
