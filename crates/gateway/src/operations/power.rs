@@ -79,9 +79,29 @@ pub async fn sleep(state: AppState, id: i64) -> JobResult {
             .as_ref()
             .is_err_and(|e| e.starts_with("instance.sleep_route_unready"))
         {
-            crate::api::routes::converge_step(&state, &i.node, &[], None, "sleep-route")
+            let claim = state
+                .route_locks
+                .claim(std::slice::from_ref(&i.node))
+                .map_err(|busy| {
+                    format!(
+                        "route.publication_held: another Route publication is running on node {busy}"
+                    )
+                })?;
+            if crate::db::routes::has_running_publication(&i.node)
                 .await
-                .map_err(|e| format!("route: {e}"))?;
+                .map_err(db_err)?
+            {
+                return Err(format!(
+                    "route.publication_held: another Route publication is running on node {}",
+                    i.node
+                ));
+            }
+            let converged =
+                crate::api::routes::converge_step(&state, &i.node, &[], None, "sleep-route")
+                    .await
+                    .map_err(|e| format!("route: {e}"));
+            drop(claim);
+            converged?;
             record_step(STEP_SLEEP_ROUTE, &json!({})).await?;
             send_step(
                 &state,

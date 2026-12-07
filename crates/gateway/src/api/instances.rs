@@ -351,7 +351,7 @@ async fn create(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let c = validate_create(&body)?;
-    let instance = crate::api::transaction(async || {
+    let (instance, op, claim) = crate::api::transaction(async || {
         let p = pdb::get_project(&c.project).await?.ok_or_else(|| {
             ApiError::validation("project", format!("project {} not found", c.project))
         })?;
@@ -463,6 +463,15 @@ async fn create(
                 c.seed_archive.is_some(),
             )?,
         };
+        if c.domain.is_some() && !ops::serves_web(&p) {
+            return Err(ApiError::validation(
+                "domain",
+                format!(
+                    "project {} serves no web pages, so its Instances have no Route",
+                    p.slug
+                ),
+            ));
+        }
         // The Instance and its Route's domain are reserved together (Orbit's admission reserves the Route); the Route
         // goes live once the Instance serves.
         let instance = idb::insert(&new, Utc::now()).await?;
@@ -480,7 +489,12 @@ async fn create(
                 ),
             ));
         }
-        if let Some(domain) = &c.domain {
+        let claim = if let Some(domain) = &c.domain {
+            let claim = crate::api::routes::claim_publication(
+                &state,
+                std::slice::from_ref(&instance.node),
+            )?;
+            crate::api::routes::ensure_no_running_publication(&instance.node).await?;
             let suffix = format!(".{}", state.domain_suffix);
             let route = NewRoute {
                 domain: domain.clone(),
@@ -495,30 +509,26 @@ async fn create(
                 web_root: None,
                 upstream: None,
             };
-            if !ops::serves_web(&p) {
-                return Err(ApiError::validation(
-                    "domain",
-                    format!(
-                        "project {} serves no web pages, so its Instances have no Route",
-                        p.slug
-                    ),
-                ));
-            }
             if rdb::insert(&route, Utc::now()).await?.is_none() {
                 return Err(crate::api::routes::domain_conflict(domain));
             }
-        }
-        Ok(instance)
+            Some(claim)
+        } else {
+            None
+        };
+        let input = json!({"instance_id": instance.id, "project": c.project, "name": instance.name,
+            "seed_archive": c.seed_archive});
+        let op = operations::record(&instance.node, ops::CREATE, input).await?;
+        Ok((instance, op, claim))
     })
     .await?;
     let id = instance.id;
-    let input = json!({"instance_id": id, "project": c.project, "name": instance.name,
-        "seed_archive": c.seed_archive});
     let archive = c.seed_archive.clone();
-    let op = operations::start(&state, &instance.node, ops::CREATE, input, move |s| {
-        ops::create(s, id, archive)
-    })
-    .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = ops::create(s, id, archive).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 
@@ -591,7 +601,7 @@ async fn record(id: &str) -> ApiResult<Value> {
 /// copies (Orbit's `instance.default_has_copies`).
 async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     wait_for_processes(&state, find(&id).await?.id).await?;
-    let i = crate::api::transaction(async || {
+    let (i, op, claim) = crate::api::transaction(async || {
         let i = find(&id).await?;
         if i.status == status::CREATING
             || i.status == status::DESTROYING
@@ -608,19 +618,29 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
                 "destroy the Instances copied from this default first",
             ));
         }
+        let holds_route = rdb::for_instance(i.id)
+            .await?
+            .iter()
+            .any(|r| matches!(r.status.as_str(), "pending" | "active" | "removing"));
+        let claim = if holds_route {
+            let claim =
+                crate::api::routes::claim_publication(&state, std::slice::from_ref(&i.node))?;
+            crate::api::routes::ensure_no_running_publication(&i.node).await?;
+            Some(claim)
+        } else {
+            None
+        };
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
-        Ok(i)
+        let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;
+        Ok((i, op, claim))
     })
     .await?;
     let id = i.id;
-    let op = operations::start(
-        &state,
-        &i.node,
-        ops::DESTROY,
-        json!({"instance_id": id}),
-        move |s| ops::destroy(s, id),
-    )
-    .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = ops::destroy(s, id).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 

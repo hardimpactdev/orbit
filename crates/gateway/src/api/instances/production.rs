@@ -253,7 +253,7 @@ async fn clone(
         name.expect("validated"),
         domain.expect("validated"),
     );
-    let instance = crate::api::transaction(async || {
+    let (instance, op, claim) = crate::api::transaction(async || {
         let c = find(&candidate).await?;
         if c.is_production() || c.status != status::ACTIVE || c.container.is_none() {
             return Err(ApiError::conflict(
@@ -299,6 +299,8 @@ async fn clone(
                 format!("project {} already has an Instance {name}", p.slug),
             ));
         }
+        let claim = crate::api::routes::claim_publication(&state, std::slice::from_ref(&n.name))?;
+        crate::api::routes::ensure_no_running_publication(&n.name).await?;
         let i = idb::insert(
             &NewInstance {
                 project_id: p.id,
@@ -340,16 +342,18 @@ async fn clone(
         if rdb::insert(&route, Utc::now()).await?.is_none() {
             return Err(crate::api::routes::domain_conflict(&domain));
         }
-        Ok(i)
+        let input = json!({"instance_id": i.id, "candidate_instance_id": i.candidate_instance_id,
+            "name": i.name});
+        let op = operations::record(&i.node, ops::CLONE, input).await?;
+        Ok((i, op, claim))
     })
     .await?;
     let id = instance.id;
-    let input = json!({"instance_id": id, "candidate_instance_id": instance.candidate_instance_id,
-        "name": instance.name});
-    let op = operations::start(&state, &instance.node, ops::CLONE, input, move |s| {
-        ops::clone(s, id)
-    })
-    .await?;
+    operations::run(&state, op.clone(), move |s| async move {
+        let res = ops::clone(s, id).await;
+        drop(claim);
+        res
+    });
     Ok(accepted(op))
 }
 

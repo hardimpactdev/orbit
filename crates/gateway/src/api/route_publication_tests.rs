@@ -1,9 +1,11 @@
 //! Route publication against an agent that answers every order: which Routes a node's converge sends.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use chrono::Utc;
+use futures::future::join_all;
 use laravel::crypt::{Cipher, Encrypter};
 use orbit_proto::action;
 use serde_json::{Value, json};
@@ -217,5 +219,684 @@ fn a_failed_app_url_write_puts_the_route_back() {
                 action::ROUTE_CADDY_CONVERGE
             ]
         );
+    }));
+}
+
+/// N parallel route:create calls on one node admit exactly one at a time, refuse the rest with
+/// 409 `route.publication_held`, and once all finish every active Route is in the final published
+/// Caddy site set.
+#[test]
+fn parallel_route_creates_admit_one_at_a_time_and_publish_every_active_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let now = Utc::now();
+        db::insert_node("prod", "10.0.0.7", &[], now).await.unwrap();
+        db::set_role("prod", "app-dev", "active", now)
+            .await
+            .unwrap();
+        db::record_seal_key("prod", &agent.seal_key("prod"))
+            .await
+            .unwrap();
+        db::record_heartbeat("prod", "0.1.0", now).await.unwrap();
+
+        let total = 8usize;
+        let mut remaining: Vec<String> = (0..total).map(|i| format!("r{i}.orbit")).collect();
+        let mut rounds = 0usize;
+
+        while !remaining.is_empty() {
+            rounds += 1;
+            agent.hold(true);
+            let wave = remaining.clone();
+            let responses = join_all(wave.iter().map(|domain| {
+                let s = s.clone();
+                let domain = domain.clone();
+                async move {
+                    let res = call(
+                        &s,
+                        Method::POST,
+                        "/api/v1/routes",
+                        Some(json!({
+                            "domain": domain,
+                            "node": "prod",
+                            "upstream": "http://10.0.0.9:8080",
+                        })),
+                    )
+                    .await;
+                    (domain, res)
+                }
+            }))
+            .await;
+
+            let mut admitted = Vec::new();
+            let mut next_remaining = Vec::new();
+            for (domain, (status, body)) in responses {
+                match status {
+                    StatusCode::ACCEPTED => {
+                        admitted.push((domain, body["data"]["id"].as_str().unwrap().to_owned()));
+                    }
+                    StatusCode::CONFLICT => {
+                        assert_eq!(
+                            body["error"]["code"], "route.publication_held",
+                            "expected route.publication_held for {domain}, got {body}"
+                        );
+                        next_remaining.push(domain);
+                    }
+                    other => panic!("unexpected status {other} for {domain}: {body}"),
+                }
+            }
+            assert_eq!(
+                admitted.len(),
+                1,
+                "round {rounds}: expected exactly 1 admitted route.create out of {}, got {}: {:?}",
+                wave.len(),
+                admitted.len(),
+                admitted
+            );
+
+            // Wait until the admitted Operation dispatches its converge order, then release it.
+            for _ in 0..100 {
+                if agent.pending_count() >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                agent.pending_count(),
+                1,
+                "expected 1 in-flight converge order on round {rounds}"
+            );
+            s.bus.release_held();
+
+            let done = finished(&s, &admitted[0].1).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            remaining = next_remaining;
+        }
+
+        assert_eq!(rounds, total);
+        let stored = rdb::list(Some("prod"), None, None, 100).await.unwrap();
+        assert_eq!(stored.len(), total);
+        assert!(stored.iter().all(|r| r.status == "active"), "{stored:?}");
+
+        let runs = agent.runs();
+        let converges: Vec<_> = runs
+            .iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .collect();
+        assert_eq!(converges.len(), total);
+        let final_domains: BTreeSet<String> = converges.last().unwrap().params["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["domain"].as_str().unwrap().to_owned())
+            .collect();
+        let expected_domains: BTreeSet<String> = stored.into_iter().map(|r| r.domain).collect();
+        assert_eq!(final_domains, expected_domains);
+    }));
+}
+
+async fn online_node(agent: &Agent, name: &str, host: &str, roles: &[&str]) {
+    let now = Utc::now();
+    db::insert_node(name, host, &[], now).await.unwrap();
+    for role in roles {
+        db::set_role(name, role, "active", now).await.unwrap();
+    }
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    db::record_heartbeat(name, "0.1.0", now).await.unwrap();
+}
+
+async fn wait_pending(agent: &Agent, expected: usize) {
+    for _ in 0..200 {
+        if agent.pending_count() >= expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "timed out waiting for {expected} pending orders (got {})",
+        agent.pending_count()
+    );
+}
+
+/// While a Route publication holds a node, every Route-changing endpoint and every Instance
+/// endpoint that converges Caddy on that node answers 409 `route.publication_held` without
+/// mutating state, while another node and Caddy-free Instance operations proceed.
+#[test]
+fn route_publication_hold_blocks_every_route_and_caddy_instance_endpoint_on_same_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        online_node(&agent, "prod", "10.0.0.7", &["app-dev", "app-prod"]).await;
+        online_node(&agent, "other", "10.0.0.8", &["app-dev"]).await;
+
+        let proxy_route = route("existing.orbit", None, "active").await;
+        let inst_with_route =
+            crate::api::instances::tests::instance_on("prod", "shop", "laravel-app", "active")
+                .await;
+        idb::rename(inst_with_route, None, Some("shop.orbit"), Utc::now())
+            .await
+            .unwrap();
+        let app_route = route("shop.orbit", Some(inst_with_route), "active").await;
+        let inst_without_route =
+            crate::api::instances::tests::instance_on("prod", "worker", "laravel-app", "active")
+                .await;
+        let inst_other =
+            crate::api::instances::tests::instance_on("other", "remote", "laravel-app", "active")
+                .await;
+        // Project with no Instance yet for testing instance:create with and without domain.
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "fresh",
+                "type": "laravel-app",
+                "repository_url": "https://github.com/acme/fresh.git",
+                "root": "public",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+
+        // Hold a route.create on `prod`.
+        agent.hold(true);
+        let (st, held_op) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "holder.orbit",
+                "node": "prod",
+                "upstream": "http://10.0.0.9:8080",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{held_op}");
+        wait_pending(&agent, 1).await;
+
+        let assert_held = |label: &str, (status, body): (StatusCode, Value)| {
+            assert_eq!(status, StatusCode::CONFLICT, "{label}: {body}");
+            assert_eq!(
+                body["error"]["code"], "route.publication_held",
+                "{label}: {body}"
+            );
+        };
+
+        // All 5 Route endpoints + instance:rename (domain).
+        assert_held(
+            "route.create",
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({
+                    "domain": "blocked.orbit",
+                    "node": "prod",
+                    "upstream": "http://10.0.0.9:8080",
+                })),
+            )
+            .await,
+        );
+        assert_held(
+            "route.caddy_converge",
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/routes/converge",
+                Some(json!({"node": "prod"})),
+            )
+            .await,
+        );
+        assert_held(
+            "route.update",
+            call(
+                &s,
+                Method::PATCH,
+                &format!("/api/v1/routes/{proxy_route}"),
+                Some(json!({"domain": "renamed.orbit"})),
+            )
+            .await,
+        );
+        assert_held(
+            "route.destroy",
+            call(
+                &s,
+                Method::DELETE,
+                &format!("/api/v1/routes/{proxy_route}"),
+                None,
+            )
+            .await,
+        );
+        assert_held(
+            "route.target_set",
+            call(
+                &s,
+                Method::PUT,
+                &format!("/api/v1/routes/{app_route}/target"),
+                Some(json!({"instance_id": inst_with_route})),
+            )
+            .await,
+        );
+        assert_held(
+            "instance.rename",
+            call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{inst_with_route}/rename"),
+                Some(json!({"domain": "shop2.orbit"})),
+            )
+            .await,
+        );
+
+        // Instance create (with domain), clone, destroy (with active route), transfer (source & dest).
+        assert_held(
+            "instance.create with domain",
+            call(
+                &s,
+                Method::POST,
+                "/api/v1/instances",
+                Some(json!({
+                    "project": "fresh",
+                    "node": "prod",
+                    "name": "default",
+                    "domain": "fresh.orbit",
+                })),
+            )
+            .await,
+        );
+        assert!(
+            !rdb::domain_taken("fresh.orbit", None).await.unwrap(),
+            "refused instance.create must roll back its Route"
+        );
+        assert_held(
+            "instance.clone",
+            call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{inst_other}/clone"),
+                Some(json!({
+                    "node": "prod",
+                    "name": "production",
+                    "domain": "remote-prod.orbit",
+                })),
+            )
+            .await,
+        );
+        assert!(!rdb::domain_taken("remote-prod.orbit", None).await.unwrap());
+        assert_held(
+            "instance.destroy with active route",
+            call(
+                &s,
+                Method::DELETE,
+                &format!("/api/v1/instances/{inst_with_route}"),
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            idb::get(inst_with_route).await.unwrap().unwrap().status,
+            idb::status::ACTIVE,
+            "refused instance.destroy must leave Instance active"
+        );
+        assert_held(
+            "instance.transfer source",
+            call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{inst_with_route}/transfer"),
+                Some(json!({"node": "other"})),
+            )
+            .await,
+        );
+        assert_held(
+            "instance.transfer destination",
+            call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/instances/{inst_other}/transfer"),
+                Some(json!({"node": "prod"})),
+            )
+            .await,
+        );
+
+        // A different node is not held by `prod`.
+        let (st, other_op) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes",
+            Some(json!({
+                "domain": "other-node.orbit",
+                "node": "other",
+                "upstream": "http://10.0.0.9:8080",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{other_op}");
+
+        // Caddy-free Instance operations on `prod` are not blocked.
+        let (st, no_domain_create) = call(
+            &s,
+            Method::POST,
+            "/api/v1/instances",
+            Some(json!({
+                "project": "fresh",
+                "node": "prod",
+                "name": "default",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{no_domain_create}");
+        let (st, no_route_destroy) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/instances/{inst_without_route}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{no_route_destroy}");
+
+        // Release and finish everything cleanly.
+        s.bus.release_held();
+        for op in [held_op, other_op, no_domain_create, no_route_destroy] {
+            let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+            assert_ne!(done["status"], "running", "{done}");
+        }
+    }));
+}
+
+fn instance_agent_answer(kind: &str, _: &Value) -> Result<Value, String> {
+    match kind {
+        action::INSTANCE_CREATE => Ok(json!({
+            "container": "instance-10",
+            "address": "10.253.0.10",
+            "branch": "main",
+            "commit": "abc1234",
+            "conn": {"environment_id": "env-1"},
+            "volume": "vol-1",
+        })),
+        action::INSTANCE_SOURCE_READ => Ok(json!({
+            "dirty": false,
+            "branch": "main",
+            "commit": "abc1234",
+        })),
+        action::INSTANCE_TRANSFER_EXPORT => Ok(json!({
+            "sha256": "deadbeef",
+            "bytes": 1024,
+        })),
+        action::INSTANCE_TRANSFER_IMPORT => Ok(json!({
+            "container": "instance-20",
+            "address": "10.253.1.20",
+        })),
+        _ => Ok(json!({})),
+    }
+}
+
+/// Instance create (with domain), clone, destroy (with active Route) and transfer each hold
+/// Route publication on their node(s) across the entire job and release it when done.
+#[test]
+fn instance_operations_that_converge_caddy_hold_route_publication_until_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(instance_agent_answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        online_node(&agent, "dev", "10.0.0.5", &["app-dev"]).await;
+        online_node(&agent, "dev2", "10.0.0.6", &["app-dev"]).await;
+        online_node(&agent, "prod", "10.0.0.7", &["app-prod"]).await;
+
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "shop",
+                "type": "laravel-app",
+                "repository_url": "https://github.com/acme/shop.git",
+                "root": "public",
+                "default_branch": "main",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{res}");
+
+        let check_held = |node: &str| {
+            let s = s.clone();
+            let node = node.to_owned();
+            async move {
+                let (st, res) = call(
+                    &s,
+                    Method::POST,
+                    "/api/v1/routes/converge",
+                    Some(json!({"node": node})),
+                )
+                .await;
+                assert_eq!(st, StatusCode::CONFLICT, "{res}");
+                assert_eq!(res["error"]["code"], "route.publication_held", "{res}");
+            }
+        };
+
+        // 1. instance.create with domain holds `dev`.
+        agent.hold(true);
+        let (st, op) = call(
+            &s,
+            Method::POST,
+            "/api/v1/instances",
+            Some(json!({
+                "project": "shop",
+                "node": "dev",
+                "name": "default",
+                "domain": "shop.orbit",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        let dev_id = op["data"]["input"]["instance_id"].as_i64().unwrap();
+        wait_pending(&agent, 1).await;
+        check_held("dev").await;
+        s.bus.release_held();
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // 2. instance.clone holds `prod`.
+        agent.hold(true);
+        let (st, op) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{dev_id}/clone"),
+            Some(json!({
+                "node": "prod",
+                "name": "production",
+                "domain": "shop-prod.orbit",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        let prod_id = op["data"]["input"]["instance_id"].as_i64().unwrap();
+        wait_pending(&agent, 1).await;
+        check_held("prod").await;
+        s.bus.release_held();
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // 3. instance.transfer holds both source (`dev`) and destination (`dev2`).
+        agent.hold(true);
+        let (st, op) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/instances/{dev_id}/transfer"),
+            Some(json!({"node": "dev2"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        wait_pending(&agent, 1).await;
+        check_held("dev").await;
+        check_held("dev2").await;
+        s.bus.release_held();
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // 4. instance.destroy (with active Route on `prod`) holds `prod`.
+        agent.hold(true);
+        let (st, op) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/instances/{prod_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        wait_pending(&agent, 1).await;
+        check_held("prod").await;
+        s.bus.release_held();
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Once released, `prod` admits route:converge again.
+        let (st, op) = call(
+            &s,
+            Method::POST,
+            "/api/v1/routes/converge",
+            Some(json!({"node": "prod"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+        let done = finished(&s, op["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+    }));
+}
+
+/// On Gateway restart, `operations::resume` reclaims the per-node Route publication hold for
+/// running Route operations and Route-publishing Instance operations so concurrent requests
+/// answer 409 `route.publication_held` until the resumed job completes.
+#[test]
+fn resume_reclaims_route_publication_hold_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(instance_agent_answer);
+
+    // Gateway #1 starts a route.create on `prod` and an instance.create (with domain) on `dev`
+    // and stops while both are still running.
+    let (route_op_id, inst_op_id) = {
+        let app = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            let s = state(&app).await;
+            online_node(&agent, "prod", "10.0.0.7", &["app-dev"]).await;
+            online_node(&agent, "dev", "10.0.0.5", &["app-dev"]).await;
+            let (st, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/projects",
+                Some(json!({
+                    "slug": "shop",
+                    "type": "laravel-app",
+                    "repository_url": "https://github.com/acme/shop.git",
+                    "root": "public",
+                    "default_branch": "main",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{res}");
+
+            agent.hold(true);
+            let (st, r_op) = call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({
+                    "domain": "docs.orbit",
+                    "node": "prod",
+                    "upstream": "http://10.0.0.9:8080",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{r_op}");
+            let (st, i_op) = call(
+                &s,
+                Method::POST,
+                "/api/v1/instances",
+                Some(json!({
+                    "project": "shop",
+                    "node": "dev",
+                    "name": "default",
+                    "domain": "shop.orbit",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{i_op}");
+            wait_pending(&agent, 2).await;
+            (
+                r_op["data"]["id"].as_str().unwrap().to_owned(),
+                i_op["data"]["id"].as_str().unwrap().to_owned(),
+            )
+        }))
+    };
+
+    // Gateway #2 boots on the same SQLite DB with receipts still held, resumes both ops,
+    // and must refuse new Route publications on both `prod` and `dev` until they finish.
+    let app2 = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
+    laravel::testing::__run(app2.scope(async || {
+        let s = state(&app2).await;
+        crate::operations::resume(&s).await.unwrap();
+
+        for node in ["prod", "dev"] {
+            let (st, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({
+                    "domain": format!("after-{node}.orbit"),
+                    "node": node,
+                    "upstream": "http://10.0.0.9:8080",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT, "{node}: {res}");
+            assert_eq!(
+                res["error"]["code"], "route.publication_held",
+                "{node}: {res}"
+            );
+        }
+
+        // Wait for the resumed jobs to re-send their orders, then release receipts.
+        wait_pending(&agent, 4).await;
+        s.bus.release_held();
+
+        let done_r = finished(&s, &route_op_id).await;
+        assert_eq!(done_r["status"], "succeeded", "{done_r}");
+        let done_i = finished(&s, &inst_op_id).await;
+        assert_eq!(done_i["status"], "succeeded", "{done_i}");
+
+        // Both nodes are free again.
+        for node in ["prod", "dev"] {
+            let (st, res) = call(
+                &s,
+                Method::POST,
+                "/api/v1/routes",
+                Some(json!({
+                    "domain": format!("after-{node}.orbit"),
+                    "node": node,
+                    "upstream": "http://10.0.0.9:8080",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{node}: {res}");
+            let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+        }
     }));
 }

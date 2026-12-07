@@ -186,6 +186,8 @@ pub struct AppState {
     pub node_states: converge::NodeStates,
     /// Nodes a converge, role change or Tool change holds.
     pub node_locks: converge::NodeLocks,
+    /// Nodes a Route publication or withdrawal holds (`409 route.publication_held`).
+    pub route_locks: converge::NodeLocks,
     /// node:add's SSH step.
     pub bootstrap: Arc<dyn bootstrap::Bootstrap>,
     /// The Gateway's NATS user and the auth callout's issuer.
@@ -228,6 +230,7 @@ impl AppState {
             conn_ports: config.conn_ports,
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            route_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(ssh),
             agents: heartbeats::Agents::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
@@ -263,6 +266,7 @@ impl AppState {
             conn_ports: (3800, 3999),
             node_states: converge::NodeStates::default(),
             node_locks: converge::NodeLocks::default(),
+            route_locks: converge::NodeLocks::default(),
             bootstrap: Arc::new(bootstrap::testing::FakeBootstrap::default()),
             nats_keys: Arc::new(
                 nats_auth::Keys::from_seed("base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")

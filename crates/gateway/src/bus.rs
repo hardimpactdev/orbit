@@ -61,6 +61,17 @@ impl Bus {
         self
     }
 
+    /// Stops holding receipts on the fake agent and delivers any receipts that arrived while held.
+    #[cfg(test)]
+    pub fn release_held(&self) {
+        if let Some(agent) = &self.agent {
+            agent.hold(false);
+            for (node, receipt) in agent.drain_pending() {
+                self.deliver(&node, receipt);
+            }
+        }
+    }
+
     /// Tests: the agent [`Bus::with_agent`] set.
     #[cfg(test)]
     pub fn agent(&self) -> Option<&std::sync::Arc<fake::Agent>> {
@@ -343,6 +354,7 @@ pub mod fake {
         wire: Mutex<Vec<WireOrder>>,
         runs: Mutex<Vec<Run>>,
         resent: Mutex<Vec<String>>,
+        pending: Mutex<Vec<(String, super::Receipt)>>,
     }
 
     impl Agent {
@@ -357,6 +369,7 @@ pub mod fake {
                 wire: Mutex::default(),
                 runs: Mutex::default(),
                 resent: Mutex::default(),
+                pending: Mutex::default(),
             })
         }
 
@@ -405,6 +418,16 @@ pub mod fake {
         /// The orders that came again and were answered from the journal.
         pub fn resent(&self) -> Vec<String> {
             self.resent.lock().unwrap().clone()
+        }
+
+        /// Drains receipts held while [`hold`] was set.
+        pub(super) fn drain_pending(&self) -> Vec<(String, super::Receipt)> {
+            std::mem::take(&mut *self.pending.lock().unwrap())
+        }
+
+        /// Number of receipts currently waiting to be released.
+        pub fn pending_count(&self) -> usize {
+            self.pending.lock().unwrap().len()
         }
 
         /// Takes one order; answers its result unless the agent holds receipts.
@@ -467,7 +490,18 @@ pub mod fake {
             let held = self.hold.load(Ordering::SeqCst)
                 || self.hold_kinds.lock().unwrap().contains(&order.kind)
                 || nth_held;
-            (!held).then_some(result)
+            if held {
+                self.pending.lock().unwrap().push((
+                    node.to_owned(),
+                    super::Receipt {
+                        order: order.id.clone(),
+                        result,
+                    },
+                ));
+                None
+            } else {
+                Some(result)
+            }
         }
     }
 }

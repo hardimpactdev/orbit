@@ -421,15 +421,34 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["consumer"].as_str()?.to_owned(),
             op.input["serving"].as_str()?.to_owned(),
         )),
-        production::CLONE => Box::pin(production::clone(s, int("instance_id")?)),
+        production::CLONE => {
+            let id = int("instance_id")?;
+            let claim = state
+                .route_locks
+                .claim(std::slice::from_ref(&op.node))
+                .ok()?;
+            Box::pin(async move {
+                let res = production::clone(s, id).await;
+                drop(claim);
+                res
+            })
+        }
         production::ROLLBACK => Box::pin(production::rollback(s, int("instance_id")?)),
         production::ENV_SYNC => Box::pin(production::sync_environment(s, int("instance_id")?)),
         power::SLEEP => Box::pin(power::sleep(s, int("instance_id")?)),
         power::WAKE => Box::pin(power::wake(s, int("instance_id")?)),
-        transfer::TRANSFER => Box::pin(transfer::transfer(
-            s,
-            transfer::Plan::from_input(&op.input)?,
-        )),
+        transfer::TRANSFER => {
+            let plan = transfer::Plan::from_input(&op.input)?;
+            let claim = state
+                .route_locks
+                .claim(&[plan.source.clone(), plan.destination.clone()])
+                .ok()?;
+            Box::pin(async move {
+                let res = transfer::transfer(s, plan).await;
+                drop(claim);
+                res
+            })
+        }
         kind::PROCESS_CREATE => Box::pin(processes::create(
             s,
             int("process")?,
@@ -493,12 +512,46 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
     })
 }
 
+/// Rebuilds a running Operation's job on Gateway start, reclaiming any per-node Route publication
+/// hold that depends on the Instance's stored Routes (`instance.create` with a Route,
+/// `instance.destroy` with a pending/active/removing Route).
+async fn resume_job(state: &AppState, op: &Operation) -> crate::db::Result<Option<Job>> {
+    let holds_route = match op.kind.as_str() {
+        instances::CREATE => match op.input["instance_id"].as_i64() {
+            Some(id) => !db::routes::for_instance(id).await?.is_empty(),
+            None => return Ok(None),
+        },
+        instances::DESTROY => match op.input["instance_id"].as_i64() {
+            Some(id) => db::routes::for_instance(id)
+                .await?
+                .iter()
+                .any(|r| matches!(r.status.as_str(), "pending" | "active" | "removing")),
+            None => return Ok(None),
+        },
+        _ => false,
+    };
+    if holds_route {
+        let Some(claim) = state.route_locks.claim(std::slice::from_ref(&op.node)).ok() else {
+            return Ok(None);
+        };
+        let Some(job) = resumable(state, op) else {
+            return Ok(None);
+        };
+        return Ok(Some(Box::pin(async move {
+            let res = job.await;
+            drop(claim);
+            res
+        })));
+    }
+    Ok(resumable(state, op))
+}
+
 /// After a Gateway restart: every running Operation whose job can be rebuilt runs again and waits
 /// for the orders it already sent; every other one fails.
 pub async fn resume(state: &AppState) -> crate::db::Result<()> {
     let running = db::running_operations().await?;
     for mut op in running {
-        if let Some(job) = resumable(state, &op) {
+        if let Some(job) = resume_job(state, &op).await? {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "resuming operation");
             spawn(op, job);
         } else {
@@ -1605,5 +1658,39 @@ mod resume_tests {
             drop(job);
         }
         assert!(resumable(&state, &op(tools::REMOVE, json!({}))).is_none());
+
+        // Route publication Operations hold their node(s) on resume too.
+        let held_route = state.route_locks.claim(&["n1".into()]).unwrap();
+        for (kind, input) in [
+            ("route.create", json!({"route_id": 1})),
+            (
+                "route.destroy",
+                json!({"route_id": 1, "previous": "active", "contact": true}),
+            ),
+            (
+                "route.target_set",
+                json!({"route_id": 1, "instance_id": 2, "changed": true}),
+            ),
+            ("route.caddy_converge", json!({"node": "n1"})),
+            (
+                "route.update",
+                json!({"route_id": 1, "domain": "b.orbit", "publication": "private",
+                       "previous": {"domain": "a.orbit", "publication": "private"}}),
+            ),
+            (production::CLONE, json!({"instance_id": 4})),
+            (
+                transfer::TRANSFER,
+                json!({"instance_id": 4, "source": "n1", "destination": "b",
+                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
+            ),
+            (
+                transfer::TRANSFER,
+                json!({"instance_id": 4, "source": "a", "destination": "n1",
+                       "transfer": "0123456789abcdef", "container": "instance-4", "address": "10.0.0.4"}),
+            ),
+        ] {
+            assert!(resumable(&state, &op(kind, input)).is_none(), "{kind}");
+        }
+        drop(held_route);
     }
 }
