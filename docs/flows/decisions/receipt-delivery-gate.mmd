@@ -1,0 +1,66 @@
+sequenceDiagram
+  %% kind: decisions.receipt_delivery_gate
+  autonumber
+  %% lane TI icon=terminal pill=instance tone=gray
+  %% lane Agent icon=server pill=relays tone=amber
+  %% lane GW icon=gateway pill=decides tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  participant TI as Task instance<br/>.git/orbit/receipts
+  participant Agent as Node agent<br/>orbit-agent
+  participant GW as Gateway<br/>orbit-gateway
+  participant GH as GitHub<br/>App token · merge queue
+  Note over TI: Implementer ends turn<br/>writes delivery receipt
+  %%> What it does:
+  %%> - writes a JSON delivery receipt into `.git/orbit/receipts/<turn>.json` using the receipt skill and `orbit-receipt` helper installed outside the repository
+  %%> - names the candidate commit and the implementer's check results
+  %%> - stays inside `.git`, so receipts never enter commits or reach GitHub
+  Agent->>TI: Read delivery receipt<br/>on turn_finished
+  %%> What it does:
+  %%> - reads the implementer's receipt file from the task instance when the Conn Server emits `turn_finished`
+  %%> - attaches the receipt payload to the NATS observation; the task instance holds no Gateway credential
+  Agent->>GW: Relay observation + receipt<br/>over NATS
+  Note over GW: Validate & store receipt<br/>task_handoffs
+  %%> What it does:
+  %%> - validates the delivery receipt against the typed schema and stores it in `task_handoffs`
+  %%> - missing or invalid receipt triggers one nudge in the same thread; a second miss marks the task `needs_attention`
+  GW->>Agent: Order tasks.check<br/>NATS JetStream
+  %%> What it does:
+  %%> - starts the Gateway-internal `tasks.check` Operation on the candidate commit; Orbit never trusts an agent's self-reported check alone
+  Agent-->>GW: Check receipt<br/>passed or failed
+  alt check fails
+    Note over GW: Return to implementer<br/>or flag needs_attention
+    %%> Result:
+    %%> - sends the failure back to the implementer agent, or marks `needs_attention` when check failure requires operator intervention
+  else check passes
+    GW->>TI: Start reviewer turn<br/>dedicated reviewer agent
+    %%> What it does:
+    %%> - sends the checked candidate commit to the dedicated reviewer agent
+    Note over TI: Reviewer ends turn<br/>writes review receipt
+    %%> What it does:
+    %%> - writes a JSON review receipt into `.git/orbit/receipts/<turn>.json` with verdict (`approved` or `changes_requested`), exact reviewed commit SHA, blocking findings by category, and PR title and body
+    Agent->>TI: Read review receipt<br/>on turn_finished
+    Agent->>GW: Relay observation + receipt<br/>over NATS
+    Note over GW: Validate & store receipt<br/>task_handoffs
+    alt changes_requested
+      Note over GW: Return blocking findings<br/>to implementer agent
+      %%> Result:
+      %%> - stores the `changes_requested` receipt and sends its categorized blocking findings back to the implementer for the next round
+    else approved on exact candidate commit
+      GW->>GH: Publish branch & open PR<br/>tasks.sync · tasks.publish · tasks.pr_ready
+      %%> What it does:
+      %%> - runs Gateway-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode using a short-lived GitHub App token
+      %%> - pushes the task branch and opens or updates a ready-for-review PR with the title and body from the review receipt
+      GH-->>GW: Open PR · CI status
+      opt Project auto_merge is on
+        Note over GW: Verify merge right<br/>App PR · exact head · green CI
+        %%> Requirements:
+        %%> - hard authorship check: the PR was opened by the Orbit GitHub App and belongs to an Orbit task; every other PR is refused and left alone
+        %%> - `task_handoffs` holds an `approved` review receipt naming the PR's exact head commit SHA
+        %%> - CI is green on that exact head commit; no GitHub approval review is posted or required
+        GW->>GH: Enqueue in merge queue<br/>tasks.pr_merge · expectedHeadOid
+        %%> What it does:
+        %%> - runs Gateway-internal `tasks.pr_merge` (or `tasks.dependency_merge` for ordered task-group PRs) to enqueue the PR on the exact head commit
+        GH-->>GW: Merge confirmed<br/>merge SHA recorded
+      end
+    end
+  end

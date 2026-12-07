@@ -31,6 +31,13 @@ The documentation is the single source of truth for Orbit's architecture, compon
 - **One Reverb server per `websocket` node, one websocket app per Project.** Each `websocket` node runs one Reverb server hosting isolated websocket apps, with one app per Project. Registry snapshots apply in parallel across websocket nodes with per-node revisions and runtime reports, and port 8443 accepts the Instance bridge behind a container ACL.
 - **Attach writes `.env` immediately while keeping stored keys as source.** Attaching a database or websocket app updates the Instance's `.env` in a short Operation right away, while the Gateway's encrypted stored keys remain the source of truth for future syncs or clones.
 
+## In progress
+
+These proposed architecture decisions are being built. Once built, each decision folds into its owning documentation page and its record is retired.
+
+- [ADR 0278: Gate task delivery with review and delivery receipts](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts) — JSON delivery and review receipts inside `.git`, relayed by `orbit-agent` over NATS, gating checks, publication, and Orbit GitHub App task PR merges.
+- [ADR 0279: Drive tasks from Conn Server events](/decisions/0279-drive-tasks-from-conn-server-events) — `orbit-agent` relays Conn Server attention events over NATS, the Gateway decides each next step, agent turns stay Conn's own work rather than Operations, and `task:turn` is a plain request.
+
 ## Tracking in-progress decisions
 
 An architecture decision record (ADR) file holds a new decision only while it is being built. Once built, the change that completes it folds the behavior into the owning documentation page and retires the ADR file.

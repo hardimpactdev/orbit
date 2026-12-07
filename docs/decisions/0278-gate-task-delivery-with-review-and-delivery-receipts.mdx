@@ -1,0 +1,132 @@
+---
+title: "ADR 0278: Gate task delivery with review and delivery receipts"
+sidebarTitle: "0278 Delivery and review receipts"
+description: "Proposed (being built). Implementer and reviewer turns write JSON receipts inside the task instance's .git directory, orbit-agent relays them over NATS at turn end, and the Gateway gates checks, publication, and Orbit App task PR merges on those typed receipts."
+---
+
+Every task uses the same receipt-gated delivery flow with a dedicated implementer agent and a dedicated reviewer agent. Each final turn writes a JSON receipt inside the task instance's `.git` directory so receipts never reach GitHub. When a turn ends, `orbit-agent` reads the receipt from the host and relays it to the Gateway over NATS. The Gateway validates each receipt into `task_handoffs`, runs the Project's check after a delivery receipt, opens a ready-for-review pull request after an approved review receipt, and—when `auto_merge` is enabled—merges only Orbit GitHub App task pull requests whose exact head commit carries both an approved review receipt and green CI.
+
+## Status
+
+Proposed (being built).
+
+Principle: [Deterministic first](/mission#principles), [Security fits the real threat model](/mission#principles), and [One way, one name](/mission#principles). Deterministic Gateway code validates every receipt, re-runs the Project check, verifies exact commit identity, and enforces the GitHub App authorship guard; language models handle only implementation and review judgment. The task instance holds no Gateway credential and no GitHub token.
+
+## Builds on
+
+- **ADR 0223 (Run one gate from handoff to merge):** keeps the single Gateway-run local handoff check (`tasks.check`) before review and CI on the pull request as the integration gate, and keeps the rule that Orbit never trusts an agent's self-reported check alone. Differs in that the implementer triggers the gate by writing a JSON delivery receipt inside `.git` that `orbit-agent` relays at turn end, rather than posting to a Gateway handoff endpoint.
+- **ADR 0257 (Open a task copy's pull request by mode, and never merge it):** keeps opening a ready-for-review pull request from the reviewer's title and body by publish mode and keeping Git tokens out of task instances. Differs in two ways: the reviewer puts the pull request title and body inside its JSON review receipt instead of calling `task-instance:pull-request` (so a task instance never calls the Gateway), and the permanent no-merge rule is replaced by a per-Project `auto_merge` setting (`on` or `off`) gated on an approved review receipt, green CI, and Orbit GitHub App authorship.
+- **ADR 0259 (Deliver a Project's agent instructions from its Documents):** keeps per-Project agent guidance separate from the repository, but moves Project instructions into a core Project field (alongside the repository's `AGENTS.md`) while the Tasks extension itself installs the receipt skill and `orbit-receipt` helper in the agent user's home directory outside the repository.
+- **ADR 0272 (Merge through a GitHub merge queue):** keeps merging through GitHub's merge queue (`tasks.pr_merge`, plus `tasks.dependency_merge` for ordered task-group pull requests) so the queue tests the exact commit that lands. Differs in that both merge kinds are Gateway-internal Operations with no public endpoint, and the merge right is Orbit's own approved review receipt on the exact head commit plus green CI—no GitHub approval review is posted or required.
+- **ADR 0276 (Drive every task from todo to merged by itself):** keeps end-to-end automated progression from `todo` to merged. Differs in that outside pull requests and direct pushes are left alone (`project.pr_merge` and outside-PR review are dropped), and task comments and task questions are dropped in favor of `task_handoffs` and `needs_attention`.
+
+## Context
+
+In earlier task flows, agents submitted handoffs and pull request text by posting back to Gateway HTTP endpoints (`task-instance:handoff` and `task-instance:pull-request`). That callback path existed to hand files through Swamp and required giving the task container credentials or a forwarder route into the Gateway.
+
+At the same time, task-instance reviews recorded no structured verdict bound to a specific commit, so publication relied on caller-driven subtask completion and merge paths either blocked every task-instance pull request or depended on GitHub approval reviews and extended onto outside pull requests.
+
+Task work needs one clean contract that meets four constraints:
+
+- A task instance must never hold a Gateway credential or a GitHub token.
+- Internal workflow receipts must never enter Git history or leak to GitHub.
+- A repository must not need to know Orbit's task protocol or carry Orbit-specific receipt files.
+- Automated merging must never touch a pull request that the Orbit GitHub App did not open for an Orbit task.
+
+## Decision
+
+The Gateway gates every handoff, pull request publication, and automated merge on typed JSON receipts written inside the task instance's `.git` directory and relayed by `orbit-agent` over NATS.
+
+### Receipt storage and relay
+
+- Every final implementer or reviewer turn writes a JSON receipt file inside the task instance's `.git` directory, such as `.git/orbit/receipts/<turn>.json`.
+- Because `.git` is excluded from Git commits, bundles, and pushes, receipts never enter the working tree or reach GitHub.
+- When a turn finishes (`turn_finished`), `orbit-agent` on the host node reads the role's receipt file from the task instance and attaches it to the NATS observation sent to the Gateway (see [ADR 0279](/decisions/0279-drive-tasks-from-conn-server-events)).
+- The task instance container never calls the Gateway. `task-instance:handoff`, `task-instance:pull-request`, and `task-instance:whoami` are dropped.
+- The Gateway validates every relayed receipt against a typed schema and stores accepted receipts in `task_handoffs`.
+
+### Two layers of agent guidance
+
+A repository needs no knowledge of Orbit's task flow:
+
+1. **Tasks extension layer (receipt flow):** when provisioning each new task instance, Orbit places a receipt skill (explaining the JSON format and rules) and an `orbit-receipt` helper in the agent user's home directory, outside the repository. Role prompts point directly to them.
+2. **Project instructions layer:** Project-specific agent guidance lives in a core Project field alongside the repository's own `AGENTS.md`.
+
+### Delivery receipt
+
+- **Who writes it:** the implementer agent at the end of a turn that is ready for verification and review.
+- **What it contains:**
+  - The candidate commit SHA (`candidate_commit`) for the delivered work.
+  - The implementer's check results and verification summary.
+- **What the Gateway does on it:**
+  1. Validates the JSON payload against the delivery receipt schema and records it in `task_handoffs`.
+  2. Starts the Gateway-internal `tasks.check` Operation on the candidate commit. Orbit never trusts an implementer's self-reported check alone; `tasks.check` is the single local gate before review.
+  3. If `tasks.check` passes, starts or continues the dedicated reviewer agent on that verified commit.
+  4. If `tasks.check` fails, returns the failure output to the implementer agent or marks the task `needs_attention` when check failure requires operator intervention.
+
+### Review receipt
+
+- **Who writes it:** the dedicated reviewer agent (independent of the implementer, running with the reviewer role's configured model and effort) at the end of a review turn.
+- **What it contains:**
+  - `verdict`: `approved` or `changes_requested`.
+  - `commit`: the exact reviewed commit SHA that the verdict binds to.
+  - `blocking_findings`: structured blocking findings grouped by category (`regression`, `destructive`, `failure_state`, `race`, `contract`, `validation`, `outcome_missing`, `docs`, `other`), empty when `approved`.
+  - Pull request `title` and `body` when `approved`, so the Gateway can open or update the pull request without the task instance calling the Gateway.
+- **What the Gateway does on it:**
+  1. Validates the JSON payload against the review receipt schema, checks that `commit` matches the checked candidate commit, and records it in `task_handoffs`.
+  2. On `changes_requested`: routes the blocking findings back to the implementer agent for the next round.
+  3. On `approved`: runs the Gateway-internal `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` Operations according to the task's publish mode, pushing the task branch with a short-lived GitHub App token and opening or updating a ready-for-review pull request with the title and body from the receipt.
+
+### Missing or invalid receipts
+
+If a turn finishes without a receipt file, or with a receipt that fails schema validation, the Gateway sends one nudge in the same thread asking the agent to write a valid receipt. If the turn finishes again without a valid receipt, the Gateway stops retrying and marks the task `needs_attention` (reason: missing receipt after nudge) so the operator can step in.
+
+### Merge right and Orbit GitHub App boundary
+
+When the autonomous factory extension is enabled, each Project chooses whether task pull requests merge automatically through the `auto_merge` Project setting (`on` or `off`, set with `project:update`, replacing separate review-and-merge enable and disable endpoints):
+
+- **Merge right:** a task pull request is eligible to merge only when both conditions hold on the pull request's exact head commit:
+  1. `task_handoffs` holds an `approved` review receipt naming that exact head commit SHA.
+  2. CI is green on that exact head commit.
+- **No GitHub approval review:** Orbit neither posts nor requires a GitHub review approval. A Project whose branch rules require one grants bypass permission to the Orbit GitHub App.
+- **Hard authorship check:** the Gateway merges **only** pull requests that the Orbit GitHub App authored and that belong to an Orbit task. Every other pull request—outside pull requests, human-opened pull requests, and direct pushes—is refused and left alone. `project.pr_merge` and outside-PR review are removed.
+- **Merge execution:** when `auto_merge` is `on` and the merge right holds, the Gateway runs the Gateway-internal `tasks.pr_merge` Operation to enqueue the pull request in GitHub's merge queue on the exact head commit, and `tasks.dependency_merge` to merge a task group's dependent pull requests in order. When `auto_merge` is `off`, the pull request stays open for a human to merge.
+- **Merge rounds and trusted feedback:** resolving conflicts with a newer default branch (the merge round) and converting comments from allowlisted GitHub reviewers on a task pull request into fix-up subtasks remain Gateway-internal steps. Any new commit produced by a merge round or fix-up requires a matching approved review receipt and green CI on that new head commit before merge.
+
+### Task comments and questions removed
+
+Structured handoff records live in `task_handoffs`, and escalations use `needs_attention` with a structured reason. `task:comment:list`, `task:comment:create`, `task:question:list`, and `task:question:close` are dropped.
+
+## Flow
+
+<div className="flow-at" data-chart="decisions/receipt-delivery-gate"></div>
+
+<Accordion title="Changes from Orbit">
+- Adapted from Orbit's `docs/cli/task/pr-when-done.mmd` and `docs/cli/task/pr-merge.mmd`, removing the CLI lane, Swamp worker steps, and the permanent task-copy no-merge refusal.
+- Replaced agent HTTP handoff and pull-request text callbacks (`task-instance:handoff`, `task-instance:pull-request`) with JSON receipts in `.git/orbit/receipts/` read by `orbit-agent` at turn end and relayed over NATS.
+- Replaced GitHub approval review checks and `project:pr-merge` with the `task_handoffs` approved review receipt on the exact head commit, green CI, the per-Project `auto_merge` setting, and the hard Orbit GitHub App task-PR authorship check.
+</Accordion>
+
+## Rejected alternatives
+
+- **Keep agent-sent HTTP handoffs (`task-instance:handoff`, `task-instance:pull-request`):** requires granting task containers Gateway credentials or a callback route, weakening the container trust boundary.
+- **Write receipts inside the tracked working tree:** risks committing internal workflow files into the repository or leaking them to GitHub.
+- **Trust the implementer's reported checks without running `tasks.check`:** violates the rule that Orbit verifies every candidate commit through its own deterministic gate before review (ADR 0223).
+- **Require a GitHub review approval alongside Orbit's review receipt:** splits merge authority between GitHub reviews and `task_handoffs` and adds a redundant approval step for a bot-opened pull request.
+- **Keep `project.pr_merge` and review outside pull requests or direct pushes:** widens automated merge authority beyond Orbit-authored task pull requests.
+- **Nudge indefinitely on missing receipts:** lets a stuck agent loop and spend model budget without bound; one nudge followed by `needs_attention` bounds failure cleanly.
+
+## Consequences
+
+- Task instances need zero Gateway credentials and zero GitHub tokens; `orbit-agent` on the host node is the single bridge into NATS.
+- Receipts stay inside `.git` and never pollute branches, diffs, or pull requests.
+- Repositories stay free of Orbit-specific task wiring; the Tasks extension ships the receipt skill and `orbit-receipt` helper outside the checkout.
+- Any push or conflict resolution that changes a pull request's head commit invalidates earlier approval until a matching review receipt and green CI exist for the new head.
+- Projects with branch rules requiring GitHub review approvals must grant bypass to the Orbit GitHub App before turning `auto_merge` on.
+- Outside pull requests and direct pushes are never modified, reviewed, or merged by Orbit.
+
+## Affects
+
+- **Components:** `crates/gateway`, `crates/agent`, `crates/proto`, `docs`
+- **Related decisions:** [ADR 0279](/decisions/0279-drive-tasks-from-conn-server-events); builds on Orbit ADRs 0223, 0257, 0259, 0272, and 0276.
+- **Owning documentation (on completion):** Tasks concept and API reference pages, and the autonomous factory documentation.

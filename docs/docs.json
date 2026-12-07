@@ -88,6 +88,13 @@
               "guides/first-project-and-instance",
               "guides/follow-an-operation"
             ]
+          },
+          {
+            "group": "Decisions",
+            "pages": [
+              "decisions/0278-gate-task-delivery-with-review-and-delivery-receipts",
+              "decisions/0279-drive-tasks-from-conn-server-events"
+            ]
           }
         ]
       },

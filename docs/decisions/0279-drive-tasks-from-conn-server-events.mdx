@@ -1,0 +1,135 @@
+---
+title: "ADR 0279: Drive tasks from Conn Server events"
+sidebarTitle: "0279 Conn Server task events"
+description: "Proposed (being built). orbit-agent relays Conn Server attention events and turn-end receipts over NATS, the Gateway decides every next step, agent turns stay Conn's own work rather than Operations, and task:turn is a plain request that returns the thread ID."
+---
+
+The Gateway drives every task from the Conn Server's own events inside each task instance. `orbit-agent` on the host node subscribes to each task instance's Conn Server events (`turn_finished`, `turn_failed`, `input`, `approval`, and `cleared`), reads any receipt left in `.git/orbit/receipts/` when a turn finishes, and relays them over NATS as observations. The Gateway consumes those observations and deterministically decides each next step: run the Project check, start a reviewer turn, publish a pull request, nudge once on a missing receipt, or flag the operator with `needs_attention`. An agent turn is Conn's own work, not a Gateway Operation; `task:turn` is a plain request that sends a prompt and returns the thread ID at once, and agent-sent handoffs are removed.
+
+## Status
+
+Proposed (being built).
+
+Principle: [Lean](/mission#principles), [Agents operate, humans steer](/mission#principles), [Deterministic first](/mission#principles), and [Security fits the real threat model](/mission#principles). Orbit removes its duplicate turn-tracking Operation layer and lets Conn own agent conversations while the Gateway makes deterministic state transitions from typed NATS observations without giving task containers Gateway credentials.
+
+## Builds on
+
+- **ADR 0229 (Let an orchestrator drive task work through Gateway operations):** keeps Gateway-owned durable Operations for deterministic workspace and Git work (`tasks.provision`, `tasks.check`, `tasks.publish`, `tasks.sync`, `tasks.pr_ready`, `tasks.cancel`). Differs in three ways: (1) an agent turn is no longer an Operation (`tasks.copy_turn` is dropped)—`task:turn` is a plain request that returns the thread ID immediately; (2) the Gateway drives the flow itself from Conn Server events instead of waiting for an external orchestrator to call public step endpoints (`task:turn`, `task:check`, `task:check:cancel`, `task:publish`, `task:sync`, and `task:pr-ready` are Gateway-internal with no public endpoint, and `task:drive:claim` is dropped); (3) agent-sent handoffs (`task-instance:handoff`) are dropped.
+- **ADR 0244 (Track every action as one task)** and **ADR 0246 (Show task progress through one resumable read):** keeps Gateway Operations focused on tracked fleet actions. Differs in that agent turns are not wrapped as tracked Operations and Orbit no longer mirrors or streams agent transcripts (`task:agent:show` and `task:agent:stream` are dropped; conversations live in Conn, and `task:agent:list` keeps agent metadata, usage, and a link to the conversation).
+- **ADR 0270 (Record Conn launches before handoff):** carries forward the lesson of that withdrawn record—avoid building a second Gateway run-tracking layer over Conn Server threads; let Conn own the turn and report state changes through events.
+- **ADR 0271 (Run operations on a Gateway state machine over NATS)** and **ADR 0275 (Share NATS types and events in orbit-nats):** builds on NATS as the machine bus and shared typed message contracts in `crates/proto`, extending `orbit-agent` observations to carry Conn Server events and receipts over the same bus the Conn extension reuses.
+- **ADR 0276 (Drive every task from todo to merged by itself):** keeps automated Gateway-driven task progression. Differs in that progression is event-driven from Conn Server events rather than a polling loop calling `task:drive:claim`, and `task:update` drops the driving mode.
+
+## Context
+
+Modeling an agent turn as a Gateway Operation (`tasks.copy_turn`) forced the Gateway to duplicate state that Conn Server already owns inside the task instance:
+
+- Every turn held an open execution for up to 3,600 seconds, tracked external run IDs by title or launch marks, and kept turn locks and settling loops to recover after cancels or timeouts.
+- An unsettled turn blocked checks, publication, and proofs with `tasks.copy_turn_unended` holds until a later turn could stop and settle the earlier run.
+- When an agent asked a question, Orbit had to detect the wait, copy the question into a separate Gateway table (`task_questions`), interrupt the running turn over RPC, and later cancel those stored requests before sending an answer as a new turn.
+- Meanwhile, the Conn Server inside each task instance already owns the conversation lifecycle and emits attention events (`approval`, `input`, `turn_finished`, `turn_failed`, `cleared`).
+
+Separately, exposing internal driving steps (`task:turn`, `task:check`, `task:publish`, `task:drive:claim`) as public endpoints required an external orchestrator to hold a second copy of the task state machine, and accepting handoffs or usage pushes from inside the container forced task instances to talk back to the Gateway.
+
+## Decision
+
+The Gateway drives task progression directly from Conn Server events relayed by `orbit-agent` over NATS.
+
+### An agent turn is not an Operation
+
+- An agent turn is Conn Server's own work inside the task instance.
+- `tasks.copy_turn`, turn locks, turn settling, and `copy_turn_unended` holds are dropped.
+- `task:turn` is a Gateway-internal plain request (not an Operation). It sends a prompt to the role's thread on the task instance's Conn Server and returns the thread ID at once.
+- Gateway Operations remain strictly for deterministic fleet, workspace, and Git work: `tasks.provision`, `tasks.check`, `tasks.publish`, `tasks.sync`, `tasks.pr_ready`, and `tasks.cancel` (all Gateway-internal; Operations start only through the HTTP API, MCP, or the Gateway itself, never from agents).
+
+### `orbit-agent` relays Conn Server events over NATS
+
+- `orbit-agent` on the host node subscribes to the Conn Server's attention events for every running task instance:
+  - `turn_finished`
+  - `turn_failed`
+  - `input` (an agent question)
+  - `approval` (an approval request)
+  - `cleared` (a pending question or approval resolved)
+- `orbit-agent` publishes each event to the Gateway over NATS as a typed observation. The Conn extension reuses this same NATS stream.
+- On `turn_finished`, `orbit-agent` reads the role's JSON receipt from the task instance's `.git/orbit/receipts/` directory and attaches it to the observation (see [ADR 0278](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts)).
+- The task instance container and its Conn Server never call the Gateway and hold no Gateway credentials.
+- No agent-sent handoff exists: `task-instance:handoff` is dropped. An implementer or reviewer is done when its turn finishes.
+
+### The Gateway decides every next step
+
+The Gateway consumes the NATS observations and drives the task through deterministic rules:
+
+| Relayed event | Gateway action |
+| --- | --- |
+| `turn_finished` + valid delivery receipt | Store receipt in `task_handoffs`, run `tasks.check`, and on pass start the reviewer agent. |
+| `turn_finished` + valid `changes_requested` review receipt | Store receipt in `task_handoffs` and send the blocking findings to the implementer agent for the next round. |
+| `turn_finished` + valid `approved` review receipt | Store receipt in `task_handoffs` and run `tasks.sync`, `tasks.publish`, and `tasks.pr_ready` by publish mode. |
+| `turn_finished` without a valid receipt | Send one nudge in the same thread; if still missing or invalid, mark `needs_attention` to flag the operator. |
+| `turn_failed` | Mark `needs_attention` (reason: turn failed) to flag the operator. |
+| `input` | Mark `needs_attention` (reason: agent question) to flag the operator. |
+| `approval` | Mark `needs_attention` (reason: approval) to flag the operator. |
+| `cleared` | Clear `needs_attention` and continue driving. |
+
+### Flagging the operator with `needs_attention`
+
+- Task comments (`task:comment:list`, `task:comment:create`) and task questions (`task:question:list`, `task:question:close`) are dropped.
+- Whenever a task needs human input—an agent question, an approval request, a missing receipt after the single nudge, a failed turn, or a failed check—the Gateway marks the task `needs_attention` with a structured reason.
+- `needs_attention` appears in `task:list` (which supports filtering on `needs_attention`) and `task:show`, and is pushed to clients through Conn.
+- The operator resolves the issue directly where it happened: answering the agent or granting approval in Conn, or cancelling the task. The Gateway clears `needs_attention` when Conn emits `cleared` or when the next valid receipt arrives.
+
+### Agent scoping (`task_orchestration`)
+
+Each Project configures how implementer and reviewer agents start and stop through the `task_orchestration` Project setting:
+
+```json
+{
+  "implementer_agent": "per_subtask | per_task_group",
+  "reviewer_agent": "per_subtask | per_task_group"
+}
+```
+
+- The default matches Orbit's standard split: `implementer_agent: "per_subtask"` and `reviewer_agent: "per_task_group"`.
+- Orbit names these roles **implementer agent** and **reviewer agent**, never "thread": threads are an implementation detail of Conn, and the agent server may change in the future.
+- Receipts and Gateway transitions are identical in every combination; only where an agent starts and stops changes.
+
+### Pull-only usage and public API boundary
+
+- **Usage is pull-only.** Every minute, the Gateway pulls usage (tokens, cost, per model) and line diff for each agent of every task in progress through `orbit-agent` from the task instance's Conn Server, plus one final pull when a subtask or task completes. Conn exposes read APIs and never pushes usage. `model-price:list` and `model-price:create` estimate cost when a provider reports none.
+- **Public API surface.** Because the Gateway drives the task flow internally, only 9 task endpoints stay public: `task:create`, `task:list`, `task:show`, `task:update`, `task:destroy`, `task:start`, `task:cancel`, `task:complete`, and `task:agent:list` (alongside `model-price:list`, `model-price:create`, and `ai-router:task-guard`).
+  - `task:start` provisions the task instance (`tasks.provision`) and starts the implementer agent on the first subtask.
+  - `task:update` drops the driving mode.
+  - `task:agent:list` returns the Gateway's record of each implementer and reviewer agent (role, model, effort, state, last pulled usage, and `task_orchestration` scope) with a link to its conversation in Conn.
+  - Dropped endpoints: `task:status`, `task:drive:claim`, `task:agent:show`, `task:agent:stream`, `task:egress`, `task:swamp-runs`, `task:comment:*`, `task:question:*`, `task-instance:whoami`, `task-instance:handoff`, and `task-instance:pull-request`.
+  - Gateway-internal only (no public HTTP or MCP endpoint): `task:turn`, `task:check`, `task:check:cancel`, `task:publish`, `task:sync`, and `task:pr-ready`.
+
+## Flow
+
+<div className="flow-at" data-chart="decisions/conn-server-task-events"></div>
+
+<Accordion title="Changes from Orbit">
+- Adapted from Orbit's `docs/cli/task/copy-turn.mmd`, removing the CLI lane, Swamp `operation-task-copy-turn` workflow, `tasks.copy_turn` Operation, turn locks, settling loop, `copy_turn_unended` holds, and transcript archive steps.
+- Replaced blocking turn execution and RPC question interception with a plain `task:turn` request returning the thread ID immediately, `orbit-agent` subscribing to Conn Server attention events (`turn_finished`, `turn_failed`, `input`, `approval`, `cleared`) and relaying them with turn-end receipts over NATS, and the Gateway driving checks, reviews, publication, nudges, and `needs_attention` directly.
+</Accordion>
+
+## Rejected alternatives
+
+- **Keep `tasks.copy_turn` as a Gateway Operation:** keeps two sources of truth for turn state, holds run tracking open for up to an hour, and brings back turn locks, settling loops, and `copy_turn_unended` holds.
+- **Let Conn Server or the agent call back to the Gateway (`task-instance:handoff` or webhooks):** requires putting Gateway credentials inside task containers and creates a second control channel beside NATS.
+- **Keep an external orchestrator calling public step endpoints (`task:turn`, `task:check`, `task:publish`, `task:drive:claim`):** duplicates state machine logic outside the Gateway and keeps internal step plumbing on the public API.
+- **Mirror questions and transcripts in Gateway tables (`task_questions`, `task:agent:show`, `task:agent:stream`):** duplicates conversation state that Conn already stores and forces Orbit to interrupt active turns just to capture questions.
+- **Push usage from Conn Server to the Gateway:** opens a container-to-Gateway write path; periodic pull through `orbit-agent` keeps Conn strictly read-only from the Gateway's side.
+
+## Consequences
+
+- `tasks.copy_turn`, turn locks, settling loops, `copy_turn_unended` holds, and agent-sent handoffs are gone from the Gateway.
+- The Gateway reacts immediately to turn completion, failure, questions, and approval requests over NATS without polling turn status.
+- Task instances hold no Gateway credentials; `orbit-agent` bridges container-local Conn Server events onto NATS, and the Conn extension shares the same stream.
+- The public Tasks API narrows to 9 core task endpoints, and operators handle questions and approvals directly in Conn where the turn runs.
+- `orbit-agent` must maintain its subscription to each active task instance's Conn Server and reconcile state on reconnect so a brief outage never stalls a task.
+- Full conversation transcripts remain owned by Conn; after a task instance is destroyed, `task:agent:list` retains the Gateway's agent metadata and final pulled usage.
+
+## Affects
+
+- **Components:** `crates/gateway`, `crates/agent`, `crates/proto`, `docs`
+- **Related decisions:** [ADR 0278](/decisions/0278-gate-task-delivery-with-review-and-delivery-receipts); builds on Orbit ADRs 0229, 0244, 0246, 0270, 0271, 0275, and 0276.
+- **Owning documentation (on completion):** Tasks concept and API reference pages, and Conn event-stream documentation.
