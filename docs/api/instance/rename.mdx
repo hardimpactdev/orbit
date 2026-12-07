@@ -20,7 +20,7 @@ Send at least one field.
 | Field | Type | Description |
 | --- | --- | --- |
 | `branch` | string | A valid Git branch name. Recorded as the branch the Instance follows. The checkout itself does not change. |
-| `domain` | string | The new domain of the Instance's own Route (the domain it was created with). A private Route's domain ends in the Gateway's domain suffix. |
+| `domain` | string | The new domain of the Instance's own Route (the domain it was created with). A private Route's domain ends in the Gateway's domain suffix. It needs at least two labels and no wildcard; a reserved platform hostname or a domain another Route serves answers `409 route.domain_conflict` (see [`route:update`](/api/route/update)). |
 
 ## Behavior
 
