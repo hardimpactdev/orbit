@@ -238,6 +238,38 @@ class RunnerExecutionTest(unittest.TestCase):
             saved = json.loads((Path(tmp) / 'ev' / 'env-file-1.json').read_text())
             self.assertEqual(saved['keys'], ['APP_ENV', 'PROOF_KEY'])
 
+    def test_enroll_node_removes_offline_existing_node_with_offline_force(self):
+        nodes = {
+            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
+            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
+            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
+        }
+        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080', token='tok')
+        calls = []
+        responses = [
+            {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': False}}},
+            {'status': 202, 'body': {'data': {'id': 'op-rem'}}, 'operation': {'status': 'succeeded'}},
+            {'status': 202, 'body': {'data': {'id': 'op-add'}}, 'operation': {'status': 'succeeded'}},
+            {'status': 200, 'body': {'data': {'name': 'app-prod', 'online': True, 'roles': []}}},
+        ]
+        fleet.api = lambda req, timeout=60: (calls.append(req), responses.pop(0))[1]
+        sh_replies = [
+            subprocess.CompletedProcess([], 0, 'SHA256:abc123\n', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+            subprocess.CompletedProcess([], 0, '', ''),
+        ]
+        fleet.sh = lambda node, cmd, timeout=60, stdin_text=None: sh_replies.pop(0)
+        old_mono = fleet_module.time.monotonic
+        ticks = iter([0.0, 30.0, 0.0, 1.0])
+        fleet_module.time.monotonic = lambda: next(ticks)
+        try:
+            fleet.enroll_node('app-prod')
+        finally:
+            fleet_module.time.monotonic = old_mono
+        delete_calls = [c for c in calls if c['method'] == 'DELETE']
+        self.assertEqual(len(delete_calls), 1)
+        self.assertEqual(delete_calls[0]['body'], {'offline': True, 'force': True})
+
 
 if __name__ == '__main__':
     unittest.main()

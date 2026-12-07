@@ -359,7 +359,13 @@ class Fleet:
                     return self.ensure_roles(name, roles, data=data, timeout=max(timeout, 1800))
                 time.sleep(1.0)
                 existing = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
-            rem = self.api({'method': 'DELETE', 'path': f'/api/v1/nodes/{name}', 'follow': 'data.id', 'seconds': 120})
+            rem = self.api({
+                'method': 'DELETE',
+                'path': f'/api/v1/nodes/{name}',
+                'body': {'offline': True, 'force': True},
+                'follow': 'data.id',
+                'seconds': 120,
+            })
             if rem['status'] not in (200, 202, 204, 404):
                 raise FleetError(f'node:remove {name} returned HTTP {rem["status"]}: {rem.get("body")}')
         fp_done = self.sh(name, "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'", timeout=20)
