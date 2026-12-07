@@ -323,8 +323,30 @@ class Fleet:
             time.sleep(1.0)
         raise FleetError(f'inner Gateway did not become ready within {seconds}s ({last_err})')
 
+    def wait_nodes_online(self, seconds=60):
+        """Wait for any nodes already recorded in the base snapshot to deliver a post-reset heartbeat."""
+        deadline = time.monotonic() + seconds
+        last_err = 'not tried'
+        while time.monotonic() < deadline:
+            try:
+                st = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}, timeout=5)
+                data = (st.get('body') or {}).get('data') if isinstance(st.get('body'), dict) else None
+                nodes = data.get('nodes') if isinstance(data, dict) else None
+                if st['status'] == 200 and isinstance(nodes, dict):
+                    total = int(nodes.get('total') or 0)
+                    online = int(nodes.get('online') or 0)
+                    if online >= total:
+                        return data
+                    last_err = f'{online}/{total} online'
+                else:
+                    last_err = f'status HTTP {st["status"]}'
+            except FleetError as err:
+                last_err = str(err)
+            time.sleep(0.5)
+        raise FleetError(f'inner nodes did not come online within {seconds}s ({last_err})')
+
     def reset(self, snapshot='base', ready_seconds=READY_SECONDS):
-        """Restore inner guests to their `base` snapshot and wait for Gateway + NATS readiness."""
+        """Restore inner guests to their `base` snapshot and wait for Gateway, NATS, and enrolled nodes."""
         started = time.monotonic()
         self._token = None
         for role in ROLES:
@@ -340,7 +362,9 @@ class Fleet:
             done = subprocess.run(self._incus_cmd('start', guest), capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             if done.returncode != 0:
                 raise FleetError(f'incus start {guest}: {done.stderr.strip()}')
-        status = self.wait_gateway_ready(seconds=ready_seconds)
+        self.wait_gateway_ready(seconds=ready_seconds)
+        remaining = max(15, int(ready_seconds - (time.monotonic() - started)))
+        status = self.wait_nodes_online(seconds=min(60, remaining))
         return {'snapshot': snapshot, 'secs': round(time.monotonic() - started, 1), 'gateway': status}
 
     def enroll_node(self, name, roles=(), harden_ssh=False, timeout=180):

@@ -270,6 +270,28 @@ class RunnerExecutionTest(unittest.TestCase):
         self.assertEqual(len(delete_calls), 1)
         self.assertEqual(delete_calls[0]['body'], {'offline': True, 'force': True})
 
+    def test_wait_nodes_online_polls_until_all_enrolled_nodes_report_online(self):
+        nodes = {
+            'gateway': {'instance': 'gateway', 'name': 'gateway', 'ip': '10.232.2.11'},
+            'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'},
+            'app-prod': {'instance': 'app-prod', 'name': 'app-prod', 'ip': '10.232.2.13'},
+        }
+        fleet = fleet_module.Fleet(nodes, gateway_url='http://10.232.2.11:8080', token='tok')
+        responses = [
+            {'status': 200, 'body': {'data': {'nodes': {'total': 2, 'online': 1}}}},
+            {'status': 200, 'body': {'data': {'nodes': {'total': 2, 'online': 2}}}},
+        ]
+        calls = []
+        fleet.api = lambda req, timeout=60: (calls.append(req), responses.pop(0))[1]
+        old_sleep = fleet_module.time.sleep
+        fleet_module.time.sleep = lambda _: None
+        try:
+            data = fleet.wait_nodes_online(seconds=5)
+        finally:
+            fleet_module.time.sleep = old_sleep
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(data['nodes'], {'total': 2, 'online': 2})
+
 
 if __name__ == '__main__':
     unittest.main()
