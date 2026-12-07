@@ -51,6 +51,8 @@ pub struct Facts {
     pub nft_tables: BTreeMap<String, bool>,
     /// Instance bridges read from Incus, by bridge name.
     pub bridges: BTreeMap<String, BridgeFact>,
+    /// Project default profile configs read from Incus, by project name.
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
     /// The clocks when the units were read, to compare file times with start times.
     pub clock: Clock,
 }
@@ -108,6 +110,7 @@ impl Facts {
         let mut units: BTreeSet<&str> = BTreeSet::new();
         let mut tables: BTreeSet<&str> = BTreeSet::new();
         let mut bridge_names: BTreeSet<&str> = BTreeSet::new();
+        let mut projects: BTreeSet<&str> = BTreeSet::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
                 Step::Service { unit, .. }
@@ -119,6 +122,7 @@ impl Facts {
                     units.insert(host.egress.unit.as_str());
                     tables.insert(host.egress.table.as_str());
                     bridge_names.insert(host.bridge.as_str());
+                    projects.insert(host.project.as_str());
                 }
                 _ => {}
             }
@@ -131,13 +135,33 @@ impl Facts {
             .into_iter()
             .filter_map(|name| read_bridge(name).map(|fact| (name.to_owned(), fact)))
             .collect();
+        let profiles = projects
+            .into_iter()
+            .filter_map(|project| {
+                read_default_profile(project).map(|cfg| (project.to_owned(), cfg))
+            })
+            .collect();
         Self {
             packages,
             units: read_units(&units.into_iter().collect::<Vec<_>>()),
             nft_tables,
             bridges,
+            profiles,
             clock: Clock::now(),
         }
+    }
+}
+
+fn read_default_profile(project: &str) -> Option<BTreeMap<String, String>> {
+    match orbit_incus::profile_read(&serde_json::json!({
+        "project": project,
+        "name": "default",
+        "timeout_ms": 5_000,
+    }))
+    .ok()?
+    {
+        orbit_incus::ProfileRead::Present { config, .. } => Some(config),
+        _ => None,
     }
 }
 
@@ -333,10 +357,16 @@ fn instance_host_drift(
     };
 
     let table_unit_path = format!("{unit_dir}/{}", host.egress.table_unit);
-    if !check_file(&table_unit_path, &super::egress::render_table_unit(&host.egress)) {
+    if !check_file(
+        &table_unit_path,
+        &super::egress::render_table_unit(&host.egress),
+    ) {
         drifted.push(format!("file {table_unit_path}"));
     }
-    if !check_file(&proxy_unit_path, &super::egress::render_proxy_unit(&host.egress)) {
+    if !check_file(
+        &proxy_unit_path,
+        &super::egress::render_proxy_unit(&host.egress),
+    ) {
         drifted.push(format!("file {proxy_unit_path}"));
     }
 
@@ -351,6 +381,15 @@ fn instance_host_drift(
         let want_squid = super::egress::render_squid(&host.egress, gateway, &cidr);
         if !check_file(&host.egress.config_path, &want_squid) {
             drifted.push(format!("file {}", host.egress.config_path));
+        }
+        let want_no_proxy = super::egress::base_no_proxy(gateway);
+        let profile_ok = facts.profiles.get(&host.project).is_some_and(|cfg| {
+            cfg.get("environment.NO_PROXY").map(String::as_str) == Some(want_no_proxy.as_str())
+                && cfg.get("environment.no_proxy").map(String::as_str)
+                    == Some(want_no_proxy.as_str())
+        });
+        if !profile_ok {
+            drifted.push(format!("profile {}/default", host.project));
         }
     }
 
@@ -708,12 +747,10 @@ mod tests {
         let dir = temp("egress-drift");
         let (user, group) = me();
         let s = roles::tests::settings("orbit-omega");
-        let Some(Step::InstanceHost(mut host)) = roles::instances::install(
-            &s,
-            roles::runtime::Flavor::Development,
-        )
-        .into_iter()
-        .find(|st| matches!(st, Step::InstanceHost(_)))
+        let Some(Step::InstanceHost(mut host)) =
+            roles::instances::install(&s, roles::runtime::Flavor::Development)
+                .into_iter()
+                .find(|st| matches!(st, Step::InstanceHost(_)))
         else {
             panic!("no instance host step");
         };
@@ -761,6 +798,21 @@ mod tests {
                 },
             )]
             .into(),
+            profiles: [(
+                host.project.clone(),
+                [
+                    (
+                        "environment.NO_PROXY".to_owned(),
+                        "localhost,127.0.0.1,::1,10.253.2.1".to_owned(),
+                    ),
+                    (
+                        "environment.no_proxy".to_owned(),
+                        "localhost,127.0.0.1,::1,10.253.2.1".to_owned(),
+                    ),
+                ]
+                .into(),
+            )]
+            .into(),
             clock,
             ..Facts::default()
         };
@@ -800,7 +852,19 @@ mod tests {
             vec![format!("bridge {} dnsmasq", host.bridge)]
         );
 
-        // 4. Edited Squid config shows as drift.
+        // 4. Stale default profile NO_PROXY (missing ::1 and gateway) shows as drift.
+        let mut stale_profile = healthy.clone();
+        stale_profile
+            .profiles
+            .get_mut(&host.project)
+            .unwrap()
+            .insert("environment.NO_PROXY".into(), "localhost,127.0.0.1".into());
+        assert_eq!(
+            instance_host_drift(&host, &stale_profile, &unit_dir_str, &user, &group),
+            vec![format!("profile {}/default", host.project)]
+        );
+
+        // 5. Edited Squid config shows as drift.
         write_0644(Path::new(&host.egress.config_path), "# tampered\n");
         assert_eq!(
             instance_host_drift(&host, &healthy, &unit_dir_str, &user, &group),

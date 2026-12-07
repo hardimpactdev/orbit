@@ -160,6 +160,19 @@ pub fn push_file(
     mode: &str,
     content: &[u8],
 ) -> Result<(), String> {
+    push_file_changed(project, name, path, uid, gid, mode, content).map(drop)
+}
+
+/// As [`push_file`], answering whether the file or its metadata changed.
+pub fn push_file_changed(
+    project: &str,
+    name: &str,
+    path: &str,
+    uid: u32,
+    gid: u32,
+    mode: &str,
+    content: &[u8],
+) -> Result<bool, String> {
     let at = json!({"instance": {"project": project, "name": name}});
     let mut system = orbit_host::NodeSystem::new();
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
@@ -179,7 +192,7 @@ pub fn push_file(
         &json!({"state": "file", "at": at, "path": path, "content": blob,
             "owner": {"uid": uid, "gid": gid, "mode": mode}}),
     )
-    .map(drop)
+    .map(|changes| changes > 0)
     .map_err(host_error)
 }
 

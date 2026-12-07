@@ -165,14 +165,18 @@ fn environment(vp_home: &str, proxy: Option<&str>) -> Vec<(&'static str, String)
         ("VP_NO_UPDATE_CHECK", "1".to_owned()),
     ];
     if let Some(proxy) = container_proxy(proxy) {
+        let no_proxy = match egress::proxy_host(proxy) {
+            Some(host) => egress::base_no_proxy(host),
+            None => "localhost,127.0.0.1,::1".to_owned(),
+        };
         for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
             vars.push((key, proxy.to_owned()));
         }
-        vars.push(("NO_PROXY", "localhost,127.0.0.1".to_owned()));
+        vars.push(("NO_PROXY", no_proxy.clone()));
         for key in ["http_proxy", "https_proxy"] {
             vars.push((key, proxy.to_owned()));
         }
-        vars.push(("no_proxy", "localhost,127.0.0.1".to_owned()));
+        vars.push(("no_proxy", no_proxy));
         vars.push(("NODE_USE_ENV_PROXY", "1".to_owned()));
     }
     vars
@@ -660,7 +664,109 @@ pub fn converge(host: &Host) -> Result<bool, String> {
     .map_err(incus)?;
     let proxy = egress::origin(gateway);
     changes += orbit_incus::profile_ensure(&profile(host, Some(&proxy), nested)).map_err(incus)?;
+    if converge_existing_instances(host, gateway)? {
+        changes += 1;
+    }
     Ok(changes > 0)
+}
+
+/// Converges `NO_PROXY` / `no_proxy` on every existing container in `host.project`: reads each
+/// container's attached ACL endpoints and Orbit-managed `/etc/hosts` names, updates its container
+/// `environment.NO_PROXY` / `environment.no_proxy` and `99-` guest drop-ins, and for running
+/// containers updates systemd's manager environment and restarts active `<prefix>-*.service` units
+/// when changed.
+fn converge_existing_instances(host: &Host, gateway: &str) -> Result<bool, String> {
+    let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
+    let local = orbit_incus::Local::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let list_path = format!("/1.0/instances?project={}&recursion=1", host.project);
+    let list = local.query(&list_path, deadline).map_err(incus_err)?;
+    let Some(items) = list.as_array() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for item in items {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if item.get("type").and_then(serde_json::Value::as_str) != Some("container")
+            || name.ends_with("-build")
+        {
+            continue;
+        }
+        let running = item.get("status").and_then(serde_json::Value::as_str) == Some("Running");
+        let mut hosts = Vec::new();
+        let mut names = Vec::new();
+        for acl in instance_attachment_acls(item, &host.guard_acl) {
+            let acl_path = format!("/1.0/network-acls/{acl}?project=default");
+            if let Ok(doc) = local.query(
+                &acl_path,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            ) {
+                hosts.extend(acl_egress_hosts(&doc));
+            }
+        }
+        if let Ok(Some((bytes, _))) =
+            crate::executor::instance::incus::pull_file(&host.project, name, "/etc/hosts")
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            for (addr, host_name) in egress::managed_hosts_entries(&text, &host.egress.prefix) {
+                hosts.push(addr);
+                names.push(host_name);
+            }
+        }
+        let no_proxy = egress::compose_no_proxy(
+            gateway,
+            hosts.iter().map(String::as_str),
+            names.iter().map(String::as_str),
+        );
+        let updated = egress::converge_container_proxy(
+            &host.egress.prefix,
+            &host.project,
+            name,
+            &no_proxy,
+            running,
+        )?;
+        if updated {
+            changed = true;
+            if running {
+                egress::refresh_container_units(&host.egress.prefix, &host.project, name)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Non-guard ACL names attached to a container's `eth0` device.
+fn instance_attachment_acls(instance: &serde_json::Value, guard_acl: &str) -> Vec<String> {
+    instance
+        .pointer("/expanded_devices/eth0/security.acls")
+        .or_else(|| instance.pointer("/devices/eth0/security.acls"))
+        .and_then(serde_json::Value::as_str)
+        .map(|acls| {
+            acls.split(',')
+                .map(str::trim)
+                .filter(|acl| !acl.is_empty() && *acl != guard_acl)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Destination host IPs from an Incus network ACL document's enabled `egress` allow rules.
+fn acl_egress_hosts(acl: &serde_json::Value) -> Vec<String> {
+    acl.get("egress")
+        .and_then(serde_json::Value::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|r| r.get("action").and_then(serde_json::Value::as_str) == Some("allow"))
+                .filter_map(|r| r.get("destination").and_then(serde_json::Value::as_str))
+                .map(|dst| dst.strip_suffix("/32").unwrap_or(dst).to_owned())
+                .filter(|host| !host.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The `incus.network.ensure` order for the Instance bridge: NAT IPv4, no IPv6, and `raw.dnsmasq: port=0`
@@ -1147,6 +1253,8 @@ mod tests {
         );
         assert!(p.contains("chmod 0644 /etc/apt/apt.conf.d/90orbit-egress"));
         assert!(p.contains("HTTP_PROXY=http://10.253.0.1:3128 HTTPS_PROXY=http://10.253.0.1:3128"));
+        assert!(p.contains("NO_PROXY=localhost,127.0.0.1,::1,10.253.0.1"));
+        assert!(p.contains("no_proxy=localhost,127.0.0.1,::1,10.253.0.1"));
         assert!(p.contains("NODE_USE_ENV_PROXY=1"));
 
         // Execute the rendered apt proxy line in a temp dir and verify apt-config parses it.
@@ -1757,7 +1865,11 @@ esac
         );
         assert_eq!(
             real["config"]["environment.NO_PROXY"],
-            "localhost,127.0.0.1"
+            "localhost,127.0.0.1,::1,10.253.0.1"
+        );
+        assert_eq!(
+            real["config"]["environment.no_proxy"],
+            "localhost,127.0.0.1,::1,10.253.0.1"
         );
         assert_eq!(
             real["config"]["environment.VP_HOME"],
@@ -1915,7 +2027,10 @@ esac
         assert_eq!(changes, 1);
         assert_eq!(created.driver, "zfs");
         assert_eq!(
-            created.config.get("user.orbit-omega.instance-host").map(String::as_str),
+            created
+                .config
+                .get("user.orbit-omega.instance-host")
+                .map(String::as_str),
             Some("true")
         );
 
@@ -1931,7 +2046,11 @@ esac
         .expect("owned ZFS pool converges");
         assert_eq!(changes, 0);
         assert_eq!(again.driver, "zfs");
-        assert!(fake.calls()[calls_before..].iter().all(|c| c.method == "GET"));
+        assert!(
+            fake.calls()[calls_before..]
+                .iter()
+                .all(|c| c.method == "GET")
+        );
 
         // 4. Existing Incus pool on fast/omega-instances owned by another prefix or unowned: fails closed.
         let foreign = orbit_incus::fake::Fake::new();
@@ -2166,5 +2285,28 @@ esac
             Some("10.253.2".into())
         );
         assert_eq!(free_subnet("10.253.10.5"), Some("10.253.0".into()));
+    }
+
+    #[test]
+    fn existing_instance_acl_and_host_extraction_composes_full_no_proxy() {
+        let inst = json!({
+            "name": "instance-7",
+            "expanded_devices": {
+                "eth0": {
+                    "security.acls": "orbit-omega-instances,orbit-omega-instance-7"
+                }
+            }
+        });
+        assert_eq!(
+            instance_attachment_acls(&inst, "orbit-omega-instances"),
+            vec!["orbit-omega-instance-7"]
+        );
+        let acl = json!({
+            "egress": [
+                {"action": "allow", "destination": "10.253.2.1/32", "destination_port": "8443"},
+                {"action": "allow", "destination": "10.44.0.8/32", "destination_port": "5432"},
+            ]
+        });
+        assert_eq!(acl_egress_hosts(&acl), vec!["10.253.2.1", "10.44.0.8"]);
     }
 }
