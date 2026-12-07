@@ -1,0 +1,78 @@
+# Orbit HUD: the live read API
+
+The contract Orbit HUD builds on. Every call takes `Authorization: Bearer <ORBIT_TOKEN>`. Answers are
+`{"data": ...}`; lists add `"meta": {"next_cursor": ...}` (pass it back as `cursor`; `null` on the last page).
+Errors are `{"error": {"code", "message"}}`. The full schemas are in `docs/openapi.json`.
+
+## Load: list and show
+
+| Call | Filters (query) | Fields a fleet panel uses |
+| --- | --- | --- |
+| `GET /api/v1/nodes`, `GET /api/v1/nodes/{name}` | `limit`, `cursor` | `name`, `host`, `roles[] {role, status}`, `online`, `health`, `last_seen` (last heartbeat), `version`, `platform`; show adds `drift` |
+| `GET /api/v1/instances`, `GET /api/v1/instances/{id}` | `project`, `node`, `limit`, `cursor` | `id`, `project`, `node`, `name`, `status`, `branch`, `domain`, `url`, `container`, `updated_at` |
+| `GET /api/v1/routes`, `GET /api/v1/routes/{id}` | `node`, `instance`, `limit`, `cursor` | `id`, `domain`, `publication`, `node`, `instance_id`, `upstream`, `status`, `targets` |
+| `GET /api/v1/processes`, `GET /api/v1/processes/{id}` | none (every Process), `node`, or `target_type` + `target_id` (one owner); `limit`, `cursor` | `id`, `node`, `instance_id`, `name`, `runtime`, `desired_state`, `status`, `runtime_status` (environment values show as `[REDACTED]`) |
+| `GET /api/v1/operations`, `GET /api/v1/operations/{uuid}` | `node`, `kind`, `status`, `limit`, `cursor` | `id`, `node`, `kind`, `status`, `error`, `created_at`, `finished_at`, `poll_after_seconds`; show adds `progress[] {phase, state, seconds}` |
+| `GET /api/v1/activities`, `GET /api/v1/activities/{id}` | `since`, `target_type` + `target_id`, `caller_node`, `command`, `status`, `request_id`, `include_reads`, `limit` (1–200, default 25), `cursor` | list: `id`, `command`, `status`, `error_code`, `message`, `caller_node`, `target_node`, `target_type`, `target_id`, `operation_id`, `duration_ms`, `created_at`; show adds `request_id`, `caller_ip`, `exit_code`, `properties` |
+| `GET /api/v1/gateway/status` | | `version`, `nats_connected`, `nodes {total, online}` |
+
+Node status: `online` is true while the newest heartbeat is younger than the online window; `health` adds drift.
+Activity lists changes and failures; a successful read appears only with `include_reads=true`.
+`target_type=node&target_id=<name>` also matches Activity whose target node is that node.
+
+## Live: subscribe once
+
+`GET /api/v1/realtime` answers:
+
+```json
+{"data": {"url": "wss://gateway.omega:4223", "subject": "omega.events.>", "events": ["node.created", "..."]}}
+```
+
+Connect to `url` with NATS (nats.ws in a browser), the API bearer token as the NATS `token`, and subscribe to
+`subject`. The connection may subscribe only to that subject and publish nothing; a wrong token is refused. The
+user expires after one hour and reconnects through the same check. `url` is `null` until the Gateway has
+`ORBIT_REALTIME_URL`.
+
+```js
+import { connect } from "nats.ws";
+const nc = await connect({ servers: url, token: bearer });
+for await (const m of nc.subscribe(subject)) apply(JSON.parse(new TextDecoder().decode(m.data)));
+```
+
+Each message is on `<prefix>.events.<type>`:
+
+```json
+{"type": "process.updated", "id": 42, "at": "2026-12-07T15:00:00.123Z", "data": {"id": 42, "status": "failed", "...": "..."}}
+```
+
+| Type | `id` | `data` |
+| --- | --- | --- |
+| `node.created`, `node.updated` | node name | the node as `node:list` shows it |
+| `node.deleted` | node name | `{name}` |
+| `instance.created`, `instance.updated` | Instance id | `instance:show` |
+| `instance.deleted` | Instance id | `{id, name, project_id, node}` |
+| `route.created`, `route.updated` | Route id | `route:show` |
+| `route.deleted` | Route id | `{id, domain, node}` |
+| `process.created`, `process.updated` | Process id | `process:show` |
+| `process.deleted` | Process id | `{id, name, node, instance_id}` |
+| `operation.created`, `operation.updated` | Operation UUID | `operation:show`, with `progress` |
+| `activity.created` | Activity id | the lean `activity:list` row (changes and failures only) |
+
+- `data` is the record as the API shows it when the event is sent, so apply it by replacing the record with that id.
+  Several writes close together may arrive as one event.
+- `node.updated` also fires when a node goes online or offline; a heartbeat alone sends nothing, so compute "seen
+  N seconds ago" from `last_seen` in the client.
+- A role change is `node.updated`; an Operation phase report is `operation.updated`.
+- Events are live notices with no replay. After a reconnect, load the lists again, then apply events.
+- No payload holds a secret: `data` is what the API answers, and every string is run through the secret redaction.
+
+## Gateway setup for the subscription
+
+The NATS server needs a WebSocket listener for a browser (add to `nats.conf`, next to `orbit-gateway nats-config`):
+
+```
+websocket { listen: "0.0.0.0:4223", tls { cert_file: "...", key_file: "..." } }
+```
+
+Use `no_tls: true` instead of `tls` only on a LAN test setup. Then set `ORBIT_REALTIME_URL=wss://<host>:4223` on the
+Gateway. A native client may use the plain NATS port with the same token.
