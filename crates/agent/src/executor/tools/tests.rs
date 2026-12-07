@@ -20,6 +20,8 @@ struct Fake {
     /// The bytes the key URL serves.
     key: RefCell<Option<Vec<u8>>>,
     update_fails: RefCell<bool>,
+    /// If set, `apt-get update` fails whenever this file exists on disk (simulating a broken `.sources` file).
+    broken_sources: RefCell<Option<PathBuf>>,
     gpg_missing: RefCell<bool>,
     /// The bytes a release URL serves.
     tarball: RefCell<Option<Vec<u8>>>,
@@ -137,7 +139,12 @@ impl System for Fake {
         self.calls.borrow_mut().push(argv.to_vec());
         let has = |a: &str| argv.iter().any(|x| x == a);
         if has("update") {
-            return if *self.update_fails.borrow() {
+            let poisoned = self
+                .broken_sources
+                .borrow()
+                .as_ref()
+                .is_some_and(|path| path.exists());
+            return if *self.update_fails.borrow() || poisoned {
                 Err("E: Failed to fetch".into())
             } else {
                 Ok(String::new())
@@ -1344,4 +1351,418 @@ fn a_constrained_update_stops_at_a_candidate_outside_it() {
     )
     .unwrap_err();
     assert_eq!(error.code, "tool.installed_version_unparseable");
+}
+
+struct MissingTarget;
+impl Checks for MissingTarget {
+    fn targets(&self, _: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        Err(ToolError::new(
+            "tool.target_unavailable",
+            "process.target_unavailable: the Instance container does not exist on this node",
+        ))
+    }
+    fn wait(&self) -> &dyn Wait {
+        &NoWait
+    }
+    fn timing(&self) -> Timing {
+        Timing::DEFAULT
+    }
+}
+
+#[test]
+fn missing_dependent_target_leaves_old_release_live_and_runnable() {
+    let (fake, root) = (Fake::default(), root());
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let (old, old_sha) = tarball("1.0.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt(&fake, &root),
+        Kind::Install,
+        &release_tool("1.0.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+    let before = fs::read_link(&link).unwrap();
+    let curls_before = fake.ran("/usr/bin/curl");
+
+    let (new, new_sha) = tarball("1.1.0");
+    *fake.tarball.borrow_mut() = Some(new);
+    let apt = Apt {
+        checks: &MissingTarget,
+        ..apt(&fake, &root)
+    };
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("1.1.0", &new_sha, true)),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.target_unavailable", "{error}");
+    assert_eq!(fs::read_link(&link).unwrap(), before, "link never moved");
+    assert!(
+        fs::read_to_string(&link).unwrap().contains("1.0.0"),
+        "old release binary is still present and runnable"
+    );
+    assert_eq!(
+        fake.ran("/usr/bin/curl"),
+        curls_before,
+        "missing target refuses before downloading"
+    );
+    assert_eq!(
+        fs::read_dir(root.0.join("opt/orbit/tools/conn-server"))
+            .unwrap()
+            .count(),
+        1,
+        "only the live 1.0.0 folder exists"
+    );
+}
+
+#[test]
+fn missing_dependent_target_leaves_old_apt_package_installed() {
+    let (fake, root) = (Fake::default(), root());
+    fake.has("jq", "1.7");
+    fake.offer("jq", &["1.8", "1.7"]);
+    let apt = Apt {
+        checks: &MissingTarget,
+        ..apt(&fake, &root)
+    };
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(tool(
+            json!({"package": "jq", "package_owned": true, "desired_version": "1.8"}),
+        )),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.target_unavailable", "{error}");
+    assert_eq!(fake.version("jq").as_deref(), Some("1.7"));
+    assert_eq!(fake.installs(), 0, "apt.write never ran");
+}
+
+/// Runs a hook on the first process restart so tests can simulate post-switch failures.
+struct HookChecks<F> {
+    on_restart: F,
+    healthy: bool,
+    restarts: RefCell<u32>,
+}
+
+struct HookProcess<'a, F> {
+    checks: &'a HookChecks<F>,
+    name: String,
+    reads: u32,
+}
+
+impl<F: Fn(u32)> Checked for HookProcess<'_, F> {
+    fn label(&self) -> String {
+        self.name.clone()
+    }
+    fn restart(&mut self) -> Result<(), String> {
+        let mut count = self.checks.restarts.borrow_mut();
+        *count += 1;
+        let n = *count;
+        drop(count);
+        (self.checks.on_restart)(n);
+        Ok(())
+    }
+    fn read(&mut self) -> Result<check::Run, String> {
+        self.reads += 1;
+        let start = if self.checks.healthy { 0 } else { self.reads };
+        Ok(check::Run {
+            up: true,
+            start: start.to_string(),
+        })
+    }
+    fn health(&mut self) -> Option<Result<(), String>> {
+        None
+    }
+    fn health_within(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+impl<F: Fn(u32)> Checks for HookChecks<F> {
+    fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
+        Ok(processes
+            .iter()
+            .map(|p| {
+                Box::new(HookProcess {
+                    checks: self,
+                    name: p.name.clone(),
+                    reads: 0,
+                }) as Box<dyn Checked + '_>
+            })
+            .collect())
+    }
+    fn wait(&self) -> &dyn Wait {
+        &NoWait
+    }
+    fn timing(&self) -> Timing {
+        Timing::DEFAULT
+    }
+}
+
+#[test]
+fn post_switch_release_folder_is_kept_when_link_cannot_revert() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let (fake, root) = (Fake::default(), root());
+    let link = root.0.join("opt/orbit/tools/bin/conn-server");
+    let bin = link.parent().unwrap().to_path_buf();
+    let (old, old_sha) = tarball("1.0.0");
+    *fake.tarball.borrow_mut() = Some(old);
+    write(
+        &apt(&fake, &root),
+        Kind::Install,
+        &release_tool("1.0.0", &old_sha, false),
+        true,
+    )
+    .unwrap();
+
+    // Freeze `bin/` read-only after the switch so switching back fails; the live 1.1.0 folder must stay.
+    let bin_for_hook = bin.clone();
+    let checks = HookChecks {
+        on_restart: move |n| {
+            if n == 1 {
+                fs::set_permissions(&bin_for_hook, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        },
+        healthy: false,
+        restarts: RefCell::new(0),
+    };
+    let (new, new_sha) = tarball("1.1.0");
+    *fake.tarball.borrow_mut() = Some(new);
+    let apt = Apt {
+        checks: &checks,
+        ..apt(&fake, &root)
+    };
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(release_tool("1.1.0", &new_sha, true)),
+        true,
+    )
+    .unwrap_err();
+    // Restore permissions before assertions so cleanup always succeeds even if an assertion fails.
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(error.code, "tool.rollback_failed", "{error}");
+    assert!(
+        fs::read_to_string(&link).unwrap().contains("1.1.0"),
+        "the live link is never left dangling when switching back fails"
+    );
+}
+
+#[test]
+fn post_write_apt_error_reverts_to_previous_version() {
+    let (fake, root) = (Fake::default(), root());
+    let pref = root.0.join("etc/apt/preferences.d/orbit-rex.pref");
+    fake.has("rex", "1.7");
+    fake.offer("rex", &["1.8", "1.7"]);
+    // Turn the preference target into a directory after `apt.write` so the post-verify `apt.pin` fails.
+    let pref_for_hook = pref.clone();
+    let checks = HookChecks {
+        on_restart: move |n| {
+            if n == 1 {
+                let _ = fs::remove_file(&pref_for_hook);
+                fs::create_dir_all(&pref_for_hook).unwrap();
+            }
+        },
+        healthy: true,
+        restarts: RefCell::new(0),
+    };
+    let apt = Apt {
+        checks: &checks,
+        ..apt(&fake, &root)
+    };
+    let error = write(
+        &apt,
+        Kind::Update,
+        &with_processes(tool(json!({
+            "package": "rex",
+            "package_owned": true,
+            "desired_version": "1.8",
+            "repository": repository_value(),
+            "repository_packages": ["rex"],
+        }))),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "tool.repository_failed", "{error}");
+    assert_eq!(
+        fake.version("rex").as_deref(),
+        Some("1.7"),
+        "an error after apt.write reverts the upgrade to the previous version"
+    );
+    assert!(
+        *checks.restarts.borrow() >= 4,
+        "processes were restarted on 1.8 and again on reverted 1.7"
+    );
+}
+
+#[test]
+fn failed_repository_publish_removes_written_files_and_restores_previous_ones() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+
+    // Unrelated repository files stay untouched on any failure.
+    let other_sources = apt.sources("other");
+    write_file(&other_sources, b"keep-me\n", 0o644).unwrap();
+
+    // 1. Fresh add whose index refresh fails leaves no files behind.
+    let mut broken_value = repository_value();
+    broken_value["auth"] = json!({"login": "robot", "password": "secret"});
+    let repo_v1: Repository = serde_json::from_value(broken_value.clone()).unwrap();
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
+    *fake.update_fails.borrow_mut() = true;
+    let error = apt.publish(&repo_v1, &["rex".into()]).unwrap_err();
+    assert_eq!(error.code, "tool.repository_unavailable");
+    for path in [
+        apt.preferences_file("rex"),
+        apt.keyring("rex"),
+        apt.sources("rex"),
+        apt.auth("rex"),
+    ] {
+        assert!(
+            !path.exists(),
+            "failed publish left {} behind",
+            path.display()
+        );
+    }
+    assert_eq!(read(other_sources.clone()), "keep-me\n");
+
+    // 2. Successful publish establishes v1 on disk.
+    *fake.update_fails.borrow_mut() = false;
+    apt.publish(&repo_v1, &["rex".into()]).unwrap();
+    let v1_pref = fs::read(apt.preferences_file("rex")).unwrap();
+    let v1_gpg = fs::read(apt.keyring("rex")).unwrap();
+    let v1_sources = fs::read(apt.sources("rex")).unwrap();
+    let v1_auth = fs::read(apt.auth("rex")).unwrap();
+
+    // 3. Re-publish with a new URI, key, pins and removed auth fails on refresh: v1 is restored verbatim.
+    let mut v2_value = repository_value();
+    v2_value["uris"] = json!(["https://broken.example.com/rex"]);
+    v2_value["signing_key"]["fingerprint"] = json!(OLD_FP);
+    let repo_v2: Repository = serde_json::from_value(v2_value).unwrap();
+    *fake.key.borrow_mut() = Some(TWO_KEYS.to_vec());
+    *fake.update_fails.borrow_mut() = true;
+    let error = apt
+        .publish(&repo_v2, &["rex".into(), "rex-extra".into()])
+        .unwrap_err();
+    assert_eq!(error.code, "tool.repository_unavailable");
+    assert_eq!(fs::read(apt.preferences_file("rex")).unwrap(), v1_pref);
+    assert_eq!(fs::read(apt.keyring("rex")).unwrap(), v1_gpg);
+    assert_eq!(fs::read(apt.sources("rex")).unwrap(), v1_sources);
+    assert_eq!(fs::read(apt.auth("rex")).unwrap(), v1_auth);
+    assert_eq!(
+        fs::metadata(apt.auth("rex")).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "restored auth file keeps 0600 mode"
+    );
+}
+
+#[test]
+fn failed_repository_publish_in_converge_does_not_poison_unrelated_tools() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    *fake.key.borrow_mut() = Some(ARMORED.to_vec());
+    // Any apt-get update fails while `orbit-rex.sources` exists on disk.
+    *fake.broken_sources.borrow_mut() = Some(apt.sources("rex"));
+    fake.offer("ripgrep", &["14.0"]);
+    let (bytes, sha) = tarball("1.0.0");
+    *fake.tarball.borrow_mut() = Some(bytes);
+
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "repositories": [{"repository": repository_value(), "packages": ["rex"]}],
+        "tools": [
+            {"id": 1, "manager": "apt", "package": "rex", "repository": repository_value(), "repository_packages": ["rex"]},
+            {"id": 2, "manager": "apt", "package": "ripgrep", "package_owned": true},
+            {
+                "id": 3,
+                "manager": "release",
+                "package": "conn-server",
+                "desired_version": "1.0.0",
+                "package_owned": false,
+                "release": {
+                    "url": "https://github.com/nckrtl/conn/releases/download/x.tar.gz",
+                    "sha256": sha,
+                    "source": "conn-server/conn-server",
+                    "unit": "conn-server.service"
+                }
+            }
+        ],
+    }))
+    .unwrap();
+    let out = converge(&apt, &input).unwrap();
+    assert_eq!(out["repositories"][0]["status"], "failed");
+    assert_eq!(
+        out["repositories"][0]["error_code"],
+        "tool.repository_unavailable"
+    );
+    assert!(
+        !apt.sources("rex").exists(),
+        "failed repository was cleaned up before apt refresh"
+    );
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["error_code"], "tool.repository_failed");
+    assert_eq!(tools[1]["outcome"], "applied");
+    assert_eq!(tools[1]["installed_version"], "14.0");
+    assert_eq!(tools[2]["outcome"], "applied");
+    assert_eq!(tools[2]["installed_version"], "1.0.0");
+    assert_eq!(out["changed"], 2);
+}
+
+#[test]
+fn apt_refresh_error_fails_only_apt_tools_that_need_it_never_release_or_unchanged() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    *fake.update_fails.borrow_mut() = true;
+    fake.has("jq", "1.7");
+    fake.offer("ripgrep", &["14.0"]);
+    fake.offer("fd-find", &["9.0"]);
+    let (bytes, sha) = tarball("1.0.0");
+    *fake.tarball.borrow_mut() = Some(bytes);
+
+    let input: ConvergeInput = serde_json::from_value(json!({
+        "tools": [
+            {"id": 1, "manager": "apt", "package": "jq", "package_owned": true},
+            {"id": 2, "manager": "apt", "package": "ripgrep", "package_owned": true},
+            {"id": 3, "manager": "apt", "package": "fd-find", "package_owned": true},
+            {
+                "id": 4,
+                "manager": "release",
+                "package": "conn-server",
+                "desired_version": "1.0.0",
+                "package_owned": false,
+                "release": {
+                    "url": "https://github.com/nckrtl/conn/releases/download/x.tar.gz",
+                    "sha256": sha,
+                    "source": "conn-server/conn-server",
+                    "unit": "conn-server.service"
+                }
+            }
+        ],
+    }))
+    .unwrap();
+    let out = converge(&apt, &input).unwrap();
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(
+        tools[0]["outcome"], "unchanged",
+        "already-installed apt Tool needs no refresh"
+    );
+    assert_eq!(tools[1]["error_code"], "tool.apt_update_failed");
+    assert_eq!(tools[2]["error_code"], "tool.apt_update_failed");
+    assert_eq!(
+        tools[3]["outcome"], "applied",
+        "release Tool never fails on apt refresh"
+    );
+    assert_eq!(tools[3]["installed_version"], "1.0.0");
+    assert_eq!(out["changed"], 1);
+    assert_eq!(
+        fake.ran("update"),
+        1,
+        "apt refresh ran once across both apt Tools that needed it"
+    );
 }

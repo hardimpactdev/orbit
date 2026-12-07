@@ -12,6 +12,7 @@
 //! them, so apt uses the node's own architecture otherwise.
 
 use std::fs;
+use std::io::Read as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -213,6 +214,71 @@ impl Drop for Scratch {
     }
 }
 
+/// Prior state of one file that [`Apt::publish`] is about to change.
+struct SavedFile {
+    path: PathBuf,
+    prior: Option<(Vec<u8>, u32)>,
+}
+
+/// Restores every file [`Apt::publish`] touched when publication fails before [`PublishGuard::commit`].
+struct PublishGuard {
+    saved: Vec<SavedFile>,
+    committed: bool,
+}
+
+impl PublishGuard {
+    fn new() -> Self {
+        Self {
+            saved: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn record(&mut self, path: &Path) -> std::io::Result<()> {
+        if self.saved.iter().any(|entry| entry.path == path) {
+            return Ok(());
+        }
+        let prior = match fs::File::open(path) {
+            Ok(mut file) => {
+                let mode = file.metadata()?.permissions().mode() & 0o7777;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Some((bytes, mode))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        self.saved.push(SavedFile {
+            path: path.to_path_buf(),
+            prior,
+        });
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PublishGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Restore in reverse order so `.sources` goes before `.gpg` and `.pref`.
+        for entry in self.saved.iter().rev() {
+            match &entry.prior {
+                Some((bytes, mode)) => {
+                    let _ = write_file(&entry.path, bytes, *mode);
+                }
+                None => {
+                    let _ = remove_if_present(&entry.path);
+                }
+            }
+        }
+    }
+}
+
 impl<S: System> Apt<'_, S> {
     /// The primary fingerprints gpg reads from `keyring`; `None` when gpg runs and cannot read it.
     fn primaries(
@@ -365,12 +431,18 @@ impl<S: System> Apt<'_, S> {
             Some(only)
         };
 
-        // Hold the repository to the packages Orbit owns before its key and source are published.
-        self.pin(repository, packages)?;
         let failed = |what: &str, e: std::io::Error| {
             ToolError::new("tool.repository_failed", format!("{what}: {e}"))
         };
+        let mut guard = PublishGuard::new();
+
+        // Hold the repository to the packages Orbit owns before its key and source are published.
+        guard
+            .record(&self.preferences_file(name))
+            .map_err(|e| failed("preferences", e))?;
+        self.pin(repository, packages)?;
         if let Some(candidate) = &verified {
+            guard.record(&keyring).map_err(|e| failed("keyring", e))?;
             let folder = keyring.parent().unwrap_or(Path::new("/"));
             fs::DirBuilder::new()
                 .recursive(true)
@@ -379,10 +451,23 @@ impl<S: System> Apt<'_, S> {
                 .map_err(|e| failed("keyrings folder", e))?;
             let binary = fs::read(candidate).map_err(|e| failed("verified key", e))?;
             write_file(&keyring, &binary, 0o644).map_err(|e| failed("keyring", e))?;
+        } else if fs::metadata(&keyring)
+            .map_err(|e| failed("keyring mode", e))?
+            .permissions()
+            .mode()
+            & 0o7777
+            != 0o644
+        {
+            guard
+                .record(&keyring)
+                .map_err(|e| failed("keyring mode", e))?;
+            fs::set_permissions(&keyring, fs::Permissions::from_mode(0o644))
+                .map_err(|e| failed("keyring mode", e))?;
         }
-        fs::set_permissions(&keyring, fs::Permissions::from_mode(0o644))
-            .map_err(|e| failed("keyring mode", e))?;
         let sources_path = self.sources(name);
+        guard
+            .record(&sources_path)
+            .map_err(|e| failed("sources", e))?;
         let real_keyring =
             Path::new("/").join(keyring.strip_prefix(&self.root).unwrap_or(&keyring));
         write_file(
@@ -392,6 +477,7 @@ impl<S: System> Apt<'_, S> {
         )
         .map_err(|e| failed("sources", e))?;
         let auth_path = self.auth(name);
+        guard.record(&auth_path).map_err(|e| failed("auth", e))?;
         match &repository.auth {
             Some(auth) => {
                 if let Some(folder) = auth_path.parent() {
@@ -412,6 +498,7 @@ impl<S: System> Apt<'_, S> {
                 format!("the package index does not read: {}", e.detail),
             )
         })?;
+        guard.commit();
         Ok(json!({
             "name": name,
             "status": "ready",

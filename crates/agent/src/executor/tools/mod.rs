@@ -192,8 +192,14 @@ impl<'a> NodeChecks<'a> {
 
 impl Checks for NodeChecks<'_> {
     fn targets(&self, processes: &[Dependent]) -> Result<Vec<Box<dyn Checked + '_>>, ToolError> {
-        super::processes::dependent_targets(self.ctx, processes)
-            .map_err(|e| ToolError::new("tool.invalid", e))
+        super::processes::dependent_targets(self.ctx, processes).map_err(|e| {
+            let code = if e.starts_with("process.target_unavailable:") {
+                "tool.target_unavailable"
+            } else {
+                "tool.invalid"
+            };
+            ToolError::new(code, e)
+        })
     }
     fn wait(&self) -> &dyn Wait {
         &self.clock
@@ -217,17 +223,28 @@ fn node_apt<'a>(
     }
 }
 
-/// Restarts and checks the Tool's Processes after a write changed it; `revert` puts the previous version back.
+/// Resolves every dependent Process target before a Tool is switched or installed.
+pub(crate) fn resolve_processes<'a, S: System>(
+    apt: &Apt<'a, S>,
+    input: &ToolInput,
+) -> Result<Vec<Box<dyn Checked + 'a>>, ToolError> {
+    if input.processes.is_empty() {
+        return Ok(Vec::new());
+    }
+    apt.checks.targets(&input.processes)
+}
+
+/// Restarts and checks pre-resolved Processes after a write changed the Tool; `revert` puts the previous version back.
 pub(crate) fn verify_processes<S: System>(
     apt: &Apt<'_, S>,
     input: &ToolInput,
+    targets: &mut [Box<dyn Checked + '_>],
     revert: impl FnOnce() -> Result<(), Revert>,
 ) -> Result<(), ToolError> {
-    if input.processes.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
-    let mut targets = apt.checks.targets(&input.processes)?;
-    check::verify(&mut targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
+    check::verify(targets, apt.checks.wait(), apt.checks.timing(), revert).map_err(|failed| {
         match failed {
             Failure::RolledBack { reason } => ToolError::new(
                 "tool.upgrade_rolled_back",
@@ -386,21 +403,16 @@ pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Va
             }
         }
     }
-    // One index refresh for every Tool; a failed one fails each Tool without a write.
-    let refreshed = if !input.tools.iter().any(|tool| tool.manager == "apt") {
-        Ok(())
-    } else {
-        apt.refresh(None)
-    };
+    // One lazy index refresh shared by apt Tools that actually need a write; release and agent Tools never use it.
+    let mut refresh = LazyRefresh::default();
     let mut tools = Vec::new();
     for tool in &input.tools {
-        let result = match (&tool.repository, &refreshed) {
-            (Some(repo), _) if failed_repositories.contains(&repo.name) => Err(ToolError::new(
+        let result = match &tool.repository {
+            Some(repo) if failed_repositories.contains(&repo.name) => Err(ToolError::new(
                 "tool.repository_failed",
                 format!("repository {} did not publish", repo.name),
             )),
-            (_, Err(error)) => Err(error.clone()),
-            _ => write(apt, Kind::Converge, tool, false),
+            _ => write_with(apt, Kind::Converge, tool, Refresh::Once(&mut refresh)),
         };
         tools.push(match result {
             Ok(mut value) => {
@@ -530,12 +542,52 @@ fn needs_write(
     Ok(input.desired_version.is_none() && kind == Kind::Update)
 }
 
+/// Caches one `apt-get update` across a `tool.converge`, run only when an `apt` Tool needs a write.
+#[derive(Default)]
+struct LazyRefresh(Option<Result<(), ToolError>>);
+
+impl LazyRefresh {
+    fn run<S: System>(&mut self, apt: &Apt<'_, S>) -> Result<(), ToolError> {
+        self.0.get_or_insert_with(|| apt.refresh(None)).clone()
+    }
+}
+
+enum Refresh<'a> {
+    Never,
+    Always,
+    Once(&'a mut LazyRefresh),
+}
+
+impl Refresh<'_> {
+    fn run<S: System>(&mut self, apt: &Apt<'_, S>) -> Result<(), ToolError> {
+        match self {
+            Self::Never => Ok(()),
+            Self::Always => apt.refresh(None),
+            Self::Once(lazy) => lazy.run(apt),
+        }
+    }
+}
+
 /// Installs, updates or converges one Tool. `refresh` runs `apt-get update` first.
 pub fn write<S: System>(
     apt: &Apt<'_, S>,
     kind: Kind,
     input: &ToolInput,
     refresh: bool,
+) -> Result<Value, ToolError> {
+    let mode = if refresh {
+        Refresh::Always
+    } else {
+        Refresh::Never
+    };
+    write_with(apt, kind, input, mode)
+}
+
+fn write_with<S: System>(
+    apt: &Apt<'_, S>,
+    kind: Kind,
+    input: &ToolInput,
+    mut refresh: Refresh<'_>,
 ) -> Result<Value, ToolError> {
     if input.manager != "apt" && input.version_constraint.is_some() {
         return Err(ToolError::new(
@@ -573,9 +625,7 @@ pub fn write<S: System>(
             &held_packages(&input.repository_packages, package, input.package_owned),
         )?;
     }
-    if refresh {
-        apt.refresh(None)?;
-    }
+    refresh.run(apt)?;
     let version = apt.candidate(package, input.desired_version.as_deref(), repository)?;
     // Port of `candidate` in Orbit's `write_policy.ts`: apt's candidate is checked against the constraint, never chosen
     // from it. An update without an exact version stops at a candidate outside it; any other write is refused.
@@ -608,25 +658,66 @@ pub fn write<S: System>(
         let found = installed.expect("checked above");
         return Ok(answer("unchanged", Some(found.version), found.held));
     }
+    // Resolve every dependent Process target before installing anything.
+    let mut targets = resolve_processes(apt, input)?;
+    let previous = installed.as_ref().map(|i| i.version.clone());
     apt.write(package, &version)?;
-    let after = apt.installed(package)?;
-    match after {
-        Some(found) if found.version == version => {
-            let previous = installed.as_ref().map(|i| i.version.clone());
-            verify_processes(apt, input, || revert_apt(apt, input, previous.as_deref()))?;
-            if let Some(repository) = repository {
-                apt.pin(
-                    repository,
-                    &confirmed_packages(&input.repository_packages, package),
-                )?;
-            }
-            Ok(answer("applied", Some(found.version), found.held))
+    let revert_upgrade = |targets: &mut [Box<dyn Checked + '_>], error: ToolError| -> ToolError {
+        if previous.is_none() {
+            return error;
         }
-        _ => Err(ToolError::new(
-            "tool.installed_version_mismatch",
-            format!("{package} is not at {version} after the write"),
-        )),
+        match revert_apt(apt, input, previous.as_deref()) {
+            Ok(()) => {
+                for target in targets.iter_mut() {
+                    if let Err(why) =
+                        check::check(target.as_mut(), apt.checks.wait(), apt.checks.timing())
+                    {
+                        return ToolError::new(
+                            "tool.rollback_failed",
+                            format!("{}; on the previous version: {why}", error.detail),
+                        );
+                    }
+                }
+                error
+            }
+            Err(Revert::Unavailable(why)) => ToolError::new(
+                "tool.rollback_unavailable",
+                format!("{}; {why}", error.detail),
+            ),
+            Err(Revert::Failed(why)) => ToolError::new(
+                "tool.rollback_failed",
+                format!("{}; switching back: {why}", error.detail),
+            ),
+        }
+    };
+    let after = match apt.installed(package) {
+        Ok(after) => after,
+        Err(error) => return Err(revert_upgrade(&mut targets, error)),
+    };
+    let found = match after {
+        Some(found) if found.version == version => found,
+        _ => {
+            return Err(revert_upgrade(
+                &mut targets,
+                ToolError::new(
+                    "tool.installed_version_mismatch",
+                    format!("{package} is not at {version} after the write"),
+                ),
+            ));
+        }
+    };
+    verify_processes(apt, input, &mut targets, || {
+        revert_apt(apt, input, previous.as_deref())
+    })?;
+    if let Some(repository) = repository
+        && let Err(error) = apt.pin(
+            repository,
+            &confirmed_packages(&input.repository_packages, package),
+        )
+    {
+        return Err(revert_upgrade(&mut targets, error));
     }
+    Ok(answer("applied", Some(found.version), found.held))
 }
 
 /// Installs the version that ran before an apt write, when the repository still offers it.

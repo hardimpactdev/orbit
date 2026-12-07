@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::apt::{Apt, Kind, valid_package};
-use super::{ToolError, ToolInput, verify_processes, write_file};
+use super::{ToolError, ToolInput, resolve_processes, verify_processes, write_file};
 use crate::executor::processes::check::Revert;
 
 /// The largest tarball a release download may be.
@@ -197,12 +197,29 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// A folder removed when dropped, unless kept.
+/// A folder removed when dropped, unless handed to [`Switched`].
 struct Scratch(Option<PathBuf>);
 
 impl Scratch {
-    fn keep(&mut self) {
-        self.0 = None;
+    fn switched<'a, S: System>(
+        mut self,
+        system: &'a S,
+        link: &'a Path,
+        previous: Option<&'a Linked>,
+        unit: Option<&'a str>,
+        run: &'a str,
+    ) -> Switched<'a, S> {
+        let folder = self.0.take().expect("switched takes a live scratch folder");
+        Switched {
+            system,
+            link,
+            folder,
+            previous,
+            unit,
+            run,
+            committed: false,
+            reverted: false,
+        }
     }
 }
 
@@ -211,6 +228,78 @@ impl Drop for Scratch {
         if let Some(path) = &self.0 {
             let _ = fs::remove_dir_all(path);
         }
+    }
+}
+
+/// Keeps the live link consistent after the switch: on any error before [`Switched::commit`],
+/// it reverts the link (if not already reverted) and removes the new version folder only once
+/// nothing points into it.
+struct Switched<'a, S: System> {
+    system: &'a S,
+    link: &'a Path,
+    folder: PathBuf,
+    previous: Option<&'a Linked>,
+    unit: Option<&'a str>,
+    run: &'a str,
+    committed: bool,
+    reverted: bool,
+}
+
+impl<S: System> Switched<'_, S> {
+    fn switch_link_back(&self) -> Result<(), String> {
+        if let Some(old) = self.previous {
+            let back = self.link.with_extension(format!("back-{}", self.run));
+            if let Err(e) = std::os::unix::fs::symlink(&old.target, &back)
+                .and_then(|()| fs::rename(&back, self.link))
+            {
+                let _ = fs::remove_file(&back);
+                return Err(format!("link: {e}"));
+            }
+        } else {
+            match fs::remove_file(self.link) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("link: {e}"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn revert(&mut self) -> Result<(), String> {
+        self.reverted = true;
+        self.switch_link_back()?;
+        match self.unit {
+            Some(unit) => restart(self.system, unit),
+            None => Ok(()),
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl<S: System> Drop for Switched<'_, S> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if !self.reverted {
+            let _ = self.revert();
+        }
+        if safe_to_remove_folder(self.link, &self.folder) {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+}
+
+/// Only removes a rolled-back release folder once `link` is confirmed not to point inside it.
+fn safe_to_remove_folder(link: &Path, folder: &Path) -> bool {
+    match fs::read_link(link) {
+        Ok(target) => !target.starts_with(folder),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
 }
 
@@ -377,6 +466,9 @@ pub fn write<S: System>(
         ));
     }
 
+    // Resolve every dependent Process target before downloading or switching anything.
+    let mut targets = resolve_processes(apt, input)?;
+
     let failed = |what: &str, e: std::io::Error| {
         ToolError::new("tool.release_failed", format!("{what}: {e}"))
     };
@@ -403,7 +495,7 @@ pub fn write<S: System>(
         .mode(0o755)
         .create(&folder)
         .map_err(|e| failed("version folder", e))?;
-    let mut new_folder = Scratch(Some(folder.clone()));
+    let new_folder = Scratch(Some(folder.clone()));
     let binary = unpack(system, release, &tarball, &folder)?;
     for (name, value) in [
         (".orbit-version", version),
@@ -421,50 +513,26 @@ pub fn write<S: System>(
         let _ = fs::remove_file(&next);
         return Err(failed("link", e));
     }
-    // The switch back: the old link, or none, and the unit restarted on it.
-    let switch_back = || -> Result<(), String> {
-        if let Some(old) = &current {
-            let back = layout.link.with_extension(format!("back-{run}"));
-            std::os::unix::fs::symlink(&old.target, &back)
-                .and_then(|()| fs::rename(&back, &layout.link))
-                .map_err(|e| format!("link: {e}"))?;
-        } else {
-            match fs::remove_file(&layout.link) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("link: {e}"));
-                }
-                _ => {}
-            }
-        }
-        match unit {
-            Some(unit) => restart(system, unit),
-            None => Ok(()),
-        }
-    };
-    let restore = |why: String| {
-        let _ = switch_back();
-        why
-    };
+    // Every error after the rename reverts the link (and unit) and drops the new folder only once nothing points at it.
+    let mut switched = new_folder.switched(system, &layout.link, current.as_ref(), unit, &run);
     if fs::read_link(&layout.link).ok().as_deref() != Some(binary.as_path()) {
         return Err(ToolError::new(
             "tool.release_link_failed",
-            restore(format!(
-                "{} does not point at the new binary",
-                layout.link.display()
-            )),
+            format!("{} does not point at the new binary", layout.link.display()),
         ));
     }
     let restarted = match unit {
         Some(unit) => {
-            restart(system, unit)
-                .map_err(|e| ToolError::new("tool.release_restart_failed", restore(e)))?;
+            restart(system, unit).map_err(|e| ToolError::new("tool.release_restart_failed", e))?;
             true
         }
         None => false,
     };
     // Every Process that runs this Tool's program restarts on the new version; one that fails switches the Tool back.
-    verify_processes(apt, input, || switch_back().map_err(Revert::Failed))?;
-    new_folder.keep();
+    verify_processes(apt, input, &mut targets, || {
+        switched.revert().map_err(Revert::Failed)
+    })?;
+    switched.commit();
 
     // Keep the new and the previous version; prune Orbit's other version folders.
     let keep: Vec<PathBuf> = std::iter::once(folder.clone())
@@ -517,4 +585,39 @@ pub fn remove(fs_root: &Path, prefix: &str, input: &ToolInput) -> Result<Value, 
     Ok(
         json!({"package": input.package, "manager": "release", "status": "removed", "outcome": outcome, "package_removed": removed}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_to_remove_folder_refuses_while_link_points_inside() {
+        let root = std::env::temp_dir().join(format!("orbit-safe-rm-{}", uuid::Uuid::new_v4()));
+        let old_dir = root.join("1.0.0");
+        let new_dir = root.join("1.1.0");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let link = root.join("bin");
+
+        assert!(
+            safe_to_remove_folder(&link, &new_dir),
+            "absent link is safe"
+        );
+
+        std::os::unix::fs::symlink(new_dir.join("app"), &link).unwrap();
+        assert!(
+            !safe_to_remove_folder(&link, &new_dir),
+            "link pointing into folder must keep it"
+        );
+
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(old_dir.join("app"), &link).unwrap();
+        assert!(
+            safe_to_remove_folder(&link, &new_dir),
+            "link pointing to old folder makes new folder safe to remove"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
