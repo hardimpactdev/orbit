@@ -561,7 +561,9 @@ start_admitted() { # start_admitted <ct>
     usage=$(clone_usage | head -1) || die "cannot read capacity on $FANOUT_HOST"
     read -r count cap <<<"$usage"
     guard_rc=0 reason=""
-    if ((count >= cap)); then
+    # The base holds its own slot: it only stops briefly to retake its snapshots, and clones depend on it. A clone that
+    # took the freed slot meanwhile must not keep the base down.
+    if ((count >= cap)) && [ "$ct" != omega-base ]; then
       reason="$FANOUT_HOST has $count of $cap running bases and clones"
     elif [ "${FANOUT_GUARD_SKIP:-0}" != 1 ]; then
       reason=$("$FANOUT_HERE/fanout-guard.sh" "$FANOUT_HOST") || guard_rc=$?
