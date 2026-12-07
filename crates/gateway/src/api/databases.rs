@@ -801,6 +801,13 @@ struct UserBody {
     replication: bool,
 }
 
+impl UserBody {
+    /// A replication login only reads: replication forces read-only grants (Orbit's `user_public`).
+    fn read_only(&self) -> bool {
+        self.read_only || self.replication
+    }
+}
+
 fn validate_user(b: &UserBody) -> ApiResult<()> {
     if !valid_username(&b.username) {
         return Err(ApiError::validation(
@@ -842,12 +849,13 @@ async fn user_create(
             ),
         ));
     }
-    let input = json!({"database": slug, "username": body.username, "read_only": body.read_only, "replication": body.replication});
+    let read_only = body.read_only();
+    let input = json!({"database": slug, "username": body.username, "read_only": read_only, "replication": body.replication});
     // No record holds the password until the node made the login: the Operation keeps it, encrypted.
     let payload = json!({"password": body.password});
     let user = NewUser {
         username: body.username,
-        read_only: body.read_only,
+        read_only,
         replication: body.replication,
     };
     let node = server.node.clone();
@@ -1218,6 +1226,18 @@ mod tests {
         assert_eq!(res["data"]["kind"], "database_user.create");
         assert!(!res.to_string().contains("secret-pw"));
         crate::api::tests::assert_operations_hold_none_of(&["secret-pw"]).await;
+        assert_eq!(res["data"]["input"]["read_only"], true);
+        // A replication login is read-only even when the caller leaves read_only out.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            uri,
+            Some(json!({"username": "powersync", "password": "pw", "replication": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(res["data"]["input"]["read_only"], true, "{res}");
+        assert_eq!(res["data"]["input"]["replication"], true, "{res}");
     }
     #[laravel::test(app = crate::app::testing)]
     async fn server_update_and_destroy_follow_orbit(app: Application) {

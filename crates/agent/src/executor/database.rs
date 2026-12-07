@@ -60,8 +60,12 @@ fn bool_param(params: &Value, key: &str) -> Result<bool, String> {
 /// PostgreSQL's SCRAM-SHA-256 verifier, so the plaintext password never reaches the server
 /// (Orbit's `DatabaseStatements::scram`).
 pub fn scram(password: &str, salt: &[u8]) -> String {
+    scram_with(password, salt, 4096)
+}
+
+fn scram_with(password: &str, salt: &[u8], iterations: u32) -> String {
     let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 4096, &mut salted);
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut salted);
     let hmac = |key: &[u8], msg: &[u8]| {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
         mac.update(msg);
@@ -71,11 +75,29 @@ pub fn scram(password: &str, salt: &[u8]) -> String {
     let stored_key = Sha256::digest(client_key);
     let server_key = hmac(&salted, b"Server Key");
     format!(
-        "SCRAM-SHA-256$4096:{}${}:{}",
+        "SCRAM-SHA-256${iterations}:{}${}:{}",
         B64.encode(salt),
         B64.encode(stored_key),
         B64.encode(server_key)
     )
+}
+
+/// The salt and iteration count of a stored SCRAM-SHA-256 verifier.
+fn scram_params(stored: &str) -> Option<(Vec<u8>, u32)> {
+    let (iterations, rest) = stored.strip_prefix("SCRAM-SHA-256$")?.split_once(':')?;
+    let (salt, _) = rest.split_once('$')?;
+    let iterations = iterations.parse().ok().filter(|i| *i > 0)?;
+    Some((B64.decode(salt).ok()?, iterations))
+}
+
+/// The verifier to store for `password`. When `stored` is the login's current SCRAM verifier, the new one reuses its
+/// salt and iterations, so the two are equal exactly when the password matches. That lets the user batch's name check
+/// tell a retry of this user (same password) from a foreign login.
+fn verifier_for(password: &str, stored: Option<&str>) -> Result<String, String> {
+    match stored.and_then(scram_params) {
+        Some((salt, iterations)) => Ok(scram_with(password, &salt, iterations)),
+        None => Ok(scram(password, &salt()?)),
+    }
 }
 
 fn salt() -> Result<[u8; 16], String> {
@@ -121,7 +143,8 @@ fn as_login(
     sql: &str,
 ) -> Result<String, String> {
     let container = database::container(&ctx.roles);
-    let script = "read -r PGPASSWORD && export PGPASSWORD && exec psql --no-psqlrc --host=127.0.0.1 \
+    // `IFS=` keeps a password's leading and trailing blanks.
+    let script = "IFS= read -r PGPASSWORD && export PGPASSWORD && exec psql --no-psqlrc --host=127.0.0.1 \
                   --username=\"$1\" --dbname=\"$2\" --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1";
     let stdin = format!("{password}\n{sql}");
     process::run(
@@ -410,7 +433,8 @@ pub fn user_sql(u: &UserSpec, verifier: &str) -> String {
             "NOREPLICATION"
         }
     );
-    let (tables, sequences) = if u.read_only {
+    // A replication login only reads (Orbit's `sql_user`).
+    let (tables, sequences) = if u.read_only || u.replication {
         ("SELECT", "SELECT")
     } else {
         (
@@ -454,7 +478,15 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
             ));
         }
     }
-    admin(ctx, &user_sql(&spec, &scram(password, &salt()?)))?;
+    let stored = admin(
+        ctx,
+        &format!(
+            "SELECT rolpassword FROM pg_authid WHERE rolname = '{}';\n",
+            spec.user
+        ),
+    )?;
+    let verifier = verifier_for(password, lines(&stored).first().copied())?;
+    admin(ctx, &user_sql(&spec, &verifier))?;
     let check = as_login(
         ctx,
         spec.user,
@@ -466,7 +498,7 @@ pub fn user_create(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Err(format!("the login check answered {:?}", check.trim()));
     }
     Ok(
-        json!({"database": spec.database, "username": spec.user, "read_only": spec.read_only,
+        json!({"database": spec.database, "username": spec.user, "read_only": spec.read_only || spec.replication,
         "replication": spec.replication, "login_checked": true}),
     )
 }
@@ -539,6 +571,133 @@ mod tests {
         assert!(rw.contains(
             "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLES"
         ));
+    }
+
+    #[test]
+    fn a_replication_user_only_reads() {
+        let spec = UserSpec {
+            database: "shop",
+            owner: "shop",
+            user: "powersync",
+            read_only: false,
+            replication: true,
+            known: false,
+        };
+        let sql = user_sql(&spec, "V");
+        assert!(sql.contains("NOCREATEROLE REPLICATION PASSWORD"));
+        assert!(sql.contains("GRANT SELECT ON ALL TABLES IN SCHEMA public TO \"powersync\";"));
+        assert!(sql.contains("GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO \"powersync\";"));
+        for write in ["INSERT", "UPDATE", "DELETE", "TRUNCATE"] {
+            assert!(!sql.contains(write), "{write}");
+        }
+    }
+
+    #[test]
+    fn a_stored_verifier_matches_only_its_own_password() {
+        let salt = B64.decode("c2FsdHNhbHRzYWx0c2FsdA==").unwrap();
+        let stored = scram_with(" secret ", &salt, 10000);
+        assert!(stored.starts_with("SCRAM-SHA-256$10000:c2FsdHNhbHRzYWx0c2FsdA==$"));
+        assert_eq!(scram_params(&stored), Some((salt, 10000)));
+        assert_eq!(verifier_for(" secret ", Some(&stored)).unwrap(), stored);
+        assert_ne!(verifier_for("secret", Some(&stored)).unwrap(), stored);
+        // No stored SCRAM verifier: a fresh salt each time.
+        for stored in [None, Some("md5abc"), Some("SCRAM-SHA-256$x:y$z")] {
+            let v = verifier_for("pw", stored).unwrap();
+            assert!(v.starts_with("SCRAM-SHA-256$4096:"));
+            assert_ne!(v, verifier_for("pw", stored).unwrap());
+        }
+    }
+
+    /// Runs the user actions against a real PostgreSQL server: a container named `<prefix>-postgres` started with
+    /// `wal_level=logical` and reachable by `docker exec`. `ORBIT_TEST_PG_PREFIX` names the prefix:
+    ///
+    /// ```sh
+    /// docker run -d --name omegatest-postgres -e POSTGRES_PASSWORD=x \\
+    ///   -e POSTGRES_INITDB_ARGS='--auth-local=peer --auth-host=scram-sha-256' postgres:18 -c wal_level=logical
+    /// ORBIT_TEST_PG_PREFIX=omegatest cargo test -p orbit-agent users_on_a_real_server -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs a PostgreSQL container; see the doc comment"]
+    fn users_on_a_real_server() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.prefix = std::env::var("ORBIT_TEST_PG_PREFIX").expect("ORBIT_TEST_PG_PREFIX");
+        let admin = |sql: &str| admin(&ctx, sql).unwrap();
+        admin(
+            "DROP DATABASE IF EXISTS shop;\nDROP ROLE IF EXISTS powersync;\nDROP ROLE IF EXISTS spaced;\n\
+             DROP ROLE IF EXISTS retried;\nDROP ROLE IF EXISTS intruder;\nDROP ROLE IF EXISTS shop;\n",
+        );
+        create(
+            &ctx,
+            &json!({"database": "shop", "username": "shop", "password": "owner-pw"}),
+        )
+        .unwrap();
+        as_login(
+            &ctx,
+            "shop",
+            "owner-pw",
+            "shop",
+            "CREATE TABLE items (id serial PRIMARY KEY, name text);\nINSERT INTO items (name) VALUES ('a');\n",
+        )
+        .unwrap();
+        let user = |name: &str, password: &str, extra: Value| {
+            let mut params = json!({"database": "shop", "owner": "shop", "username": name, "password": password});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            user_create(&ctx, &params)
+        };
+
+        // A replication login reads but never writes, even without read_only.
+        let out = user("powersync", "sync-pw", json!({"replication": true})).unwrap();
+        assert_eq!(out["read_only"], true);
+        assert_eq!(
+            lines(
+                &as_login(
+                    &ctx,
+                    "powersync",
+                    "sync-pw",
+                    "shop",
+                    "SELECT count(*) FROM items;\n"
+                )
+                .unwrap()
+            ),
+            ["1"]
+        );
+        for write in [
+            "INSERT INTO items (name) VALUES ('b');\n",
+            "UPDATE items SET name = 'c';\n",
+            "DELETE FROM items;\n",
+            "TRUNCATE items;\n",
+        ] {
+            let err = as_login(&ctx, "powersync", "sync-pw", "shop", write).unwrap_err();
+            assert!(err.contains("permission denied"), "{write}: {err}");
+        }
+
+        // Blanks around a password are part of it.
+        user("spaced", " secret ", json!({})).unwrap();
+        assert!(as_login(&ctx, "spaced", "secret", "shop", "SELECT 1;\n").is_err());
+
+        // A create that stopped after the login was made (the Gateway recorded no user) succeeds on retry.
+        let spec = UserSpec {
+            database: "shop",
+            owner: "shop",
+            user: "retried",
+            read_only: false,
+            replication: false,
+            known: false,
+        };
+        admin(&user_sql(&spec, &scram("retry-pw", &salt().unwrap())));
+        user("retried", "retry-pw", json!({})).unwrap();
+        user("retried", "retry-pw", json!({})).unwrap();
+
+        // A login Orbit did not make keeps its name.
+        admin("CREATE ROLE intruder LOGIN PASSWORD 'their-pw';\n");
+        let err = user("intruder", "mine-pw", json!({})).unwrap_err();
+        assert!(err.contains("database.name_conflict"), "{err}");
+        let err = user("retried", "other-pw", json!({})).unwrap_err();
+        assert!(err.contains("database.name_conflict"), "{err}");
+        assert!(as_login(&ctx, "intruder", "their-pw", "postgres", "SELECT 1;\n").is_ok());
     }
 
     #[test]

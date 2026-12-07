@@ -12,13 +12,14 @@ description: "Create or update a scoped user login on a managed PostgreSQL datab
   - `username`: required database login identifier (`1` to `32` ASCII letters, digits, or `_`, not starting with a digit). Reserved system accounts (`postgres`, `public`, `none`, `current_user`, `session_user`, `current_role`, `system_user`, and `pg_*`) are refused.
   - `password`: required password string (`1` to `1024` characters without NUL or line breaks). Stored encrypted in SQLite and never returned by any endpoint or written to Operation inputs.
   - `read_only`: optional boolean (default `false`). Grants `SELECT` on tables and sequences when `true`; otherwise grants read-write table and sequence privileges without superuser rights.
-  - `replication`: optional boolean (default `false`). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`.
+  - `replication`: optional boolean (default `false`). Grants PostgreSQL `REPLICATION` when the server has `wal_level=logical`. A replication user is always read-only: `read_only` is stored and granted as `true`.
+  - The password is used exactly as given, leading and trailing spaces included.
   - Unknown fields are rejected.
 - **Execution**:
   1. Validates the body, checks that the database exists and is `active`, verifies the server node is online with an active `database` role, and confirms `username` is neither an owner login on the server nor a user of another database on the server.
   2. Starts a `database_user.create` Operation with `database`, `username`, `read_only`, and `replication` in `input` (never `password`) and returns HTTP `202 Accepted`.
   3. Publishes a `database_user.create` order to NATS JetStream (`orbit.agent.<node>.orders`, 30-second timeout) and waits for the journaled receipt (`orbit.agent.<node>.receipts`). If `replication` is `true`, `orbit-agent` checks `SHOW wal_level;` first and fails with `database.wal_level` unless it is `logical`.
-  4. Computes a SCRAM-SHA-256 verifier, guards against an unmanaged role when the user is not yet recorded on this database (`database.name_conflict`), creates or updates the role and its exact grants on the database, schema `public`, existing objects, and default privileges for the database owner, then verifies the login and `CONNECT`/`USAGE` grants over TCP.
+  4. Computes a SCRAM-SHA-256 verifier, guards against an unmanaged role when the user is not yet recorded on this database (`database.name_conflict`). An existing role passes this guard only when its stored SCRAM verifier matches the given password, so a retry of a user create that failed after the role was made succeeds, and a role with another password is refused, creates or updates the role and its exact grants on the database, schema `public`, existing objects, and default privileges for the database owner, then verifies the login and `CONNECT`/`USAGE` grants over TCP.
   5. On success, upserts the user in `database_users` so calling again updates its password and privileges, and marks the Operation `succeeded`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
