@@ -168,6 +168,11 @@ fn lock(path: &Path) -> Result<Lock, String> {
     Ok(Lock(f))
 }
 
+/// Whether `incus config device list` output names `device`.
+fn has_device(listed: &str, device: &str) -> bool {
+    listed.lines().any(|l| l.trim() == device)
+}
+
 /// The `incus` client in the releases project.
 fn cli(s: &Settings, secs: u64, args: &[&str]) -> Result<String, String> {
     let project = project(s);
@@ -946,8 +951,14 @@ impl Releases for Node<'_> {
             Some(pinned) if pinned == ip => {}
             Some(_) => return Err("release.container_address_changed".into()),
             None => {
-                let local = devices["devices"]["eth0"].is_object();
-                let verb = if local { "set" } else { "override" };
+                // The read answers expanded devices only; the container's own list says whether `eth0` is its own (the
+                // attachments' NIC with their ACL) or the profile's.
+                let own = cli(self.s(), 60, &["config", "device", "list", &name])?;
+                let verb = if has_device(&own, "eth0") {
+                    "set"
+                } else {
+                    "override"
+                };
                 let pin = format!("ipv4.address={ip}");
                 cli(
                     self.s(),
@@ -1293,6 +1304,13 @@ for u in "$@"; do case "$u" in *.timer) ;; *) systemctl disable --now -- "$u" >/
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_sets_an_own_nic_and_overrides_the_profiles() {
+        assert!(has_device("eth0\nshared\n", "eth0"));
+        assert!(!has_device("shared\n", "eth0"));
+        assert!(!has_device("eth0-old\n", "eth0"));
+    }
 
     #[test]
     fn names_follow_orbits_release_containers() {
