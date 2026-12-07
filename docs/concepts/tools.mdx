@@ -44,9 +44,9 @@ An apt repository record has its own `status`: `adding` while it is published, `
 | Manager | What it writes | Package | Where |
 | --- | --- | --- | --- |
 | `apt` | Debian packages | Ubuntu package name | the Node's package database |
-| `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/<prefix>/tools/<package>`, linked as `/opt/<prefix>/tools/bin/<binary>` |
-| `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/<prefix>-agent/<version>`, with `current` pointing at the version in use |
-| `composer`, `vp`, `brew` | read only | | `/opt/<prefix>/composer`, `/opt/<prefix>/vite-plus`, `/home/linuxbrew/.linuxbrew` |
+| `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/orbit/tools/<package>`, linked as `/opt/orbit/tools/bin/<binary>` |
+| `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/orbit-agent/<version>`, with `current` pointing at the version in use |
+| `composer`, `vp`, `brew` | read only | | `/opt/orbit/composer`, `/opt/orbit/vite-plus`, `/home/linuxbrew/.linuxbrew` |
 
 [`tool:scan`](/api/tool/scan) reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never invokes a package manager binary.
 
@@ -97,9 +97,9 @@ A signed apt repository is a record of its own on one Node, added with [`tool:ap
 
 Publishing reads the signing key into a private folder before writing anything. The downloaded keyring must hold the recorded primary key (`tool.repository_key_mismatch`). Only the recorded key, with its subkeys, goes into the keyring apt trusts, so an unverified key never signs packages. When a vendor rotates to a new key, update the recorded fingerprint. Publishing then:
 
-1. writes the preference `/etc/apt/preferences.d/<prefix>-<name>.pref`: priority `990` for the packages Orbit owns, `1` for every other package from the repository's origins;
-2. writes the keyring `/etc/apt/keyrings/<prefix>-<name>.gpg`: the recorded key alone, in binary form;
-3. writes `/etc/apt/sources.list.d/<prefix>-<name>.sources`, and the login, if any, to a root-only `/etc/apt/auth.conf.d/<prefix>-<name>.conf`;
+1. writes the preference `/etc/apt/preferences.d/orbit-<name>.pref`: priority `990` for the packages Orbit owns, `1` for every other package from the repository's origins;
+2. writes the keyring `/etc/apt/keyrings/orbit-<name>.gpg`: the recorded key alone, in binary form;
+3. writes `/etc/apt/sources.list.d/orbit-<name>.sources`, and the login, if any, to a root-only `/etc/apt/auth.conf.d/orbit-<name>.conf`;
 4. reads the repository's package index (`tool.repository_unavailable` when it cannot).
 
 A Tool from a repository is preferred only once its write is verified. A removal repins the repository's remaining owned packages. Removing a repository deletes its source, keyring, preference, and login. The Node needs `gpg` (the `gnupg` package).
@@ -111,8 +111,8 @@ The key URL and login reach `curl` and apt only through standard input and the r
 A release Tool, such as the Conn Server, installs one pinned version:
 
 1. Download the tarball and check its SHA-256 before unpacking (`tool.release_checksum_mismatch`).
-2. Unpack it into a new version folder `/opt/<prefix>/tools/<package>/<version>-<run>` and check the binary (`tool.release_layout_mismatch`).
-3. Move a new link onto `/opt/<prefix>/tools/bin/<binary>` with one atomic rename.
+2. Unpack it into a new version folder `/opt/orbit/tools/<package>/<version>-<run>` and check the binary (`tool.release_layout_mismatch`).
+3. Move a new link onto `/opt/orbit/tools/bin/<binary>` with one atomic rename.
 4. Cycle the Tool's `unit`, when it has one, and check that it becomes active. If the unit fails to come back, Orbit restores the old link and brings the previous version back up.
 
 A link that already points at the pinned version and tarball digest is `unchanged`. A link Orbit did not make is refused (`tool.release_destination_unmanaged`). The new and previous version folders are kept. A removal drops the link and Orbit's version folders, and leaves the unit as it is.
@@ -136,9 +136,9 @@ The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, a
 It takes the release Tools' pin: an exact `desired_version` and `release: {url, sha256, source}`, without `unit`. An install or update:
 
 1. Downloads the tarball and checks its SHA-256 before unpacking.
-2. Builds the next version folder `/opt/<prefix>-agent/<version>` with the new agent binary. The agent folder holds only the agent: the PHP build and Composer live in the runtime folders that roles build. `current` does not move yet.
+2. Builds the next version folder `/opt/orbit-agent/<version>` with the new agent binary. The agent folder holds only the agent: the PHP build and Composer live in the runtime folders that roles build. `current` does not move yet.
 3. Answers with `status: "swapping"` and an `install_id`.
-4. Once the receipt is sent, starts a swap in the transient unit `<prefix>-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the agent folder read-only.
+4. Once the receipt is sent, starts a swap in the transient unit `orbit-agent-install.service` from the previous version's binary. The swap flips `current`, cycles the agent service, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then cycles the agent in each running Instance container that mounts the agent folder read-only.
 5. When the new agent fails its checks, flips `current` back and starts the previous version again.
 
 The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and `outcome` (`installed`, `rolled_back`, or `rollback_failed`). The Gateway waits up to 80 seconds for that heartbeat. A version that already runs with the pinned digest is `unchanged`.
