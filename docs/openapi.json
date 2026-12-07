@@ -4560,7 +4560,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Lists Operations newest first with optional filters and cursor pagination.",
+        "description": "Lists Operations newest first with optional filters (`node`, `kind`, `status`) and cursor pagination. Omits `progress`; call `operation:show` for phase progress. Resumed Operations stay `running` under the same UUID; interrupted Operations appear as `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "node",
@@ -4638,7 +4638,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Returns one Operation by UUID with its input, status, result, error, and `poll_after_seconds`.",
+        "description": "Returns one Operation by UUID with its input, status, `progress` phases, result, error, and `poll_after_seconds`. Resumed Operations keep the same UUID and stay `running` until done; interrupted Operations end `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "id",

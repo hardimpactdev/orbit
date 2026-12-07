@@ -1,6 +1,6 @@
 ---
 title: "Follow an Operation"
-description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect progress phases, results, and error codes, and find unfinished Operations with operation:list."
+description: "Handle HTTP 202 responses, poll operation:show using poll_after_seconds, inspect progress phases, resumed and interrupted outcomes, results, and error codes, and find unfinished Operations with operation:list."
 ---
 
 Every Orbit request that contacts a node runs asynchronously as an **Operation**. Following an Operation takes the same loop whether you call the HTTP API directly or drive Orbit through MCP tools: start the job, poll on the Gateway's schedule, read progress and the final outcome, and list unfinished work if you ever lose track of an ID.
@@ -76,7 +76,7 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     ```
   </Step>
 
-  <Step title="Check the end state" titleSize="h2">
+  <Step title="Check the end state (including resumed and interrupted work)" titleSize="h2">
     Every Operation stays in `running` until it reaches one of two end states:
 
     | Status | `finished_at` | `poll_after_seconds` | What to do |
@@ -87,38 +87,16 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 
     Once `poll_after_seconds` is `null`, the Operation is final and will not change again.
 
-    If `orbit-gateway` experiences downtime while Operations are in flight, startup recovery handles every open record automatically: every kind resumes and sends the same deterministic order IDs, except `node.converge`, `fleet.converge`, `database.read`, `database.write`, `database.import` and the `tool.*` kinds. The agent answers completed orders from its results journal without running them twice. An Operation of the other kinds ends as `failed`; start it again.
+    What you see if `orbit-gateway` experiences downtime while your Operation is `running`:
+
+    - **Resumed Operations (40 kinds).** Most Operations—nodes, roles, Instances, attachments, Processes, Schedules, firewall rules, database lifecycle, websockets, and Routes—resume automatically under the **same Operation ID** when the Gateway starts again. While the Gateway is unreachable, polling calls fail at the network layer; once it comes back up, keep polling the same UUID. There is no separate `resumed` status: `status` stays `"running"` (`poll_after_seconds: 2`), or returns `"succeeded"` / `"failed"` immediately if the agent already finished and its journaled receipt was read. Completed orders on the node are answered from the agent's results journal without running twice, and `progress` keeps phases reported before and after.
+    - **Interrupted Operations.** `database.read`, `database.write`, and `database.import` never resume (caller SQL and dumps are never stored), and resume for `node.converge` (single-node and multi-node) and `tool.*` is being built. After Gateway downtime, `operation:show` returns `status: "failed"`, `finished_at` set, `poll_after_seconds: null`, `result: null`, and `error` starting with `interrupted:`. Stop polling and start the request again.
+
+    See [Operations](/concepts/operations#operation-kinds-and-resume-matrix) for the complete list of resumable and non-resumable kinds.
   </Step>
 
   <Step title="Read result on success" titleSize="h2">
     When `status` is `succeeded`, `data.result` holds structured JSON output specific to the Operation `kind` (or `null` if the action produces no payload).
-
-    Example `node.add` success:
-
-    ```json
-    {
-      "data": {
-        "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
-        "node": "app-dev",
-        "kind": "node.add",
-        "input": {
-          "name": "app-dev",
-          "host": "10.0.0.2",
-          "roles": ["app-dev"]
-        },
-        "status": "succeeded",
-        "result": {
-          "version": "0.1.0",
-          "roles_added": ["app-dev"]
-        },
-        "error": null,
-        "progress": [],
-        "created_at": "2026-12-07T09:00:00Z",
-        "finished_at": "2026-12-07T09:00:08Z",
-        "poll_after_seconds": null
-      }
-    }
-    ```
 
     Example `node.role_add` success:
 
@@ -148,12 +126,50 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
       }
     }
     ```
+
+    Example `node.add` success:
+
+    ```json
+    {
+      "data": {
+        "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+        "node": "app-dev",
+        "kind": "node.add",
+        "input": {
+          "name": "app-dev",
+          "host": "10.0.0.2",
+          "ssh_port": 22,
+          "ssh_user": "root",
+          "ssh_key": "gateway",
+          "ssh_host_fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+          "login_user": "orbit",
+          "http_port": 80,
+          "https_port": 443,
+          "harden_ssh": true,
+          "roles": ["app-dev"]
+        },
+        "status": "succeeded",
+        "result": {
+          "version": "0.1.0",
+          "bootstrap": { "changed": true },
+          "setup": { "harden_ssh": true },
+          "roles_added": ["app-dev"],
+          "timings_ms": { "bootstrap": 4200, "first_heartbeat": 6100 }
+        },
+        "error": null,
+        "progress": [],
+        "created_at": "2026-12-07T09:00:00Z",
+        "finished_at": "2026-12-07T09:00:08Z",
+        "poll_after_seconds": null
+      }
+    }
+    ```
   </Step>
 
   <Step title="Read errors and error codes" titleSize="h2">
     Errors appear in two places depending on whether the request failed before admission or during execution.
 
-    **Execution failure (`200 OK` from `operation:show` with `status: "failed"`):** The Gateway admitted the Operation, then the node or timeout reported an error. Read `data.error`:
+    **Execution failure (`200 OK` from `operation:show` with `status: "failed"`):** The Gateway admitted the Operation, then the node, a timeout, or Gateway downtime stopped it. Read `data.error`:
 
     ```json
     {
@@ -174,6 +190,11 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
       }
     }
     ```
+
+    What to do next depends on `data.error` and `data.kind`:
+    - If `data.error` starts with `interrupted:`, the Operation was a non-resumable kind cut off by Gateway downtime; start the request again.
+    - If `node.add` failed after applying some roles, every unapplied role on the node is marked `failed`; retry each one with [`node:role:add`](/api/node/role-add) or clear it with [`node:role:remove`](/api/node/role-remove).
+    - For any other execution error, fix the underlying cause before calling the endpoint again.
 
     **Request or polling error (HTTP `4xx` or `5xx`):** The Gateway rejected the call and returned the standard error envelope with `error.code` and `error.message`:
 
@@ -199,8 +220,8 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     Fix the underlying cause before retrying rather than sending duplicate requests.
   </Step>
 
-  <Step title="Find unfinished Operations with operation:list" titleSize="h2">
-    If a session disconnects or a coding agent loses an Operation ID, list all running Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
+  <Step title="Find unfinished or interrupted Operations with operation:list" titleSize="h2">
+    If a session disconnects, a coding agent loses an Operation ID, or the Gateway comes back after downtime, list active and resumed Operations with [`operation:list`](/api/operation/list) (MCP tool: `operation-list`) filtered by `status=running`.
 
     ```bash
     curl -sS "https://gateway.orbit/api/v1/operations?status=running" \
@@ -233,10 +254,12 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
     }
     ```
 
+    To find Operations that were interrupted by Gateway downtime (non-resumable kinds), list `status=failed` and check for `error` values beginning with `interrupted:`.
+
     Narrow the list with optional query parameters:
 
     - `status`: `running`, `succeeded`, or `failed`.
-    - `node`: show Operations for one node (for example `node=app-dev`).
+    - `node`: show Operations for one node (for example `node=app-dev`, or `*` for a multi-node `node.converge`).
     - `kind`: filter to one Operation kind (for example `kind=node.add`).
     - `limit` (1 to 200, default 50) and `cursor`: pass `meta.next_cursor` as `cursor` to read the next page until `meta.next_cursor` is `null`.
   </Step>
@@ -245,5 +268,5 @@ Every Orbit request that contacts a node runs asynchronously as an **Operation**
 ## Next steps
 
 - Put this loop to use in [Add a node](/guides/add-a-node) and [First project and instance](/guides/first-project-and-instance).
-- Read [Operations](/concepts/operations) for the full Operation lifecycle, progress phases, and list of Operation kinds.
+- Read [Operations](/concepts/operations) for the full Operation lifecycle, resume rules, and exact kind matrix.
 - Review envelopes and error conventions in [Using the API](/api/overview).
