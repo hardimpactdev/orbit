@@ -1,12 +1,19 @@
-//! The system a Schedule's files and units live on: an Instance container, reached through
-//! `incus exec`. The old agent did the same work on its own node's filesystem; tests use a folder
-//! and fake `systemctl` and `systemd-analyze` programs (see `tests.rs`).
+//! The system a Schedule's files and units live on: an Instance container, reached through the node's Incus. Programs
+//! run through `orbit-incus` exec (the REST API); files are written, read and removed through `orbit-host` (`file.ensure`
+//! and `file.read` at the instance), as `processes/container.rs` does for Process units. The few steps neither has
+//! (`lstat`, rename, list, `chmod`, `mkdir`) run as small commands in the container. The old agent did the same work on
+//! its own node's filesystem; tests use a folder and fake `systemctl` and `systemd-analyze` programs (see `tests.rs`).
 //!
-//! Every command's arguments are paths, unit names, ids and modes; file content and the
-//! Schedule's command go on standard input. Standard error is never read into an error.
+//! Every command's arguments are paths, unit names, ids and modes. File content, the Schedule's command included, goes
+//! to `orbit-host` as an in-memory blob and never into an argument list. Standard error is never read into an error.
 
-use std::io::{self, Write as _};
-use std::process::{Command, Stdio};
+use std::io;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::executor::instance::incus::{host_error, incus_error, pull_file};
 
 /// What `lstat` tells about a path.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,65 +62,61 @@ pub struct Container {
 const SECS: u64 = 60;
 
 struct Ran {
-    code: Option<i32>,
+    code: i64,
     stdout: Vec<u8>,
 }
 
+/// The `file.ensure` input that writes `content` (a blob reference) to `path` in the container at `at`, with its owner
+/// and mode.
+fn write_input(at: &Value, path: &str, content: Value, uid: u32, gid: u32, mode: u32) -> Value {
+    json!({"state": "file", "at": at, "path": path, "content": content,
+        "owner": {"uid": uid, "gid": gid, "mode": format!("{mode:04o}")}})
+}
+
 impl Container {
-    fn command(&self, argv: &[&str]) -> Command {
-        let mut command = Command::new("timeout");
-        command
-            .args(["--kill-after=10", &SECS.to_string()])
-            .args([
-                "incus",
-                "exec",
-                "--project",
-                &self.project,
-                &self.name,
-                "--",
-            ])
-            .args(argv);
-        command
+    fn at(&self) -> Value {
+        json!({"instance": {"project": self.project, "name": self.name}})
     }
 
-    fn run(&self, argv: &[&str], stdin: Option<&[u8]>) -> io::Result<Ran> {
-        let mut child = self
-            .command(argv)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
+    fn run(&self, argv: &[&str]) -> io::Result<Ran> {
+        let argv: Vec<String> = argv.iter().map(|a| (*a).to_owned()).collect();
+        let done = orbit_incus::Inner::node(None)
+            .and_then(|incus| {
+                incus.exec(
+                    &self.project,
+                    &self.name,
+                    &argv,
+                    Instant::now() + Duration::from_secs(SECS),
+                )
             })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let written = match (stdin, child.stdin.take()) {
-            (Some(bytes), Some(mut pipe)) => pipe.write_all(bytes),
-            _ => Ok(()),
-        };
-        let out = child.wait_with_output()?;
-        written?;
+            .map_err(|f| io::Error::other(incus_error(f)))?;
         Ok(Ran {
-            code: out.status.code(),
-            stdout: out.stdout,
+            code: done.code,
+            stdout: done.stdout,
         })
     }
 
     /// Runs `argv`; a failure names only its program.
-    fn ok(&self, argv: &[&str], stdin: Option<&[u8]>) -> io::Result<Vec<u8>> {
-        let ran = self.run(argv, stdin)?;
-        if ran.code == Some(0) {
+    fn ok(&self, argv: &[&str]) -> io::Result<Vec<u8>> {
+        let ran = self.run(argv)?;
+        if ran.code == 0 {
             Ok(ran.stdout)
         } else {
             Err(io::Error::other(format!(
-                "{} in the container exited with {:?}",
+                "{} in the container exited with {}",
                 argv[0], ran.code
             )))
         }
     }
 
     fn succeeds(&self, argv: &[&str]) -> bool {
-        self.run(argv, None).is_ok_and(|r| r.code == Some(0))
+        self.run(argv).is_ok_and(|r| r.code == 0)
+    }
+
+    fn file(&self, input: &Value, system: &orbit_host::NodeSystem) -> io::Result<()> {
+        orbit_host::file_ensure(system, input)
+            .map(drop)
+            .map_err(|f| io::Error::other(host_error(f)))
     }
 }
 
@@ -140,16 +143,13 @@ fn parse_meta(text: &str) -> io::Result<Meta> {
 
 impl Guest for Container {
     fn meta(&mut self, path: &str) -> io::Result<Option<Meta>> {
-        let out = self.ok(
-            &[
-                "sh",
-                "-c",
-                "if [ -e \"$1\" ] || [ -L \"$1\" ]; then stat -c '%F|%u|%g|%a' -- \"$1\"; else echo absent; fi",
-                "sh",
-                path,
-            ],
-            None,
-        )?;
+        let out = self.ok(&[
+            "sh",
+            "-c",
+            "if [ -e \"$1\" ] || [ -L \"$1\" ]; then stat -c '%F|%u|%g|%a' -- \"$1\"; else echo absent; fi",
+            "sh",
+            path,
+        ])?;
         let text = String::from_utf8_lossy(&out);
         if text.trim() == "absent" {
             return Ok(None);
@@ -158,8 +158,10 @@ impl Guest for Container {
     }
 
     fn read(&mut self, path: &str) -> io::Result<String> {
-        let out = self.ok(&["cat", "--", path], None)?;
-        String::from_utf8(out).map_err(io::Error::other)
+        let (bytes, _) = pull_file(&self.project, &self.name, path)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the file is not there"))?;
+        String::from_utf8(bytes).map_err(io::Error::other)
     }
 
     fn write(
@@ -170,58 +172,46 @@ impl Guest for Container {
         gid: u32,
         mode: u32,
     ) -> io::Result<()> {
-        let (uid, gid, mode) = (uid.to_string(), gid.to_string(), format!("{mode:o}"));
-        self.ok(
-            &[
-                "sh",
-                "-c",
-                "set -e; staged=\"$1.orbit-new-$$\"; trap 'rm -f -- \"$staged\"' EXIT; umask 077; \
-                 cat > \"$staged\"; chown \"$2:$3\" -- \"$staged\"; chmod \"$4\" -- \"$staged\"; \
-                 mv -f -T -- \"$staged\" \"$1\"; trap - EXIT",
-                "sh",
-                path,
-                &uid,
-                &gid,
-                &mode,
-            ],
-            Some(content.as_bytes()),
+        let mut system = orbit_host::NodeSystem::new();
+        let blob = system.blob(content.as_bytes().to_vec());
+        self.file(
+            &write_input(&self.at(), path, blob, uid, gid, mode),
+            &system,
         )
-        .map(|_| ())
     }
 
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
-        self.ok(&["mv", "-f", "-T", "--", from, to], None)
-            .map(|_| ())
+        self.ok(&["mv", "-f", "-T", "--", from, to]).map(drop)
     }
 
     fn remove(&mut self, path: &str) -> io::Result<()> {
-        self.ok(&["rm", "-f", "--", path], None).map(|_| ())
+        self.file(
+            &json!({"state": "absent", "at": self.at(), "path": path}),
+            &orbit_host::NodeSystem::new(),
+        )
     }
 
     fn make_dirs(&mut self, path: &str) -> io::Result<()> {
-        self.ok(&["mkdir", "-p", "--", path], None).map(|_| ())
+        self.ok(&["mkdir", "-p", "--", path]).map(drop)
     }
 
     fn make_dir(&mut self, path: &str) -> io::Result<()> {
-        self.ok(&["mkdir", "--", path], None).map(|_| ())
+        self.ok(&["mkdir", "--", path]).map(drop)
     }
 
     fn chmod(&mut self, path: &str, mode: u32) -> io::Result<()> {
-        self.ok(&["chmod", &format!("{mode:o}"), "--", path], None)
-            .map(|_| ())
+        self.ok(&["chmod", &format!("{mode:o}"), "--", path])
+            .map(drop)
     }
 
     fn list(&mut self, path: &str) -> io::Result<Vec<String>> {
-        let out = self.ok(
-            &[
-                "sh",
-                "-c",
-                "[ ! -d \"$1\" ] || ls -1A -- \"$1\"",
-                "sh",
-                path,
-            ],
-            None,
-        )?;
+        let out = self.ok(&[
+            "sh",
+            "-c",
+            "[ ! -d \"$1\" ] || ls -1A -- \"$1\"",
+            "sh",
+            path,
+        ])?;
         Ok(String::from_utf8_lossy(&out)
             .lines()
             .filter(|l| !l.is_empty())
@@ -230,7 +220,7 @@ impl Guest for Container {
     }
 
     fn group_id(&mut self, name: &str) -> Option<u32> {
-        let out = self.ok(&["getent", "group", "--", name], None).ok()?;
+        let out = self.ok(&["getent", "group", "--", name]).ok()?;
         String::from_utf8_lossy(&out)
             .split(':')
             .nth(2)
@@ -248,7 +238,7 @@ impl Guest for Container {
     }
 
     fn unit_state(&mut self, query: &str, unit: &str) -> String {
-        self.run(&["systemctl", query, "--", unit], None)
+        self.run(&["systemctl", query, "--", unit])
             .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
             .unwrap_or_default()
     }
@@ -259,6 +249,8 @@ impl Guest for Container {
         self.succeeds(&argv)
     }
 
+    /// `journalctl` streams through the `incus` command, as a Process unit's journal does: the bounded read stops it
+    /// once it has enough.
     fn journal(&mut self, unit: &str, lines: usize, max_bytes: usize) -> io::Result<Vec<u8>> {
         let mut command = Command::new("incus");
         command.args([
@@ -276,6 +268,38 @@ impl Guest for Container {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write hands the content to `orbit-host` as a blob at the instance, with the owner and the mode; the content
+    /// (a Schedule's command) is in no argument.
+    #[test]
+    fn writes_go_to_the_host_file_primitive_as_a_blob() {
+        let c = Container {
+            project: "orbit-instances".into(),
+            name: "instance-7".into(),
+        };
+        let mut system = orbit_host::NodeSystem::new();
+        let secret = "php artisan run --token=s3cret";
+        let blob = system.blob(secret.as_bytes().to_vec());
+        let input = write_input(
+            &c.at(),
+            "/etc/orbit/schedules/x.sh",
+            blob.clone(),
+            0,
+            33,
+            0o750,
+        );
+        assert_eq!(
+            input,
+            json!({"state": "file", "at": {"instance": {"project": "orbit-instances", "name": "instance-7"}},
+                "path": "/etc/orbit/schedules/x.sh", "content": blob,
+                "owner": {"uid": 0, "gid": 33, "mode": "0750"}})
+        );
+        assert!(!input.to_string().contains("s3cret"));
+        assert_eq!(
+            write_input(&c.at(), "/u", json!(null), 0, 0, 0o644)["owner"]["mode"],
+            "0644"
+        );
+    }
 
     #[test]
     fn stat_lines_parse() {
