@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{JobResult, db_err, send_action};
+use super::{JobResult, db_err, send_action, send_step};
 use crate::{
     AppState,
     db::{self, conn as cdb, instances as idb},
@@ -66,7 +66,9 @@ pub async fn hold(state: AppState, operation: Uuid, held: i64) -> JobResult {
             cdb::mark_held_revoking(held, Utc::now())
                 .await
                 .map_err(db_err)?;
-            if let Err(r) = revoke_instance(&state, row.instance_id, &row.consumer).await {
+            if let Err(r) =
+                revoke_instance_step(&state, row.instance_id, &row.consumer, "after-failure").await
+            {
                 tracing::warn!(held, error = %r, "conn: revoking a failed hold failed; the next hold retries");
             }
             Err(e)
@@ -80,7 +82,7 @@ async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult 
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", row.instance_id))?;
     // What an earlier hold of this consumer left to revoke goes first, so the server holds one session per hold.
-    revoke_instance(state, row.instance_id, &row.consumer).await?;
+    revoke_instance_step(state, row.instance_id, &row.consumer, "before-issue").await?;
     let key = seal_key(&super::secret(operation).await?)?;
     let params = json!({
         "instance_id": row.instance_id,
@@ -119,7 +121,23 @@ async fn issue(state: &AppState, operation: Uuid, row: &cdb::Held) -> JobResult 
 }
 
 /// Revokes, on the Instance's server, every session of `consumer` that is `revoking`, and forgets them.
+/// Uses an order step keyed by `instance_id` so a resumed fan-out never answers one Instance from another's journal.
 pub async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str) -> JobResult {
+    revoke_instance_step(
+        state,
+        instance_id,
+        consumer,
+        &format!("instance-{instance_id}"),
+    )
+    .await
+}
+
+async fn revoke_instance_step(
+    state: &AppState,
+    instance_id: i64,
+    consumer: &str,
+    step: &str,
+) -> JobResult {
     let rows = cdb::revoking(instance_id, consumer).await.map_err(db_err)?;
     if rows.is_empty() {
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
@@ -131,10 +149,11 @@ pub async fn revoke_instance(state: &AppState, instance_id: i64, consumer: &str)
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
     };
     let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
-    let out = send_action(
+    let out = send_step(
         state,
         &instance.node,
         action::CONN_SESSION_REVOKE,
+        step,
         json!({"instance_id": instance_id, "subjects": subjects}),
     )
     .await?;

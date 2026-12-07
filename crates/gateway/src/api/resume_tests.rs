@@ -1807,3 +1807,203 @@ fn instance_setup_refuses_steps_changed_during_gateway_restart() {
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+async fn second_shop_instance(name: &str) -> i64 {
+    let p = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap();
+    let now = Utc::now();
+    let i = idb::insert(
+        &idb::NewInstance {
+            project_id: p.id,
+            node: "n".into(),
+            name: name.into(),
+            branch: Some(name.into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    idb::set_status(i.id, idb::status::ACTIVE, now)
+        .await
+        .unwrap();
+    i.id
+}
+
+#[test]
+fn websocket_rotate_rollout_answers_each_instance_from_its_own_step_after_restart() {
+    let inst1_cell = Arc::new(std::sync::Mutex::new(0i64));
+    let inst2_cell = Arc::new(std::sync::Mutex::new(0i64));
+    let i1_setup = Arc::clone(&inst1_cell);
+    let i2_setup = Arc::clone(&inst2_cell);
+    let i1_between = Arc::clone(&inst1_cell);
+    let i2_between = Arc::clone(&inst2_cell);
+    let i1_check = Arc::clone(&inst1_cell);
+    let i2_check = Arc::clone(&inst2_cell);
+    restart(
+        false,
+        Some(action::INSTANCE_CONNECTION_ENVIRONMENT),
+        async move |agent, _| {
+            let i1 = fleet(agent).await;
+            let i2 = second_shop_instance("feat").await;
+            *i1_setup.lock().unwrap() = i1;
+            *i2_setup.lock().unwrap() = i2;
+            let app = wdb::get("chat").await.unwrap().unwrap();
+            wdb::set_target(i1, app.id, Utc::now()).await.unwrap();
+            (
+                Method::POST,
+                "/api/v1/websocket-apps/chat/rotate".into(),
+                None,
+            )
+        },
+        async move |_| {
+            // Simulate live attachment list shifting before resume: i1 leaves and i2 becomes the
+            // first item in attached_instance_ids. With counted ids, i2 would get `.0` and receive
+            // i1's journaled Ok without ever running on the agent.
+            let app = wdb::get("chat").await.unwrap().unwrap();
+            let i1 = *i1_between.lock().unwrap();
+            let i2 = *i2_between.lock().unwrap();
+            wdb::delete_target(i1, app.id).await.unwrap();
+            wdb::set_target(i2, app.id, Utc::now()).await.unwrap();
+        },
+        async move |done, runs| {
+            let op_id = done["id"].as_str().unwrap();
+            let i1 = *i1_check.lock().unwrap();
+            let i2 = *i2_check.lock().unwrap();
+            let app = wdb::get("chat").await.unwrap().unwrap();
+            let env_runs: Vec<&Run> = runs
+                .iter()
+                .filter(|r| r.kind == action::INSTANCE_CONNECTION_ENVIRONMENT)
+                .collect();
+            assert_eq!(env_runs.len(), 2, "both instances must run: {env_runs:?}");
+            let r1 = env_runs
+                .iter()
+                .find(|r| r.params["instance_id"] == i1)
+                .expect("instance 1 ran before restart");
+            let r2 = env_runs
+                .iter()
+                .find(|r| r.params["instance_id"] == i2)
+                .expect("instance 2 ran after restart");
+            assert_eq!(
+                r1.order,
+                format!("{op_id}.instance.connection-environment.instance-{i1}")
+            );
+            assert_eq!(
+                r2.order,
+                format!("{op_id}.instance.connection-environment.instance-{i2}")
+            );
+            assert_eq!(
+                written(&r2.params)["REVERB_APP_SECRET"],
+                app.secret.as_str()
+            );
+        },
+    );
+}
+
+#[test]
+fn conn_pairing_revoke_answers_each_instance_from_its_own_step_after_restart() {
+    let dir = std::env::temp_dir().join(format!("orbit-gateway-revoke-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(|kind, params| {
+        Ok(match kind {
+            action::CONN_SESSION_REVOKE => json!({"revoked": params["subjects"], "absent": []}),
+            _ => json!({}),
+        })
+    });
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, i1, i2) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let i1 = fleet(&agent).await;
+        let i2 = second_shop_instance("feat").await;
+        let now = Utc::now();
+        let h1 = crate::db::conn::insert_issuing(i1, "consumer", "subj-1", now)
+            .await
+            .unwrap();
+        let h2 = crate::db::conn::insert_issuing(i2, "consumer", "subj-2", now)
+            .await
+            .unwrap();
+        crate::db::conn::mark_held_revoking(h1, now).await.unwrap();
+        crate::db::conn::mark_held_revoking(h2, now).await.unwrap();
+
+        agent.hold_kind(action::CONN_SESSION_REVOKE);
+        let op = operations::start(
+            &state,
+            "n",
+            operations::conn::REVOKE,
+            json!({"consumer": "consumer", "serving": "n"}),
+            move |st| operations::conn::pairing_revoke(st, "consumer".into(), "n".into()),
+        )
+        .await
+        .unwrap();
+        let id = op.id.to_string();
+        for _ in 0..200 {
+            if agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::CONN_SESSION_REVOKE && r.params["instance_id"] == i1)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.kind == action::CONN_SESSION_REVOKE && r.params["instance_id"] == i1),
+            "instance 1 revoke never reached the agent"
+        );
+        // Simulate instance 1's delete_held completing just before the Gateway crashed, so on
+        // resume revoking_instances returns only [i2].
+        crate::db::conn::delete_held(&[h1]).await.unwrap();
+        (id, i1, i2)
+    }));
+
+    agent.hold(false);
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let revokes: Vec<Run> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::CONN_SESSION_REVOKE)
+            .collect();
+        assert_eq!(revokes.len(), 2, "both instances must revoke: {revokes:?}");
+        let r1 = revokes
+            .iter()
+            .find(|r| r.params["instance_id"] == i1)
+            .expect("instance 1 revoked");
+        let r2 = revokes
+            .iter()
+            .find(|r| r.params["instance_id"] == i2)
+            .expect("instance 2 revoked after restart");
+        assert_eq!(
+            r1.order,
+            format!("{op_id}.conn.session-revoke.instance-{i1}")
+        );
+        assert_eq!(
+            r2.order,
+            format!("{op_id}.conn.session-revoke.instance-{i2}")
+        );
+        assert_eq!(r2.params["subjects"], json!(["subj-2"]));
+        assert!(
+            crate::db::conn::revoking_instances("consumer", "n")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

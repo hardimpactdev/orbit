@@ -562,10 +562,16 @@ fn node_outcome(runtime: &Runtime, out: Result<Value, String>) -> Result<wdb::No
 }
 
 /// Applies the current registry on `node`, a node that just took the websocket role (`role.add`, `node:add`,
-/// `node:role:relocate`) or converges it (`node:converge`). The node confirms once its Reverb reports the revision.
+/// `node:role:relocate`). The node confirms once its Reverb reports the revision.
 pub(crate) async fn apply_on(state: AppState, node: String) -> JobResult {
+    let order = operations::step_order_id(action::WEBSOCKET_REGISTRY_APPLY, "role-websocket");
+    apply_on_order(state, node, order).await
+}
+
+/// Applies the current registry on `node` under a caller-chosen stable order id (`node.converge`).
+pub(crate) async fn apply_on_order(state: AppState, node: String, order: String) -> JobResult {
     let nodes = runtimes_of(std::slice::from_ref(&node)).await?;
-    apply(state, nodes, Value::Null, &[]).await
+    apply_with_orders(state, nodes, Value::Null, &[], Some(vec![order])).await
 }
 
 /// `websocket:sync` (Orbit's `websocket.sync`): sends the current registry to every websocket node again, with no app
@@ -677,10 +683,20 @@ async fn apply(
     check: Value,
     pending: &[String],
 ) -> JobResult {
+    apply_with_orders(state, nodes, check, pending, None).await
+}
+
+async fn apply_with_orders(
+    state: AppState,
+    nodes: Vec<Runtime>,
+    check: Value,
+    pending: &[String],
+    orders: Option<Vec<String>>,
+) -> JobResult {
     let snapshot = wdb::snapshot().await.map_err(db_err)?;
     let revision = snapshot["revision"].clone();
     let hostname = reverb_hostname(&state.domain_suffix);
-    let sends = nodes
+    let sends: Vec<(String, Value)> = nodes
         .iter()
         .map(|runtime| {
             let params = json!({"snapshot": snapshot, "check": check,
@@ -688,7 +704,25 @@ async fn apply(
             (runtime.node.clone(), params)
         })
         .collect();
-    let outs = operations::send_actions(&state, action::WEBSOCKET_REGISTRY_APPLY, sends).await;
+    let outs = match orders {
+        Some(orders) => {
+            futures::future::join_all(sends.into_iter().zip(orders).map(|((node, params), id)| {
+                let state = &state;
+                async move {
+                    operations::send_order(
+                        state,
+                        &node,
+                        action::WEBSOCKET_REGISTRY_APPLY,
+                        params,
+                        id,
+                    )
+                    .await
+                }
+            }))
+            .await
+        }
+        None => operations::send_actions(&state, action::WEBSOCKET_REGISTRY_APPLY, sends).await,
+    };
     let mut applied = Vec::new();
     let mut failed = Vec::new();
     for (runtime, out) in nodes.iter().zip(outs) {

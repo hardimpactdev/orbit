@@ -83,11 +83,12 @@ pub async fn run(
     claim: Claim,
 ) -> JobResult {
     let started = Instant::now();
-    // Each node's `node.converge` and `tool.converge` orders, whether it needs them or not.
+    // Each node's `node.converge`, `tool.converge` and `websocket.registry_apply` orders, whether it needs them or not.
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
             roles: step_order_id(action::NODE_CONVERGE, &format!("node-{i}")),
             tools: step_order_id(action::TOOL_CONVERGE, &format!("node-{i}")),
+            registry: step_order_id(action::WEBSOCKET_REGISTRY_APPLY, &format!("node-{i}")),
         })
         .collect();
     let prepared = plans(&state, &targets, full, resumed).await?;
@@ -153,11 +154,12 @@ pub async fn run(
     }))
 }
 
-/// The ids of a node's two orders.
+/// The ids of a node's orders.
 #[derive(Clone)]
 struct Orders {
     roles: String,
     tools: String,
+    registry: String,
 }
 
 /// A node's work, decided before anything is sent.
@@ -327,9 +329,13 @@ async fn apply(
         out["tools"] = tools::converge_tools(state, &target.node, &tools, orders.tools).await?;
     }
     if websocket {
-        out["registry"] = crate::api::websockets::apply_on(state.clone(), target.node.clone())
-            .await
-            .map_err(|e| format!("websocket registry: {e}"))?;
+        out["registry"] = crate::api::websockets::apply_on_order(
+            state.clone(),
+            target.node.clone(),
+            orders.registry,
+        )
+        .await
+        .map_err(|e| format!("websocket registry: {e}"))?;
     }
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)

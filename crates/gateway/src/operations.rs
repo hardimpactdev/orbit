@@ -829,9 +829,9 @@ pub async fn send_step(
     send_order(state, node, kind, params, order_id(kind, Some(step))).await
 }
 
-/// Sends one action of `kind` to each node at once and answers in the same order. The order ids are taken in the
-/// list's order before anything is sent, so a job that runs again after a Gateway restart gives each node the order
-/// it had before.
+/// Sends one action of `kind` to each node at once and answers in the same order. Each target gets
+/// a named step (`node-<i>`) in the list's order before anything is sent, so a job that runs again
+/// after a Gateway restart gives each node the order id it had before.
 pub async fn send_actions(
     state: &AppState,
     kind: &str,
@@ -839,7 +839,8 @@ pub async fn send_actions(
 ) -> Vec<JobResult> {
     let orders: Vec<_> = sends
         .into_iter()
-        .map(|(node, params)| (node, params, order_id(kind, None)))
+        .enumerate()
+        .map(|(i, (node, params))| (node, params, order_id(kind, Some(&format!("node-{i}")))))
         .collect();
     futures::future::join_all(
         orders.into_iter().map(|(node, params, id)| async move {

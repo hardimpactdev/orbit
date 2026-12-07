@@ -23,7 +23,7 @@ use orbit_proto::action;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{JobResult, db_err, require_online, send_action};
+use super::{JobResult, db_err, require_online, send_step};
 use crate::{
     AppState,
     db::{
@@ -305,10 +305,11 @@ where
         .await
         .map_err(db_err)?
         .ok_or_else(|| format!("instance {} was removed", change.instance_id))?;
-    let out = send_action(
+    let out = send_step(
         &state,
         &change.node,
         action::INSTANCE_CONNECTION_ENVIRONMENT,
+        &format!("instance-{}", change.instance_id),
         change.params(&current.environment),
     )
     .await?;
