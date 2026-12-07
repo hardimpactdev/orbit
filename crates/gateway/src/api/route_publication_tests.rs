@@ -900,3 +900,132 @@ fn resume_reclaims_route_publication_hold_across_restart() {
         }
     }));
 }
+
+async fn second_dev_instance(project_id: i64, name: &str, address: &str) -> i64 {
+    let now = Utc::now();
+    let second = idb::insert(
+        &idb::NewInstance {
+            project_id,
+            node: "prod".into(),
+            name: name.into(),
+            branch: Some(name.into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    idb::set_container(second.id, "instance-2", address, name, "abc1234", now)
+        .await
+        .unwrap();
+    idb::set_status(second.id, idb::status::ACTIVE, now)
+        .await
+        .unwrap();
+    idb::set_power(second.id, idb::power::AWAKE, now)
+        .await
+        .unwrap();
+    second.id
+}
+
+/// A permitted target_set updates the new target's domain and APP_URL and writes `.env`.
+#[test]
+fn target_set_updates_new_target_domain_and_app_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(answer);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (first, r) = dev_instance_with_route(&agent).await;
+        let project_id = idb::get(first).await.unwrap().unwrap().project_id;
+        idb::set_status(first, idb::status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let second = second_dev_instance(project_id, "replacement", "10.253.0.21").await;
+
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/routes/{r}/target"),
+            Some(json!({"instance_id": second})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["changed"], true, "{done}");
+        assert_eq!(done["result"]["app_url_written"], true, "{done}");
+
+        assert_eq!(
+            rdb::get(r).await.unwrap().unwrap().instance_id,
+            Some(second)
+        );
+        let inst = idb::get(second).await.unwrap().unwrap();
+        assert_eq!(inst.domain.as_deref(), Some("shop.orbit"));
+        assert_eq!(app_url(&inst), "https://shop.orbit");
+
+        let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT
+            ]
+        );
+        assert_eq!(
+            agent.runs()[1].params["set"],
+            json!([{"key": "APP_URL", "value": "https://shop.orbit"}])
+        );
+    }));
+}
+
+/// If writing APP_URL fails during target_set, the Route target, the new Instance's domain/APP_URL,
+/// and Caddy are all restored.
+#[test]
+fn target_set_rolls_back_when_app_url_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(failing_env_write);
+    let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        let (first, r) = dev_instance_with_route(&agent).await;
+        let project_id = idb::get(first).await.unwrap().unwrap().project_id;
+        idb::set_status(first, idb::status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let second = second_dev_instance(project_id, "replacement", "10.253.0.21").await;
+
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &format!("/api/v1/routes/{r}/target"),
+            Some(json!({"instance_id": second})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(done.to_string().contains("route.app_url_failed"), "{done}");
+
+        assert_eq!(rdb::get(r).await.unwrap().unwrap().instance_id, Some(first));
+        let inst = idb::get(second).await.unwrap().unwrap();
+        assert_eq!(inst.domain, None);
+        assert_eq!(inst.environment.get("APP_URL"), None);
+
+        let kinds: Vec<_> = agent.runs().iter().map(|run| run.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                action::ROUTE_CADDY_CONVERGE,
+                action::INSTANCE_SYNC_ENVIRONMENT,
+                action::ROUTE_CADDY_CONVERGE,
+            ]
+        );
+    }));
+}

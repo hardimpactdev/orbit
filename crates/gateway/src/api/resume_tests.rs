@@ -601,6 +601,9 @@ fn route_target_set_resumes_and_moves_the_route() {
             )
             .await
             .unwrap();
+            idb::set_status(first, idb::status::FAILED, Utc::now())
+                .await
+                .unwrap();
             idb::set_status(second.id, idb::status::ACTIVE, Utc::now())
                 .await
                 .unwrap();
@@ -633,12 +636,24 @@ fn route_target_set_resumes_and_moves_the_route() {
                 rdb::get(id).await.unwrap().unwrap().instance_id,
                 Some(target)
             );
+            let moved = idb::get(target).await.unwrap().unwrap();
+            assert_eq!(moved.domain.as_deref(), Some("shop.orbit"));
+            assert_eq!(
+                moved.environment.get("APP_URL"),
+                Some(&json!("https://shop.orbit"))
+            );
             let sites = &of(&runs, action::ROUTE_CADDY_CONVERGE)[0]["sites"];
             assert!(
                 sites[0]["upstream"]
                     .as_str()
                     .unwrap()
                     .contains("10.253.0.21")
+            );
+            let syncs = of(&runs, action::INSTANCE_SYNC_ENVIRONMENT);
+            assert_eq!(syncs.len(), 1);
+            assert_eq!(
+                syncs[0]["set"],
+                json!([{"key": "APP_URL", "value": "https://shop.orbit"}])
             );
         },
     );

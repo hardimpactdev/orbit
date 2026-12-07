@@ -199,6 +199,16 @@ pub(crate) async fn put_environment(id: i64, key: &str, value: &Value) -> Result
     Ok(())
 }
 
+/// Removes one stored `.env` key from an Instance.
+pub(crate) async fn delete_environment(id: i64, key: &str) -> Result<()> {
+    sql("DELETE FROM instance_environment WHERE instance_id = ?1 AND key = ?2")?
+        .bind(id)
+        .bind(key)
+        .delete()
+        .await?;
+    Ok(())
+}
+
 /// What a create records before its Operation starts.
 #[derive(Debug, Clone)]
 pub struct NewInstance {
@@ -526,6 +536,17 @@ pub async fn move_to(
         Ok(())
     })
     .await
+}
+
+/// Sets or clears an Instance's recorded Route domain.
+pub async fn set_domain(id: i64, domain: Option<&str>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET domain = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(domain)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
 }
 
 /// Records instance:rename: the branch the checkout follows and the domain of its own Route.

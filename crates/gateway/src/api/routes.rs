@@ -16,10 +16,10 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use laravel::{container::Inject, routing::Router};
 use orbit_proto::action;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -912,6 +912,63 @@ async fn finish_update_rollback(
     Err(error)
 }
 
+/// Snapshot of an Instance's recorded `domain` and `APP_URL` before a Route Operation updates
+/// them, so a rollback (also after a Gateway restart) restores them verbatim.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct InstanceUrlSnapshot {
+    domain: Option<String>,
+    app_url: Option<String>,
+}
+
+async fn capture_instance_url(instance_id: i64) -> db::Result<InstanceUrlSnapshot> {
+    Ok(match crate::db::instances::get(instance_id).await? {
+        Some(i) => InstanceUrlSnapshot {
+            domain: i.domain,
+            app_url: i
+                .environment
+                .get("APP_URL")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        },
+        None => InstanceUrlSnapshot::default(),
+    })
+}
+
+async fn apply_instance_url(instance_id: i64, domain: &str, now: DateTime<Utc>) -> db::Result<()> {
+    crate::db::instances::set_domain(instance_id, Some(domain), now).await?;
+    crate::db::instances::put_environment(
+        instance_id,
+        "APP_URL",
+        &json!(format!("https://{domain}")),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn restore_instance_url(
+    instance_id: i64,
+    snapshot: &InstanceUrlSnapshot,
+    now: DateTime<Utc>,
+) -> db::Result<()> {
+    crate::db::instances::set_domain(instance_id, snapshot.domain.as_deref(), now).await?;
+    match &snapshot.app_url {
+        Some(url) => {
+            crate::db::instances::put_environment(instance_id, "APP_URL", &json!(url)).await?;
+        }
+        None => {
+            crate::db::instances::delete_environment(instance_id, "APP_URL").await?;
+        }
+    }
+    Ok(())
+}
+
+async fn record_step_in_tx(step: &str, result: &Value, now: DateTime<Utc>) -> db::Result<()> {
+    if let Some(op) = operations::current_operation() {
+        db::put_operation_step(op, step, result, now).await?;
+    }
+    Ok(())
+}
+
 /// Writes the stored `APP_URL` to Instance `id`'s `.env`: the line itself on an active development Instance, the whole
 /// `.env` of a production Instance's live release. `false` when the Instance has nothing to write to now (not active,
 /// asleep, or no live release); its next deploy or `env:sync` writes the stored value.
@@ -1014,7 +1071,9 @@ fn servable(target: &rdb::InstanceTarget) -> ApiResult<()> {
     Ok(())
 }
 
-/// The target must be an active Instance of the Route's Project on the Route's node.
+/// The target must be an active Instance of the Route's Project on the Route's node, and any
+/// different prior Instance must be detachable (not active), matching Orbit's
+/// `RouteAssociationGuard::assertTargetsDetachable`.
 async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<()> {
     let Some(current) = route.instance_id else {
         return Err(ApiError::conflict(
@@ -1022,8 +1081,8 @@ async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<
             "a custom proxy Route has no Instance target",
         ));
     };
-    let current = rdb::instance_target(current).await?;
-    if current.is_some_and(|c| c.project_id != target.project_id) {
+    let current_target = rdb::instance_target(current).await?;
+    if current_target.is_some_and(|c| c.project_id != target.project_id) {
         return Err(ApiError::conflict(
             "route.target_app_conflict",
             format!("instance {} belongs to another Project", target.id),
@@ -1036,6 +1095,9 @@ async fn check_target(route: &Route, target: &rdb::InstanceTarget) -> ApiResult<
             "route.target_conflict",
             format!("instance {} runs on another node", target.id),
         ));
+    }
+    if current != target.id {
+        assert_detachable(route).await?;
     }
     Ok(())
 }
@@ -1050,11 +1112,107 @@ async fn target_job(
     if unchanged {
         return Ok(json!({"route_id": id, "changed": false}));
     }
-    let caddy = converge(&state, &node, &[], Some((id, instance_id))).await?;
-    rdb::set_instance(id, instance_id, Utc::now())
+    let route = rdb::get(id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("route {id} was removed"))?;
+    if let Some(rollback) = operations::load_step(STEP_ROLLBACK_START).await? {
+        return finish_target_rollback(&state, &node, id, instance_id, &rollback).await;
+    }
+    let caddy = match operations::load_step(STEP_CONVERGE).await? {
+        Some(done) => done,
+        None => {
+            let caddy =
+                converge_step(&state, &node, &[], Some((id, instance_id)), "forward").await?;
+            operations::record_step(STEP_CONVERGE, &caddy).await?;
+            caddy
+        }
+    };
+    if operations::load_step(STEP_RECORD).await?.is_none() {
+        let domain = route.domain.clone();
+        let previous_instance_id = route.instance_id;
+        laravel::db::transaction(async |_| {
+            let now = Utc::now();
+            let snapshot = capture_instance_url(instance_id).await?;
+            rdb::set_instance(id, instance_id, now).await?;
+            apply_instance_url(instance_id, &domain, now).await?;
+            record_step_in_tx(
+                STEP_RECORD,
+                &json!({"previous_instance_id": previous_instance_id, "snapshot": snapshot}),
+                now,
+            )
+            .await
+        })
         .await
         .map_err(db_err)?;
-    Ok(json!({"route_id": id, "changed": true, "caddy": caddy}))
+    }
+    let written = match operations::load_step(STEP_APP_URL).await? {
+        Some(done) => done["written"].as_bool(),
+        None => match write_app_url(&state, instance_id).await {
+            Ok(written) => {
+                operations::record_step(STEP_APP_URL, &json!({"written": written})).await?;
+                Some(written)
+            }
+            Err(e) => {
+                let rollback = json!({"error": format!("route.app_url_failed: {e}")});
+                operations::record_step(STEP_ROLLBACK_START, &rollback).await?;
+                return finish_target_rollback(&state, &node, id, instance_id, &rollback).await;
+            }
+        },
+    };
+    Ok(json!({
+        "route_id": id,
+        "changed": true,
+        "caddy": caddy,
+        "app_url_written": written,
+    }))
+}
+
+async fn finish_target_rollback(
+    state: &AppState,
+    node: &str,
+    id: i64,
+    instance_id: i64,
+    rollback: &Value,
+) -> JobResult {
+    let error = rollback["error"]
+        .as_str()
+        .unwrap_or("route.target_set failed")
+        .to_owned();
+    if operations::load_step(STEP_ROLLBACK_RECORD).await?.is_none() {
+        let recorded = operations::load_step(STEP_RECORD).await?;
+        let previous_instance_id = recorded
+            .as_ref()
+            .and_then(|v| v["previous_instance_id"].as_i64());
+        let snapshot: InstanceUrlSnapshot = recorded
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v["snapshot"].clone()).ok())
+            .unwrap_or_default();
+        laravel::db::transaction(async |_| {
+            let now = Utc::now();
+            if let Some(prev) = previous_instance_id {
+                rdb::set_instance(id, prev, now).await?;
+            }
+            restore_instance_url(instance_id, &snapshot, now).await?;
+            record_step_in_tx(STEP_ROLLBACK_RECORD, &json!({}), now).await
+        })
+        .await
+        .map_err(db_err)?;
+    }
+    if operations::load_step(STEP_ROLLBACK_CONVERGE)
+        .await?
+        .is_none()
+    {
+        if let Err(again) = converge_step(state, node, &[], None, "rollback").await {
+            tracing::warn!(
+                route = id,
+                error = %again,
+                "putting the previous Route target back failed"
+            );
+        }
+        operations::record_step(STEP_ROLLBACK_CONVERGE, &json!({})).await?;
+    }
+    Err(error)
 }
 
 // ---- converge ----
@@ -1933,5 +2091,86 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");
             assert_eq!(res["error"]["code"], "validation.failed", "{body}");
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn target_set_refuses_detaching_an_active_instance(app: Application) {
+        let s = state(&app).await;
+        web_node("app-dev", true).await;
+        let first =
+            crate::api::instances::tests::instance_on("web", "shop", "laravel-app", "active").await;
+        let project_id = crate::db::instances::get(first)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id;
+        let second = crate::db::instances::insert(
+            &crate::db::instances::NewInstance {
+                project_id,
+                node: "web".into(),
+                name: "feature".into(),
+                branch: Some("feature".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        crate::db::instances::set_status(
+            second.id,
+            crate::db::instances::status::ACTIVE,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let route_id = rdb::insert(
+            &NewRoute {
+                domain: "shop.orbit".into(),
+                publication: "private".into(),
+                node: "web".into(),
+                instance_id: Some(first),
+                web_root: None,
+                upstream: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", Utc::now())
+            .await
+            .unwrap();
+        let uri = format!("/api/v1/routes/{route_id}/target");
+
+        // Detaching an active prior Instance is refused (Orbit's assertTargetsDetachable).
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &uri,
+            Some(json!({"instance_id": second.id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "route.target_conflict");
+        assert_eq!(
+            rdb::get(route_id).await.unwrap().unwrap().instance_id,
+            Some(first)
+        );
+
+        // Once the prior Instance is no longer active, moving the Route to `second` is admitted.
+        crate::db::instances::set_status(first, crate::db::instances::status::FAILED, Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &s,
+            Method::PUT,
+            &uri,
+            Some(json!({"instance_id": second.id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     }
 }
