@@ -22,7 +22,7 @@ use orbit_host::{NodeSystem, System};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Context;
+use super::{Context, agent_install};
 use apt::{Apt, Kind, confirmed_packages, held_packages, valid_package};
 use repository::Repository;
 
@@ -163,6 +163,9 @@ fn locked<T>(work: impl FnOnce() -> T) -> T {
 /// Params [`ToolInput`]. Installs a new Tool's package.
 pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
+    if agent_install::is_agent(&input) {
+        return agent_install::write(ctx, &input).map_err(|e| e.to_string());
+    }
     let system = NodeSystem::new();
     locked(|| write(&node_apt(ctx, &system), Kind::Install, &input, true))
         .map_err(|e| e.to_string())
@@ -171,6 +174,9 @@ pub fn install_action(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// Params [`ToolInput`]. Updates an owned Tool to its pin or the manager's candidate.
 pub fn update_action(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input: ToolInput = parse(params)?;
+    if agent_install::is_agent(&input) {
+        return agent_install::write(ctx, &input).map_err(|e| e.to_string());
+    }
     let system = NodeSystem::new();
     locked(|| write(&node_apt(ctx, &system), Kind::Update, &input, true)).map_err(|e| e.to_string())
 }
@@ -227,11 +233,44 @@ pub struct ConvergeInput {
 }
 
 /// Params [`ConvergeInput`]. Publishes each repository, then makes each registered Tool match, then removes each named
-/// repository. Each part is judged on its own; the action fails only on input outside its shape.
+/// repository. Each part is judged on its own; the action fails only on input outside its shape. The agent Tool comes
+/// last, so its swap, which starts after the answer, never cuts another Tool's write; its result is last in `tools`.
 pub fn converge_action(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let input: ConvergeInput = parse(params)?;
+    let mut input: ConvergeInput = parse(params)?;
+    let (agents, tools) = input
+        .tools
+        .drain(..)
+        .partition::<Vec<_>, _>(agent_install::is_agent);
+    input.tools = tools;
     let system = NodeSystem::new();
-    locked(|| converge(&node_apt(ctx, &system), &input))
+    let mut out = locked(|| converge(&node_apt(ctx, &system), &input))?;
+    for (index, tool) in agents.iter().enumerate() {
+        let result = if index > 0 {
+            Err(ToolError::new(
+                "tool.invalid",
+                "a node has one agent Tool; this converge names it twice",
+            ))
+        } else {
+            agent_install::write(ctx, tool)
+        };
+        let entry = match result {
+            Ok(mut value) => {
+                if value["outcome"] == "applied" {
+                    out["changed"] = json!(out["changed"].as_u64().unwrap_or(0) + 1);
+                }
+                value["id"] = json!(tool.id);
+                value
+            }
+            Err(e) => json!({
+                "id": tool.id, "package": tool.package, "manager": tool.manager,
+                "status": "failed", "error_code": e.code, "error": e.detail,
+            }),
+        };
+        if let Some(list) = out["tools"].as_array_mut() {
+            list.push(entry);
+        }
+    }
+    Ok(out)
 }
 
 pub fn converge<S: System>(apt: &Apt<'_, S>, input: &ConvergeInput) -> Result<Value, String> {
@@ -407,8 +446,12 @@ pub fn write<S: System>(
     }
 }
 
-/// Removes one Tool's package when Orbit owns it, then repins its repository's remaining owned packages.
+/// Removes one Tool's package when Orbit owns it, then repins its repository's remaining owned packages. The agent Tool
+/// is the core Tool and is never removed (`tool.core`).
 pub fn remove<S: System>(apt: &Apt<'_, S>, input: &ToolInput) -> Result<Value, ToolError> {
+    if agent_install::is_agent(input) {
+        return Err(agent_install::core_refusal());
+    }
     if input.manager == "release" {
         return release::remove(&apt.root, &apt.prefix, input);
     }

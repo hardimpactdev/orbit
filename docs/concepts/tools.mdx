@@ -17,6 +17,7 @@ The Gateway endpoints (`tool:*`) come with the Gateway's move onto laravel-rust.
 | --- | --- | --- | --- |
 | `apt` | Debian packages | Ubuntu package name | the Node's package database |
 | `release` | a binary from a checksummed tarball, such as the Conn Server | a name such as `conn-server` | `/opt/<prefix>/tools/<package>`, linked as `/opt/<prefix>/tools/bin/<binary>` |
+| `agent` | the agent itself, from a checksummed tarball | `orbit-agent` only | `/opt/<prefix>-runtime/<version>`, with `current` pointing at the version in use |
 | `composer`, `vp`, `brew` | read only | | `/opt/<prefix>/composer`, `/opt/<prefix>/vite-plus`, `/home/linuxbrew/.linuxbrew` |
 
 `tool.scan` reads each manager's own state files (dpkg's status database, Composer's `installed.json`, Vite+ `bins/`, Homebrew's Cellar and Caskroom) and never runs a manager.
@@ -63,6 +64,20 @@ A release Tool, such as the Conn Server, installs one pinned version:
 
 A link that already points at the pinned version and tarball digest is `unchanged`. A link Orbit did not make is refused (`tool.release_destination_unmanaged`). The new and the previous version folders are kept. A removal drops the link and Orbit's version folders, and leaves the unit as it is.
 
+## The agent Tool
+
+The agent is the core Tool `orbit-agent` (manager `agent`). Every node has it, and it cannot be removed or turned off: `tool.remove` refuses it with `tool.core`. Its desired version per node is in the Gateway database. A rollout converges one node, checks it, then converges the rest.
+
+It takes the release Tools' pin: an exact `desired_version` and `release: {url, sha256, source}`, without `unit`. An install or update:
+
+1. Downloads the tarball and checks its SHA-256 before anything is unpacked.
+2. Builds the complete next version folder `/opt/<prefix>-runtime/<version>`: every other part of the current version (the PHP build and Composer on an app-dev node, which Instance containers read through their read-only mount) as hard links, and the new agent. `current` does not move yet.
+3. Answers with `status: "swapping"` and an `install_id`.
+4. Once the receipt is sent, starts a swap in the transient unit `<prefix>-agent-install.service`, from the previous version's binary. The swap flips `current`, restarts the agent, and requires the new agent to publish a heartbeat within 30 seconds and stay active for 5 more. It then restarts the agent in each running Instance container that mounts the runtime folder read-only.
+5. When the new agent fails, flips `current` back and restarts the previous version.
+
+The heartbeat reports the result: `runtime_version`, the binary's `sha256`, and `install` with the swap's `id` and its `outcome` (`installed`, `rolled_back` or `rollback_failed`). A version that already runs with the pinned digest is `unchanged`. A version laid down by node bootstrap is checked once against the pin and then recorded.
+
 ## Agent actions
 
 Each result reports the installed version, its source and digests, so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.
@@ -71,7 +86,7 @@ Each result reports the installed version, its source and digests, so a repeat w
 | --- | --- | --- |
 | `tool.install` | A Tool (below). | `{package, manager, status: "installed", outcome: "applied" \| "unchanged", installed_version, acquired, ...}` |
 | `tool.update` | A Tool. | as `tool.install` |
-| `tool.remove` | A Tool; `repository_packages` lists the owned members that stay. | `{package, manager, status: "removed", outcome: "applied" \| "unchanged" \| "record_only", package_removed}` |
+| `tool.remove` | A Tool; `repository_packages` lists the owned members that stay. The agent Tool is refused (`tool.core`). | `{package, manager, status: "removed", outcome: "applied" \| "unchanged" \| "record_only", package_removed}` |
 | `tool.converge` | `{repositories: [{repository, packages}], tools: [Tool + id], removed_repositories: [name]}` | `{repositories: [{name, status: "ready" \| "failed" \| "removed", error_code?}], tools: [{id, ...result or status: "failed", error_code}], changed}` |
 | `tool.apt_repository_add` | `{repository, packages}` | `{name, status: "ready", key_changed, sources, packages}` |
 | `tool.apt_repository_remove` | `{name}` | `{name, status: "removed", removed: [file names]}` |

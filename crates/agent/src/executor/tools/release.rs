@@ -74,7 +74,7 @@ fn valid_unit(unit: &str) -> bool {
 }
 
 impl ReleaseInput {
-    fn validate(&self) -> Result<(), ToolError> {
+    pub(crate) fn validate(&self) -> Result<(), ToolError> {
         let invalid = |what: &str| Err(ToolError::new("tool.release_invalid", what.to_owned()));
         if !self.url.starts_with("https://")
             || self.url.len() > 2048
@@ -254,6 +254,79 @@ fn restart<S: System>(system: &S, unit: &str) -> Result<(), String> {
 }
 
 /// Installs, updates or converges one release Tool to its pinned version.
+/// Downloads `release`'s tarball to `tarball` and checks its SHA-256 before anything is unpacked. The URL goes to curl
+/// on standard input, never in its arguments.
+pub(crate) fn download<S: System>(
+    system: &S,
+    release: &ReleaseInput,
+    tarball: &Path,
+) -> Result<(), ToolError> {
+    let config = format!(
+        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n",
+        release.url,
+        tarball.display()
+    );
+    let exit = system
+        .exec(
+            660,
+            &strings(&["/usr/bin/curl", "--config", "-"]),
+            Some(config.as_bytes()),
+        )
+        .map_err(|e| ToolError::new("tool.release_download_failed", format!("curl: {e}")))?;
+    if !exit.success() {
+        return Err(ToolError::new(
+            "tool.release_download_failed",
+            format!("the download failed (curl exit {:?})", exit.code),
+        ));
+    }
+    let found = sha256_file(tarball)
+        .map_err(|e| ToolError::new("tool.release_failed", format!("tarball: {e}")))?;
+    if found != release.sha256 {
+        return Err(ToolError::new(
+            "tool.release_checksum_mismatch",
+            format!("the tarball's SHA-256 is {found}, not the pinned one"),
+        ));
+    }
+    Ok(())
+}
+
+/// Unpacks `tarball` into `folder` and returns `release.source` in it, which must be an executable file.
+pub(crate) fn unpack<S: System>(
+    system: &S,
+    release: &ReleaseInput,
+    tarball: &Path,
+    folder: &Path,
+) -> Result<PathBuf, ToolError> {
+    system
+        .change(
+            300,
+            &[
+                "/usr/bin/tar".into(),
+                "-xzf".into(),
+                tarball.display().to_string(),
+                "-C".into(),
+                folder.display().to_string(),
+                "--no-same-owner".into(),
+            ],
+        )
+        .map_err(|e| {
+            ToolError::new(
+                "tool.release_layout_mismatch",
+                format!("the tarball does not unpack: {e}"),
+            )
+        })?;
+    let binary = folder.join(&release.source);
+    let executable = fs::symlink_metadata(&binary)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if !executable {
+        return Err(ToolError::new(
+            "tool.release_layout_mismatch",
+            format!("the tarball has no executable {}", release.source),
+        ));
+    }
+    Ok(binary)
+}
+
 pub fn write<S: System>(
     system: &S,
     fs_root: &Path,
@@ -322,32 +395,7 @@ pub fn write<S: System>(
     let _stage = Scratch(Some(stage_path.clone()));
     let tarball = stage_path.join("release.tar.gz");
 
-    // The URL goes to curl on standard input; the checksum is read before anything is unpacked.
-    let config = format!(
-        "url = \"{}\"\noutput = \"{}\"\nfail\nsilent\nshow-error\nlocation\nmax-time = 600\nmax-filesize = {MAX_TARBALL_BYTES}\nproto = \"=https\"\n",
-        release.url,
-        tarball.display()
-    );
-    let exit = system
-        .exec(
-            660,
-            &strings(&["/usr/bin/curl", "--config", "-"]),
-            Some(config.as_bytes()),
-        )
-        .map_err(|e| ToolError::new("tool.release_download_failed", format!("curl: {e}")))?;
-    if !exit.success() {
-        return Err(ToolError::new(
-            "tool.release_download_failed",
-            format!("the download failed (curl exit {:?})", exit.code),
-        ));
-    }
-    let found = sha256_file(&tarball).map_err(|e| failed("tarball", e))?;
-    if found != release.sha256 {
-        return Err(ToolError::new(
-            "tool.release_checksum_mismatch",
-            format!("the tarball's SHA-256 is {found}, not the pinned one"),
-        ));
-    }
+    download(system, release, &tarball)?;
 
     let folder = layout.root.join(format!("{version}-{}", &run[..12]));
     fs::DirBuilder::new()
@@ -355,34 +403,7 @@ pub fn write<S: System>(
         .create(&folder)
         .map_err(|e| failed("version folder", e))?;
     let mut new_folder = Scratch(Some(folder.clone()));
-    let unpacked = system
-        .change(
-            300,
-            &[
-                "/usr/bin/tar".into(),
-                "-xzf".into(),
-                tarball.display().to_string(),
-                "-C".into(),
-                folder.display().to_string(),
-                "--no-same-owner".into(),
-            ],
-        )
-        .map_err(|e| {
-            ToolError::new(
-                "tool.release_layout_mismatch",
-                format!("the tarball does not unpack: {e}"),
-            )
-        });
-    unpacked?;
-    let binary = folder.join(&release.source);
-    let executable = fs::symlink_metadata(&binary)
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if !executable {
-        return Err(ToolError::new(
-            "tool.release_layout_mismatch",
-            format!("the tarball has no executable {}", release.source),
-        ));
-    }
+    let binary = unpack(system, release, &tarball, &folder)?;
     for (name, value) in [
         (".orbit-version", version),
         (".orbit-binary", release.source.as_str()),

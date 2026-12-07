@@ -87,14 +87,27 @@ impl Config {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<std::process::ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
+    // The agent Tool's swap runs this binary in its own transient unit.
+    let args: Vec<_> = std::env::args_os().collect();
+    if let [_, mode, plan] = args.as_slice()
+        && mode == executor::agent_install::SWAP_ARG
+    {
+        return Ok(executor::agent_install::swap::main(std::path::Path::new(
+            plan,
+        )));
+    }
+    tokio::runtime::Runtime::new()?.block_on(serve())?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     config.validate()?;
     let started_at: DateTime<Utc> = Utc::now();
@@ -113,8 +126,7 @@ async fn main() -> anyhow::Result<()> {
     let observer = tokio::spawn(observer::run(
         client.clone(),
         subject::heartbeat(&config.subject_prefix, &config.node),
-        config.node.clone(),
-        started_at,
+        observer::Facts::read(&config.node, started_at, &config.roles),
     ));
     let logs = {
         let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());

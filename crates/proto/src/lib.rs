@@ -315,6 +315,43 @@ pub struct Heartbeat {
     pub version: String,
     pub started_at: DateTime<Utc>,
     pub sent_at: DateTime<Utc>,
+    /// The runtime folder version the agent runs from (`/opt/<prefix>-runtime/<version>`), or
+    /// `None` when it runs from elsewhere.
+    #[serde(default)]
+    pub runtime_version: Option<String>,
+    /// The SHA-256 of the running agent binary, as lowercase hex.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// The last swap of the agent Tool on this node.
+    #[serde(default)]
+    pub install: Option<InstallRecord>,
+}
+
+/// How the last swap of the agent Tool went. The swap writes it; every heartbeat carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallRecord {
+    /// The `install_id` the agent Tool's install or update answered with.
+    pub id: Uuid,
+    pub version: String,
+    pub previous: String,
+    pub outcome: InstallOutcome,
+    /// `"<code>: <summary>"` when the outcome is not `installed`.
+    #[serde(default)]
+    pub error: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallOutcome {
+    /// The swap runs.
+    Swapping,
+    /// The new version runs and passed its checks.
+    Installed,
+    /// The new version failed its checks; `current` points at the previous version again and it runs.
+    RolledBack,
+    /// The new version failed, and the previous version failed its checks after the flip back.
+    RollbackFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,9 +488,33 @@ mod tests {
             version: "0.1.0".into(),
             started_at: Utc::now(),
             sent_at: Utc::now(),
+            runtime_version: Some("v2".into()),
+            sha256: Some("a".repeat(64)),
+            install: Some(InstallRecord {
+                id: Uuid::new_v4(),
+                version: "v2".into(),
+                previous: "v1".into(),
+                outcome: InstallOutcome::RolledBack,
+                error: Some("agent.health_check_failed: no heartbeat".into()),
+                at: Utc::now(),
+            }),
         };
         let back: Heartbeat = serde_json::from_slice(&serde_json::to_vec(&hb).unwrap()).unwrap();
         assert_eq!(hb, back);
+        let wire = serde_json::to_value(&hb).unwrap();
+        assert_eq!(wire["install"]["outcome"], "rolled_back");
+    }
+
+    #[test]
+    fn a_heartbeat_from_an_agent_before_the_agent_tool_fields_still_reads() {
+        // During a rollout older agents keep sending the first four fields only.
+        let hb: Heartbeat = serde_json::from_value(json!({
+            "node": "local", "version": "0.1.0",
+            "started_at": "2026-12-07T10:00:00Z", "sent_at": "2026-12-07T10:00:05Z"
+        }))
+        .unwrap();
+        assert_eq!(hb.runtime_version, None);
+        assert_eq!(hb.install, None);
     }
 
     #[test]

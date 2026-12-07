@@ -15,7 +15,7 @@ use futures::StreamExt as _;
 use orbit_proto::{ActionRequest, ActionResult, Order, Receipt, action, stream, subject};
 use uuid::Uuid;
 
-use super::{Context, dispatch, journal::Journal, node_remove};
+use super::{Context, agent_install, dispatch, journal::Journal, node_remove};
 
 /// How often a running action tells JetStream it still works on the order.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -95,22 +95,22 @@ async fn handle(
         let _ = message.ack_with(AckKind::Term).await;
         return;
     }
-    let (result, fresh) = if let Some(stored) = bus.journal.get(&order.id) {
+    let (result, fresh, swap) = if let Some(stored) = bus.journal.get(&order.id) {
         tracing::info!(id = %order.id, kind = %order.kind, "order answered from the journal");
-        (stored, false)
+        (stored, false, None)
     } else if Utc::now() > order.expires_at {
         tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
         let refused = ActionResult::failure(Uuid::nil(), "order expired before the node ran it");
-        (refused, false)
+        (refused, false, None)
     } else {
         tracing::info!(id = %order.id, kind = %order.kind, "order");
-        let result = execute(ctx, &message, &order).await;
+        let (result, swap) = execute(ctx, &message, &order).await;
         if let Err(err) = bus.journal.put(&order.id, &result) {
             // Without the journal a resend would run the action again; leave the order unacknowledged.
             tracing::error!(%err, id = %order.id, "journal write failed");
             return;
         }
-        (result, true)
+        (result, true, swap)
     };
     let receipt = Receipt {
         order: order.id.clone(),
@@ -118,11 +118,13 @@ async fn handle(
     };
     if !publish_receipt(bus, js, &receipt, fresh).await {
         tracing::warn!(id = %order.id, "receipt not stored; the order comes back and the journal answers it");
+        start_swap(bus, ctx, swap).await;
         return;
     }
     if let Err(err) = message.double_ack().await {
         tracing::warn!(%err, id = %order.id, "order ack failed");
     }
+    start_swap(bus, ctx, swap).await;
     // Work that must happen after the Gateway has the answer.
     if fresh && order.kind == action::NODE_REMOVE && result.ok {
         let _ = bus.client.flush().await;
@@ -131,21 +133,39 @@ async fn handle(
     }
 }
 
-/// Runs the action on a blocking thread and keeps the order alive with progress acknowledgements.
-async fn execute(ctx: &Arc<Context>, message: &jetstream::Message, order: &Order) -> ActionResult {
+/// Starts the agent Tool's swap an action prepared, after its answer is in the journal and its receipt was sent. The swap
+/// restarts the agent; an order that comes back after that gets the journal's answer, never a second swap.
+async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::swap::Plan>) {
+    if let Some(plan) = swap {
+        let _ = bus.client.flush().await;
+        let ctx = Arc::clone(ctx);
+        let _ = tokio::task::spawn_blocking(move || agent_install::start(&ctx, &plan)).await;
+    }
+}
+
+/// Runs the action on a blocking thread and keeps the order alive with progress acknowledgements. Also returns the swap
+/// an agent Tool write prepared on that thread.
+async fn execute(
+    ctx: &Arc<Context>,
+    message: &jetstream::Message,
+    order: &Order,
+) -> (ActionResult, Option<agent_install::swap::Plan>) {
     let req = ActionRequest {
         id: Uuid::new_v4(),
         kind: order.kind.clone(),
         params: order.params.clone(),
     };
     let ctx = Arc::clone(ctx);
-    let mut work = tokio::task::spawn_blocking(move || dispatch(&ctx, &req));
+    let mut work =
+        tokio::task::spawn_blocking(move || (dispatch(&ctx, &req), agent_install::take_pending()));
     let mut progress = tokio::time::interval(PROGRESS_EVERY);
     progress.tick().await;
     loop {
         tokio::select! {
             done = &mut work => {
-                return done.unwrap_or_else(|err| ActionResult::failure(Uuid::nil(), format!("action panicked: {err}")));
+                return done.unwrap_or_else(|err| {
+                    (ActionResult::failure(Uuid::nil(), format!("action panicked: {err}")), None)
+                });
             }
             _ = progress.tick() => {
                 if let Err(err) = message.ack_with(AckKind::Progress).await {

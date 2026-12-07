@@ -932,3 +932,43 @@ fn a_release_link_orbit_did_not_make_is_refused_and_removal_drops_only_orbits_fo
     assert!(!root.0.join("opt/orbit/tools/conn-server").exists());
     assert_eq!(fake.ran("stop"), 0, "removal leaves the unit as it is");
 }
+
+fn agent_tool() -> serde_json::Value {
+    json!({
+        "id": 9, "manager": "agent", "package": "orbit-agent", "desired_version": "v2", "package_owned": true,
+        "release": {"url": "https://example.test/orbit-agent.tar.gz", "sha256": "a".repeat(64), "source": "orbit-agent"},
+    })
+}
+
+#[test]
+fn the_agent_tool_is_core_and_is_never_removed() {
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let input: ToolInput = serde_json::from_value(agent_tool()).unwrap();
+    let error = remove(&apt, &input).unwrap_err();
+    assert_eq!(error.code, "tool.core");
+    assert!(fake.calls.borrow().is_empty(), "nothing ran");
+    let error = remove_action(&crate::executor::tests::ctx(), &agent_tool()).unwrap_err();
+    assert!(error.starts_with("tool.core: "), "{error}");
+}
+
+#[test]
+fn converge_hands_the_agent_tool_to_the_agent_manager_last() {
+    // Here the agent does not run from a runtime folder (or not under systemd), so the agent manager refuses before it
+    // downloads anything; its `tool.agent_*` code shows where the Tool went.
+    let ctx = crate::executor::tests::ctx();
+    let out = converge_action(&ctx, &json!({"tools": [agent_tool(), agent_tool()]})).unwrap();
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["id"], 9);
+    assert!(
+        tools[0]["error_code"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("tool.agent_")),
+        "{out}"
+    );
+    assert_eq!(tools[1]["error_code"], "tool.invalid");
+    assert_eq!(out["changed"], 0);
+    let error = install_action(&ctx, &agent_tool()).unwrap_err();
+    assert!(error.starts_with("tool.agent_"), "{error}");
+}

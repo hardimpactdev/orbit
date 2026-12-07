@@ -3,6 +3,7 @@
 //! To add an action: write one `fn(&Context, &Value) -> Result<Value, String>` in an
 //! action module and add one arm to `dispatch`.
 
+pub mod agent_install;
 pub mod bus;
 mod cluster;
 mod database;
