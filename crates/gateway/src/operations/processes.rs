@@ -1,8 +1,8 @@
 //! Process Operations: `process.create`, `process.start`, `process.stop`, `process.restart` and
-//! `process.destroy`, and `process.install_instance_definitions`, which `instance.create` runs as
-//! one of its phases. Each sends the agent one whole action and records its outcome on the
+//! `process.destroy`. Each sends the agent one whole action and records its outcome on the
 //! Process. An Instance's Process carries its `instance_id`, so the agent acts in that
-//! Instance's container.
+//! Instance's container. `instance.create` and `instance.deploy` record an Instance's Processes
+//! here ([`prepare_instance_processes`]) and install them inside their own whole action.
 
 use chrono::Utc;
 use orbit_proto::action;
@@ -196,15 +196,21 @@ pub fn plan(
         .collect())
 }
 
-/// process.install_instance_definitions, a phase of `instance.create`: records one Process per
-/// matching Project process, then has the agent install them all in the Instance's container,
-/// stopped, and remove every other Process unit there (a copy's seed units). `instance.start`
-/// starts them. Each installed Process becomes `active` with desired state `stopped` until then;
-/// on failure every one is `failed`. A rerun keeps the records it made. Answers the records.
-pub async fn install_instance_definitions(
-    state: &AppState,
-    target: &InstanceTarget,
-) -> Result<Vec<Process>, String> {
+/// An Instance's Process records for a create or deploy.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    /// One per matching Project process, then the Instance's own Processes that no Project process made (made by
+    /// `process:create`, or left by a deleted Project process); the whole action installs them all.
+    pub records: Vec<Process>,
+    /// Records whose Project process went: the action removes their units, then [`finish_removed`] deletes them.
+    pub removing: Vec<Process>,
+}
+
+/// Records one Process per matching Project process of the Instance (a rerun keeps the records it made, with the
+/// current spec), keeps the Instance's own Processes, and marks `removing` each Process a Project process made that no
+/// longer matches it (renamed, or out of the environment), as Orbit's deploy does. Nothing goes to the node: the whole
+/// action installs the records and removes every other unit.
+pub async fn prepare_instance_processes(target: &InstanceTarget) -> Result<Prepared, String> {
     let owner = Owner::Instance(target.instance_id);
     let definitions =
         db::projects::list_project_processes(target.project_id, None, usize::MAX >> 1)
@@ -217,7 +223,17 @@ pub async fn install_instance_definitions(
             .await
             .map_err(db_err)?
         {
-            Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => p,
+            Some(p) if p.project_process_id.as_deref() == Some(&item.project_process_id) => {
+                if p.spec != item.spec {
+                    pdb::set_spec(p.id, &item.spec, Utc::now())
+                        .await
+                        .map_err(db_err)?;
+                }
+                Process {
+                    spec: item.spec,
+                    ..p
+                }
+            }
             Some(_) => {
                 return Err(format!(
                     "process.name_taken: the Instance already has a Process named {}",
@@ -232,7 +248,7 @@ pub async fn install_instance_definitions(
                     name: item.name,
                     runtime: "systemd".into(),
                     spec: item.spec,
-                    desired_state: STOPPED.into(),
+                    desired_state: RUNNING.into(),
                 },
                 Utc::now(),
             )
@@ -241,52 +257,64 @@ pub async fn install_instance_definitions(
         };
         records.push(p);
     }
-    let params = json!({
-        "instance_id": target.instance_id,
-        "processes": records.iter().map(|p| create_params(p, false)).collect::<Vec<_>>(),
-    });
-    let res = match require_online(&target.node).await {
-        Ok(()) => {
-            send_action(
-                state,
-                &target.node,
-                action::PROCESS_INSTALL_INSTANCE_DEFINITIONS,
-                params,
-            )
-            .await
+    let mut removing = Vec::new();
+    for p in pdb::list_processes(&owner, None, usize::MAX >> 1)
+        .await
+        .map_err(db_err)?
+    {
+        if records.iter().any(|r| r.id == p.id) {
+            continue;
         }
-        Err(e) => Err(e),
-    };
-    match res {
-        Ok(out) => {
-            for p in &records {
-                let observed = out["installed"].as_array().and_then(|all| {
+        if p.project_process_id.is_none() && p.status != "removing" {
+            records.push(p);
+        } else {
+            set_state(p.id, "removing", None, None).await?;
+            removing.push(p);
+        }
+    }
+    Ok(Prepared { records, removing })
+}
+
+/// The whole action's params for the Instance's Processes: `process.create` params, with `start` the desired state.
+pub fn instance_params(records: &[Process]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|p| create_params(p, p.desired_state == RUNNING))
+        .collect()
+}
+
+/// After the whole action: each Process is `active` with the state the agent saw (`started` lists the ones it
+/// started), or `failed` when the action failed.
+pub async fn record_installed(records: &[Process], started: Option<&Value>) -> Result<(), String> {
+    for p in records {
+        match started {
+            Some(started) => {
+                let observed = started.as_array().and_then(|all| {
                     all.iter()
                         .find(|i| i["process_id"].as_i64() == Some(p.id))
                         .and_then(|i| i["state"].as_str())
                 });
-                set_state(p.id, "active", Some(STOPPED), observed).await?;
+                let observed = observed.unwrap_or(if p.desired_state == RUNNING {
+                    "unknown"
+                } else {
+                    "inactive"
+                });
+                set_state(p.id, "active", None, Some(observed)).await?;
             }
-            Ok(records)
-        }
-        Err(e) => {
-            for p in &records {
-                set_state(p.id, "failed", None, None).await?;
-            }
-            Err(format!("processes: {e}"))
-        }
-    }
-}
-
-/// After `instance.start` started the Instance's Processes: each one's desired state is
-/// `running` with the state the agent saw.
-pub async fn record_started(started: &Value) -> Result<(), String> {
-    for p in started.as_array().into_iter().flatten() {
-        if let Some(id) = p["process_id"].as_i64() {
-            set_state(id, "active", Some(RUNNING), p["state"].as_str()).await?;
+            None => set_state(p.id, "failed", None, None).await?,
         }
     }
     Ok(())
+}
+
+/// After a passed deploy, the records marked `removing` go: their units went with it.
+pub async fn finish_removed(removing: &[Process]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for p in removing {
+        pdb::delete_process(p.id).await.map_err(db_err)?;
+        names.push(p.name.clone());
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -387,8 +415,8 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn install_records_the_processes_and_fails_them_on_an_offline_node(app: Application) {
-        let s = state(&app).await;
+    async fn prepare_records_keeps_updates_and_marks_removed_definitions(app: Application) {
+        let _s = state(&app).await;
         db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
         crate::db::sql(
             "INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
@@ -400,16 +428,20 @@ mod tests {
         .unprepared()
         .await
         .unwrap();
-        db::projects::save_project_process(
-            &definition(
-                "web",
-                &["development"],
-                json!({"runtime": "systemd", "command": ["/bin/true"]}),
-            ),
-            Utc::now(),
-        )
-        .await
-        .unwrap();
+        let save = |name: &'static str, command: &'static str| async move {
+            db::projects::save_project_process(
+                &definition(
+                    name,
+                    &["development"],
+                    json!({"runtime": "systemd", "command": [command]}),
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        };
+        save("web", "/bin/true").await;
+        save("queue", "/bin/true").await;
         let target = InstanceTarget {
             instance_id: 9,
             node: "n1".into(),
@@ -417,52 +449,92 @@ mod tests {
             environment: "development".into(),
             application: "/srv/workspace".into(),
         };
-        let err = install_instance_definitions(&s, &target).await.unwrap_err();
-        assert!(err.contains("offline"), "{err}");
-        // A rerun keeps the record the first run made.
-        install_instance_definitions(&s, &target).await.unwrap_err();
-        let all = pdb::list_processes(&Owner::Instance(9), None, 10)
+        let first = prepare_instance_processes(&target).await.unwrap();
+        assert_eq!(first.records.len(), 2);
+        let web = |all: &[Process]| all.iter().find(|p| p.name == "web").unwrap().clone();
+        let first_web = web(&first.records);
+        assert!(first.removing.is_empty());
+        assert_eq!(first.records[0].desired_state, RUNNING);
+        assert_eq!(
+            first.records[0].spec["working_directory"],
+            json!("/srv/workspace")
+        );
+        record_installed(
+            &first.records,
+            Some(&json!([{"process_id": first.records[0].id, "state": "active"}])),
+        )
+        .await
+        .unwrap();
+        let p = pdb::get_process(first.records[0].id)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(all.len(), 1);
-        let p = &all[0];
-        assert_eq!(p.status, "failed");
-        assert_eq!(p.instance_id, Some(9));
-        assert_eq!(p.desired_state, STOPPED);
-        assert_eq!(p.project_process_id.as_deref(), Some("id-web"));
-        assert_eq!(p.spec["working_directory"], json!("/srv/workspace"));
-    }
-
-    #[laravel::test(app = crate::app::testing)]
-    async fn started_processes_become_running(app: Application) {
-        let _s = state(&app).await;
-        db::insert_node("n1", "h", &[], Utc::now()).await.unwrap();
-        let id = pdb::insert_process(
-            &NewProcess {
-                node: "n1".into(),
-                instance_id: None,
-                project_process_id: None,
-                name: "web".into(),
-                runtime: "systemd".into(),
-                spec: Map::new(),
-                desired_state: STOPPED.into(),
-            },
+        assert_eq!(
+            (p.status.as_str(), p.runtime_status.as_deref()),
+            ("active", Some("active"))
+        );
+        // A rerun keeps the records; a changed definition updates the spec; a removed one is marked removing.
+        save("web", "/bin/false").await;
+        db::projects::save_project_process(
+            &definition(
+                "queue",
+                &["production"],
+                json!({"runtime": "systemd", "command": ["/bin/true"]}),
+            ),
             Utc::now(),
         )
         .await
-        .unwrap()
-        .id;
-        record_started(&json!([{"process_id": id, "unit": "u", "state": "active"}]))
+        .unwrap();
+        let second = prepare_instance_processes(&target).await.unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].id, first_web.id);
+        assert_eq!(second.records[0].spec["command"], json!(["/bin/false"]));
+        assert_eq!(
+            pdb::get_process(second.records[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .spec["command"],
+            json!(["/bin/false"])
+        );
+        assert_eq!(second.removing.len(), 1);
+        assert_eq!(
+            pdb::get_process(second.removing[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "removing"
+        );
+        assert_eq!(
+            finish_removed(&second.removing).await.unwrap(),
+            ["queue".to_owned()]
+        );
+        assert!(
+            pdb::get_process(second.removing[0].id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A Process whose Project process was deleted stays the Instance's own and stays installed.
+        save("queue", "/bin/true").await;
+        let third = prepare_instance_processes(&target).await.unwrap();
+        db::projects::delete_project_process("id-queue")
             .await
             .unwrap();
-        let p = pdb::get_process(id).await.unwrap().unwrap();
+        let fourth = prepare_instance_processes(&target).await.unwrap();
+        assert_eq!(fourth.records.len(), 2);
+        assert!(fourth.removing.is_empty());
+        let queue = third.records.iter().find(|p| p.name == "queue").unwrap();
+        assert!(fourth.records.iter().any(|r| r.id == queue.id));
+        record_installed(&second.records, None).await.unwrap();
         assert_eq!(
-            (
-                p.status.as_str(),
-                p.desired_state.as_str(),
-                p.runtime_status.as_deref()
-            ),
-            ("active", RUNNING, Some("active"))
+            pdb::get_process(second.records[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
         );
     }
 }

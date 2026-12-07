@@ -1,0 +1,883 @@
+//! The phases of the whole `instance.create` and `instance.deploy` actions, over a [`Machine`]: the Instance's container
+//! as the real node holds it ([`super::Container`]), or a fake in the tests.
+//!
+//! Every phase is safe to run again. A phase whose result is already there is skipped: the container that exists, the
+//! checkout marked for this Instance, a setup step whose record matches, the seed of the commit. So an order that comes
+//! back after the agent or the Gateway restarted continues from the last finished phase instead of failing. Phases that
+//! converge (the `.env`, the Process units, the started units) run each time and change only what differs.
+//!
+//! Ported from Orbit's `swamp/ansible/tasks/instance-container-phase.yml` (phases `container`, `workspace`, `processes`,
+//! `seed`, `start`, `probe`, `fetch`, `checkout`, `check`) and its deploy step skip (`.git/orbit-deploy-steps`).
+
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+
+use crate::executor::progress;
+
+/// One of the Project's setup steps, as the Gateway sends it. Its command may hold secrets: it never reaches a log, a
+/// progress report or an error.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub name: String,
+    pub command: String,
+    pub timeout_seconds: u64,
+    /// Workspace paths whose Git object IDs decide whether a deploy runs the step again. None: the checked-out commit
+    /// decides, so the step runs on every new commit.
+    #[serde(default)]
+    pub inputs: Vec<String>,
+}
+
+/// How the workspace's `HEAD` relates to the commit to deploy, read in the node's mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// `HEAD` is the commit.
+    At,
+    /// The commit fast-forwards `HEAD`.
+    Behind,
+    /// `HEAD` is already past the commit.
+    Ahead,
+    /// Neither holds the other, or `HEAD` has commits the mirror lacks.
+    Diverged,
+}
+
+/// What the deploy's probe reads in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// The branch `HEAD` names; none when detached.
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    /// Tracked files with changes.
+    pub dirty: bool,
+}
+
+/// The Instance's container and the node around it. Each method is one step a phase takes; errors carry a code first
+/// (`deployment.checkout_dirty: ...`) where Orbit has one.
+pub trait Machine {
+    fn container_exists(&mut self) -> Result<bool, String>;
+    /// Makes the container; answers where it came from (`image` or `seed`).
+    fn make_container(&mut self) -> Result<String, String>;
+    /// Starts the container; a repeat changes nothing.
+    fn start_container(&mut self) -> Result<(), String>;
+    fn address(&mut self) -> Result<String, String>;
+
+    /// The commit the workspace was checked out at for this Instance, from its checkout mark.
+    fn checkout_mark(&mut self) -> Result<Option<String>, String>;
+    /// Fetches the branch into the node's mirror and checks it out in a new workspace, then writes the mark. Answers the
+    /// branch and commit.
+    fn first_checkout(&mut self) -> Result<(String, String), String>;
+    /// Merges the Gateway's `.env` into the workspace's. Answers the key names.
+    fn write_env(&mut self) -> Result<Value, String>;
+
+    /// Fetches the branch into the mirror; with `wanted`, checks that the commit is on its first-parent chain.
+    fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String>;
+    fn workspace(&mut self) -> Result<Workspace, String>;
+    fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String>;
+    /// Brings `commit` into the workspace, checks it out, cleans and repacks. Answers what the clean removed.
+    fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String>;
+
+    /// The Git object ID of each workspace path at `HEAD`; none for a path the commit lacks.
+    fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String>;
+    fn step_record(&mut self, name: &str) -> Result<Option<String>, String>;
+    /// Sets the step's record, or removes it with `None`; records of steps not in `keep` go.
+    fn set_step_record(
+        &mut self,
+        name: &str,
+        digest: Option<&str>,
+        keep: &[String],
+    ) -> Result<(), String>;
+    fn run_step(&mut self, step: &Step) -> Result<(), String>;
+
+    /// Installs the Instance's Process units and removes the others. Answers the installed units.
+    fn install_processes(&mut self) -> Result<Value, String>;
+    /// Installs FrankenPHP and starts it and the Processes that should run; waits until they are active.
+    fn start_units(&mut self) -> Result<Value, String>;
+    /// Checks the workspace is on its branch at `commit` and every running unit is active.
+    fn check(&mut self, commit: &str) -> Result<(), String>;
+
+    fn snapshots(&mut self) -> Result<Vec<String>, String>;
+    /// Stops the Instance's active units; answers them.
+    fn stop_units(&mut self) -> Result<Vec<String>, String>;
+    /// Starts `units` again and waits until they are active.
+    fn resume_units(&mut self, units: &[String]) -> Result<(), String>;
+    /// Writes the seed manifest right before the snapshot.
+    fn write_manifest(&mut self, commit: &str) -> Result<(), String>;
+    fn snapshot_create(&mut self, name: &str) -> Result<(), String>;
+    fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String>;
+    fn snapshot_delete(&mut self, name: &str) -> Result<(), String>;
+}
+
+/// The seconds of each phase and its outcome, reported as progress while the action runs and returned in its answer.
+#[derive(Debug, Default)]
+pub struct Phases {
+    done: Map<String, Value>,
+}
+
+/// What a phase did.
+enum Outcome<T> {
+    Done(T),
+    Skipped(T),
+}
+
+impl Phases {
+    fn run<T>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce() -> Result<Outcome<T>, String>,
+    ) -> Result<T, String> {
+        progress::report(name, "running", None, None);
+        let t = Instant::now();
+        let res = f();
+        let secs = seconds(t);
+        match res {
+            Ok(Outcome::Done(v)) => {
+                progress::report(name, "done", Some(secs), None);
+                self.done
+                    .insert(name.into(), json!({"state": "done", "seconds": secs}));
+                Ok(v)
+            }
+            Ok(Outcome::Skipped(v)) => {
+                progress::report(name, "skipped", Some(secs), None);
+                self.done
+                    .insert(name.into(), json!({"state": "skipped", "seconds": secs}));
+                Ok(v)
+            }
+            Err(e) => {
+                progress::report(name, "failed", Some(secs), None);
+                Err(format!("{name}: {e}"))
+            }
+        }
+    }
+
+    pub fn into_value(self) -> Value {
+        Value::Object(self.done)
+    }
+}
+
+fn seconds(since: Instant) -> f64 {
+    (since.elapsed().as_secs_f64() * 10.0).round() / 10.0
+}
+
+/// What the create phases need besides the machine.
+#[derive(Debug)]
+pub struct CreatePlan<'a> {
+    pub instance_id: u64,
+    pub steps: &'a [Step],
+    /// A Project's default takes its seed.
+    pub seed: bool,
+}
+
+/// `instance.create`: container, checkout, `.env`, setup steps, Processes, start and, for a default, the seed.
+pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, String> {
+    let mut phases = Phases::default();
+    let from = phases.run("container", || {
+        if m.container_exists()? {
+            m.start_container()?;
+            Ok(Outcome::Skipped(Value::Null))
+        } else {
+            let from = m.make_container()?;
+            m.start_container()?;
+            Ok(Outcome::Done(json!(from)))
+        }
+    })?;
+    let address = m.address()?;
+    let (branch, commit) = phases.run("checkout", || match m.checkout_mark()? {
+        Some(commit) => Ok(Outcome::Skipped((None, commit))),
+        None => {
+            let (branch, commit) = m.first_checkout()?;
+            Ok(Outcome::Done((Some(branch), commit)))
+        }
+    })?;
+    // A resumed create reads its branch from the workspace it checked out before.
+    let branch = match branch {
+        Some(b) => Some(b),
+        None => m.workspace()?.branch,
+    };
+    let environment = phases.run("environment", || m.write_env().map(Outcome::Done))?;
+    let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
+    let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
+    let seed = if plan.seed {
+        Some(phases.run("seed", || seed(m, &commit, false))?)
+    } else {
+        None
+    };
+    Ok(json!({
+        "container_from": from,
+        "address": address,
+        "branch": branch,
+        "commit": commit,
+        "environment": environment,
+        "steps": steps,
+        "processes": installed,
+        "units": started["units"],
+        "started": started["processes"],
+        "seed": seed,
+        "phases": phases.into_value(),
+    }))
+}
+
+/// What the deploy phases need besides the machine.
+#[derive(Debug)]
+pub struct DeployPlan<'a> {
+    pub instance_id: u64,
+    pub branch: &'a str,
+    /// The commit to deploy; none deploys the branch head.
+    pub commit: Option<&'a str>,
+    pub steps: &'a [Step],
+}
+
+/// `instance.deploy` of a Project's default: start, fetch, probe; then checkout, setup steps, Processes, start, check
+/// and the seed retake. Nothing more when the workspace is at the commit and the seed holds it.
+pub fn deploy(m: &mut impl Machine, plan: &DeployPlan<'_>) -> Result<Value, String> {
+    let mut phases = Phases::default();
+    phases.run("start", || m.start_container().map(Outcome::Done))?;
+    let commit = phases.run("fetch", || m.fetch(plan.commit).map(Outcome::Done))?;
+    let seed_name = format!("seed-{commit}");
+    let next_name = format!("next-{commit}");
+    let current = phases.run("probe", || {
+        let w = m.workspace()?;
+        if w.dirty {
+            return Err("deployment.checkout_dirty: the workspace has tracked changes".into());
+        }
+        if w.branch.as_deref() != Some(plan.branch) {
+            return Err(format!(
+                "deployment.branch_diverged: the workspace is not on {}",
+                plan.branch
+            ));
+        }
+        let head = w
+            .head
+            .ok_or("deployment.branch_diverged: the workspace has no commit")?;
+        match m.relation(&head, &commit)? {
+            Relation::At | Relation::Behind => {}
+            Relation::Ahead => {
+                return Err(format!(
+                    "deployment.commit_behind_checkout: {commit} is older than the workspace's {head}"
+                ));
+            }
+            Relation::Diverged => {
+                return Err(
+                    "deployment.branch_diverged: the workspace and the branch have diverged".into(),
+                );
+            }
+        }
+        let snapshots = m.snapshots()?;
+        let seeded = snapshots.contains(&seed_name) && !snapshots.contains(&next_name);
+        Ok(Outcome::Done((head == commit, seeded)))
+    })?;
+    if current == (true, true) {
+        return Ok(json!({
+            "deployed": false,
+            "commit": commit,
+            "seed": seed_name,
+            "phases": phases.into_value(),
+        }));
+    }
+    let cleaned = phases.run("checkout", || {
+        if current.0 {
+            Ok(Outcome::Skipped(Value::Null))
+        } else {
+            m.deploy_checkout(&commit).map(Outcome::Done)
+        }
+    })?;
+    let steps = phases.run("steps", || steps(m, plan.instance_id, plan.steps, &commit))?;
+    let installed = phases.run("processes", || m.install_processes().map(Outcome::Done))?;
+    let started = phases.run("start_units", || m.start_units().map(Outcome::Done))?;
+    // Before the seed: a deploy whose units fail never replaces the seed (Orbit's chart checks after it).
+    phases.run("check", || m.check(&commit).map(Outcome::Done))?;
+    let seed = phases.run("seed", || seed(m, &commit, true))?;
+    Ok(json!({
+        "deployed": true,
+        "commit": commit,
+        "cleaned": cleaned,
+        "steps": steps,
+        "processes": installed,
+        "units": started["units"],
+        "started": started["processes"],
+        "seed": seed,
+        "phases": phases.into_value(),
+    }))
+}
+
+/// The record a setup step leaves when it passes: the SHA-256 of the Instance, the command, and its inputs' object IDs
+/// at `HEAD`, or the commit when it names no inputs (Orbit's `command_digest` and input IDs). None when an input is
+/// missing at the commit: the step then always runs.
+pub fn step_digest(
+    instance_id: u64,
+    step: &Step,
+    commit: &str,
+    ids: &[Option<String>],
+) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(format!("instance {instance_id}\n"));
+    h.update(format!("command {}\n", hex(&Sha256::digest(&step.command))));
+    if step.inputs.is_empty() {
+        h.update(format!("commit {commit}\n"));
+    } else {
+        for (path, id) in step.inputs.iter().zip(ids) {
+            h.update(format!("input {path} {}\n", id.as_deref()?));
+        }
+    }
+    Some(hex(&h.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Runs each step whose record does not match, in order. A step's old record goes before it runs and its new one is
+/// written after it passed, so a step that failed or was cut off runs again. Answers each step's outcome.
+fn steps(
+    m: &mut impl Machine,
+    instance_id: u64,
+    steps: &[Step],
+    commit: &str,
+) -> Result<Outcome<Value>, String> {
+    let names: Vec<String> = steps.iter().map(|s| s.name.clone()).collect();
+    let mut report = Vec::new();
+    let mut ran = false;
+    for step in steps {
+        let ids = if step.inputs.is_empty() {
+            Vec::new()
+        } else {
+            m.input_ids(&step.inputs)?
+        };
+        let digest = step_digest(instance_id, step, commit, &ids);
+        let held = m.step_record(&step.name)?;
+        if digest.is_some() && held == digest {
+            progress::report(&format!("step:{}", step.name), "skipped", None, None);
+            report.push(json!({"name": step.name, "state": "skipped"}));
+            continue;
+        }
+        m.set_step_record(&step.name, None, &names)?;
+        progress::report(&format!("step:{}", step.name), "running", None, None);
+        let t = Instant::now();
+        m.run_step(step)
+            .map_err(|e| format!("setup step {} failed: {e}", step.name))?;
+        let secs = seconds(t);
+        progress::report(&format!("step:{}", step.name), "done", Some(secs), None);
+        m.set_step_record(&step.name, digest.as_deref(), &names)?;
+        report.push(json!({"name": step.name, "state": "done", "seconds": secs}));
+        ran = true;
+    }
+    let report = Value::Array(report);
+    Ok(if ran || steps.is_empty() {
+        Outcome::Done(report)
+    } else {
+        Outcome::Skipped(report)
+    })
+}
+
+/// Takes `seed-<commit>` with the units stopped (Orbit's "Take the seed snapshot"): the new seed waits under
+/// `next-<commit>` until it is whole, then the old one of that name goes and the new one takes the name, so a failed take
+/// never leaves half a seed and never removes the old one. A `next-` an earlier run left whole takes the name first.
+/// `retake` takes a new seed although `seed-<commit>` exists (every deploy); a create keeps it. Older seeds go last.
+fn seed(m: &mut impl Machine, commit: &str, retake: bool) -> Result<Outcome<Value>, String> {
+    let seed = format!("seed-{commit}");
+    let next = format!("next-{commit}");
+    let mut names = m.snapshots()?;
+    let mut finished_earlier = false;
+    if names.contains(&next) {
+        if names.contains(&seed) {
+            m.snapshot_delete(&seed)?;
+        }
+        m.snapshot_rename(&next, &seed)?;
+        names.retain(|n| n != &next);
+        names.push(seed.clone());
+        finished_earlier = true;
+    }
+    for stale in names.iter().filter(|n| n.starts_with("next-")) {
+        m.snapshot_delete(stale)?;
+    }
+    let take = !finished_earlier && (retake || !names.contains(&seed));
+    if take {
+        let units = m.stop_units()?;
+        let taken = m
+            .write_manifest(commit)
+            .and_then(|()| m.snapshot_create(&next));
+        if let Err(e) = taken {
+            // Only what this take made goes; every older seed stays for the clones.
+            let _ = m.snapshot_delete(&next);
+            let resumed = m.resume_units(&units);
+            let old = if names.iter().any(|n| n.starts_with("seed-")) {
+                " The old seed stays."
+            } else {
+                ""
+            };
+            return Err(match resumed {
+                Ok(()) => format!("instance.container_seed_failed: {e}.{old}"),
+                Err(r) => format!(
+                    "instance.container_seed_failed: {e}.{old} Starting the units again failed too: {r}"
+                ),
+            });
+        }
+        let named = (if names.contains(&seed) {
+            m.snapshot_delete(&seed)
+        } else {
+            Ok(())
+        })
+        .and_then(|()| m.snapshot_rename(&next, &seed));
+        // The units start again whatever the rename did; a `next-` that stays whole takes the name on the next run.
+        let resumed = m.resume_units(&units);
+        named?;
+        resumed?;
+    }
+    for old in m
+        .snapshots()?
+        .into_iter()
+        .filter(|n| n.starts_with("seed-") && *n != seed)
+    {
+        m.snapshot_delete(&old)?;
+    }
+    let out = json!({"snapshot": seed, "commit": commit});
+    Ok(if take || finished_earlier {
+        Outcome::Done(out)
+    } else {
+        Outcome::Skipped(out)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A container in memory. `fail_at` makes one call fail once, as a crash there would end the run; `calls` lists the
+    /// work each run did.
+    #[derive(Debug, Default)]
+    struct Fake {
+        exists: bool,
+        running: bool,
+        mark: Option<String>,
+        head: Option<String>,
+        branch: Option<String>,
+        dirty: bool,
+        origin: String,
+        records: BTreeMap<String, String>,
+        inputs: BTreeMap<String, String>,
+        snapshots: Vec<String>,
+        units_active: bool,
+        fail_at: Option<String>,
+        calls: Vec<String>,
+    }
+
+    impl Fake {
+        fn call(&mut self, name: &str) -> Result<(), String> {
+            self.calls.push(name.to_owned());
+            if self.fail_at.as_deref() == Some(name) {
+                self.fail_at = None;
+                return Err(format!("{name} broke"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Machine for Fake {
+        fn container_exists(&mut self) -> Result<bool, String> {
+            Ok(self.exists)
+        }
+        fn make_container(&mut self) -> Result<String, String> {
+            self.call("make_container")?;
+            self.exists = true;
+            Ok("image".into())
+        }
+        fn start_container(&mut self) -> Result<(), String> {
+            self.call("start_container")?;
+            self.running = true;
+            Ok(())
+        }
+        fn address(&mut self) -> Result<String, String> {
+            Ok("10.0.0.2".into())
+        }
+        fn checkout_mark(&mut self) -> Result<Option<String>, String> {
+            Ok(self.mark.clone())
+        }
+        fn first_checkout(&mut self) -> Result<(String, String), String> {
+            self.call("first_checkout")?;
+            self.head = Some(self.origin.clone());
+            self.branch = Some("main".into());
+            self.mark = Some(self.origin.clone());
+            Ok(("main".into(), self.origin.clone()))
+        }
+        fn write_env(&mut self) -> Result<Value, String> {
+            self.call("write_env")?;
+            Ok(json!({}))
+        }
+        fn fetch(&mut self, wanted: Option<&str>) -> Result<String, String> {
+            self.call("fetch")?;
+            Ok(wanted.unwrap_or(&self.origin).to_owned())
+        }
+        fn workspace(&mut self) -> Result<Workspace, String> {
+            Ok(Workspace {
+                branch: self.branch.clone(),
+                head: self.head.clone(),
+                dirty: self.dirty,
+            })
+        }
+        fn relation(&mut self, head: &str, commit: &str) -> Result<Relation, String> {
+            Ok(match (head, commit) {
+                (h, c) if h == c => Relation::At,
+                ("c1", "c2") => Relation::Behind,
+                ("c2", "c1") => Relation::Ahead,
+                _ => Relation::Diverged,
+            })
+        }
+        fn deploy_checkout(&mut self, commit: &str) -> Result<Value, String> {
+            self.call("deploy_checkout")?;
+            self.head = Some(commit.to_owned());
+            if commit == "c2" {
+                self.inputs.insert("package.json".into(), "pkg2".into());
+            }
+            Ok(json!({"removed": 0}))
+        }
+        fn input_ids(&mut self, paths: &[String]) -> Result<Vec<Option<String>>, String> {
+            Ok(paths.iter().map(|p| self.inputs.get(p).cloned()).collect())
+        }
+        fn step_record(&mut self, name: &str) -> Result<Option<String>, String> {
+            Ok(self.records.get(name).cloned())
+        }
+        fn set_step_record(
+            &mut self,
+            name: &str,
+            digest: Option<&str>,
+            keep: &[String],
+        ) -> Result<(), String> {
+            self.records.retain(|n, _| keep.contains(n));
+            match digest {
+                Some(d) => self.records.insert(name.into(), d.into()),
+                None => self.records.remove(name),
+            };
+            Ok(())
+        }
+        fn run_step(&mut self, step: &Step) -> Result<(), String> {
+            self.call(&format!("step:{}", step.name))
+        }
+        fn install_processes(&mut self) -> Result<Value, String> {
+            self.call("install_processes")?;
+            Ok(json!({"installed": []}))
+        }
+        fn start_units(&mut self) -> Result<Value, String> {
+            self.call("start_units")?;
+            self.units_active = true;
+            Ok(json!({"units": ["web"], "processes": []}))
+        }
+        fn check(&mut self, commit: &str) -> Result<(), String> {
+            self.call("check")?;
+            if self.head.as_deref() == Some(commit) && self.units_active {
+                Ok(())
+            } else {
+                Err("deployment.processes_inactive".into())
+            }
+        }
+        fn snapshots(&mut self) -> Result<Vec<String>, String> {
+            Ok(self.snapshots.clone())
+        }
+        fn stop_units(&mut self) -> Result<Vec<String>, String> {
+            self.call("stop_units")?;
+            self.units_active = false;
+            Ok(vec!["web".into()])
+        }
+        fn resume_units(&mut self, _units: &[String]) -> Result<(), String> {
+            self.call("resume_units")?;
+            self.units_active = true;
+            Ok(())
+        }
+        fn write_manifest(&mut self, _commit: &str) -> Result<(), String> {
+            self.call("write_manifest")
+        }
+        fn snapshot_create(&mut self, name: &str) -> Result<(), String> {
+            self.call(&format!("snapshot_create:{name}"))?;
+            self.snapshots.push(name.into());
+            Ok(())
+        }
+        fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+            self.call(&format!("snapshot_rename:{from}:{to}"))?;
+            let at = self
+                .snapshots
+                .iter()
+                .position(|n| n == from)
+                .ok_or("no such snapshot")?;
+            self.snapshots[at] = to.into();
+            Ok(())
+        }
+        fn snapshot_delete(&mut self, name: &str) -> Result<(), String> {
+            self.call(&format!("snapshot_delete:{name}"))?;
+            self.snapshots.retain(|n| n != name);
+            Ok(())
+        }
+    }
+
+    fn steps() -> Vec<Step> {
+        vec![
+            Step {
+                name: "composer".into(),
+                command: "composer install".into(),
+                timeout_seconds: 240,
+                inputs: vec!["composer.lock".into()],
+            },
+            Step {
+                name: "npm".into(),
+                command: "npm ci".into(),
+                timeout_seconds: 240,
+                inputs: vec!["package.json".into()],
+            },
+            Step {
+                name: "migrate".into(),
+                command: "php artisan migrate --force".into(),
+                timeout_seconds: 60,
+                inputs: vec![],
+            },
+        ]
+    }
+
+    fn fresh() -> Fake {
+        Fake {
+            origin: "c1".into(),
+            inputs: BTreeMap::from([
+                ("composer.lock".into(), "lock1".into()),
+                ("package.json".into(), "pkg1".into()),
+            ]),
+            ..Fake::default()
+        }
+    }
+
+    fn plan(steps: &[Step]) -> CreatePlan<'_> {
+        CreatePlan {
+            instance_id: 3,
+            steps,
+            seed: true,
+        }
+    }
+
+    #[test]
+    fn a_create_runs_every_phase_and_takes_the_seed_through_next() {
+        let steps = steps();
+        let mut m = fresh();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(out["commit"], "c1");
+        assert_eq!(out["seed"]["snapshot"], "seed-c1");
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert_eq!(
+            m.calls,
+            [
+                "make_container",
+                "start_container",
+                "first_checkout",
+                "write_env",
+                "step:composer",
+                "step:npm",
+                "step:migrate",
+                "install_processes",
+                "start_units",
+                "stop_units",
+                "write_manifest",
+                "snapshot_create:next-c1",
+                "snapshot_rename:next-c1:seed-c1",
+                "resume_units",
+            ]
+        );
+        assert_eq!(out["phases"]["container"]["state"], "done");
+    }
+
+    /// The order comes back after the agent died in the second step: the container, the checkout and the first step
+    /// are kept; the run continues at the step that did not finish.
+    #[test]
+    fn a_redelivered_create_continues_from_the_last_finished_phase() {
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("step:npm".into());
+        let err = create(&mut m, &plan(&steps)).unwrap_err();
+        assert!(err.starts_with("steps: setup step npm failed"), "{err}");
+        m.calls.clear();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(
+            m.calls,
+            [
+                "start_container",
+                "write_env",
+                "step:npm",
+                "step:migrate",
+                "install_processes",
+                "start_units",
+                "stop_units",
+                "write_manifest",
+                "snapshot_create:next-c1",
+                "snapshot_rename:next-c1:seed-c1",
+                "resume_units",
+            ]
+        );
+        assert_eq!(out["phases"]["container"]["state"], "skipped");
+        assert_eq!(out["phases"]["checkout"]["state"], "skipped");
+        assert_eq!(out["steps"][0]["state"], "skipped");
+        // A third run after everything passed only converges.
+        m.calls.clear();
+        let out = create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(out["phases"]["seed"]["state"], "skipped");
+        assert_eq!(out["phases"]["steps"]["state"], "skipped");
+        assert_eq!(
+            m.calls,
+            [
+                "start_container",
+                "write_env",
+                "install_processes",
+                "start_units"
+            ]
+        );
+    }
+
+    /// A crash between the snapshot and its rename leaves `next-` whole: the next run gives it the seed's name and takes
+    /// no second snapshot.
+    #[test]
+    fn a_whole_next_snapshot_takes_the_seed_name_on_the_next_run() {
+        let steps = steps();
+        let mut m = fresh();
+        m.fail_at = Some("snapshot_rename:next-c1:seed-c1".into());
+        create(&mut m, &plan(&steps)).unwrap_err();
+        assert_eq!(m.snapshots, ["next-c1"]);
+        assert!(m.units_active, "the units run again after a failed seed");
+        m.calls.clear();
+        create(&mut m, &plan(&steps)).unwrap();
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(
+            !m.calls.iter().any(|c| c.starts_with("snapshot_create")),
+            "{:?}",
+            m.calls
+        );
+    }
+
+    #[test]
+    fn a_failed_take_keeps_the_old_seed_and_leaves_no_half_seed() {
+        let mut m = fresh();
+        m.snapshots = vec!["seed-c0".into()];
+        m.fail_at = Some("snapshot_create:next-c1".into());
+        let err = match seed(&mut m, "c1", true) {
+            Err(e) => e,
+            Ok(_) => panic!("the take failed"),
+        };
+        assert!(err.contains("The old seed stays."), "{err}");
+        assert_eq!(m.snapshots, ["seed-c0"]);
+        assert!(m.units_active);
+    }
+
+    fn deployed(m: &mut Fake, steps: &[Step]) {
+        create(m, &plan(steps)).unwrap();
+        m.calls.clear();
+    }
+
+    fn deploy_plan(steps: &[Step]) -> DeployPlan<'_> {
+        DeployPlan {
+            instance_id: 3,
+            branch: "main",
+            commit: None,
+            steps,
+        }
+    }
+
+    #[test]
+    fn a_deploy_of_an_unchanged_default_stops_after_the_probe() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(out["deployed"], false);
+        assert_eq!(out["seed"], "seed-c1");
+        assert_eq!(m.calls, ["start_container", "fetch"]);
+    }
+
+    /// A new commit that changes only `package.json`: composer is skipped, npm and the step without inputs run, and the
+    /// seed is retaken for the new commit while the old one goes only after the new one is whole.
+    #[test]
+    fn a_deploy_runs_only_the_steps_whose_inputs_changed_and_retakes_the_seed() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        m.origin = "c2".into();
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(out["deployed"], true);
+        assert_eq!(out["seed"]["snapshot"], "seed-c2");
+        let states: Vec<_> = out["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("composer", "skipped"),
+                ("npm", "done"),
+                ("migrate", "done")
+            ]
+        );
+        assert_eq!(m.snapshots, ["seed-c2"]);
+        let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
+        assert!(at("snapshot_rename:next-c2:seed-c2") < at("snapshot_delete:seed-c1"));
+        assert!(at("check") < at("snapshot_create:next-c2"));
+    }
+
+    #[test]
+    fn a_redelivered_deploy_continues_from_the_last_finished_phase() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        m.origin = "c2".into();
+        m.fail_at = Some("step:migrate".into());
+        deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert_eq!(
+            m.snapshots,
+            ["seed-c1"],
+            "a failed deploy keeps the old seed"
+        );
+        m.calls.clear();
+        let out = deploy(&mut m, &deploy_plan(&steps)).unwrap();
+        assert_eq!(out["phases"]["checkout"]["state"], "skipped");
+        assert!(!m.calls.contains(&"deploy_checkout".to_owned()));
+        assert!(!m.calls.contains(&"step:npm".to_owned()));
+        assert!(m.calls.contains(&"step:migrate".to_owned()));
+        assert_eq!(m.snapshots, ["seed-c2"]);
+    }
+
+    #[test]
+    fn a_deploy_refuses_a_dirty_or_diverged_workspace() {
+        let steps = steps();
+        let mut m = fresh();
+        deployed(&mut m, &steps);
+        m.origin = "c2".into();
+        m.dirty = true;
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(err.starts_with("probe: deployment.checkout_dirty"), "{err}");
+        m.dirty = false;
+        m.head = Some("local".into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(
+            err.starts_with("probe: deployment.branch_diverged"),
+            "{err}"
+        );
+        m.head = Some("c2".into());
+        m.origin = "c1".into();
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert!(
+            err.starts_with("probe: deployment.commit_behind_checkout"),
+            "{err}"
+        );
+        assert!(!m.calls.contains(&"deploy_checkout".to_owned()));
+    }
+
+    #[test]
+    fn a_step_digest_follows_its_inputs_or_the_commit() {
+        let s = &steps();
+        let a = step_digest(3, &s[0], "c1", &[Some("lock1".into())]);
+        assert_eq!(a, step_digest(3, &s[0], "c2", &[Some("lock1".into())]));
+        assert_ne!(a, step_digest(3, &s[0], "c1", &[Some("lock2".into())]));
+        assert_ne!(a, step_digest(4, &s[0], "c1", &[Some("lock1".into())]));
+        assert_eq!(step_digest(3, &s[0], "c1", &[None]), None);
+        assert_ne!(
+            step_digest(3, &s[2], "c1", &[]),
+            step_digest(3, &s[2], "c2", &[])
+        );
+    }
+}

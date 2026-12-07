@@ -17,7 +17,8 @@ pub fn routes(route: &mut Router) {
     route.get("/operations/{id}", show);
 }
 
-/// The Operation as the API shows it: the record plus `poll_after_seconds` (null once finished).
+/// The Operation as the API shows it: the record plus `poll_after_seconds` (null once finished). `show` adds `progress`,
+/// the phases a whole action reported.
 pub fn view(op: Operation) -> Value {
     let poll = (op.status == Status::Running).then_some(POLL_AFTER_SECS);
     let mut v = json!(op);
@@ -74,7 +75,11 @@ async fn show(Path(id): Path<String>) -> ApiResult {
     let not_found = || ApiError::not_found(format!("operation {id} not found"));
     let uuid: Uuid = id.parse().map_err(|_| not_found())?;
     match db::get_operation(uuid).await? {
-        Some(op) => Ok(data(view(op))),
+        Some(op) => {
+            let mut v = view(op);
+            v["progress"] = json!(crate::operations::progress::list(uuid).await?);
+            Ok(data(v))
+        }
         None => Err(not_found()),
     }
 }

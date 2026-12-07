@@ -295,15 +295,19 @@ pub struct SetupStep {
     pub name: String,
     pub command: String,
     pub timeout_seconds: i64,
+    /// Workspace paths whose Git object IDs decide whether a deploy runs the step again.
+    pub inputs: Vec<String>,
 }
 
 /// The Project's setup steps in run order.
 pub async fn setup_steps(project_id: i64) -> Result<Vec<SetupStep>> {
-    sql("SELECT name, command, timeout_seconds FROM project_setup_steps WHERE project_id = ?1 ORDER BY position")?.bind(project_id).select().await?.iter().map(|r| {
+    sql("SELECT name, command, timeout_seconds, inputs FROM project_setup_steps WHERE project_id = ?1 ORDER BY position")?.bind(project_id).select().await?.iter().map(|r| {
+        let inputs: String = r.try_get(3)?;
         Ok(SetupStep {
             name: r.try_get(0)?,
             command: r.try_get(1)?,
             timeout_seconds: r.try_get(2)?,
+            inputs: serde_json::from_str(&inputs).map_err(|e| laravel::Error::msg(format!("setup step inputs: {e}")))?,
         })
     }).collect()
 }
@@ -313,8 +317,8 @@ pub async fn save_setup_steps(project_id: i64, steps: &[SetupStep]) -> Result<()
     laravel::db::transaction(async |_| {
         sql("DELETE FROM project_setup_steps WHERE project_id = ?1")?.bind(project_id).update().await?;
         for (position, s) in steps.iter().enumerate() {
-            sql("INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds)
-                 VALUES (?1, ?2, ?3, ?4, ?5)")?.bind(project_id).bind(position as i64).bind(&s.name).bind(&s.command).bind(s.timeout_seconds).update().await?;
+            sql("INSERT INTO project_setup_steps (project_id, position, name, command, timeout_seconds, inputs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?.bind(project_id).bind(position as i64).bind(&s.name).bind(&s.command).bind(s.timeout_seconds).bind(Value::from(s.inputs.clone()).to_string()).update().await?;
         }
         Ok(())
     })
@@ -432,11 +436,13 @@ pub(crate) mod tests {
                 name: "b".into(),
                 command: "x".into(),
                 timeout_seconds: 10,
+                inputs: vec!["composer.lock".into()],
             },
             SetupStep {
                 name: "a".into(),
                 command: "y".into(),
                 timeout_seconds: 20,
+                inputs: Vec::new(),
             },
         ];
         save_setup_steps(p, &steps).await.unwrap();

@@ -65,11 +65,12 @@ picks the slice; only real design choices go to him.
 
 ## Built code: the largest gaps
 
-- `instance.create` is one action that refuses an existing container, so a failed create cannot resume; the seed is taken
-  without `next-` and without the seed manifest.
-- No deploy of a dev default and nothing of the production release flow beyond host preparation.
+- Built: `instance.create` and the dev default's `instance.deploy` are whole actions whose phases skip what already exists,
+  so a resent order continues; the seed goes through `next-<commit>` with a seed manifest. Still missing: the container's
+  NIC ACL and hostname files before the first start, the Phpactor index (slice 4) and the automatic deploy policy
+  (slice 4).
+- Nothing of the production release flow beyond host preparation.
 - The database server is made by the role and listens on `127.0.0.1`, out of reach of Instance containers.
 - No `instance:database:add` or `instance:websocket:add`.
 - No `node.role_converge`; one action per role.
-- The Gateway uses plain NATS request/reply with fixed waits, so a restart fails running work; it must move to JetStream
-  orders, receipts and an agent results journal.
+- Built: JetStream orders, receipts and the agent's results journal; phase progress on `<prefix>.agent.<node>.progress`.

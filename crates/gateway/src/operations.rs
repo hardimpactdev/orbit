@@ -4,6 +4,7 @@
 pub mod attach;
 pub mod converge;
 pub mod instances;
+pub mod progress;
 
 use std::{
     future::Future,
@@ -28,9 +29,9 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
 pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// How long the Gateway waits for an Instance phase: a container copy or image start, a checkout, or the setup steps
-/// (at most 540 s together, as Orbit bounds them).
-pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// How long the Gateway waits for a whole Instance action: a container copy or image start, a checkout, the setup steps
+/// (at most 540 s together, as Orbit bounds them), the Processes and the seed.
+pub const INSTANCE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long the Gateway waits for `instance.transfer_export` and `instance.transfer_import`: the agent gives the Incus
 /// export or import and the object store copy up to an hour each.
 pub const TRANSFER_ACTION_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
@@ -48,9 +49,7 @@ pub fn action_timeout(kind: &str) -> Duration {
             ROLE_ACTION_TIMEOUT
         }
         action::INSTANCE_CREATE
-        | action::INSTANCE_RUN_STEPS
-        | action::INSTANCE_START
-        | action::INSTANCE_SEED
+        | action::INSTANCE_DEPLOY
         | action::INSTANCE_DESTROY
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_TRANSFER_RESTORE => INSTANCE_ACTION_TIMEOUT,
@@ -205,6 +204,11 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Job> {
             op.input["role"].as_str()?.to_owned(),
         )),
         instances::CREATE => Box::pin(instances::create(s, int("instance_id")?)),
+        instances::DEPLOY => Box::pin(instances::deploy(
+            s,
+            int("instance_id")?,
+            op.input["commit"].as_str().map(str::to_owned),
+        )),
         instances::DESTROY => Box::pin(instances::destroy(s, int("instance_id")?)),
         kind::PROCESS_CREATE => Box::pin(processes::create(
             s,
@@ -403,7 +407,7 @@ mod tests {
         assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
         assert_eq!(
-            action_timeout(action::INSTANCE_RUN_STEPS),
+            action_timeout(action::INSTANCE_DEPLOY),
             INSTANCE_ACTION_TIMEOUT
         );
         assert_eq!(
@@ -472,6 +476,7 @@ mod resume_tests {
             (kind::ACTION, json!({"kind": "ping", "params": null})),
             (kind::ROLE_ADD, json!({"role": "database"})),
             (instances::CREATE, json!({"instance_id": 4})),
+            (instances::DEPLOY, json!({"instance_id": 4, "commit": null})),
             (instances::DESTROY, json!({"instance_id": 4})),
             (kind::PROCESS_CREATE, json!({"process": 2, "start": true})),
             (kind::PROCESS_STOP, json!({"process": 2})),

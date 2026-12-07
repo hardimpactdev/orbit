@@ -12,11 +12,12 @@ description: "Add a named setup step to a Project."
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
-- **Execution**: Adds a named setup step to the Project in SQLite and returns HTTP `201 Created`. Changes Project configuration only; makes no node contact and starts no Operation. Steps run during [`instance:create`](/api/instance/create) via `instance.run_steps`.
+- **Execution**: Adds a named setup step to the Project in SQLite and returns HTTP `201 Created`. Changes Project configuration only; makes no node contact and starts no Operation. Steps run during [`instance:create`](/api/instance/create) and [`instance:deploy`](/api/instance/deploy).
 - **Validation**:
   - `name`: required, 1 to 63 lowercase letters, digits, or inner hyphens, unique within the Project.
   - `command`: required shell command run from the checkout root, at most 4096 characters, with no NUL bytes.
   - `timeout_seconds`: optional integer from 1 to 540 (default `240`). A Project allows at most 32 setup steps, and all step timeouts combined cannot exceed 540 seconds.
+  - `inputs`: optional list of at most 32 distinct paths relative to the repository root, such as `composer.lock` or `database/migrations`. A deploy runs the step again only when its command or the Git object ID of one of these paths changed since its last passed run in that workspace. A step without inputs runs on every new commit. A path missing at the commit makes the step run every time. An update replaces the whole list.
   - `before` / `after`: optional name of an existing step to place this step before or after (mutually exclusive). When both are omitted, the step is appended to the end.
   - `rebalance`: optional list of `NAME=SECONDS` entries to adjust other steps' timeouts in the same write so the total stays within 540 seconds.
 

@@ -16,7 +16,7 @@ sequenceDiagram
   G->>D: Load Project and setup steps<br/>projects · setup_steps
   %%> What it does:
   %%> - looks up the Project by `slug` (`404 not_found` if missing)
-  %%> - reads the Project's setup steps in run order (used by `instance.run_steps` during `instance:create`)
+  %%> - reads the Project's setup steps in run order (run by `instance:create` and `instance:deploy`)
   %%> Not included:
   %%> - makes no node contact and starts no Operation
   D-->>G: Ordered setup steps

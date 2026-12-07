@@ -69,7 +69,7 @@ async fn settled_instance(id: &str) -> ApiResult<(Instance, String)> {
             format!("node {} of instance {} is offline", i.node, i.id),
         ));
     }
-    let mut kinds = vec![ops::CREATE, ops::DESTROY];
+    let mut kinds = vec![ops::CREATE, ops::DEPLOY, ops::DESTROY];
     kinds.extend(kind::ALL);
     if idb::busy(i.id, &kinds).await? {
         return Err(ApiError::conflict(

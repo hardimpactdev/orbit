@@ -1421,7 +1421,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.create` Operation that provisions the container, Route, setup steps (`instance.run_steps`), and processes (`instance.start`).",
+        "description": "Starts an `instance.create` Operation that sends one whole `instance.create` action: container, checkout, `.env`, setup steps, Processes, start and, for a default, the seed. A resent action continues from its last finished phase.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1615,11 +1615,11 @@
     "/api/v1/instances/{instance}/deploy": {
       "post": {
         "operationId": "instance-deploy",
-        "summary": "Deploy an Instance",
+        "summary": "Deploy a Project's default",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.deploy` Operation that builds a release, runs deploy steps (`instance.run_steps`), starts processes (`instance.start`), and switches the Route.",
+        "description": "Starts an `instance.deploy` Operation that moves a Project's default development Instance to a new commit of its branch: start, fetch and probe; when already deployed, nothing more. Otherwise check out, run the setup steps whose inputs changed, install and start the Processes, check, and retake the seed through `next-<commit>`. A failed deploy keeps the old seed. Clones of the default are refused while it runs.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceRef"
@@ -1634,8 +1634,8 @@
                 "properties": {
                   "commit": {
                     "type": "string",
-                    "pattern": "^[0-9a-f]{40}$",
-                    "description": "Full 40-character lowercase hex Git SHA to deploy. Omitted deploys the branch head."
+                    "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                    "description": "Full lowercase hex commit on the branch's first-parent chain. Omitted deploys the branch head."
                   }
                 }
               }
@@ -1660,7 +1660,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Another Operation holds this Instance (`operation.target_busy`).",
+            "description": "The Instance is not a Project's default (`instance.deploy_unsupported`), is not active or another Operation holds it (`operation.target_busy`), or its Project holds no repository (`project.repository_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1776,6 +1776,15 @@
                       "type": "string"
                     },
                     "description": "Adjust other step timeouts in the same write as `NAME=SECONDS`."
+                  },
+                  "inputs": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    "description": "Paths relative to the repository root. A deploy runs the step again only when its command or the Git object ID of one of these paths changed; a step without inputs runs on every new commit."
                   }
                 }
               }
@@ -1869,6 +1878,15 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "inputs": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    "description": "Replaces the step's inputs."
                   }
                 }
               }
@@ -5003,7 +5021,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.run_steps`, `instance.start`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
+            "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
             "type": "object",
@@ -5051,6 +5069,33 @@
               "null"
             ],
             "description": "Seconds to wait before polling again while running, or null once finished."
+          },
+          "progress": {
+            "type": "array",
+            "description": "Shown by `operation:show`: the phases of a whole action as the node reported them, in the order they started.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "phase": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "running",
+                    "done",
+                    "skipped",
+                    "failed"
+                  ]
+                },
+                "seconds": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
           }
         }
       },
@@ -5762,7 +5807,8 @@
         "required": [
           "name",
           "command",
-          "timeout_seconds"
+          "timeout_seconds",
+          "inputs"
         ],
         "properties": {
           "name": {
@@ -5778,6 +5824,15 @@
             "minimum": 1,
             "maximum": 540,
             "description": "Maximum execution time in seconds."
+          },
+          "inputs": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "description": "Paths relative to the repository root. A deploy runs the step again only when its command or the Git object ID of one of these paths changed; a step without inputs runs on every new commit."
           }
         }
       },

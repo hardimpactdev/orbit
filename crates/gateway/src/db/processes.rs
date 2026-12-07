@@ -152,6 +152,17 @@ pub async fn set_state(
     Ok(())
 }
 
+/// Replaces the Process's spec, as a deploy does when its Project process changed. Encrypted like on insert.
+pub async fn set_spec(id: i64, spec: &Map<String, Value>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE processes SET spec = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(&encrypt(Value::Object(spec.clone())).await?)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_process(id: i64) -> Result<()> {
     sql("DELETE FROM processes WHERE id = ?1")?
         .bind(id)

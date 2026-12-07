@@ -1,13 +1,11 @@
-//! The Instance actions: one action per phase of the Gateway's `instance.create`, as Orbit's engine sends one order per
-//! machine phase.
+//! The Instance actions.
 //!
-//! - `instance.create`: the container, from the Instance image for the Project's default (its seed) or as a copy of the
-//!   default's seed snapshot for every other Instance; then its branch, fetched into the node's mirror and checked out in
-//!   the workspace, and its `.env`, merged with the values the Gateway rendered.
-//! - `instance.run_steps`: the Project's setup steps in the application folder, as `agent`.
-//! - `instance.start`: FrankenPHP as a unit in the container, and the Instance's Processes (which
-//!   `process.install_instance_definitions` installed), started.
-//! - `instance.seed`: the default's `seed-<commit>` snapshot, taken with its units stopped; older seeds go.
+//! - `instance.create` and `instance.deploy`: whole actions whose phases ([`phases`]) run on the Instance's container
+//!   ([`machine`]). A create makes the container, from the Instance image for the Project's default (its seed) or as a
+//!   copy of the default's seed snapshot for every other Instance; checks out its branch through the node's mirror, writes
+//!   its `.env`, runs the setup steps, installs and starts FrankenPHP and its Processes, and for a default takes the seed.
+//!   A deploy brings a default to its branch's new commit and retakes the seed. A resent order continues where the last
+//!   run stopped.
 //! - `instance.destroy`: the container, the node's mirror of its repository and its sleep state.
 //! - `instance.connection_environment`: an attached database's or websocket app's keys in `.env` and the container's
 //!   path to its server ([`attach`]).
@@ -20,6 +18,8 @@
 mod attach;
 mod env;
 pub(super) mod incus;
+mod machine;
+mod phases;
 pub mod render;
 
 use std::path::Path;
@@ -32,9 +32,9 @@ use super::Context;
 use super::roles::{Settings, instances, runtime::Flavor};
 use incus::{exec, exec_in, push_file};
 use orbit_incus::Session;
-use render::{Names, Web};
 
 pub use attach::connection_environment;
+pub use machine::{create, deploy};
 mod power;
 mod rootfs;
 mod transfer;
@@ -131,28 +131,7 @@ fn git_at(project: &str, name: &str) -> Value {
     json!({"instance": {"project": project, "name": name}, "user": "agent"})
 }
 
-fn seconds(since: Instant) -> f64 {
-    (since.elapsed().as_secs_f64() * 10.0).round() / 10.0
-}
-
 // ---- instance.create ----
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateParams {
-    instance_id: u64,
-    repository_url: String,
-    /// The branch to check out; none means the repository's default branch.
-    #[serde(default)]
-    branch: Option<String>,
-    /// The default's seed to copy; none makes the container from the Instance image.
-    #[serde(default)]
-    source: Option<Source>,
-    /// The application folder, which holds `.env`.
-    application: String,
-    /// The `.env` the Gateway rendered and how it merges into the file already there. Secrets.
-    environment: Environment,
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,87 +146,6 @@ struct Environment {
 struct Source {
     instance_id: u64,
     snapshot: String,
-}
-
-/// Params [`CreateParams`]. Answers `{container, address, branch, commit, from}`.
-pub fn create(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: CreateParams = parse(params)?;
-    if p.branch.as_deref().is_some_and(|b| !valid_branch(b)) {
-        return Err("params.branch is not a branch name".into());
-    }
-    if p.source.as_ref().is_some_and(|s| !valid_seed(&s.snapshot)) {
-        return Err("params.source.snapshot is not seed-<commit>".into());
-    }
-    if !in_workspace(&p.application) {
-        return Err("params.application must be inside the workspace".into());
-    }
-    if p.repository_url.starts_with('-') || p.repository_url.contains(['\n', '\0', ' ']) {
-        return Err("params.repository_url is not a repository URL".into());
-    }
-    let s = &ctx.roles;
-    let project = project(s);
-    let name = container_name(p.instance_id);
-    if incus::exists(&project, &name)? {
-        return Err(format!("container {name} already exists"));
-    }
-    let mut timings = serde_json::Map::new();
-
-    // The branch, in the node's mirror. A copy's branch that the origin lacks starts from the seed's commit.
-    let t = Instant::now();
-    let mirror = mirror(s, p.instance_id);
-    let branch = match &p.branch {
-        Some(b) => b.clone(),
-        None => remote_head(&p.repository_url)?,
-    };
-    let fetched = fetch(&mirror, &p.repository_url, &branch, p.source.is_none())?;
-    timings.insert("fetch".into(), json!(seconds(t)));
-
-    let t = Instant::now();
-    let from = match &p.source {
-        None => create_from_image(s, &project, &name)?,
-        Some(src) => copy_seed(
-            &project,
-            &name,
-            &container_name(src.instance_id),
-            &src.snapshot,
-        )?,
-    };
-    timings.insert("container".into(), json!(seconds(t)));
-
-    let t = Instant::now();
-    let unshift = p.source.as_ref().map(|src| container_name(src.instance_id));
-    start_container(&project, &name, unshift.as_deref())?;
-    let address = address(&project, &name)?;
-    timings.insert("start".into(), json!(seconds(t)));
-
-    let t = Instant::now();
-    let commit = checkout(
-        &project,
-        &name,
-        &mirror,
-        &branch,
-        fetched.as_deref(),
-        p.source.is_none(),
-    )?;
-    let keys = write_env(
-        &project,
-        &name,
-        &p.application,
-        &p.environment,
-        p.source.is_none(),
-    )?;
-    mark_checkout(&ctx.roles, &project, &name, p.instance_id, &commit)?;
-    timings.insert("checkout".into(), json!(seconds(t)));
-
-    Ok(json!({
-        "container": name,
-        "address": address,
-        "branch": branch,
-        "commit": commit,
-        "from": from,
-        "environment": keys,
-        "seconds": timings,
-    }))
 }
 
 /// The branch the origin's `HEAD` names (`git ls-remote --symref`; `orbit-git` reads only named refs).
@@ -325,7 +223,8 @@ fn create_from_image(s: &Settings, project: &str, name: &str) -> Result<&'static
 }
 
 /// Copies the seed snapshot: a clone on a ZFS or btrfs pool, with the seed's own configuration and devices. The copy
-/// gets its own machine id before its first start, which shifts its files back ([`start_container`]).
+/// gets its own machine id before it starts ([`own_machine_id`]), and its first start shifts its files back
+/// ([`start_container`]).
 fn copy_seed(
     project: &str,
     name: &str,
@@ -346,7 +245,12 @@ fn copy_seed(
         json!({"state": "stopped", "profiles": ["default"], "config": settings(),
             "source": {"project": project, "instance": source, "snapshot": snapshot}}),
     )?;
-    // The copy's own machine id, from its Incus UUID, as Orbit's create writes it before the first start.
+    Ok("seed")
+}
+
+/// Writes a stopped copy's own machine id, from its Incus UUID, as Orbit's create writes it before the first start. The
+/// same id each time, so a repeat changes nothing.
+fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
     let copied =
         incus::instance(project, name)?.ok_or_else(|| format!("the copy {name} is missing"))?;
     let id = copied
@@ -363,8 +267,7 @@ fn copy_seed(
         0,
         "0444",
         format!("{id}\n").as_bytes(),
-    )?;
-    Ok("seed")
+    )
 }
 
 /// Starts the container. A copy of `unshift`'s seed first has its files shifted back by the seed's ID map (Orbit's
@@ -581,172 +484,6 @@ fn write_env(
     serde_json::to_value(keys).map_err(|e| e.to_string())
 }
 
-// ---- instance.run_steps ----
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunStepsParams {
-    instance_id: u64,
-    instance_name: String,
-    directory: String,
-    steps: Vec<SetupStep>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetupStep {
-    name: String,
-    /// A bash script. It may hold secrets: it never reaches a log or an error.
-    command: String,
-    timeout_seconds: u64,
-}
-
-/// Runs each setup step in order in the application folder, as `agent`, under `bash -eu` within its timeout. Its standard
-/// output is dropped, as in Orbit; a failing step stops the run with the tail of its standard error.
-pub fn run_steps(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: RunStepsParams = parse(params)?;
-    if !in_workspace(&p.directory) {
-        return Err("params.directory must be inside the workspace".into());
-    }
-    let project = project(&ctx.roles);
-    let name = container_name(p.instance_id);
-    let id = p.instance_id.to_string();
-    let env = [
-        ("ORBIT_INSTANCE_ID", id.as_str()),
-        ("ORBIT_INSTANCE_NAME", p.instance_name.as_str()),
-    ];
-    let mut report = Vec::new();
-    for step in &p.steps {
-        if !(1..=540).contains(&step.timeout_seconds) {
-            return Err(format!("setup step {}: timeout out of range", step.name));
-        }
-        let t = Instant::now();
-        let secs = step.timeout_seconds.to_string();
-        let argv = [
-            "timeout",
-            "--kill-after=10",
-            &secs,
-            "bash",
-            "-eu",
-            "-c",
-            "exec >/dev/null; eval \"$1\"",
-            "bash",
-            &step.command,
-        ];
-        as_agent(
-            &project,
-            &name,
-            &p.directory,
-            step.timeout_seconds + 30,
-            &env,
-            &argv,
-        )
-        .map_err(|e| format!("setup step {} failed: {e}", step.name))?;
-        report.push(json!({"name": step.name, "seconds": seconds(t)}));
-    }
-    Ok(json!({"steps": report}))
-}
-
-// ---- instance.start ----
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartParams {
-    instance_id: u64,
-    /// FrankenPHP's root and application folder; none for a Project that serves no web.
-    #[serde(default)]
-    web: Option<Web>,
-    /// The Instance's Processes, already installed in the container.
-    #[serde(default)]
-    processes: Vec<ProcessRef>,
-}
-
-/// One of the Instance's Processes: its record's id and name make its unit.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProcessRef {
-    process_id: u64,
-    name: String,
-}
-
-/// Installs and (re)starts FrankenPHP, starts each of the Instance's Processes through `process.start`, then waits until
-/// every unit is active and FrankenPHP answers. Answers `{address, units, processes, web_port}`, where `processes` holds
-/// each Process's `{process_id, unit, state}`.
-pub fn start(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: StartParams = parse(params)?;
-    if let Some(w) = &p.web
-        && (!in_workspace(&w.root) || !in_workspace(&w.application))
-    {
-        return Err("params.web paths must be inside the workspace".into());
-    }
-    let s = &ctx.roles;
-    let project = project(s);
-    let name = container_name(p.instance_id);
-    let path = instances::path(s, FLAVOR);
-    let php_bin = instances::php_bin(s, FLAVOR);
-    let n = Names {
-        prefix: &s.prefix,
-        path: &path,
-        php_bin: &php_bin,
-    };
-    let mut units = Vec::new();
-
-    if let Some(web) = &p.web {
-        let proxy = bridge_gateway(s)?;
-        push_file(
-            &project,
-            &name,
-            &n.web_config(),
-            0,
-            0,
-            "0644",
-            render::web_config(web, &proxy).as_bytes(),
-        )?;
-        push_file(
-            &project,
-            &name,
-            &format!("/etc/systemd/system/{}", n.web_unit()),
-            0,
-            0,
-            "0644",
-            render::web_unit(&n, web).as_bytes(),
-        )?;
-        let unit = n.web_unit();
-        exec(&project, &name, 60, &["systemctl", "daemon-reload"])?;
-        exec(
-            &project,
-            &name,
-            60,
-            &["systemctl", "enable", "--quiet", "--", &unit],
-        )?;
-        exec(&project, &name, 120, &["systemctl", "restart", "--", &unit])?;
-        units.push(unit);
-    }
-    let mut processes = Vec::new();
-    for process in &p.processes {
-        let out = super::processes::start_action(
-            ctx,
-            &json!({"instance_id": p.instance_id, "process_id": process.process_id, "name": process.name}),
-        )?;
-        let unit = out["unit"].as_str().unwrap_or_default().to_owned();
-        units.push(unit.clone());
-        processes.push(json!({"process_id": process.process_id, "unit": unit}));
-    }
-    wait_active(&project, &name, &units)?;
-    for process in &mut processes {
-        process["state"] = json!("active");
-    }
-    if p.web.is_some() {
-        wait_port(&project, &name, render::WEB_PORT)?;
-    }
-    Ok(json!({
-        "address": address(&project, &name)?,
-        "units": units,
-        "processes": processes,
-        "web_port": p.web.as_ref().map(|_| render::WEB_PORT),
-    }))
-}
-
 /// The bridge's own address, the one the node's Caddy reaches containers from.
 fn bridge_gateway(s: &Settings) -> Result<String, String> {
     let bridge = instances::bridge(s);
@@ -786,69 +523,6 @@ fn wait_port(project: &str, name: &str, port: u16) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
-}
-
-// ---- instance.seed ----
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedParams {
-    instance_id: u64,
-    snapshot: String,
-}
-
-/// Takes the default's seed with its units stopped, then starts them again and deletes older seeds. Answers `{snapshot}`.
-pub fn seed(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: SeedParams = parse(params)?;
-    if !valid_seed(&p.snapshot) {
-        return Err("params.snapshot is not seed-<commit>".into());
-    }
-    let s = &ctx.roles;
-    let project = project(s);
-    let name = container_name(p.instance_id);
-    let pattern = format!("{}-*.service", s.prefix);
-    let listed = exec(
-        &project,
-        &name,
-        30,
-        &[
-            "systemctl",
-            "list-units",
-            "--plain",
-            "--no-legend",
-            "--state=active",
-            "--",
-            &pattern,
-        ],
-    )?;
-    let units: Vec<&str> = listed
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .collect();
-    let names = incus::instance(&project, &name)?
-        .ok_or_else(|| format!("container {name} not found"))?
-        .snapshots;
-    if !names.contains(&p.snapshot) {
-        if !units.is_empty() {
-            let mut stop = vec!["systemctl", "stop", "--"];
-            stop.extend(&units);
-            exec(&project, &name, 120, &stop)?;
-        }
-        let taken = snapshot(&project, &name, &p.snapshot, "present");
-        if !units.is_empty() {
-            let mut start = vec!["systemctl", "start", "--"];
-            start.extend(&units);
-            exec(&project, &name, 120, &start)?;
-        }
-        taken?;
-    }
-    for old in names
-        .iter()
-        .filter(|n| n.starts_with("seed-") && **n != p.snapshot)
-    {
-        snapshot(&project, &name, old, "absent")?;
-    }
-    Ok(json!({"snapshot": p.snapshot}))
 }
 
 /// One snapshot of the container, `present` or `absent`.

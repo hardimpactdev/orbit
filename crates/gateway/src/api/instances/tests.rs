@@ -332,7 +332,7 @@ async fn setup_steps_are_ordered_named_and_bounded(app: Application) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["data"],
-        json!({"name": "migrate", "command": "php artisan migrate", "timeout_seconds": 240})
+        json!({"name": "migrate", "command": "php artisan migrate", "timeout_seconds": 240, "inputs": []})
     );
     let (status, _) = call(&s, Method::POST, url,
         Some(json!({"name": "composer", "command": "composer install", "timeout_seconds": 200, "before": "migrate"}))).await;
@@ -496,4 +496,67 @@ async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// A deploy is the default's alone, takes an optional full commit, and holds the default: a second deploy and a clone
+/// wait for it (Orbit's `instance.default_seed_in_flight`).
+#[laravel::test(app = crate::app::testing)]
+async fn a_deploy_holds_the_default_and_refuses_clones_meanwhile(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(id, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let url = format!("{I}/{id}/deploy");
+    let (st, body) = call(&s, Method::POST, &url, Some(json!({"commit": "abc"}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // A clone is admitted while no deploy runs.
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feature"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+    let copy = body["data"]["input"]["instance_id"].as_i64().unwrap();
+    // A deploy that is still running holds the default.
+    let running = crate::operations::record(
+        "dev",
+        crate::operations::instances::DEPLOY,
+        json!({"instance_id": id}),
+    )
+    .await
+    .unwrap();
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "other"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.default_seed_in_flight");
+    let (st, body) = call(&s, Method::POST, &url, None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "operation.target_busy");
+    let mut done = running.clone();
+    done.status = db::Status::Failed;
+    db::finish_operation(&done).await.unwrap();
+    // Only the default deploys.
+    let (st, body) = call(&s, Method::POST, &format!("{I}/{copy}/deploy"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.deploy_unsupported");
+    let (st, body) = call(
+        &s,
+        Method::POST,
+        &url,
+        Some(json!({"commit": "0123456789abcdef0123456789abcdef01234567"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["data"]["kind"], "instance.deploy");
+    assert_eq!(
+        body["data"]["input"]["commit"],
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    settle(&s, &body["data"]).await;
 }

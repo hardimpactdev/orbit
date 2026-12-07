@@ -1,14 +1,15 @@
-//! The Instance Operations. The Gateway renders every value and sends one action per machine phase, as Orbit's engine
-//! sends one order per phase:
+//! The Instance Operations. Each sends the agent one whole action, as one JetStream order, and records what it answers:
 //!
-//! - `instance.create`: `instance.create` (the container and its checkout), `instance.run_steps` (the Project's setup
-//!   steps), `process.install_instance_definitions` (one Process record per development Project process, installed
-//!   stopped in the container), `instance.start` (FrankenPHP and the Instance's Processes), the Instance's Route
-//!   (`route.caddy_converge`) and, for the Project's default, `instance.seed`. A failed create withdraws the Route.
+//! - `instance.create`: the Gateway records the Instance's Processes, then sends `instance.create`, whose phases make the
+//!   container, check out the branch, write `.env`, run the setup steps, install and start FrankenPHP and the Processes,
+//!   and for the Project's default take the seed. Then the Instance's Route goes live. A failed create withdraws the
+//!   Route. A resent order (after an agent or Gateway restart) continues from the last finished phase.
+//! - `instance.deploy`: a Project's default moves to its branch's new commit and retakes the seed (`instance.deploy`).
+//!   While it runs, clones of the default are refused. A failed deploy keeps the old seed.
 //! - `instance.destroy`: the Instance's Routes go from the node's Caddy (`route.caddy_converge`), then `instance.destroy`,
 //!   then the records go; its Processes and attachments go with it.
 //!
-//! A failed Operation leaves the Instance `failed`, to destroy and create again.
+//! A failed create or destroy leaves the Instance `failed`, to destroy and create again.
 
 use std::time::Instant;
 
@@ -32,6 +33,7 @@ use crate::{
 };
 
 pub const CREATE: &str = "instance.create";
+pub const DEPLOY: &str = "instance.deploy";
 pub const DESTROY: &str = "instance.destroy";
 
 /// The workspace inside every Instance container.
@@ -262,9 +264,27 @@ async fn withdraw_routes(state: &AppState, id: i64, delete: bool) -> Result<(), 
     res.map(|_| ()).map_err(|e| format!("route: {e}"))
 }
 
+/// Where the Instance's Processes go.
+fn process_target(i: &Instance, p: &Project) -> jobs::InstanceTarget {
+    jobs::InstanceTarget {
+        instance_id: i.id,
+        node: i.node.clone(),
+        project_id: p.id,
+        environment: DEVELOPMENT.into(),
+        application: application(i, p),
+    }
+}
+
+/// FrankenPHP's root and application folder; none for a Project that serves no web.
+fn web(i: &Instance, p: &Project) -> Value {
+    serves_web(p).then(|| web_root(i, p)).flatten().map_or(
+        Value::Null,
+        |root| json!({"root": root, "application": application(i, p)}),
+    )
+}
+
 async fn create_phases(state: &AppState, id: i64) -> JobResult {
     let started = Instant::now();
-    let mut phases = Map::new();
     let (i, p) = load(id).await?;
     require_online(&i.node).await?;
     let mut seed_source = None;
@@ -282,20 +302,30 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
             json!({"instance_id": d.id, "snapshot": snapshot})
         }
     };
-    let app = application(&i, &p);
+    // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
+    let prepared = jobs::prepare_instance_processes(&process_target(&i, &p)).await?;
+    let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
     let params = json!({
         "instance_id": i.id,
+        "instance_name": i.name,
         "repository_url": p.repository_url,
         "branch": i.branch,
         "source": source,
-        "application": app,
+        "application": application(&i, &p),
         "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
+        "steps": steps,
+        "web": web(&i, &p),
+        "processes": jobs::instance_params(&prepared.records),
+        "seed": i.is_default(),
     });
-    let t = Instant::now();
-    let made = send_action(state, &i.node, action::INSTANCE_CREATE, params)
-        .await
-        .map_err(|e| format!("create: {e}"))?;
-    phases.insert("create".into(), json!(secs(t)));
+    let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
+        Ok(made) => made,
+        Err(e) => {
+            jobs::record_installed(&prepared.records, None).await?;
+            return Err(e);
+        }
+    };
+    jobs::record_installed(&prepared.records, Some(&made["started"])).await?;
     let field = |k: &str| {
         made[k]
             .as_str()
@@ -311,74 +341,17 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
     idb::set_container(id, &container, &address, &branch, &commit, Utc::now())
         .await
         .map_err(db_err)?;
-
-    let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
-    if !steps.is_empty() {
-        let t = Instant::now();
-        let params =
-            json!({"instance_id": i.id, "instance_name": i.name, "directory": app, "steps": steps});
-        send_action(state, &i.node, action::INSTANCE_RUN_STEPS, params)
+    if let Some(snapshot) = made["seed"]["snapshot"].as_str() {
+        idb::set_seed(id, snapshot, &commit, Utc::now())
             .await
-            .map_err(|e| format!("run_steps: {e}"))?;
-        phases.insert("run_steps".into(), json!(secs(t)));
+            .map_err(db_err)?;
     }
-
-    // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
-    let t = Instant::now();
-    let target = jobs::InstanceTarget {
-        instance_id: i.id,
-        node: i.node.clone(),
-        project_id: p.id,
-        environment: DEVELOPMENT.into(),
-        application: app.clone(),
-    };
-    let installed = jobs::install_instance_definitions(state, &target).await?;
-    phases.insert("processes".into(), json!(secs(t)));
-    let refs: Vec<Value> = installed
-        .iter()
-        .map(|p| json!({"process_id": p.id, "name": p.name}))
-        .collect();
-
-    let t = Instant::now();
-    let web = (serves_web(&p))
-        .then(|| web_root(&i, &p))
-        .flatten()
-        .map(|root| json!({"root": root, "application": app}));
-    let started_units = send_action(
-        state,
-        &i.node,
-        action::INSTANCE_START,
-        json!({"instance_id": i.id, "web": web, "processes": refs}),
-    )
-    .await
-    .map_err(|e| format!("start: {e}"))?;
-    jobs::record_started(&started_units["processes"]).await?;
-    phases.insert("start".into(), json!(secs(t)));
-
     // The Instance's own Route, reserved at admission, goes live now that FrankenPHP answers.
     let t = Instant::now();
     let route = publish_routes(state, &i).await?;
+    let mut phases = made["phases"].clone();
     if route.is_some() {
-        phases.insert("route".into(), json!(secs(t)));
-    }
-
-    let mut seed = Value::Null;
-    if i.is_default() {
-        let t = Instant::now();
-        let snapshot = format!("seed-{commit}");
-        send_action(
-            state,
-            &i.node,
-            action::INSTANCE_SEED,
-            json!({"instance_id": i.id, "snapshot": snapshot}),
-        )
-        .await
-        .map_err(|e| format!("seed: {e}"))?;
-        idb::set_seed(id, &snapshot, &commit, Utc::now())
-            .await
-            .map_err(db_err)?;
-        phases.insert("seed".into(), json!(secs(t)));
-        seed = json!(snapshot);
+        phases["route"] = json!({"state": "done", "seconds": secs(t)});
     }
     Ok(json!({
         "instance_id": i.id,
@@ -386,13 +359,75 @@ async fn create_phases(state: &AppState, id: i64) -> JobResult {
         "address": address,
         "branch": branch,
         "commit": commit,
-        "from": made["from"],
-        "seed": seed,
-        "units": started_units["units"],
-        "processes": started_units["processes"],
+        "from": made["container_from"],
+        "seed": made["seed"]["snapshot"],
+        "steps": made["steps"],
+        "units": made["units"],
+        "processes": made["started"],
         "route": route,
         "phases": phases,
-        "node_seconds": made["seconds"],
+        "seconds": secs(started),
+    }))
+}
+
+/// instance.deploy: the default's whole `instance.deploy`. On success the seed and the Processes are recorded and the
+/// Processes marked `removing` go; a failure changes no record but the Operation, so clones keep the last seed.
+pub async fn deploy(state: AppState, id: i64, commit: Option<String>) -> JobResult {
+    let started = Instant::now();
+    let (i, p) = load(id).await?;
+    require_online(&i.node).await?;
+    let branch = i
+        .branch
+        .clone()
+        .ok_or("instance.default_missing: the default has no branch yet")?;
+    let prepared = jobs::prepare_instance_processes(&process_target(&i, &p)).await?;
+    let steps = idb::setup_steps(p.id).await.map_err(db_err)?;
+    let params = json!({
+        "instance_id": i.id,
+        "instance_name": i.name,
+        "repository_url": p.repository_url,
+        "branch": branch,
+        "commit": commit,
+        "application": application(&i, &p),
+        "steps": steps,
+        "web": web(&i, &p),
+        "processes": jobs::instance_params(&prepared.records),
+    });
+    let out = send_action(&state, &i.node, action::INSTANCE_DEPLOY, params).await?;
+    let commit = out["commit"]
+        .as_str()
+        .ok_or("deploy: the answer has no commit")?
+        .to_owned();
+    let seed = out["seed"]["snapshot"]
+        .as_str()
+        .or(out["seed"].as_str())
+        .ok_or("deploy: the answer has no seed")?
+        .to_owned();
+    idb::set_seed(id, &seed, &commit, Utc::now())
+        .await
+        .map_err(db_err)?;
+    let deployed = out["deployed"].as_bool() == Some(true);
+    let removed = if deployed {
+        jobs::record_installed(&prepared.records, Some(&out["started"])).await?;
+        jobs::finish_removed(&prepared.removing).await?
+    } else {
+        // Nothing moved: the units stay as they were, so do the records.
+        for p in &prepared.removing {
+            crate::db::processes::set_state(p.id, "active", None, None, Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+        Vec::new()
+    };
+    Ok(json!({
+        "instance_id": i.id,
+        "deployed": deployed,
+        "commit": commit,
+        "seed": seed,
+        "steps": out["steps"],
+        "cleaned": out["cleaned"],
+        "processes_removed": removed,
+        "phases": out["phases"],
         "seconds": secs(started),
     }))
 }

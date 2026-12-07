@@ -195,6 +195,7 @@ async fn serve() -> anyhow::Result<()> {
             node: config.node.clone(),
             journal,
             changed,
+            running: executor::bus::Running::default(),
         },
         ctx,
     ));

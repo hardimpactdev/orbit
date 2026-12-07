@@ -188,6 +188,13 @@ pub fn serve(config: Config) -> ApplicationBuilder {
                 }
                 std::process::exit(1);
             });
+            let progress = (*state).clone();
+            laravel::task::spawn(async move {
+                // Phase reports only add detail; a lost listener loses no Operation.
+                if let Err(err) = operations::progress::run(progress).await {
+                    tracing::error!(%err, "progress listener ended");
+                }
+            });
             tracing::info!(subjects = %state.subject_prefix, "orbit-gateway started");
             Ok(())
         })

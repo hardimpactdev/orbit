@@ -2,7 +2,9 @@
 //! `agent` in the application folder. Rules follow Orbit's `LifecycleStep` and `ProjectLifecycleStepStore`: names are
 //! unique tokens, a step runs for 1 to 540 seconds (240 by default), a list holds at most 32 steps, and its total may
 //! reach 540 seconds, or stay where it was when it was over that already. Commands may hold secrets and show in full
-//! only to callers with the token, as in Orbit.
+//! only to callers with the token, as in Orbit. A step's `inputs` name workspace paths (Orbit's deploy step `inputs`): a
+//! deploy runs the step again only when one of their Git object IDs or its command changed. A step without inputs runs on
+//! every new commit.
 
 use axum::{
     Json,
@@ -22,6 +24,7 @@ pub const DEFAULT_TIMEOUT: i64 = 240;
 pub const MAX_TIMEOUT: i64 = 540;
 pub const MAX_STEPS: usize = 32;
 pub const MAX_COMMAND: usize = 4096;
+pub const MAX_INPUTS: usize = 32;
 
 pub fn routes(route: &mut Router) {
     route.get("/projects/{project}/setup-steps", list);
@@ -43,6 +46,29 @@ fn check_command(c: &str) -> Result<(), ApiError> {
     if c.is_empty() || c.chars().count() > MAX_COMMAND || c.contains('\0') {
         return Err(ApiError::validation(format!(
             "command: must be 1 to {MAX_COMMAND} characters without NUL"
+        )));
+    }
+    Ok(())
+}
+
+/// At most 32 distinct paths relative to the workspace's root, without `.`, `..`, empty parts or control characters.
+fn check_inputs(inputs: &[String]) -> Result<(), ApiError> {
+    let bad = |p: &String| {
+        p.is_empty()
+            || p.len() > 1024
+            || p.starts_with('/')
+            || p.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+            || p.bytes().any(|b| b.is_ascii_control())
+    };
+    if inputs.len() > MAX_INPUTS
+        || inputs.iter().any(bad)
+        || inputs
+            .iter()
+            .enumerate()
+            .any(|(i, p)| inputs[..i].contains(p))
+    {
+        return Err(ApiError::validation(format!(
+            "inputs: at most {MAX_INPUTS} distinct paths relative to the workspace, without . or .. parts"
         )));
     }
     Ok(())
@@ -70,6 +96,8 @@ struct CreateBody {
     name: String,
     command: String,
     timeout_seconds: Option<i64>,
+    #[serde(default)]
+    inputs: Vec<String>,
     before: Option<String>,
     after: Option<String>,
     #[serde(default)]
@@ -81,6 +109,7 @@ struct CreateBody {
 struct UpdateBody {
     command: Option<String>,
     timeout_seconds: Option<i64>,
+    inputs: Option<Vec<String>>,
     before: Option<String>,
     after: Option<String>,
     #[serde(default)]
@@ -186,10 +215,12 @@ async fn create(
         check_command(&b.command)?;
         let timeout = b.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
         check_timeout(timeout)?;
+        check_inputs(&b.inputs)?;
         let step = SetupStep {
             name: b.name.clone(),
             command: b.command,
             timeout_seconds: timeout,
+            inputs: b.inputs,
         };
         let previous = idb::setup_steps(p.id).await?;
         let mut steps = previous.clone();
@@ -216,6 +247,7 @@ async fn update(
         let Json(b) = body?;
         if b.command.is_none()
             && b.timeout_seconds.is_none()
+            && b.inputs.is_none()
             && b.before.is_none()
             && b.after.is_none()
             && b.rebalance.is_empty()
@@ -232,6 +264,9 @@ async fn update(
         if let Some(t) = b.timeout_seconds {
             check_timeout(t)?;
         }
+        if let Some(i) = &b.inputs {
+            check_inputs(i)?;
+        }
         let previous = idb::setup_steps(p.id).await?;
         let mut steps = previous.clone();
         let at = steps
@@ -244,6 +279,9 @@ async fn update(
         }
         if let Some(t) = b.timeout_seconds {
             step.timeout_seconds = t;
+        }
+        if let Some(i) = b.inputs {
+            step.inputs = i;
         }
         if b.before.is_none() && b.after.is_none() {
             steps.insert(at, step.clone());
@@ -287,7 +325,18 @@ mod tests {
             name: name.into(),
             command: "true".into(),
             timeout_seconds: t,
+            inputs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn inputs_are_distinct_workspace_paths() {
+        assert!(check_inputs(&["composer.lock".into(), "apps/web/package.json".into()]).is_ok());
+        for bad in ["/etc/passwd", "../x", "a//b", "a/./b", ""] {
+            assert!(check_inputs(&[bad.into()]).is_err(), "{bad}");
+        }
+        assert!(check_inputs(&["a".into(), "a".into()]).is_err());
+        assert!(check_inputs(&vec!["a".to_owned(); 33]).is_err());
     }
 
     #[test]

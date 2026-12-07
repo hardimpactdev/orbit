@@ -3,19 +3,22 @@
 //! receipt and acknowledges the order only after JetStream stored the receipt. An order that is
 //! never acknowledged comes back after the consumer's acknowledgement wait, and the journal answers
 //! it. While an action runs the agent sends progress acknowledgements, so a long step is never
-//! sent again while it still runs. An order to a node that is down waits in the stream until its
-//! agent pulls it, unless it expired first.
+//! sent again while it still runs. An order that arrives again while the agent still runs it (the
+//! Gateway resent it after a restart) is left for the run in progress, which sends the receipt. An
+//! order to a node that is down waits in the stream until its agent pulls it, unless it expired
+//! first. Each phase of a whole action goes out as progress on `<prefix>.agent.<node>.progress`.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_nats::jetstream::{self, AckKind};
 use chrono::Utc;
 use futures::StreamExt as _;
-use orbit_proto::{ActionRequest, ActionResult, Order, Receipt, action, stream, subject};
+use orbit_proto::{ActionRequest, ActionResult, Order, Progress, Receipt, action, stream, subject};
 use uuid::Uuid;
 
-use super::{Context, agent_install, dispatch, journal::Journal, node_remove};
+use super::{Context, agent_install, dispatch, journal::Journal, node_remove, progress};
 
 /// How often a running action tells JetStream it still works on the order.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
@@ -33,6 +36,27 @@ pub struct Bus {
     pub journal: Journal,
     /// Wakes the observer after each action, so the node's state is read again at once.
     pub changed: Arc<tokio::sync::Notify>,
+    /// The orders running now, by id.
+    pub running: Running,
+}
+
+/// The ids of the orders this agent runs now.
+#[derive(Clone, Debug, Default)]
+pub struct Running(Arc<Mutex<HashSet<String>>>);
+
+impl Running {
+    /// Claims `order` for this run; false when a run of it is still in progress.
+    pub fn claim(&self, order: &str) -> bool {
+        self.0
+            .lock()
+            .expect("running orders")
+            .insert(order.to_owned())
+    }
+
+    /// Releases `order` when its run ended.
+    pub fn release(&self, order: &str) {
+        self.0.lock().expect("running orders").remove(order);
+    }
 }
 
 /// Pulls and runs orders until the connection ends.
@@ -104,10 +128,17 @@ async fn handle(
         tracing::info!(id = %order.id, kind = %order.kind, "expired order refused");
         let refused = ActionResult::failure(Uuid::nil(), "order expired before the node ran it");
         (refused, false, None)
+    } else if !bus.running.claim(&order.id) {
+        // The run in progress sends the receipt; this copy stays unacknowledged, so it comes back to the journal's
+        // answer if that run never ends.
+        tracing::info!(id = %order.id, kind = %order.kind, "order already running");
+        return;
     } else {
         tracing::info!(id = %order.id, kind = %order.kind, "order");
-        let (result, swap) = execute(ctx, &message, &order).await;
-        if let Err(err) = bus.journal.put(&order.id, &result) {
+        let (result, swap) = execute(bus, ctx, &message, &order).await;
+        let stored = bus.journal.put(&order.id, &result);
+        bus.running.release(&order.id);
+        if let Err(err) = stored {
             // Without the journal a resend would run the action again; leave the order unacknowledged.
             tracing::error!(%err, id = %order.id, "journal write failed");
             return;
@@ -151,6 +182,7 @@ async fn start_swap(bus: &Bus, ctx: &Arc<Context>, swap: Option<agent_install::s
 /// Runs the action on a blocking thread and keeps the order alive with progress acknowledgements. Also returns the swap
 /// an agent Tool write prepared on that thread.
 async fn execute(
+    bus: &Bus,
     ctx: &Arc<Context>,
     message: &jetstream::Message,
     order: &Order,
@@ -161,23 +193,48 @@ async fn execute(
         params: order.params.clone(),
     };
     let ctx = Arc::clone(ctx);
-    let mut work =
-        tokio::task::spawn_blocking(move || (dispatch(&ctx, &req), agent_install::take_pending()));
-    let mut progress = tokio::time::interval(PROGRESS_EVERY);
-    progress.tick().await;
+    let (phases_tx, mut phases) = tokio::sync::mpsc::unbounded_channel::<Progress>();
+    let order_id = order.id.clone();
+    let mut work = tokio::task::spawn_blocking(move || {
+        let _scope = progress::scope(
+            &order_id,
+            Box::new(move |p| {
+                let _ = phases_tx.send(p);
+            }),
+        );
+        (dispatch(&ctx, &req), agent_install::take_pending())
+    });
+    let subject = subject::progress(&bus.prefix, &bus.node);
+    let mut alive = tokio::time::interval(PROGRESS_EVERY);
+    alive.tick().await;
     loop {
         tokio::select! {
             done = &mut work => {
+                // Phases reported just before the end still go out, in order.
+                while let Ok(p) = phases.try_recv() {
+                    publish_progress(bus, &subject, &p).await;
+                }
                 return done.unwrap_or_else(|err| {
                     (ActionResult::failure(Uuid::nil(), format!("action panicked: {err}")), None)
                 });
             }
-            _ = progress.tick() => {
+            Some(p) = phases.recv() => publish_progress(bus, &subject, &p).await,
+            _ = alive.tick() => {
                 if let Err(err) = message.ack_with(AckKind::Progress).await {
                     tracing::warn!(%err, id = %order.id, "progress ack failed");
                 }
             }
         }
+    }
+}
+
+/// Sends one phase report. Plain NATS: a lost report changes nothing, the receipt names every phase.
+async fn publish_progress(bus: &Bus, subject: &str, p: &Progress) {
+    tracing::info!(order = %p.order, phase = %p.phase, state = %p.state, seconds = ?p.seconds, "phase");
+    if let Ok(body) = serde_json::to_vec(p)
+        && let Err(err) = bus.client.publish(subject.to_owned(), body.into()).await
+    {
+        tracing::debug!(%err, order = %p.order, "progress not sent");
     }
 }
 
@@ -204,5 +261,23 @@ async fn publish_receipt(
     match published {
         Ok(ack) => ack.await.is_ok(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_order_runs_once_at_a_time() {
+        let running = Running::default();
+        assert!(running.claim("op.0"));
+        assert!(
+            !running.claim("op.0"),
+            "a resent order waits for the run in progress"
+        );
+        assert!(running.claim("op.1"));
+        running.release("op.0");
+        assert!(running.claim("op.0"));
     }
 }

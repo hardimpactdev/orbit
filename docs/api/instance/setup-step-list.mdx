@@ -13,7 +13,7 @@ description: "List a Project's setup steps in run order."
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Execution**: Reads the Project's ordered list of setup steps from SQLite. Makes no node contact and starts no Operation.
-- **Lifecycle**: Setup steps execute in order during [`instance:create`](/api/instance/create) via the `instance.run_steps` Operation.
+- **Lifecycle**: Setup steps execute in order during [`instance:create`](/api/instance/create) via the `instance:create` and `instance:deploy` Operation.
 
 ## Flow
 

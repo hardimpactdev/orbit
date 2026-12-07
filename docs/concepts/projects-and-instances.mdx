@@ -72,7 +72,7 @@ On an `app-dev` node, the first Instance created for a Project becomes its **see
 
 A Project stores an ordered list of named **setup steps** that prepare a checkout before the Instance starts serving—such as installing packages, compiling assets, or initializing application state.
 
-Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order during `instance.run_steps` when preparing a Project's seed container.
+Storing setup steps as named records on the Project keeps every Instance of that repository consistent and ensures failures name the exact step that stopped. Setup steps run in order when an Instance is created and when the Project's default is deployed. A step may name `inputs`, paths such as `composer.lock`: a deploy then runs it again only when those files or its command changed. A step without inputs runs on every new commit.
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -83,14 +83,14 @@ Storing setup steps as named records on the Project keeps every Instance of that
 
 ## Deploys
 
-Production Instances on `app-prod` nodes update through [`instance:deploy`](/api/instance/deploy), which starts an `instance.deploy` Operation:
+A Project's default development Instance updates through [`instance:deploy`](/api/instance/deploy), which starts an `instance.deploy` Operation:
 
-1. Fetches the target commit and builds the release in an isolated release container.
-2. Runs release preparation tasks (such as dependency checks and database schema updates).
-3. Starts the Instance's production [Processes](/concepts/processes).
-4. Points the Instance's [Route](/concepts/routes) at the new release.
+1. Fetches the branch and stops early when the default is already at the commit and its seed holds it.
+2. Checks out the commit, refusing a workspace with tracked changes or one that has diverged from the branch.
+3. Runs the setup steps whose inputs changed, and installs and starts the Processes.
+4. Retakes the seed, so new copies start from the new code. Existing copies keep running what they have.
 
-Keeping builds and preparation inside the release container means traffic moves over only once the new release is ready.
+A failed deploy keeps the previous seed. While a deploy runs, creating a copy of the default is refused. Production deploys in release containers are not built yet.
 
 ## Attached databases and websocket apps
 

@@ -16,6 +16,7 @@ mod node_remove;
 mod ping;
 mod process;
 pub mod processes;
+pub mod progress;
 pub(crate) mod role;
 pub mod roles;
 mod route;
@@ -85,9 +86,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::WEBSOCKET_APP_ROTATE => websocket::app_rotate(ctx, &req.params),
         action::WEBSOCKET_RUNTIME_READ => websocket::runtime_read(ctx, &req.params),
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
-        action::INSTANCE_RUN_STEPS => instance::run_steps(ctx, &req.params),
-        action::INSTANCE_START => instance::start(ctx, &req.params),
-        action::INSTANCE_SEED => instance::seed(ctx, &req.params),
+        action::INSTANCE_DEPLOY => instance::deploy(ctx, &req.params),
         action::INSTANCE_DESTROY => instance::destroy(ctx, &req.params),
         action::INSTANCE_SLEEP => instance::sleep(ctx, &req.params),
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params),

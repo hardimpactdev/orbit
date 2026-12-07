@@ -99,17 +99,15 @@ pub mod action {
     /// Params `{"snapshot", "check": {"app_id", "key", "secret", "present"}}`. Publishes the
     /// websocket registry to Reverb and checks that Reverb serves (or dropped) the app.
     pub const WEBSOCKET_REGISTRY_APPLY: &str = "websocket.registry_apply";
-    /// Params `{"instance_id", "repository_url", "branch", "source", "application", "environment"}`. Makes the
-    /// Instance's container (from the Instance image, or a copy of its default's seed `source`), checks out its branch
-    /// and writes its `.env`.
+    /// One whole action: the Instance's container (from the Instance image, or a copy of its default's seed `source`),
+    /// its branch checked out, its `.env`, the Project's setup steps, its Process units, FrankenPHP and the Processes
+    /// started, and for a default its seed `seed-<commit>`. Each phase skips what is already there, so a resent order
+    /// continues where an earlier run stopped. Progress names each phase; the answer holds every phase's seconds.
     pub const INSTANCE_CREATE: &str = "instance.create";
-    /// Params `{"instance_id", "instance_name", "directory", "steps"}`. Runs the Project's setup steps in the container.
-    pub const INSTANCE_RUN_STEPS: &str = "instance.run_steps";
-    /// Params `{"instance_id", "web", "processes": [{"process_id", "name"}]}`. Installs and starts FrankenPHP and starts
-    /// the Instance's Processes, which `process.install_instance_definitions` installed.
-    pub const INSTANCE_START: &str = "instance.start";
-    /// Params `{"instance_id", "snapshot"}`. Takes the seed snapshot of a Project's default Instance.
-    pub const INSTANCE_SEED: &str = "instance.seed";
+    /// One whole action on a Project's default: start, fetch and probe; nothing more when the workspace is at the
+    /// commit and the seed holds it; else check out, run the setup steps whose inputs changed, converge the Processes,
+    /// check, and retake the seed through `next-<commit>`. A failure keeps the old seed.
+    pub const INSTANCE_DEPLOY: &str = "instance.deploy";
     /// Params `{"instance_id"}`. Deletes the Instance's container and the node's mirror of its repository.
     pub const INSTANCE_DESTROY: &str = "instance.destroy";
     /// Params `{"process_id", "name", "command", "start", ...}`. Renders, verifies and installs
@@ -279,6 +277,26 @@ pub mod subject {
         format!("{prefix}.agent.*.websocket_runtime")
     }
 
+    /// `<prefix>.agent.<node>.progress`: one [`super::Progress`] per phase of a running whole action. Plain NATS, not
+    /// stored: the receipt carries every phase again.
+    pub fn progress(prefix: &str, node: &str) -> String {
+        format!("{prefix}.agent.{node}.progress")
+    }
+
+    /// Wildcard that matches every node's progress.
+    pub fn progress_all(prefix: &str) -> String {
+        format!("{prefix}.agent.*.progress")
+    }
+
+    /// The node a progress subject names, or None when the subject is not a progress subject.
+    pub fn progress_node<'a>(prefix: &str, subject: &'a str) -> Option<&'a str> {
+        subject
+            .strip_prefix(prefix)?
+            .strip_prefix(".agent.")?
+            .strip_suffix(".progress")
+            .filter(|node| super::is_subject_token(node))
+    }
+
     /// `<prefix>.logs.<node>.<stream>`: the `log.lines` and `log.ended` events of one live log stream.
     pub fn log_stream(prefix: &str, node: &str, stream: &str) -> String {
         format!("{prefix}.logs.{node}.{stream}")
@@ -334,6 +352,19 @@ pub struct Order {
 pub struct Receipt {
     pub order: String,
     pub result: ActionResult,
+}
+
+/// One phase of a running whole action: `running` when it starts, then `done`, `skipped` (its result was already there)
+/// or `failed`, with its seconds. Values never hold secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub order: String,
+    pub phase: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Whether `id` can be an order id: letters, digits, `-` and `.`, at most 100. It names a journal file.

@@ -2,7 +2,8 @@
 //!
 //! As in Orbit, a Project's first Instance is its `default` (the name `default`, or the Project's default branch name):
 //! its container comes from the Instance image and becomes the Project's seed. Every other Instance is a copy of the
-//! default's seed on the default's node. Creates and destroys run as Operations (202).
+//! default's seed on the default's node. Creates, deploys and destroys run as Operations (202). A deploy moves the
+//! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
 mod attachments;
 mod setup_steps;
@@ -41,6 +42,7 @@ pub fn routes(route: &mut Router) {
     route.post("/instances", create);
     route.get("/instances/{instance}", show);
     route.delete("/instances/{instance}", destroy);
+    route.post("/instances/{instance}/deploy", deploy);
     setup_steps::routes(route);
     attachments::routes(route);
 }
@@ -306,6 +308,13 @@ async fn create(
                     "the default Instance has no seed yet; wait for its create to finish",
                 ));
             }
+            // Orbit's refusal: the seed is being retaken, so the snapshot this copy would take may go.
+            if idb::busy(d.id, &[ops::DEPLOY]).await? {
+                return Err(ApiError::conflict(
+                    "instance.default_seed_in_flight",
+                    "The Project's default is retaking its seed in a deployment; create the clone when that deployment ends.",
+                ));
+            }
             if d.node != node.name {
                 return Err(ApiError::conflict(
                     "instance.default_elsewhere",
@@ -454,7 +463,7 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
             || i.status == status::DESTROYING
             || idb::busy(
                 i.id,
-                &[ops::CREATE, ops::DESTROY]
+                &[ops::CREATE, ops::DEPLOY, ops::DESTROY]
                     .into_iter()
                     .chain(attach::kind::ALL)
                     .collect::<Vec<_>>(),
@@ -484,6 +493,76 @@ async fn destroy(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<R
         json!({"instance_id": id}),
         move |s| ops::destroy(s, id),
     )
+    .await?;
+    Ok(accepted(op))
+}
+
+// ---- deploy ----
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeployBody {
+    commit: Option<Value>,
+}
+
+/// A full commit id: 40 (or 64) lowercase hex digits.
+fn valid_commit(c: &str) -> bool {
+    matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Starts instance.deploy of a Project's default, at `commit` or its branch's head. Manual only: Orbit's automatic
+/// policy comes later. Refuses another Instance, a default that is not active, and one another Operation holds.
+async fn deploy(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let b: DeployBody = if body.iter().all(u8::is_ascii_whitespace) {
+        DeployBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::validation(format!("invalid JSON body: {e}")))?
+    };
+    let commit = match &b.commit {
+        None | Some(Value::Null) => None,
+        Some(Value::String(c)) if valid_commit(c) => Some(c.clone()),
+        Some(_) => {
+            return Err(ApiError::validation(
+                "commit: must be a full lowercase hex commit id",
+            ));
+        }
+    };
+    let i = crate::api::transaction(async || {
+        let i = find(&id).await?;
+        if !i.is_default() {
+            return Err(ApiError::conflict(
+                "instance.deploy_unsupported",
+                "only a Project's default deploys; other Instances copy its seed",
+            ));
+        }
+        let mut kinds = vec![ops::CREATE, ops::DEPLOY, ops::DESTROY];
+        kinds.extend(attach::kind::ALL);
+        if i.status != status::ACTIVE || idb::busy(i.id, &kinds).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                format!("instance {} is {} or busy", i.id, i.status),
+            ));
+        }
+        let p = project_of(&i).await?;
+        if p.repository_url.is_none() {
+            return Err(ApiError::conflict(
+                "project.repository_required",
+                format!("project {} holds no repository", p.slug),
+            ));
+        }
+        Ok(i)
+    })
+    .await?;
+    let id = i.id;
+    let input = json!({"instance_id": id, "commit": commit});
+    let op = operations::start(&state, &i.node, ops::DEPLOY, input, move |s| {
+        ops::deploy(s, id, commit)
+    })
     .await?;
     Ok(accepted(op))
 }

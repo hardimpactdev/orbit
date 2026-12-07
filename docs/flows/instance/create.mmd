@@ -29,47 +29,27 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record and poll hint
-    G->>N: Request instance.create<br/>orbit.agent.{node}.action
-    %%> What it does:
-    %%> - confirms the target node is online and dispatches `instance.create` over NATS
-    N->>A: Deliver instance.create
-    Note over A: Fetch, create container, write .env<br/>stock image or seed copy · branch
-    %%> What it does:
-    %%> - fetches the requested branch (or Project default branch) into the node's mirror
-    %%> - creates the container from the stock image for the `default` Instance, or copies the `default` seed snapshot for copies
-    %%> - starts the container, checks out the branch, and writes `.env` in the application folder
-    A-->>N: ActionResult<br/>container · address · branch · commit
-    N-->>G: Deliver ActionResult
-    G->>D: Save container and address<br/>container · address · commit
-    opt Project has setup steps
-      G->>N: Request instance.run_steps<br/>ordered steps · timeouts
-      %%> What it does:
-      %%> - dispatches the Project's ordered setup steps (see `instance.run_steps` below)
-      N->>A: Deliver instance.run_steps
-      A-->>N: ActionResult<br/>step timings
-      N-->>G: Deliver ActionResult
-    end
     G->>D: Record the Instance's Processes<br/>one per development Project process
-    G->>N: Request process.install_instance_definitions<br/>Process specs · stopped
+    G->>N: Order instance.create<br/>one whole action · JetStream
     %%> What it does:
-    %%> - installs every Process unit in the container stopped and removes other Process units, such as a copy's seed units (see `process.install_instance_definitions`)
-    N->>A: Deliver process.install_instance_definitions
-    A-->>N: ActionResult<br/>installed · removed
-    N-->>G: Deliver ActionResult
-    G->>N: Request instance.start<br/>web server · Process ids
+    %%> - confirms the target node is online and publishes one `instance.create` order with the Project's setup steps, the Process specs and, for the default, the seed request
+    N->>A: Deliver instance.create
+    Note over A: Run the phases<br/>container · checkout · .env · steps · processes · start · seed
     %%> What it does:
-    %%> - dispatches `instance.start` to configure the web server and start the Instance's Processes (see `instance.start` below); each Process's desired state becomes `running`
-    N->>A: Deliver instance.start
-    A-->>N: ActionResult<br/>active units · address
-    N-->>G: Deliver ActionResult
-    opt default Instance
-      G->>N: Request instance.seed<br/>snapshot seed-{commit}
-      %%> What it does:
-      %%> - stops active units briefly, captures the `seed-{commit}` snapshot for fast copies, starts the units again, and prunes older seeds
-      N->>A: Deliver instance.seed
-      A-->>N: ActionResult<br/>snapshot
-      N-->>G: Deliver ActionResult
-      G->>D: Save seed snapshot<br/>seed_snapshot · seed_commit
+    %%> - container: creates it from the stock image for the `default` Instance, or copies the `default` seed snapshot, then starts it
+    %%> - checkout: fetches the branch into the node's mirror, checks it out in `/srv/workspace` and marks the checkout with the Instance and commit
+    %%> - environment: merges the rendered `.env` into the application folder
+    %%> - steps: runs each setup step whose record in `.git/orbit-deploy-steps` does not match, and records it when it passes
+    %%> - processes and start: installs the Process units, removes other Process units (a copy's seed units), then starts the web server and the Processes and waits until they are active
+    %%> - seed (default only): stops the units, writes the seed manifest, snapshots `next-{commit}`, renames it to `seed-{commit}`, starts the units and deletes older seeds
+    %%> - each phase whose result already exists is skipped, so a resent order after a node or Gateway restart continues where the last run stopped
+    A--)N: Progress per phase<br/>running · done · skipped · failed
+    N--)G: Store phase progress
+    A-->>N: Receipt<br/>container · commit · seed · phase seconds
+    N-->>G: Deliver receipt
+    G->>D: Save container, Processes and seed<br/>commit · seed_snapshot · seed_commit
+    opt Instance has a domain
+      G->>N: Publish the Route<br/>route.caddy_converge
     end
     alt all phases pass
       G->>D: Mark active and succeed<br/>status: active · Operation succeeded

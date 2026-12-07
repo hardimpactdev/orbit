@@ -11,54 +11,47 @@ sequenceDiagram
   participant D as Database<br/>Gateway database
   participant N as NATS<br/>message bus
   participant A as Node agent<br/>orbit-agent
-  C->>G: Deploy an Instance<br/>POST /api/v1/instances/{instance}/deploy
+  C->>G: Deploy a Project's default<br/>POST /api/v1/instances/{instance}/deploy
   %%> Request:
-  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and optional 40-character lowercase hex `commit`
-  %%> - when `commit` is omitted, deploys the head of the Instance's branch
-  Note over G: Authenticate and check guards<br/>bearer token · commit · busy
+  %%> - `POST /api/v1/instances/{instance}/deploy` with a bearer token and an optional full lowercase hex `commit`
+  %%> - when `commit` is omitted, deploys the head of the default's branch
+  Note over G: Authenticate and check guards<br/>bearer token · commit · default · busy
   %%> Checks:
   %%> - verifies the bearer token (`401 unauthorized`) and validates `commit` (`422 validation_failed`)
-  %%> - confirms the Instance exists (`404 not_found`) and no other Operation holds it (`409 operation.target_busy`)
+  %%> - confirms the Instance exists (`404 not_found`) and is a Project's default (`409 instance.deploy_unsupported`)
+  %%> - confirms the default is active and no other Operation holds it (`409 operation.target_busy`)
   alt allowed
-    G->>D: Record Operation<br/>instance.deploy · status: running
+    G->>D: Record Operation and Processes<br/>instance.deploy · removed Processes: removing
     %%> What it does:
-    %%> - records an `instance.deploy` Operation as `running` in the Gateway database
-    D-->>G: Operation ID
+    %%> - records an `instance.deploy` Operation as `running`; while it runs, a clone of the default is refused with `409 instance.default_seed_in_flight`
+    %%> - records the current development Processes and marks those whose Project process no longer matches `removing`
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
-    %%> Returns:
-    %%> - HTTP `202 Accepted` with the Operation record and poll hint
-    G->>N: Send deploy actions<br/>orbit.agent.{node}.action
+    G->>N: Order instance.deploy<br/>one whole action · JetStream
+    N->>A: Deliver instance.deploy
+    Note over A: Start, fetch, probe<br/>container running · mirror · workspace
     %%> What it does:
-    %%> - dispatches release build, step execution, process startup, and Route switch actions over NATS to `orbit-agent`
-    N->>A: Deliver deploy actions
-    Note over A: Build release and run steps<br/>release container · instance.run_steps
-    %%> What it does:
-    %%> - builds the requested commit (or branch head) in a release container on the node
-    %%> - runs the configured deployment steps inside the release container (`instance.run_steps`)
-    Note over A: Start processes and switch Route<br/>instance.start · web proxy converge
-    %%> What it does:
-    %%> - starts the Instance's Processes (`instance.start`), checks readiness, switches the Route to the new release via web proxy converge, and drains and stops the previous live release
-    alt deploy succeeds
-      A-->>N: ActionResult ok<br/>live commit · previous commit
-      N-->>G: Deliver ActionResult
-      G->>D: Save release and finish<br/>Operation succeeded
-      %%> Result:
-      %%> - records the active release in the Gateway database and marks `instance.deploy` as `succeeded`
-    else deploy fails or times out
-      A--xN: ActionResult error or timeout
-      N--xG: Deliver failure
-      G->>D: Record failure<br/>Operation failed
-      %%> Result:
-      %%> - marks `instance.deploy` as `failed` with the error message
-    end
-    loop until finished
-      C->>G: GET /api/v1/operations/{id}
+    %%> - starts a stopped container and fetches the branch into the node's mirror; a `commit` off the branch's first-parent chain fails with `deployment.commit_not_on_branch`
+    %%> - refuses tracked changes (`deployment.checkout_dirty`), a workspace off the branch or with commits the branch lacks (`deployment.branch_diverged`) and a commit older than the workspace (`deployment.commit_behind_checkout`)
+    alt workspace at the commit and the seed holds it
+      A-->>N: Receipt<br/>deployed: false · seed
+    else default is behind
+      Note over A: Check out, steps, Processes<br/>bundle · clean · changed steps only
       %%> What it does:
-      %%> - polls `operation:show` while `running`
-      G-->>C: 200 OK<br/>running · succeeded · failed
+      %%> - brings only the missing commits in as a bundle, checks out the commit, removes untracked files Git does not ignore (`.env` stays) and repacks for at most 30 s
+      %%> - runs each setup step only when its command or the Git object IDs of its `inputs` changed (a step without inputs runs on every new commit)
+      %%> - installs new and changed Process units, removes removed ones, starts the web server and the Processes, and checks the branch and the units
+      Note over A: Retake the seed<br/>next-{commit} · rename · older seeds go
+      %%> What it does:
+      %%> - stops the units, writes the seed manifest, snapshots `next-{commit}`, deletes the old `seed-{commit}` if any, renames the new one and starts the units
+      %%> - a failed take deletes only `next-{commit}`, so clones keep the last seed
+      A-->>N: Receipt<br/>commit · seed · step outcomes · phase seconds
+    end
+    N-->>G: Deliver receipt
+    G->>D: Save seed and Processes<br/>seed_snapshot · seed_commit · removing Processes deleted
+    loop every 2 s until finished
+      C->>G: GET /api/v1/operations/{id}
+      G-->>C: 200 OK<br/>status · progress · result
     end
   else refused
     G--xC: Error reply<br/>401 · 404 · 409 · 422
-    %%> Errors:
-    %%> - `401 unauthorized`, `404 not_found`, `409 operation.target_busy`, or `422 validation_failed`
   end

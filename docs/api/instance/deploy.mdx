@@ -5,20 +5,24 @@ openapi: "/openapi.json POST /api/v1/instances/{instance}/deploy"
 description: "Deploy a commit to an Instance."
 ---
 
-<Note>
-  This endpoint is being built.
-</Note>
+Deploys a Project's `default` development Instance: it moves the default to a new commit of its branch and retakes the seed, so new copies start from the new code. Existing copies do not change. Deploys run when you call this endpoint; there is no automatic deploy yet.
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" https://gateway.example/api/v1/instances/12/deploy
+```
 
 ## Behavior
 
 - **Authentication**: Requires a bearer token in the `Authorization` header.
 - **Request body** (optional):
-  - `commit`: full 40-character lowercase hex Git SHA to deploy. When omitted, deploys the head of the Instance's branch.
+  - `commit`: full lowercase hex Git commit to deploy. It must be on the first-parent chain of the default's branch. When omitted, deploys the head of the branch.
 - **Execution**:
-  1. Validates `commit` if provided and checks that the Instance exists and is not busy with another Operation.
-  2. Starts an `instance.deploy` Operation and returns HTTP `202 Accepted`.
-  3. On the target node, `orbit-agent` builds the release in a release container, runs the configured steps (`instance.run_steps`), starts the Instance's processes (`instance.start`), and switches the Route to the new release.
-- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+  1. Checks that the Instance is a Project's `default`, is `active`, and that no other Operation holds it.
+  2. Starts an `instance.deploy` Operation and returns HTTP `202 Accepted`. While it runs, creating a copy of the default is refused with `instance.default_seed_in_flight`.
+  3. On the node, `orbit-agent` starts the container if it is stopped, fetches the branch, and reads the workspace. When the workspace is already at the commit and the seed holds it, the deploy ends here with `deployed: false`.
+  4. Otherwise it checks out the commit, removes untracked files that Git does not ignore (`.env` stays), runs the [setup steps](/concepts/projects-and-instances#instance-setup-steps) whose `inputs` or command changed, installs and starts the Processes, checks the branch and the units, and retakes the seed as `seed-<commit>`.
+- **Seed safety**: the new seed is taken as `next-<commit>` and renamed only when it is whole. A failed deploy keeps the old seed, so copies keep starting from the last deployed commit. A deploy that the node or Gateway interrupted continues from its last finished phase.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) until `status` is `succeeded` or `failed`. `progress` lists each phase (`start`, `fetch`, `probe`, `checkout`, `steps`, `processes`, `start_units`, `check`, `seed`). The result names the commit, the seed, each step's outcome (`done` or `skipped`) and the Processes removed.
 
 ## Flow
 
@@ -30,6 +34,10 @@ description: "Deploy a commit to an Instance."
 | --- | --- | --- |
 | `401` | `unauthorized` | Missing or invalid bearer token. |
 | `404` | `not_found` | No Instance matches this identifier. |
-| `409` | `operation.target_busy` | Another Operation already holds this Instance. |
-| `422` | `validation_failed` | `commit` is not a 40-character lowercase hex SHA or the JSON body is invalid. |
+| `409` | `instance.deploy_unsupported` | The Instance is not a Project's `default`. |
+| `409` | `operation.target_busy` | The default is not `active`, or another Operation already holds it. |
+| `409` | `project.repository_required` | The Project holds no repository. |
+| `422` | `validation_failed` | `commit` is not a full lowercase hex commit or the JSON body is invalid. |
+
+A deploy that fails on the node reports one of these codes in the Operation's `error`: `deployment.checkout_dirty` (tracked changes in the workspace), `deployment.branch_diverged`, `deployment.commit_not_on_branch`, `deployment.commit_behind_checkout`, `deployment.branch_changed`, `deployment.processes_inactive`, `instance.container_fetch_failed` or `instance.container_seed_failed`.
 | `500` | `internal` | Internal database error. |
