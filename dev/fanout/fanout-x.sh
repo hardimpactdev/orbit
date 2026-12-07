@@ -31,6 +31,9 @@ Options:
   --dry-run          print the command, run nothing
 EOF
 }
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
 die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
@@ -50,7 +53,7 @@ done
 [ -n "$CLONE" ] || { usage >&2; exit 2; }
 [ $# -gt 0 ] || die "missing the command after --"
 [[ "$CLONE" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "bad clone name '$CLONE'"
-[[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad host '$HOST'"
+fanout_lan "$HOST" >/dev/null
 
 q() { local out; out=$(printf '%q ' "$@"); printf '%s' "${out% }"; }
 # shellcheck disable=SC2016 # expanded by the clone's bash
@@ -59,8 +62,8 @@ if [ "$ROOT" = 1 ]; then
 else
   argv=(incus exec --project "$PROJECT" "$CLONE" -- runuser -u agent -- bash -lc 'cd "$1" || exit 1; shift; exec "$@"' fanout "$CWD" "$@")
 fi
-if [ "$HOST" != "$(hostname -s 2>/dev/null || hostname)" ]; then
-  argv=(ssh -o BatchMode=yes "$HOST" "$(q bash -c "$(q "${argv[@]}")")")
+if ! fanout_is_here "$HOST"; then
+  argv=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$(fanout_lan_route "$HOST")" "$(q bash -c "$(q "${argv[@]}")")")
 fi
 if [ "$DRY_RUN" = 1 ]; then q "${argv[@]}"; echo; exit 0; fi
 exec "${argv[@]}"

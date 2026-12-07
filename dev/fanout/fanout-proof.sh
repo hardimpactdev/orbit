@@ -56,8 +56,10 @@ CLONE=${ARGS[0]} LABEL=${ARGS[1]}
 [[ "$CLONE" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "bad clone name '$CLONE'"
 [[ "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]] || die "bad label '$LABEL'"
 
-local_host=$(hostname -s 2>/dev/null || hostname)
-on_host() { if [ "$HOST" = "$local_host" ]; then bash -c "$1"; else ssh -o BatchMode=yes -o ServerAliveInterval=30 "$HOST" "bash -c $(printf '%q' "$1")"; fi; }
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
+local_host=$(fanout_self)
+on_host() { if [ "$HOST" = "$local_host" ]; then bash -c "$1"; else fanout_ssh "$HOST" "bash -c $(printf '%q' "$1")"; fi; }
 fanout_on_host() { on_host "cd ~/omega-fanout && FANOUT_HOST=$HOST bash -c $(printf '%q' ". ./fanout-common.sh && $1")"; }
 
 # 1. The guard.
@@ -84,7 +86,7 @@ x=("$HERE/fanout-x.sh" --host "$HOST" --project "$PROJECT" "$CLONE" -- "$@")
 if [ "$1" = cargo ]; then
   # shellcheck disable=SC2016,SC2088 # the tilde expands on the host
   inner="~/omega-fanout/fanout-slot-run.sh "$(printf '%q ' "proof $CLONE $LABEL" -- incus exec --project "$PROJECT" "$CLONE" -- runuser -u agent -- bash -lc 'cd /srv/workspace && exec "$@"' fanout "$@")
-  x=(ssh -o BatchMode=yes "$HOST" "bash -c $(printf '%q' "$inner")")
+  x=(ssh -o BatchMode=yes "$(fanout_lan_route "$HOST")" "bash -c $(printf '%q' "$inner")")
   [ "$HOST" != "$local_host" ] || x=(bash -c "$inner")
 fi
 say "proof $LABEL in $HOST:$CLONE at ${head:0:12}, runtime $runtime: $*"

@@ -266,7 +266,7 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
   fi
   say "ready: $name at $address from $snap in $((SECONDS - t0))s (boot ${boot}s${REF:+; $REF ${WS_NEW:0:12}})"
   echo "ready $name $address $((SECONDS - t0))s"
-  say "shell: ssh $FANOUT_HOST incus exec --project $PROJECT $name -- su - agent"
+  say "shell: ssh $(fanout_lan "$FANOUT_HOST") incus exec --project $PROJECT $name -- su - agent"
 }
 
 running_clone() {
@@ -409,7 +409,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
-command -v incus >/dev/null || die "incus not found (run it on the host: ssh <host> ~/omega-fanout/$PROG ...)"
+command -v incus >/dev/null || die "incus not found (run it on the host: ssh <LAN address> ~/omega-fanout/$PROG ...)"
 command -v python3 >/dev/null || die "python3 not found"
 [ "$DRY_RUN" = 1 ] && say "dry run: no changes"
 if [ -n "$REF" ]; then

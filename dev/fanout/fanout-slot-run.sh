@@ -12,7 +12,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 label=$1; shift 2
 # shellcheck source=dev/fanout/fanout-slots.sh
 . "$HERE/fanout-slots.sh"
-host=$(hostname -s 2>/dev/null || hostname)
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
+host=$(fanout_self)
+[ -n "$host" ] || { echo "$(basename "$0"): this machine is not a fan-out host (beast, shark, sabre)" >&2; exit 2; }
 mig_guard_or_refuse "$host"
 mig_slot_acquire "$label"
 trap mig_slot_release EXIT

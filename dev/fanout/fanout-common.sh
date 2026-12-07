@@ -16,14 +16,72 @@ set -euo pipefail
 
 FANOUT_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROG=${PROG:-$(basename "$0")}
+
+# ---- the hosts: one table of LAN addresses, for every script --------------------------------------------------------
+# Hosts are reached by their LAN address only, from Beast, Shark, Sabre or the Mac: host names do not resolve everywhere, and
+# a WireGuard address is never used. FANOUT_LAN_<HOST> overrides one address (tests). Scripts that need only these functions
+# source this file with FANOUT_HOSTS_ONLY=1.
+FANOUT_LAN_TABLE="beast=192.168.6.20 shark=192.168.6.40 sabre=192.168.6.30"
+
+fanout_lan() { # fanout_lan <host>: the host's LAN address, or exit 2
+  local pair v
+  v="FANOUT_LAN_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
+  if [ -n "${!v:-}" ]; then printf '%s\n' "${!v}"; return 0; fi
+  for pair in $FANOUT_LAN_TABLE; do
+    [ "${pair%%=*}" != "$1" ] || { printf '%s\n' "${pair#*=}"; return 0; }
+  done
+  echo "${PROG}: unknown host '$1': use beast, shark or sabre" >&2
+  exit 2
+}
+
+# The table's host this machine is (one of its addresses is that host's LAN address), else its short name if that is in the
+# table, else nothing (the Mac).
+fanout_self() {
+  local pair addrs
+  if command -v ip >/dev/null 2>&1; then addrs=$(ip -4 -o addr show 2>/dev/null | awk '{ print $4 }' | sed 's,/.*,,' || true)
+  else addrs=$(ifconfig 2>/dev/null | awk '$1 == "inet" { print $2 }' || true); fi
+  for pair in $FANOUT_LAN_TABLE; do
+    grep -qxF "$(fanout_lan "${pair%%=*}")" <<<"$addrs" && { printf '%s\n' "${pair%%=*}"; return 0; }
+  done
+  pair=$(hostname -s 2>/dev/null || hostname)
+  case " $FANOUT_LAN_TABLE " in *" $pair="*) printf '%s\n' "$pair" ;; esac
+  return 0
+}
+
+fanout_is_here() { [ "$1" = "$(fanout_self)" ]; }
+
+# fanout_lan_route <host>: the host's LAN address, after checking that this machine's route to it leaves on the LAN. A route
+# over the orbit/wg interface (utun on the Mac) is refused with exit 2.
+fanout_lan_route() {
+  local lan route dev
+  lan=$(fanout_lan "$1")
+  if command -v ip >/dev/null 2>&1; then
+    route=$(ip -o route get "$lan" 2>&1) || { echo "${PROG}: no route to $1 ($lan): $route" >&2; exit 2; }
+    dev=$(grep -o 'dev [^ ]*' <<<"$route" | head -1); dev=${dev#dev }
+  else
+    route=$(route -n get "$lan" 2>&1) || { echo "${PROG}: no route to $1 ($lan): $route" >&2; exit 2; }
+    dev=$(awk '$1 == "interface:" { print $2 }' <<<"$route")
+  fi
+  case "$dev" in
+    orbit* | wg* | utun*) echo "${PROG}: the route to $1 ($lan) goes over $dev (WireGuard); hosts are reached over the LAN only" >&2; exit 2 ;;
+  esac
+  printf '%s\n' "$lan"
+}
+
+# fanout_ssh <host> <ssh args...>: ssh to the host's LAN address after the route check.
+fanout_ssh() {
+  local lan
+  lan=$(fanout_lan_route "$1") || exit 2
+  shift
+  ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 "$lan" "$@"
+}
+
+[ "${FANOUT_HOSTS_ONLY:-0}" != 1 ] || return 0
 # The host profile: FANOUT_HOST is beast, shark or sabre (default: this host's short name, else beast). Each host keeps its
 # own base, registry and clone addresses (the top of its own orbitinst0 /24). Sabre never builds (prebuilt runtime only).
 if [ -z "${FANOUT_HOST:-}" ]; then
-  case "$(hostname -s 2>/dev/null || hostname)" in
-    shark) FANOUT_HOST=shark ;;
-    sabre) FANOUT_HOST=sabre ;;
-    *) FANOUT_HOST=beast ;;
-  esac
+  FANOUT_HOST=$(fanout_self)
+  FANOUT_HOST=${FANOUT_HOST:-beast}
 fi
 case "$FANOUT_HOST" in
   beast) HOST_NO_BUILD=0 ;;

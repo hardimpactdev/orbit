@@ -4,6 +4,7 @@
 #   dev/fanout/fanout-build.sh beast --clone omega-beast-1 -- test --locked -p orbit-gateway
 #   dev/fanout/fanout-build.sh beast --clone omega-beast-1 --cwd crates/agent -- build --locked --release
 #   dev/fanout/fanout-build.sh shark --cwd ~/work/orbit-omega -- clippy --locked --all-targets
+#   dev/fanout/fanout-build.sh shark --sync . --task fix-x -- check --locked -p orbit-agent   # a local checkout, built on Shark
 #
 # Adapted from orbit-omega-panel-old scripts/mig-build.sh (the migration weekend). Same rules:
 # - At most 2 cargo builds or tests run at once per host (flock slots, fanout-slots.sh, shared with the weekend tooling;
@@ -15,22 +16,28 @@
 #   keeps its own target/). A relative --manifest-path is relative to /srv/workspace too.
 # - Sabre never builds (exit 2): relay a runtime with omega-host-copy.sh --runtime.
 # Dropped from the weekend: the CI clippy toolchain switch (Omega pins 1.100.1 in rust-toolchain.toml; the hosts' runtime has it).
-# From the Mac (or another host) it runs itself on <host> over ssh, from ~/omega-fanout. Exit: cargo's code, 11 paused, 2 usage
-# or connection error.
+# - --sync <dir> --task <name> copies a local checkout (without target/) with rsync to ~/omega-builds/<name> on <host> and
+#   builds it there under that host's slots and guard. --task defaults to the checkout's branch.
+# From the Mac (or another host) it runs itself on <host> over ssh to the host's LAN address (fanout-common.sh), from
+# ~/omega-fanout. A route over WireGuard is refused. Exit: cargo's code, 11 paused, 2 usage or connection error.
 
 set -euo pipefail
 PROG=$(basename "$0")
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "$PROG: $*" >&2; exit 2; }
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
 
-HOST="" CWD="" CLONE="" BRANCH="" JOBS="" PROJECT=orbit-instances-nested
+HOST="" CWD="" CLONE="" SYNC="" TASK="" BRANCH="" JOBS="" PROJECT=orbit-instances-nested
 while [ $# -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
     --cwd) CWD=$2; shift ;;
     --clone) CLONE=$2; shift ;;
+    --sync) SYNC=$2; shift ;;
+    --task) TASK=$2; shift ;;
     --branch) BRANCH=$2; shift ;;
     --jobs) JOBS=$2; shift ;;
     --project) PROJECT=$2; shift ;;
@@ -45,11 +52,37 @@ done
 [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad host '$HOST'"
 [ "$HOST" != sabre ] || die "Sabre never builds: build on Beast or Shark and relay the runtime (omega-host-copy.sh --runtime)"
 [ -z "$JOBS" ] || [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs: a whole number"
+fanout_lan "$HOST" >/dev/null
+[ -z "$SYNC" ] || { [ -z "$CWD" ] && [ -z "$CLONE" ]; } || die "--sync takes neither --cwd nor --clone"
 [ -z "$CLONE" ] || [[ "$CLONE" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "bad clone name '$CLONE'"
 
-here=$(hostname -s 2>/dev/null || hostname)
-if [ "$here" != "$HOST" ]; then
-  [ -n "$CWD" ] || [ -n "$CLONE" ] || die "from $here, name the checkout on $HOST with --cwd <dir>, or a clone with --clone <name>"
+if [ -n "$SYNC" ]; then
+  [ -d "$SYNC" ] || die "--sync: no directory $SYNC"
+  SYNC=$(cd "$SYNC" && pwd)
+  if [ -z "$BRANCH" ]; then
+    BRANCH=$(git -C "$SYNC" symbolic-ref --short -q HEAD 2>/dev/null) \
+      || BRANCH=detached-$(git -C "$SYNC" rev-parse --short HEAD 2>/dev/null || echo none)
+  fi
+  TASK=${TASK:-$BRANCH}
+  TASK=$(printf '%s' "$TASK" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)
+  CWD="omega-builds/$TASK"
+  if fanout_is_here "$HOST"; then
+    mkdir -p "$HOME/$CWD"
+    rsync -a --delete --exclude /target/ "$SYNC/" "$HOME/$CWD/"
+  else
+    lan=$(fanout_lan_route "$HOST")
+    started=$SECONDS
+    fanout_ssh "$HOST" "mkdir -p $(printf '%q' "$CWD")" || die "cannot reach $HOST ($lan)"
+    rsync -a --delete --exclude /target/ -e "ssh -o BatchMode=yes -o ConnectTimeout=10" "$SYNC/" "$lan:$CWD/" \
+      || die "rsync to $HOST ($lan) failed"
+    echo "[$PROG] synced $SYNC to $HOST:~/$CWD over the LAN ($lan) in $((SECONDS - started))s" >&2
+  fi
+  # shellcheck disable=SC2088 # the tilde expands on the host (fanout-build.sh expands a leading ~ in --cwd)
+  CWD="~/$CWD"
+fi
+
+if ! fanout_is_here "$HOST"; then
+  [ -n "$CWD" ] || [ -n "$CLONE" ] || die "name the checkout on $HOST with --cwd <dir>, or a clone with --clone <name>"
   args=("$HOST")
   [ -z "$CWD" ] || args+=(--cwd "$CWD")
   [ -z "$CLONE" ] || args+=(--clone "$CLONE")
@@ -58,7 +91,8 @@ if [ "$here" != "$HOST" ]; then
   args+=(--project "$PROJECT" -- "$@")
   # shellcheck disable=SC2088 # the tilde expands on the host
   inner="~/omega-fanout/fanout-build.sh $(printf '%q ' "${args[@]}")"
-  exec ssh -o BatchMode=yes -o ServerAliveInterval=30 "$HOST" "bash -c $(printf '%q' "$inner")"
+  fanout_lan_route "$HOST" >/dev/null
+  exec ssh -o BatchMode=yes -o ServerAliveInterval=30 -o ConnectTimeout=10 "$(fanout_lan "$HOST")" "bash -c $(printf '%q' "$inner")"
 fi
 
 case ":$PATH:" in *":$HOME/.cargo/bin:"*) ;; *) [ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH" ;; esac

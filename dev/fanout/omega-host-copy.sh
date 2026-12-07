@@ -67,12 +67,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-on() { local h=$1; shift; ssh -o BatchMode=yes -o ServerAliveInterval=30 "$h" "$@"; }
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
+on() { local h=$1; shift; fanout_ssh "$h" "$@"; }
 # incus reads a YAML config from a standard input that is not a terminal, and an ssh channel never ends: no stdin for it.
 inc_on() { local h=$1; shift; on "$h" "$(printf '%q ' incus --project "$PROJECT" "$@") </dev/null" </dev/null; }
 
 # ---- the LAN: addresses and the route check, for every transfer ------------------------------------------------------
-lan_of() { local v; v="FANOUT_LAN_$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"; printf '%s' "${!v:-$(case "$1" in beast) echo 192.168.6.20 ;; shark) echo 192.168.6.40 ;; sabre) echo 192.168.6.30 ;; esac)}"; }
+lan_of() { fanout_lan "$1"; }
 # route_check <from-host> <lan-address>: the route from <from-host> to the address must not use WireGuard (orbit or wg*).
 route_check() {
   local route
@@ -119,7 +121,7 @@ bridge_ip=${bridge%/*}
 address=${bridge_ip%.*}.198
 say "$HOST: bridge $bridge, base address $address"
 
-sync_scripts() { on "$HOST" "mkdir -p ~/$REMOTE_DIR" && rsync -a "$HERE/" "$HOST:$REMOTE_DIR/"; }
+sync_scripts() { on "$HOST" "mkdir -p ~/$REMOTE_DIR" && rsync -a -e "ssh -o BatchMode=yes" "$HERE/" "$(fanout_lan_route "$HOST"):$REMOTE_DIR/"; }
 on_fanout() { on "$HOST" "cd ~/$REMOTE_DIR && FANOUT_HOST=$HOST bash -c $(printf '%q' ". ./fanout-common.sh && $1")"; }
 start_destination_base() { on_fanout "start_admitted $NAME"; }
 

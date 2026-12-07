@@ -20,6 +20,9 @@ PROG=$(basename "$0")
 
 usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 die() { echo "$PROG: $*" >&2; exit 2; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=dev/fanout/fanout-common.sh
+FANOUT_HOSTS_ONLY=1 . "$HERE/fanout-common.sh"
 
 # shellcheck disable=SC2016
 GUARD_PY='
@@ -86,13 +89,14 @@ done
 [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "bad host '$HOST'"
 
 args=("$HOST" "$MODE" "${MIGRATION_GUARD_FLOOR_GB:-}" "${MIGRATION_GUARD_SWAP_GROWTH_GB:-2}" "${MIGRATION_GUARD_LOAD_FACTOR:-2}" "${MIGRATION_GUARD_PROC:-}" "${MIGRATION_GUARD_CORES:-}")
-# The host's short name for the floor table: the ssh alias is what callers pass (beast, shark, sabre).
-if [ "$HOST" = "$(hostname -s 2>/dev/null || hostname)" ] || [ "${MIGRATION_GUARD_LOCAL:-0}" = 1 ]; then
+# The host's name (beast, shark, sabre) picks the floor; a remote host is read over ssh to its LAN address.
+if [ "${MIGRATION_GUARD_LOCAL:-0}" = 1 ] || fanout_is_here "$HOST"; then
   exec python3 -I -c "$GUARD_PY" "${args[@]}"
 fi
+lan=$(fanout_lan_route "$HOST") || { printf 'pause %s: unreachable over the LAN\n' "$HOST"; exit 2; }
 set +e
 inner=$(printf '%q ' python3 -I -c "$GUARD_PY" "${args[@]}")
-out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$(printf '%q ' bash -c "$inner")" 2>&1)
+out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$lan" "$(printf '%q ' bash -c "$inner")" 2>&1)
 rc=$?
 set -e
 case "$rc" in

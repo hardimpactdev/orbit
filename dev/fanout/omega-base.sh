@@ -23,7 +23,7 @@
 #   prune      delete base snapshots beyond the newest --keep, never one a clone was made from.
 #
 # Run it on the host (Beast refreshes; Shark and Sabre get copies: omega-host-copy.sh). From the Mac:
-#   ssh beast '~/omega-fanout/omega-base.sh refresh'
+#   ssh 192.168.6.20 '~/omega-fanout/omega-base.sh refresh'
 
 set -euo pipefail
 PROG=$(basename "$0")

@@ -38,7 +38,7 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 | `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental |
 | `omega-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | (new mode, same LAN rules) | Relay a built runtime to a clone on a host that never builds (Sabre) |
 | `omega-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | `migration-clone.sh` | Clones of the newest base snapshot, on the host |
-| `fanout-build.sh <host> --clone <name> -- <cargo args>` | `mig-build.sh` | cargo under the host's 2 cargo slots and the guard |
+| `fanout-build.sh <host> --clone <name>\|--sync <dir> -- <cargo args>` | `mig-build.sh` | cargo under the host's 2 cargo slots and the guard; `--sync` builds a local checkout in `~/omega-builds/<task>` on the host |
 | `fanout-proof.sh --host <host> <clone> <label> -- <command>` | `mig-proof.sh` | A proof in the foreground: guard, stale-runtime refusal, log and record on the Mac |
 | `fanout-x.sh --host <host> <clone> -- <command>` | `mig-x.sh`, `mig-common.sh` | Run a command in a clone as agent (or `--root`) |
 | `fanout-guard.sh <host>` | `migration-guard.sh` | ok or pause: memory floor, swap growth, load |
@@ -55,10 +55,13 @@ served Orbit's PHP fleet and proof jobs.
 - **Guard:** nothing new starts when available memory is below the floor (Beast 30 GB, Shark 12 GB, Sabre 4 GB), swap grew more
   than 2 GB since the round's baseline, or load5 is above 2x the cores. A new round records a new baseline:
   `fanout-guard.sh --baseline <host>`.
+- **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal.
 - **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
   `omega-host-copy.sh --runtime`.
-- **LAN only:** every transfer between hosts goes to the LAN address (Beast 192.168.6.20, Shark .40, Sabre .30). A route over the
-  `orbit`/`wg` interface is refused. Each transfer prints bytes, seconds and MB/s.
+- **LAN only:** every script reaches a host by its LAN address from one table in `fanout-common.sh` (Beast 192.168.6.20, Shark
+  .40, Sabre .30; `FANOUT_LAN_<HOST>` overrides one), from Beast, Shark, Sabre or the Mac. Host names are only keys into that
+  table: they need not resolve. A route over the `orbit`/`wg` interface (`utun` on the Mac) is refused. Each transfer prints bytes,
+  seconds and MB/s.
 - **Protected:** 4401 (and 2454, 4321, CI runners, task copies) is never stopped, snapshotted or reconfigured. The seed copies it.
 
 ## Use
@@ -66,7 +69,7 @@ served Orbit's PHP fleet and proof jobs.
 Refresh the base after main moves, then bring the copies along:
 
 ```
-ssh beast '~/omega-fanout/omega-base.sh refresh'          # about 90 s; idle skip when nothing changed
+ssh 192.168.6.20 '~/omega-fanout/omega-base.sh refresh'          # about 90 s; idle skip when nothing changed
 dev/fanout/omega-host-copy.sh shark                       # needs sudo on Beast and Shark (zfs)
 dev/fanout/omega-host-copy.sh sabre
 ```
@@ -74,10 +77,10 @@ dev/fanout/omega-host-copy.sh sabre
 A clone for a workstream or proof (on the host):
 
 ```
-ssh beast '~/omega-fanout/omega-clone.sh create omega-<work>'                    # about 12 s
-ssh beast '~/omega-fanout/omega-clone.sh create --ref <branch> omega-<work>'     # a PR head, with its runtime
-ssh beast '~/omega-fanout/omega-clone.sh check omega-<work>'
-ssh beast '~/omega-fanout/omega-clone.sh destroy omega-<work>'
+ssh 192.168.6.20 '~/omega-fanout/omega-clone.sh create omega-<work>'                    # about 12 s
+ssh 192.168.6.20 '~/omega-fanout/omega-clone.sh create --ref <branch> omega-<work>'     # a PR head, with its runtime
+ssh 192.168.6.20 '~/omega-fanout/omega-clone.sh check omega-<work>'
+ssh 192.168.6.20 '~/omega-fanout/omega-clone.sh destroy omega-<work>'
 ```
 
 Clone names: lowercase, 3-42 characters, not `instance-*` or `mig-*`. A clone of an older base warns; `create --replace` rebuilds
@@ -91,16 +94,25 @@ clone over ssh to the host and `incus exec`:
 
 ```
 # a shell as agent (passwordless sudo), in the checkout
-ssh -t beast incus exec --project orbit-instances-nested omega-beast-1 -- su - agent
+ssh -t 192.168.6.20 incus exec --project orbit-instances-nested omega-beast-1 -- su - agent
 # one command as agent from the Mac (cwd /srv/workspace; runtime PATH with cargo and rustc 1.100.1)
 dev/fanout/fanout-x.sh --host beast omega-beast-1 -- git status --short
 # root in the clone, and the inner fleet
-ssh beast incus exec --project orbit-instances-nested omega-beast-1 -- incus list
-ssh beast incus exec --project orbit-instances-nested omega-beast-1 -- incus exec gateway -- journalctl -u orbit-gateway -n 50
+ssh 192.168.6.20 incus exec --project orbit-instances-nested omega-beast-1 -- incus list
+ssh 192.168.6.20 incus exec --project orbit-instances-nested omega-beast-1 -- incus exec gateway -- journalctl -u orbit-gateway -n 50
 # cargo through the host's slots; a proof with its record
 dev/fanout/fanout-build.sh beast --clone omega-beast-1 -- test --locked -p orbit-gateway
 dev/fanout/fanout-proof.sh --host beast omega-beast-1 gateway-tests -- cargo test --locked -p orbit-gateway
 ```
+
+A plain checkout on Beast (an agent's own clone) builds on Shark through Shark's slots and guard: `--sync` copies it without
+`target/` to `~/omega-builds/<task>` on Shark over the LAN and runs cargo there. `--task` defaults to the branch.
+
+```
+dev/fanout/fanout-build.sh shark --sync . --task <task> -- check --locked -p orbit-agent
+```
+
+Never run cargo on Shark directly: it skips the slots and the guard.
 
 Inside a clone: `/srv/workspace` is the checkout (push needs credentials the clone does not have: commit there, then push from a
 machine with GitHub access, or use `git format-patch`). The inner fleet's SSH key is `/home/agent/.ssh/omega-fleet`; the inner
