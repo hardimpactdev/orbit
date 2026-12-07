@@ -34,7 +34,7 @@ sequenceDiagram
     %%> What it does:
     %%> - generates `app_id` (20 chars), public `key` (20 chars), and private `secret` (40 chars)
     %%> - stores the app (`credential_generation: 1`, secret encrypted in SQLite) and increments `websocket_registry.revision` in one transaction
-    %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, `revision`, and `nodes` in `input` (never `secret`)
+    %%> - starts a `websocket.app_create` Operation as `running` with `name`, `app_id`, `revision`, `nodes`, and `pending` (offline `websocket` nodes) in `input` (never `secret`)
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
@@ -44,7 +44,7 @@ sequenceDiagram
     par every online websocket node
       G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
+      %%> - reads the full registry snapshot (`schema_version`, `epoch`, `revision`, `apps`) from SQLite and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: true` so the agent verifies Reverb serves the new app
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:
@@ -60,10 +60,14 @@ sequenceDiagram
       %%> Returns:
       %%> - returns `revision`, `app_id`, `served: true`, and `status: 200`, or an error receipt if Reverb did not serve the app within 25 s
     end
-    alt every node applied revision
+    alt every websocket node applied revision
       Note over G: Finish Operation<br/>status: succeeded
       %%> Result:
       %%> - marks `websocket.app_create` as `succeeded` with `revision` and per-node results
+    else offline websocket nodes still owe revision
+      Note over G: Record pending nodes<br/>websocket.registry_pending
+      %%> Result:
+      %%> - online nodes kept the revision; marks `websocket.app_create` as `failed` (`websocket.registry_pending`) naming offline nodes, which catch up within 30 s of returning online
     else a node held a newer revision
       Note over G: Record failure<br/>websocket.registry_superseded
       %%> Result:

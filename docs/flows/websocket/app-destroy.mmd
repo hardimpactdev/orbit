@@ -31,7 +31,7 @@ sequenceDiagram
     Note over G: Delete app and start Operation<br/>websocket.app_destroy · revision + 1
     %%> What it does:
     %%> - deletes the app row and increments `websocket_registry.revision` in one SQLite transaction
-    %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, `revision`, and `nodes` in `input`
+    %%> - starts a `websocket.app_destroy` Operation as `running` with `name`, `app_id`, `revision`, `nodes`, and `pending` (offline `websocket` nodes) in `input`
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds: 2
     %%> Returns:
     %%> - HTTP `202 Accepted` with the Operation record; closing the HTTP connection does not cancel it
@@ -41,7 +41,7 @@ sequenceDiagram
     par every online websocket node
       G->>A: Order websocket.registry_apply<br/>orbit.agent.{node}.orders
       %%> What it does:
-      %%> - reads the updated registry snapshot (without the removed app) from SQLite and publishes a JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
+      %%> - reads the updated registry snapshot (without the removed app) from SQLite and publishes a sealed JetStream order on `orbit.agent.{node}.orders` (90 s timeout)
       %%> - includes `check` credentials with `present: false` so the agent verifies Reverb dropped the app
       A->>R: Publish snapshot and hint pull<br/>POST /internal/orbit/registry-changed
       %%> What it does:
@@ -57,10 +57,14 @@ sequenceDiagram
       %%> Returns:
       %%> - returns `revision`, `app_id`, `served: false`, and the HTTP status, or an error receipt if Reverb still served the app after 25 s
     end
-    alt every node applied revision
+    alt every websocket node applied revision
       Note over G: Finish Operation<br/>status: succeeded
       %%> Result:
       %%> - marks `websocket.app_destroy` as `succeeded` with `revision` and per-node results
+    else offline websocket nodes still owe revision
+      Note over G: Record pending nodes<br/>websocket.registry_pending
+      %%> Result:
+      %%> - online nodes kept the revision; marks `websocket.app_destroy` as `failed` (`websocket.registry_pending`) naming offline nodes, which catch up within 30 s of returning online
     else a node held a newer revision
       Note over G: Record failure<br/>websocket.registry_superseded
       %%> Result:
