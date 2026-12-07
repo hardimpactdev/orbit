@@ -2,18 +2,16 @@
 //!
 //! A release whose checkout is at the pinned ref, clean, with its autoloader, is kept. Otherwise, under the install
 //! lock, the agent clones the ref into a new `release.<random>` folder as the websocket user, installs its Composer
-//! packages and checks that `orbit:reverb:start` loads. Only then does it switch the link, restart a running Reverb
-//! and wait for its listener. A Reverb that does not come back switches the link to the previous release and restarts
-//! again. A failed or cut-off build never touches the link, so the previous release keeps serving; the next run
-//! prunes what it left. The current and the previous release stay; older ones go.
+//! packages and checks that `orbit:reverb:start` loads. Only then does it switch the link; the step marks the link
+//! changed, so Reverb's Service step restarts it and the role's wait checks it. A failed or cut-off build never touches
+//! the link, so the previous release keeps serving; the next run prunes what it left. The current and the previous
+//! release stay, so a release that does not serve can be switched back; older ones go.
 
 use std::{
     fs,
-    net::{SocketAddr, TcpStream},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
 };
 
 /// What the step needs; [`super::websocket::install`] fills it.
@@ -28,20 +26,9 @@ pub struct Release {
     pub reference: String,
     pub php: String,
     pub composer: String,
-    /// Reverb's unit, restarted on a switch while it runs.
-    pub unit: String,
-    pub port: u16,
 }
 
-/// What a converge did.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Outcome {
-    pub changed: bool,
-    /// Reverb was running and restarted on the new release.
-    pub restarted: bool,
-}
-
-/// The node boundary: programs as the websocket user, systemd and the listener probe. Paths stay real files.
+/// The node boundary: programs as the websocket user. Paths stay real files.
 pub trait Host {
     /// Runs `program` as `user` with `env`; answers its standard error on failure.
     fn run(
@@ -51,9 +38,6 @@ pub trait Host {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<(), String>;
-    fn systemctl(&mut self, args: &[&str]) -> bool;
-    /// Waits up to 30 seconds for a TCP listener on the loopback port.
-    fn listening(&mut self, port: u16) -> bool;
 }
 
 pub struct Native;
@@ -77,30 +61,6 @@ impl Host for Native {
             Ok(())
         } else {
             Err(tail(&String::from_utf8_lossy(&out.stderr)))
-        }
-    }
-
-    fn systemctl(&mut self, args: &[&str]) -> bool {
-        Command::new("systemctl")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-
-    fn listening(&mut self, port: u16) -> bool {
-        let end = Instant::now() + Duration::from_secs(30);
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        loop {
-            if TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
-                return true;
-            }
-            if Instant::now() >= end {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(500));
         }
     }
 }
@@ -180,9 +140,18 @@ fn prune(releases: &Path, keep: &[&Path]) {
 }
 
 /// Clones, installs and checks a release in `candidate`; the caller removes it when this fails.
-fn prepare(host: &mut impl Host, r: &Release, candidate: &str, home: &str) -> Result<(), String> {
+fn prepare(
+    host: &mut impl Host,
+    r: &Release,
+    candidate: &str,
+    home: &str,
+    proxy: Option<&str>,
+) -> Result<(), String> {
     let composer_home = format!("{home}/composer");
-    let env = [("HOME", home), ("COMPOSER_HOME", composer_home.as_str())];
+    let mut env = vec![("HOME", home), ("COMPOSER_HOME", composer_home.as_str())];
+    // git and Composer reach GitHub and Packagist through the node's egress proxy.
+    env.extend(proxy.map(|p| ("https_proxy", p)));
+    let env = env.as_slice();
     let step = |name: &str, e: String| format!("reverb release {name}: {e}");
     host.run(
         &r.user,
@@ -247,7 +216,9 @@ fn prepare(host: &mut impl Host, r: &Release, candidate: &str, home: &str) -> Re
 }
 
 /// Converges the release. The caller made `<install>.releases` and its `.home`, owned by the websocket user.
-pub fn converge(host: &mut impl Host, r: &Release) -> Result<Outcome, String> {
+/// `proxy` is the node's egress proxy ([`orbit_host::egress_proxy`]), for the clone, fetch and Composer downloads.
+/// Answers whether the link changed.
+pub fn converge(host: &mut impl Host, r: &Release, proxy: Option<&str>) -> Result<bool, String> {
     let releases = releases(r);
     let _lock = orbit_host::lock_exclusive(
         &orbit_host::NodeSystem::new(),
@@ -261,53 +232,24 @@ pub fn converge(host: &mut impl Host, r: &Release) -> Result<Outcome, String> {
     {
         // Builds that were cut off before leave nothing behind.
         prune(&releases, &[previous]);
-        return Ok(Outcome {
-            changed: false,
-            restarted: false,
-        });
+        return Ok(false);
     }
 
     // The websocket user owns the releases folder and its `.home`, so `git clone` makes the candidate as that user.
     let home = releases.join(".home").to_string_lossy().into_owned();
     let candidate = releases.join(random_name("release"));
     let candidate_str = candidate.to_string_lossy().into_owned();
-    if let Err(e) = prepare(host, r, &candidate_str, &home) {
+    if let Err(e) = prepare(host, r, &candidate_str, &home, proxy) {
         let _ = fs::remove_dir_all(&candidate);
         return Err(e);
     }
 
     // Every check passed: only now does the link change.
-    let running = host.systemctl(&["is-active", "--quiet", &r.unit]);
     switch(r, &candidate)?;
-    if running && !(host.systemctl(&["restart", &r.unit]) && host.listening(r.port)) {
-        let Some(previous) = previous.filter(|p| p.is_dir()) else {
-            return Err(format!(
-                "{} did not serve on port {} after the switch, and no previous release is kept",
-                r.unit, r.port
-            ));
-        };
-        switch(r, &previous)?;
-        let back = host.systemctl(&["restart", &r.unit]) && host.listening(r.port);
-        let _ = fs::remove_dir_all(&candidate);
-        return Err(format!(
-            "{} did not serve on port {} on the new release; switched back to {}{}",
-            r.unit,
-            r.port,
-            previous.display(),
-            if back {
-                ""
-            } else {
-                ", which does not serve either"
-            }
-        ));
-    }
     let mut keep = vec![candidate.as_path()];
     keep.extend(previous.as_deref());
     prune(&releases, &keep);
-    Ok(Outcome {
-        changed: true,
-        restarted: running,
-    })
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -316,7 +258,7 @@ mod tests {
     use std::process::Command;
 
     /// A local `orbit-reverb` with two commits, releases under a scratch install, and real programs: git, `sh` as
-    /// PHP, and a Composer stand-in. systemd and the listener are faked.
+    /// PHP, and a Composer stand-in.
     struct Sandbox {
         dir: tempfile::TempDir,
         commits: Vec<String>,
@@ -327,10 +269,8 @@ mod tests {
     struct Fake {
         /// Fail the program run with an argument that starts with this.
         fail: Option<&'static str>,
-        running: bool,
-        /// Listener answers, one per restart; empty means it listens.
-        listens: Vec<bool>,
-        systemctl: Vec<String>,
+        /// The `https_proxy` each program run got.
+        proxies: Vec<Option<String>>,
     }
 
     impl Host for Fake {
@@ -341,6 +281,11 @@ mod tests {
             args: &[&str],
             env: &[(&str, &str)],
         ) -> Result<(), String> {
+            self.proxies.push(
+                env.iter()
+                    .find(|(k, _)| *k == "https_proxy")
+                    .map(|(_, v)| (*v).to_owned()),
+            );
             if let Some(fail) = self.fail
                 && args.iter().any(|a| a.starts_with(fail))
             {
@@ -355,22 +300,6 @@ mod tests {
                 Ok(())
             } else {
                 Err(String::from_utf8_lossy(&out.stderr).into_owned())
-            }
-        }
-
-        fn systemctl(&mut self, args: &[&str]) -> bool {
-            self.systemctl.push(args.join(" "));
-            match args[0] {
-                "is-active" => self.running,
-                _ => true,
-            }
-        }
-
-        fn listening(&mut self, _: u16) -> bool {
-            if self.listens.is_empty() {
-                true
-            } else {
-                self.listens.remove(0)
             }
         }
     }
@@ -423,14 +352,12 @@ mod tests {
                 reference: self.commits[commit].clone(),
                 php: "sh".into(),
                 composer: p("composer"),
-                unit: "orbit-websocket.service".into(),
-                port: 8790,
             }
         }
 
-        fn converge(&mut self, commit: usize) -> Result<Outcome, String> {
+        fn converge(&mut self, commit: usize) -> Result<bool, String> {
             let r = self.release(commit);
-            converge(&mut self.host, &r)
+            converge(&mut self.host, &r, None)
         }
 
         fn current(&self) -> PathBuf {
@@ -452,58 +379,39 @@ mod tests {
     #[test]
     fn a_first_install_builds_checks_and_links_a_release() {
         let mut sb = Sandbox::new();
-        let out = sb.converge(0).unwrap();
-        assert_eq!(
-            out,
-            Outcome {
-                changed: true,
-                restarted: false
-            }
-        );
+        assert!(sb.converge(0).unwrap());
         let release = sb.current();
         assert!(complete(&release, &sb.commits[0]));
         assert_eq!(sb.releases(), [release]);
-        // Reverb was not running, so the Service step starts it.
-        assert_eq!(
-            sb.host.systemctl,
-            ["is-active --quiet orbit-websocket.service"]
-        );
         // Again: kept, nothing runs.
-        sb.host.systemctl.clear();
-        assert_eq!(
-            sb.converge(0).unwrap(),
-            Outcome {
-                changed: false,
-                restarted: false
-            }
-        );
-        assert!(sb.host.systemctl.is_empty());
+        sb.host.proxies.clear();
+        assert!(!sb.converge(0).unwrap());
+        assert!(sb.host.proxies.is_empty());
     }
 
     #[test]
-    fn an_upgrade_switches_restarts_and_keeps_the_previous_release() {
+    fn the_downloads_go_through_the_egress_proxy() {
+        let mut sb = Sandbox::new();
+        let r = sb.release(0);
+        converge(&mut sb.host, &r, Some("http://127.0.0.1:3128")).unwrap();
+        // clone, fetch, composer install and the load check.
+        assert_eq!(
+            sb.host.proxies,
+            vec![Some("http://127.0.0.1:3128".to_owned()); 4]
+        );
+    }
+
+    #[test]
+    fn an_upgrade_switches_and_keeps_the_previous_release() {
         let mut sb = Sandbox::new();
         sb.converge(0).unwrap();
         let first = sb.current();
-        sb.host.running = true;
-        let out = sb.converge(1).unwrap();
-        assert_eq!(
-            out,
-            Outcome {
-                changed: true,
-                restarted: true
-            }
-        );
+        assert!(sb.converge(1).unwrap());
         let second = sb.current();
         assert!(complete(&second, &sb.commits[1]));
         let mut kept = vec![first.clone(), second.clone()];
         kept.sort();
         assert_eq!(sb.releases(), kept);
-        assert!(
-            sb.host
-                .systemctl
-                .contains(&"restart orbit-websocket.service".to_string())
-        );
         // A third release drops the first.
         sb.converge(0).unwrap();
         assert!(!first.exists());
@@ -522,18 +430,11 @@ mod tests {
             let mut sb = Sandbox::new();
             sb.converge(0).unwrap();
             let running = sb.current();
-            sb.host.running = true;
-            sb.host.systemctl.clear();
             sb.host.fail = Some(fail);
+            // An error stops the role run before Reverb's Service step, so Reverb keeps the running release.
             assert!(sb.converge(1).is_err(), "{fail}");
             assert_eq!(sb.current(), running, "{fail}");
             assert_eq!(sb.releases(), [running.clone()], "{fail}");
-            // Reverb was never stopped or restarted.
-            assert!(
-                sb.host.systemctl.is_empty(),
-                "{fail}: {:?}",
-                sb.host.systemctl
-            );
         }
     }
 
@@ -563,29 +464,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reverb_that_does_not_come_back_is_switched_back_to_the_previous_release() {
-        let mut sb = Sandbox::new();
-        sb.converge(0).unwrap();
-        let running = sb.current();
-        sb.host.running = true;
-        sb.host.listens = vec![false, true];
-        let err = sb.converge(1).unwrap_err();
-        assert!(err.contains("switched back"), "{err}");
-        assert_eq!(sb.current(), running);
-        assert_eq!(sb.releases(), [running]);
-        assert_eq!(
-            sb.host
-                .systemctl
-                .iter()
-                .filter(|c| *c == "restart orbit-websocket.service")
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn a_release_from_the_ref_named_layout_is_replaced_and_pruned() {
-        // Releases were once `<releases>/<ref>`, built in place.
+    fn an_incomplete_release_the_link_names_is_replaced_and_pruned() {
+        // A folder the link names that is not a complete release (here one named by its ref, with no checkout).
         let mut sb = Sandbox::new();
         let old = sb
             .dir

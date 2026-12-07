@@ -130,8 +130,6 @@ fn install_for(s: &Settings, server: &caddy::Server) -> Vec<Step> {
             reference: pins::REVERB_REF.into(),
             php: php.clone(),
             composer: runtime::composer(s, flavor),
-            unit: unit(s),
-            port: s.websocket_port,
         }),
         Step::Dir(Owned::root(conf(s), 0o750)),
         Step::SecretFile {
@@ -351,8 +349,7 @@ mod tests {
                 if r.user == "orbit-omega"
                     && r.install == "/opt/orbit-omega/websocket"
                     && r.reference == pins::REVERB_REF
-                    && r.unit == "orbit-omega-websocket.service"
-                    && r.port == 8791)));
+                    && r.composer.ends_with("composer.phar"))));
         assert_eq!(
             steps.last(),
             Some(&Step::WaitHttp {
@@ -396,9 +393,11 @@ mod tests {
             file(&steps, dropin)
                 .contains("EnvironmentFile=-/etc/orbit-omega/websocket/registry.env\n")
         );
-        assert!(steps.iter().any(|st| matches!(st,
+        assert!(
+            steps.iter().any(|st| matches!(st,
             Step::Service { unit, reload_when, .. }
-                if unit == "orbit-omega-caddy.service" && reload_when.iter().any(|p| p == dropin))));
+                if unit == "orbit-omega-caddy.service" && reload_when.iter().any(|p| p == dropin)))
+        );
     }
 
     #[test]
