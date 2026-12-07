@@ -1,0 +1,10 @@
+# Managed by Orbit. role.add rewrites this file. The {{prefix}}-caddy unit serves it.
+# Each Instance or route adds one site file to /etc/{{prefix}}/caddy/sites/.
+{
+	admin unix//run/{{prefix}}-caddy/admin.sock
+	http_port {{http_port}}
+	https_port {{https_port}}
+	storage file_system /var/lib/{{prefix}}/caddy
+}
+
+import /etc/{{prefix}}/caddy/sites/*.caddy

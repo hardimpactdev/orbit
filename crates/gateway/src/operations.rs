@@ -16,6 +16,17 @@ use crate::{
 /// How long the Gateway waits for an agent to answer an action.
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the Gateway waits for `role.add` and `role.remove`, which download and install software.
+pub const ROLE_ACTION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The answer timeout for an action kind.
+pub fn action_timeout(kind: &str) -> Duration {
+    match kind {
+        action::ROLE_ADD | action::ROLE_REMOVE => ROLE_ACTION_TIMEOUT,
+        _ => ACTION_TIMEOUT,
+    }
+}
+
 /// How often node.add checks for the first heartbeat.
 const HEARTBEAT_POLL: Duration = Duration::from_secs(1);
 
@@ -206,6 +217,7 @@ fn require_online(state: &AppState, node: &str) -> Result<(), String> {
 pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value) -> JobResult {
     use async_nats::client::RequestErrorKind;
 
+    let timeout = action_timeout(kind);
     let req = ActionRequest {
         id: Uuid::new_v4(),
         kind: kind.into(),
@@ -218,14 +230,13 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
             subject::action(&state.subject_prefix, node),
             async_nats::Request::new()
                 .payload(payload.into())
-                .timeout(Some(ACTION_TIMEOUT)),
+                .timeout(Some(timeout)),
         )
         .await
         .map_err(|err| match err.kind() {
-            RequestErrorKind::TimedOut => format!(
-                "node {node} did not answer within {}s",
-                ACTION_TIMEOUT.as_secs()
-            ),
+            RequestErrorKind::TimedOut => {
+                format!("node {node} did not answer within {}s", timeout.as_secs())
+            }
             RequestErrorKind::NoResponders => format!("node {node} is not connected"),
             _ => format!("request failed: {err}"),
         })?;
@@ -241,5 +252,18 @@ pub async fn send_action(state: &AppState, node: &str, kind: &str, params: Value
         Ok(res.output)
     } else {
         Err(res.error.unwrap_or_else(|| "action failed".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_actions_wait_longer() {
+        assert_eq!(action_timeout(action::ROLE_ADD), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::ROLE_REMOVE), ROLE_ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::PING), ACTION_TIMEOUT);
+        assert_eq!(action_timeout(action::NODE_REMOVE), ACTION_TIMEOUT);
     }
 }

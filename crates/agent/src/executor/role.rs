@@ -1,33 +1,70 @@
 //! `role.add` and `role.remove`: the node takes on or drops a role.
+//!
+//! The steps of each role live in [`super::roles`]. The agent records each role it installed
+//! as an empty file under `/var/lib/<prefix>/agent/roles/`, so a removal keeps the parts
+//! another installed role still uses.
+
+use std::fs;
 
 use orbit_proto::is_role;
 use serde_json::{Value, json};
 
-use super::Context;
+use super::{Context, roles};
 
-pub fn add(_ctx: &Context, params: &Value) -> Result<Value, String> {
+/// Params `{"role": ...}`. Installs and starts what the role needs.
+pub fn add(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
-    install(role)?;
-    Ok(json!({"role": role, "installed": false}))
+    let s = &ctx.roles;
+    let steps = roles::run(&roles::install(role, s))?;
+    let marks = s.role_marks();
+    fs::create_dir_all(&marks).map_err(|e| format!("create {marks}: {e}"))?;
+    fs::write(format!("{marks}/{role}"), b"").map_err(|e| format!("record role {role}: {e}"))?;
+    Ok(report(role, "installed", steps))
 }
 
-pub fn remove(_ctx: &Context, params: &Value) -> Result<Value, String> {
+/// Params `{"role": ..., "purge": bool}`. Stops and removes what the role installed. Data a
+/// role keeps (the PostgreSQL volume and password) goes only with `purge: true`.
+pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let role = role_param(params)?;
-    uninstall(role)?;
-    Ok(json!({"role": role, "uninstalled": false}))
+    let purge = match &params["purge"] {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return Err("params.purge must be a boolean".into()),
+    };
+    let s = &ctx.roles;
+    let remaining = installed_roles(&s.role_marks())
+        .into_iter()
+        .filter(|r| r != role)
+        .collect::<Vec<_>>();
+    let steps = roles::run(&roles::uninstall(role, &remaining, purge, s))?;
+    let mark = format!("{}/{role}", s.role_marks());
+    match fs::remove_file(&mark) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("forget role {role}: {e}")),
+    }
+    let mut out = report(role, "removed", steps);
+    out["purged"] = json!(purge);
+    out["kept_for"] = json!(remaining);
+    Ok(out)
 }
 
-/// Installs the software a role needs.
-///
-/// Slice 1 only acknowledges the role. Slice 2 puts the per-role install here
-/// (`match role { "database" => ..., "websocket" => ..., ... }`).
-fn install(_role: &str) -> Result<(), String> {
-    Ok(())
+fn report(role: &str, done: &str, steps: Vec<Value>) -> Value {
+    let changed = steps.iter().filter(|s| s["changed"] == true).count();
+    json!({"role": role, done: true, "changed": changed, "steps": steps})
 }
 
-/// Removes the software a role installed. Slice 2, like [`install`].
-fn uninstall(_role: &str) -> Result<(), String> {
-    Ok(())
+/// The roles recorded under `dir`. A missing folder means none.
+fn installed_roles(dir: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut roles: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|r| is_role(r))
+        .collect();
+    roles.sort();
+    roles
 }
 
 fn role_param(params: &Value) -> Result<&str, String> {
@@ -36,4 +73,24 @@ fn role_param(params: &Value) -> Result<&str, String> {
         return Err(format!("unknown role: {role}"));
     }
     Ok(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_roles_reads_only_known_roles() {
+        let dir = std::env::temp_dir().join(format!("orbit-role-marks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["websocket", "app-dev", "stray"] {
+            fs::write(dir.join(name), b"").unwrap();
+        }
+        assert_eq!(
+            installed_roles(dir.to_str().unwrap()),
+            ["app-dev", "websocket"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(installed_roles(dir.to_str().unwrap()).is_empty());
+    }
 }

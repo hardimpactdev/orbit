@@ -9,18 +9,51 @@ use orbit_proto::{DEFAULT_AGENT_UNIT, DEFAULT_SUBJECT_PREFIX, is_subject_token, 
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The name prefix when `ORBIT_NAME_PREFIX` is unset.
+const DEFAULT_NAME_PREFIX: &str = "orbit";
+
+/// A prefix fits every name a role makes from it: Linux user names (`<prefix>-caddy` stays
+/// within 32 characters), unit names, folders and Docker names.
+fn is_name_prefix(prefix: &str) -> bool {
+    (1..=26).contains(&prefix.len())
+        && prefix.starts_with(|c: char| c.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 pub struct Config {
     pub nats_url: String,
     pub node: String,
     pub subject_prefix: String,
     pub agent_unit: String,
+    pub roles: executor::roles::Settings,
 }
 
 impl Config {
     fn from_env() -> anyhow::Result<Self> {
         let var =
             |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+        let port = |name: &str, default: u16| -> anyhow::Result<u16> {
+            match std::env::var(name) {
+                Ok(v) => v
+                    .parse()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .with_context(|| format!("{name} must be a port number")),
+                Err(_) => Ok(default),
+            }
+        };
+        let prefix = var("ORBIT_NAME_PREFIX", DEFAULT_NAME_PREFIX);
         Ok(Self {
+            roles: executor::roles::Settings {
+                http_port: port("ORBIT_HTTP_PORT", 80)?,
+                https_port: port("ORBIT_HTTPS_PORT", 443)?,
+                websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
+                postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
+                state: format!("/var/lib/{prefix}/agent"),
+                prefix,
+            },
             nats_url: var("ORBIT_NATS_URL", "nats://127.0.0.1:4222"),
             node: std::env::var("ORBIT_NODE").context("ORBIT_NODE is required")?,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
@@ -36,6 +69,10 @@ impl Config {
         anyhow::ensure!(
             is_subject_token(&self.subject_prefix),
             "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+        );
+        anyhow::ensure!(
+            is_name_prefix(&self.roles.prefix),
+            "ORBIT_NAME_PREFIX must be 1-26 lowercase letters, digits or hyphens, starting with a letter"
         );
         anyhow::ensure!(
             !self.agent_unit.is_empty(),
@@ -64,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
         nats = %config.nats_url,
         subjects = %config.subject_prefix,
         unit = %config.agent_unit,
+        names = %config.roles.prefix,
         "orbit-agent started"
     );
 
@@ -79,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
         executor::Context {
             started_at,
             agent_unit: config.agent_unit,
+            roles: config.roles,
         },
     ));
 
@@ -88,4 +127,26 @@ async fn main() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_prefixes() {
+        for ok in ["orbit", "orbit-omega", "o1"] {
+            assert!(is_name_prefix(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Orbit",
+            "1orbit",
+            "orbit_omega",
+            "orbit.omega",
+            &"a".repeat(27),
+        ] {
+            assert!(!is_name_prefix(bad), "{bad:?}");
+        }
+    }
 }

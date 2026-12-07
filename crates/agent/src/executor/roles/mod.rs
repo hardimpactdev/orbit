@@ -1,0 +1,354 @@
+//! What each role installs on a node, as a list of idempotent [`Step`]s.
+//!
+//! Each role module plans its steps from [`Settings`]; [`run`] carries them out and reports
+//! what changed. Planning is pure, so tests check every role's steps without touching the
+//! host. Files the steps write and the scripts they run live in `node/` and are embedded in
+//! the binary. Every name a step creates on the node starts with the configured prefix.
+
+mod app_dev;
+mod app_prod;
+mod caddy;
+mod database;
+pub mod pins;
+mod runner;
+mod runtime;
+mod websocket;
+
+pub use runner::run;
+
+/// Node settings the role steps need (from the agent's environment).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Starts every name a role creates: users, units, folders, containers (`ORBIT_NAME_PREFIX`).
+    pub prefix: String,
+    /// Caddy's HTTP and HTTPS ports (`ORBIT_HTTP_PORT`, `ORBIT_HTTPS_PORT`).
+    pub http_port: u16,
+    pub https_port: u16,
+    /// The local port Reverb listens on (`ORBIT_WEBSOCKET_PORT`).
+    pub websocket_port: u16,
+    /// The loopback port the PostgreSQL server publishes (`ORBIT_POSTGRES_PORT`).
+    pub postgres_port: u16,
+    /// The agent's own state folder, `/var/lib/<prefix>/agent`.
+    pub state: String,
+}
+
+impl Settings {
+    /// The system user the agent's Swamp bootstrap creates; it owns role processes.
+    pub fn user(&self) -> &str {
+        &self.prefix
+    }
+
+    /// `/etc/<prefix>`, `/opt/<prefix>`, `/var/lib/<prefix>`, `/var/cache/<prefix>`.
+    pub fn etc(&self) -> String {
+        format!("/etc/{}", self.prefix)
+    }
+    pub fn opt(&self) -> String {
+        format!("/opt/{}", self.prefix)
+    }
+    pub fn lib(&self) -> String {
+        format!("/var/lib/{}", self.prefix)
+    }
+    pub fn cache(&self) -> String {
+        format!("/var/cache/{}", self.prefix)
+    }
+
+    /// Where the agent records the roles it installed, one empty file per role.
+    pub fn role_marks(&self) -> String {
+        format!("{}/roles", self.state)
+    }
+}
+
+/// One idempotent change on the node. Each step reports whether it changed anything.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Installs the apt packages dpkg does not list as installed. An entry `a|b` is met by
+    /// either package and installs `a`.
+    Packages(Vec<String>),
+    /// A system user (no login shell) with its own group.
+    User {
+        name: String,
+        home: String,
+    },
+    Dir(Owned),
+    /// A file with exact content. `check` runs on the new content first (`{}` is its path).
+    File {
+        owned: Owned,
+        content: String,
+        check: Option<Vec<String>>,
+    },
+    /// A file written once, with every `{{secret}}` replaced by a fresh random value. A file
+    /// that exists is kept, so the secret survives later runs.
+    SecretFile {
+        owned: Owned,
+        template: String,
+    },
+    /// A symlink at `path` pointing to `target`.
+    Link {
+        path: String,
+        target: String,
+    },
+    /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
+    /// `changed` or `unchanged`. With `user`, it runs as that user.
+    Script {
+        name: &'static str,
+        body: &'static str,
+        args: Vec<String>,
+        user: Option<String>,
+    },
+    /// Enables and starts a unit. When a unit file changed earlier in the run, systemd
+    /// reloads first. When a path in `restart_when` changed, a running unit restarts (or
+    /// reloads, with `reload`).
+    Service {
+        unit: String,
+        restart_when: Vec<String>,
+        reload: bool,
+    },
+    /// Waits until `url` answers with any HTTP status.
+    WaitHttp {
+        url: String,
+        secs: u32,
+    },
+    /// Stops and disables a unit, then removes its file.
+    RemoveUnit {
+        unit: String,
+    },
+    /// Removes a file, link or folder tree.
+    Remove {
+        path: String,
+    },
+    RemoveUser {
+        name: String,
+    },
+}
+
+/// A path with its owner, group and mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Owned {
+    pub path: String,
+    pub owner: String,
+    pub group: String,
+    pub mode: u32,
+}
+
+impl Owned {
+    pub fn root(path: impl Into<String>, mode: u32) -> Self {
+        Self::new(path, "root", "root", mode)
+    }
+
+    pub fn new(path: impl Into<String>, owner: &str, group: &str, mode: u32) -> Self {
+        Self {
+            path: path.into(),
+            owner: owner.into(),
+            group: group.into(),
+            mode,
+        }
+    }
+}
+
+/// Parts of a node that several roles share. A part goes only when no remaining role uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Caddy,
+    /// `/opt/<prefix>-runtime`, the development runtime folder.
+    Runtime,
+    /// `/opt/<prefix>-production-runtime`, the production runtime folder.
+    ProductionRuntime,
+    /// `/var/cache/<prefix>/runtime-parts`, the downloads both runtime folders build from.
+    RuntimeCache,
+}
+
+/// The shared parts each role uses.
+pub fn parts(role: &str) -> &'static [Part] {
+    match role {
+        "app-dev" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
+        "app-prod" => &[Part::Caddy, Part::ProductionRuntime, Part::RuntimeCache],
+        "websocket" => &[Part::Caddy, Part::Runtime, Part::RuntimeCache],
+        _ => &[],
+    }
+}
+
+/// The steps that install `role`.
+pub fn install(role: &str, s: &Settings) -> Vec<Step> {
+    match role {
+        "app-dev" => app_dev::install(s),
+        "app-prod" => app_prod::install(s),
+        "database" => database::install(s),
+        "websocket" => websocket::install(s),
+        // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
+        _ => Vec::new(),
+    }
+}
+
+/// The steps that remove `role`. `remaining` are the other roles still on the node: a
+/// shared part stays while one of them uses it. `purge` also deletes kept data.
+pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) -> Vec<Step> {
+    let mut steps = match role {
+        "database" => database::uninstall(s, purge),
+        "websocket" => websocket::uninstall(s),
+        _ => Vec::new(),
+    };
+    for part in parts(role) {
+        if remaining.iter().any(|r| parts(r).contains(part)) {
+            continue;
+        }
+        steps.extend(match part {
+            Part::Caddy => caddy::uninstall(s),
+            Part::Runtime => runtime::uninstall(s, runtime::Flavor::Development),
+            Part::ProductionRuntime => runtime::uninstall(s, runtime::Flavor::Production),
+            Part::RuntimeCache => runtime::uninstall_cache(s),
+        });
+    }
+    steps
+}
+
+/// Fills `{{name}}` placeholders in an embedded template. Panics on a placeholder left
+/// unfilled, which a test catches for every template.
+pub fn render(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (name, value) in values {
+        out = out.replace(&format!("{{{{{name}}}}}"), value);
+    }
+    assert!(
+        !out.contains("{{"),
+        "template placeholder left unfilled: {out}"
+    );
+    out
+}
+
+/// A step that downloads a pinned artifact into the cache.
+fn fetch(pin: &pins::Artifact, dest: String) -> Step {
+    script(
+        "fetch",
+        runner::FETCH,
+        vec![pin.url.into(), pin.sha256.into(), dest],
+    )
+}
+
+fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
+    Step::Script {
+        name,
+        body,
+        args,
+        user: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn settings(prefix: &str) -> Settings {
+        Settings {
+            prefix: prefix.into(),
+            http_port: 80,
+            https_port: 443,
+            websocket_port: 8790,
+            postgres_port: 5432,
+            state: format!("/var/lib/{prefix}/agent"),
+        }
+    }
+
+    /// Every name a step creates or removes on the node.
+    fn names(step: &Step) -> Vec<String> {
+        match step {
+            Step::Packages(_) | Step::WaitHttp { .. } => vec![],
+            Step::User { name, home } => vec![name.clone(), home.clone()],
+            Step::Dir(o) | Step::File { owned: o, .. } | Step::SecretFile { owned: o, .. } => {
+                vec![o.path.clone()]
+            }
+            Step::Link { path, .. } | Step::Remove { path } => vec![path.clone()],
+            Step::Script { args, .. } => args
+                .iter()
+                .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))
+                .cloned()
+                .collect(),
+            // A service step starts a unit another step wrote (or a system unit such as docker).
+            Step::Service { .. } => vec![],
+            Step::RemoveUnit { unit } => vec![unit.clone()],
+            Step::RemoveUser { name } => vec![name.clone()],
+        }
+    }
+
+    fn all_plans(s: &Settings) -> Vec<(String, Vec<Step>)> {
+        let mut plans = Vec::new();
+        for role in orbit_proto::ROLES {
+            plans.push((format!("add {role}"), install(role, s)));
+            plans.push((format!("remove {role}"), uninstall(role, &[], true, s)));
+        }
+        plans
+    }
+
+    #[test]
+    fn every_name_uses_the_prefix() {
+        let s = settings("orbit-omega");
+        for (plan, steps) in all_plans(&s) {
+            for step in &steps {
+                for name in names(step) {
+                    let ok = name
+                        .split('/')
+                        .any(|part| part == "orbit-omega" || part.starts_with("orbit-omega-"));
+                    assert!(ok, "{plan}: {name} does not use the prefix");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_prefix_by_default_names() {
+        let s = settings("orbit");
+        let steps = install("app-dev", &s);
+        assert!(steps.contains(&Step::Link {
+            path: "/opt/orbit-runtime/current".into(),
+            target: runtime::version(),
+        }));
+    }
+
+    #[test]
+    fn removal_keeps_parts_another_role_uses() {
+        let s = settings("orbit");
+        let alone = uninstall("app-dev", &[], false, &s);
+        assert!(alone.contains(&Step::RemoveUnit {
+            unit: "orbit-caddy.service".into()
+        }));
+        assert!(alone.contains(&Step::Remove {
+            path: "/opt/orbit-runtime".into()
+        }));
+
+        let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
+        assert!(
+            !with_prod
+                .iter()
+                .any(|st| matches!(st, Step::RemoveUnit { .. }))
+        );
+        assert!(with_prod.contains(&Step::Remove {
+            path: "/opt/orbit-runtime".into()
+        }));
+        assert!(!with_prod.contains(&Step::Remove {
+            path: "/var/cache/orbit/runtime-parts".into()
+        }));
+        assert!(alone.contains(&Step::Remove {
+            path: "/var/cache/orbit/runtime-parts".into()
+        }));
+
+        let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
+        assert!(with_ws.is_empty(), "{with_ws:?}");
+    }
+
+    #[test]
+    fn gateway_installs_nothing() {
+        let s = settings("orbit");
+        assert!(install("gateway", &s).is_empty());
+        assert!(uninstall("gateway", &[], true, &s).is_empty());
+    }
+
+    #[test]
+    fn render_fills_placeholders() {
+        assert_eq!(render("a {{x}} b {{x}}", &[("x", "1")]), "a 1 b 1");
+    }
+
+    #[test]
+    #[should_panic(expected = "placeholder left unfilled")]
+    fn render_refuses_unfilled_placeholders() {
+        render("{{missing}}", &[]);
+    }
+}

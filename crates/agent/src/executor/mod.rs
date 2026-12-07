@@ -6,6 +6,7 @@
 mod node_remove;
 mod ping;
 mod role;
+pub mod roles;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -17,6 +18,8 @@ pub struct Context {
     pub started_at: DateTime<Utc>,
     /// The systemd unit the agent runs as (`ORBIT_AGENT_UNIT`).
     pub agent_unit: String,
+    /// Names, ports and folders the role steps use.
+    pub roles: roles::Settings,
 }
 
 /// Runs one action by its kind.
@@ -90,6 +93,17 @@ mod tests {
         Context {
             started_at: Utc::now(),
             agent_unit: "next-agent.service".into(),
+            roles: roles::Settings {
+                prefix: "orbit".into(),
+                http_port: 80,
+                https_port: 443,
+                websocket_port: 8790,
+                postgres_port: 5432,
+                state: std::env::temp_dir()
+                    .join(format!("orbit-agent-test-{}", Uuid::new_v4()))
+                    .to_string_lossy()
+                    .into_owned(),
+            },
         }
     }
 
@@ -126,14 +140,33 @@ mod tests {
     }
 
     #[test]
-    fn role_add_and_remove_acknowledge() {
+    fn role_add_and_remove_record_the_role() {
+        // The gateway role installs nothing, so this runs no host steps.
         let ctx = ctx();
-        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "database"})));
+        let res = dispatch(&ctx, &req_with("role.add", json!({"role": "gateway"})));
         assert!(res.ok, "{res:?}");
-        assert_eq!(res.output["role"], "database");
-        let res = dispatch(&ctx, &req_with("role.remove", json!({"role": "websocket"})));
+        assert_eq!(res.output["role"], "gateway");
+        assert_eq!(res.output["installed"], true);
+        assert_eq!(res.output["steps"], json!([]));
+        let mark = format!("{}/gateway", ctx.roles.role_marks());
+        assert!(std::path::Path::new(&mark).exists());
+
+        let res = dispatch(&ctx, &req_with("role.remove", json!({"role": "gateway"})));
         assert!(res.ok, "{res:?}");
-        assert_eq!(res.output["role"], "websocket");
+        assert_eq!(res.output["removed"], true);
+        assert_eq!(res.output["purged"], false);
+        assert!(!std::path::Path::new(&mark).exists());
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    #[test]
+    fn role_remove_rejects_a_bad_purge() {
+        let ctx = ctx();
+        let res = dispatch(
+            &ctx,
+            &req_with("role.remove", json!({"role": "gateway", "purge": "yes"})),
+        );
+        assert_eq!(res.error.as_deref(), Some("params.purge must be a boolean"));
     }
 
     #[test]
