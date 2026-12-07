@@ -5175,7 +5175,7 @@
         "tags": [
           "Operations"
         ],
-        "description": "Returns one Operation by UUID with its input, status, `progress` phases, result, error, and `poll_after_seconds`. Resumed Operations keep the same UUID and stay `running` until done; interrupted Operations end `failed` with `error` starting with `interrupted:`.",
+        "description": "Returns one Operation by UUID with its redacted compact public `input`, status, `progress` phases, result, error, and `poll_after_seconds` backoff. Resumed Operations keep the same UUID and stay `running` until done; interrupted Operations end `failed` with `error` starting with `interrupted:`.",
         "parameters": [
           {
             "name": "id",
@@ -11941,7 +11941,7 @@
         }
       },
       "ValidationFailed": {
-        "description": "Invalid request body or query parameter (`validation.failed`, with per-field messages in `error.details`).",
+        "description": "Invalid request body or query parameter (`validation.failed`, message `The request data is invalid.`, with per-field messages in `error.details`).",
         "content": {
           "application/json": {
             "schema": {
@@ -12330,7 +12330,7 @@
           "input": {
             "type": "object",
             "additionalProperties": true,
-            "description": "Public input parameters for the Operation with internal fields removed. `operation:show` returns a compact view keeping scalars and strings up to 512 bytes."
+            "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input."
           },
           "status": {
             "$ref": "#/components/schemas/OperationStatus"
@@ -12372,7 +12372,7 @@
               "integer",
               "null"
             ],
-            "description": "Seconds to wait before polling again while running (starts at 2 seconds and backs off up to 15 seconds), or null once finished."
+            "description": "Seconds to wait before polling again while running (starts at 2 seconds, grows by 1 every 10 seconds after the first 10 seconds, capped at 15 seconds), or null once finished."
           },
           "progress": {
             "type": "array",
@@ -12459,7 +12459,7 @@
               "integer",
               "null"
             ],
-            "description": "Seconds to wait before polling again while running (starts at 2 seconds and backs off up to 15 seconds), or null once finished."
+            "description": "Seconds to wait before polling again while running (starts at 2 seconds, grows by 1 every 10 seconds after the first 10 seconds, capped at 15 seconds), or null once finished."
           }
         }
       },

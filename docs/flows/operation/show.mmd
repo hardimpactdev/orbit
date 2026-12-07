@@ -32,7 +32,9 @@ sequenceDiagram
       %% deviation: returns data with progress and poll_after_seconds without meta wrapper — standard single-record API envelope
       G-->>C: 200 Operation<br/>data · progress · poll_after_seconds
       %%> Returns:
-      %%> - the Operation record with `progress[]` (`phase`, `state`, `seconds`); once the Operation ends no phase is `running`: an open phase shows `done` after success or `interrupted` after failure; `poll_after_seconds` is `2` while `running` and `null` once `succeeded` or `failed`
+      %%> - the Operation record with redacted compact public `input` (internal fields stripped, secrets redacted, scalars and strings up to 512 bytes) and `progress[]` (`phase`, `state`, `seconds`)
+      %%> - once the Operation ends no phase is `running`: an open phase shows `done` after success or `interrupted` after failure
+      %%> - `poll_after_seconds` starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds (capped at `15`), and is `null` once `succeeded` or `failed`
     else not found
       G--xC: Error reply<br/>404 not_found
       %%> Result:
