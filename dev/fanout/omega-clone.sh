@@ -11,8 +11,10 @@
 #                     volume, T3 and the GitHub token timer kept off, started, and "ready" once the inner Gateway is healthy.
 #                     --ref <branch|sha> checks that out from origin instead of the base's main and installs its runtime.
 #                     --replace destroys a clone of that name first and keeps its address.
-#   refresh <name>    bring a running clone's /srv/workspace to origin/main (or --ref) and its runtime to HEAD.
-#   runtime <name>    build HEAD's runtime in the clone (not on Sabre) and switch the inner fleet to it, after new commits.
+#   refresh <name>    bring a running clone's /srv/workspace to origin/main (or --ref) and its runtime to HEAD, with the
+#                     Gateway's agent on every inner node.
+#   runtime <name>    build HEAD's runtime in the clone (not on Sabre) and switch the inner fleet to it, after new commits:
+#                     the inner Gateway and NATS restart, and every inner node gets the new agent and restarts it.
 #   reset <name>      restore the clone's inner guests to their base snapshots and start them (a clean inner fleet).
 #   check <name>      shell, Rust toolchain, checkout at origin/main with its remote, nested Incus, egress (apt, GitHub) from
 #                     the clone and from an inner guest, and the inner Gateway's health.
@@ -261,6 +263,7 @@ print(json.dumps({"description": "Omega fan-out clone " + sys.argv[1] + " (copy 
     sync_workspace "$name" "$REF"
     runtime_install "$name"
     wait_fleet "$name" 120
+    fleet_agents "$name"
   else
     warn_behind "$snap"
   fi
@@ -284,6 +287,7 @@ cmd_refresh() {
   sync_workspace "$name" "${REF:-$OMEGA_BRANCH}"
   runtime_install "$name"
   wait_fleet "$name" 120
+  fleet_agents "$name"
   say "refreshed $name in $((SECONDS - t0))s: ${WS_NEW:0:12}, runtime $(runtime_id "$name")"
 }
 
@@ -293,6 +297,7 @@ cmd_runtime() {
   guard_or_refuse
   runtime_install "$name"
   wait_fleet "$name" 120
+  fleet_agents "$name"
 }
 
 cmd_reset() {

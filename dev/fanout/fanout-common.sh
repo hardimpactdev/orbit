@@ -99,6 +99,13 @@ STATE="${FANOUT_STATE:-/var/lib/orbit-migration/omega}"
 # The weekend's records: their clone addresses stay taken.
 MIG_STATE="${MIGRATION_STATE:-/var/lib/orbit-migration}"
 BASE="${FANOUT_BASE:-omega-base}"
+# The base's memory and swap limits, which every clone copies. The inner guests' sizes are in inner-setup.sh; the inner
+# app-prod takes 28 GiB so a production deploy passes Orbit's capacity check beside a running release. Limits are ceilings
+# shared with the host, not reservations: the guard's memory floor keeps the host safe.
+BASE_MEMORY=32GiB
+BASE_SWAP=12GiB
+# The domain every private Route of the inner Gateway ends in.
+INNER_DOMAIN_SUFFIX=omega
 # The Orbit Instance the Beast base is seeded from. Read only: an export, never a snapshot, stop or config change.
 SOURCE_INSTANCE="${FANOUT_SOURCE:-instance-4401}"
 OMEGA_REPO="${FANOUT_OMEGA_REPO:-https://github.com/hardimpactdev/orbit-omega.git}"
@@ -345,14 +352,22 @@ runtime_install() { # runtime_install <ct> [force]
   RUNTIME_CHANGED=1
 }
 
-# The inner Gateway's environment for the runtime on main: since the laravel-rust move (2026-12-07) the Gateway refuses to
-# start without APP_KEY (AES-256-CBC, Laravel's "base64:" form; crates/gateway/src/app.rs). One is generated in the inner
-# guest when missing, never printed. Clones share their base's key, as they share its database.
+# The inner Gateway's environment: APP_KEY, which the laravel-rust Gateway needs to start (AES-256-CBC, Laravel's "base64:"
+# form; crates/gateway/src/app.rs), generated in the inner guest when missing and never printed (clones share their base's
+# key, as they share its database); and ORBIT_DOMAIN_SUFFIX=omega, so private Routes end in .omega (dev/fixture/README.md).
+# A running Gateway restarts when the file changed. $1 is the file, $2 the suffix.
 # shellcheck disable=SC2016 # expanded in the inner guest
-GATEWAY_ENV_SH='set -e; f=/etc/orbit/gateway.env
-grep -q "^APP_KEY=" "$f" && exit 0
-umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"; echo "APP_KEY added to $f"'
-gateway_env_ensure() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" | sed "s/^/[$PROG] $1 inner gateway: /"; }
+GATEWAY_ENV_SH='set -e; f=$1; suffix=$2; changed=0
+if ! grep -q "^APP_KEY=" "$f"; then
+  (umask 077; printf "APP_KEY=base64:%s\n" "$(head -c 32 /dev/urandom | base64 -w0)" >> "$f"); echo "APP_KEY added to $f"; changed=1
+fi
+if [ "$(sed -n "s/^ORBIT_DOMAIN_SUFFIX=//p" "$f")" != "$suffix" ]; then
+  sed -i "/^ORBIT_DOMAIN_SUFFIX=/d" "$f"; printf "ORBIT_DOMAIN_SUFFIX=%s\n" "$suffix" >> "$f"; echo "ORBIT_DOMAIN_SUFFIX=$suffix in $f"; changed=1
+fi
+[ "$changed" = 0 ] || systemctl try-restart orbit-gateway'
+gateway_env_ensure() {
+  ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_ENV_SH" env /etc/orbit/gateway.env "$INNER_DOMAIN_SUFFIX" | sed "s/^/[$PROG] $1 inner gateway: /"
+}
 
 # NATS authentication (main d541cb9, "Move to NATS authentication and sealed orders" in dev/standing-gateway.md), applied in
 # the inner gateway guest when the runtime has `orbit-gateway nats-config`: ORBIT_NATS_SEED (base64: and 32 random bytes,
@@ -415,6 +430,40 @@ fleet_join() { # fleet_join <ct>
   ig "$ct" "$INNER_GATEWAY" test -x /opt/orbit-agent/current/bin/orbit-agent \
     || die "the inner gateway in $ct has no /opt/orbit-agent/current/bin/orbit-agent: build the runtime (--force)"
   cx "$ct" "$FLEET_TOOL" join || die "the inner fleet in $ct did not reach its joined state"
+}
+
+# The Gateway's agent on every inner node (fanout-fleet.py agents), each restarted and online: after a new runtime.
+fleet_agents() { # fleet_agents <ct>
+  local ct=$1
+  tooling_push "$ct"
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet agents in $ct"; return 0; fi
+  cx "$ct" "$FLEET_TOOL" agents || die "the inner nodes in $ct did not come online with the Gateway's agent"
+}
+
+# One full node.converge of every inner node (fanout-fleet.py converge): every role runs again with the current agent, so a
+# role keeps no settings an older agent wrote. Fails when the Operation fails.
+fleet_converge() { # fleet_converge <ct>
+  local ct=$1
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would run fanout-fleet converge in $ct"; return 0; fi
+  cx "$ct" "$FLEET_TOOL" converge || die "the inner nodes' converge failed in $ct"
+}
+
+# The inner guests' limits from inner-setup.sh's table (app-prod's room for production releases), applied live.
+inner_limits() { # inner_limits <ct>
+  local ct=$1
+  tooling_push "$ct"
+  if [ "$DRY_RUN" = 1 ]; then say "dry run: would set the inner guests' limits in $ct"; return 0; fi
+  cx "$ct" /root/inner-setup.sh limits | sed "s/^/[$PROG] $ct inner limits: /" || die "cannot set the inner guests' limits in $ct"
+}
+
+# The base's own memory and swap limits (every clone copies them). Set while it is stopped.
+base_limits() { # base_limits <ct>
+  local ct=$1 kv
+  for kv in limits.memory=$BASE_MEMORY limits.memory.swap=$BASE_SWAP; do
+    [ "$(inc config get "$ct" "${kv%%=*}")" = "${kv#*=}" ] && continue
+    run inc config set "$ct" "$kv"
+    say "$ct: $kv"
+  done
 }
 
 # One line per inner node: online, agent, roles. Fails when a node is offline or a role is not active.

@@ -30,7 +30,8 @@ prints it). Every step checks what exists first, so it runs again on a clone, a 
 
 The fleet needs `app-dev` with the app-dev, database and websocket roles active, `app-prod` with app-prod active, and the
 Gateway's `ORBIT_DOMAIN_SUFFIX=omega` (in `/etc/orbit/gateway.env` of the inner `gateway`), so both domains are private
-Routes and Reverb's listener is `reverb.omega`.
+Routes and Reverb's listener is `reverb.omega`. A clone of the fan-out base has all of this, and room on `app-prod` for a
+production deploy beside a running release (dev/fanout/README.md, "Sizes").
 
 ## What the proof checks
 

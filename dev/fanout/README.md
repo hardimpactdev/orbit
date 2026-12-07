@@ -18,6 +18,13 @@ NATS, at `/opt/orbit-runtime` in `gateway`), the agent folder `/srv/omega-agent`
 node:add copies the agent from), and the orbit-omega checkout `/srv/workspace` (main at origin/main, remote `origin` = the public
 GitHub URL).
 
+Sizes: the base (and so every clone) has a 32 GiB memory limit and 12 GiB swap. Inside, `gateway` has 4 GiB, `app-dev` 5 GiB
+and `app-prod` 28 GiB (the table in `inner-setup.sh`). Each production release container gets an 8 GiB limit, and Orbit's
+capacity check admits a deploy beside a running live release only with 2 x 8 + 8 + 1 = 25 GiB available on the node, so a
+clone runs a dev Instance and a production Instance and deploys it. Limits are ceilings, not reservations: an idle clone holds
+a few GiB, and the guard's memory floor stops new clones before the host runs short. The inner Gateway's `gateway.env` has
+`ORBIT_DOMAIN_SUFFIX=omega`, so private Routes end in `.omega`.
+
 The inner fleet is joined: `app-dev` and `app-prod` came in through node:add, run the Gateway's agent from their own
 `/opt/orbit-agent`, and have their roles active (`app-dev`: app-dev, database, websocket; `app-prod`: app-prod). Their agents
 pass `instance_proxy` (the node's own proxy), so Instance containers and the Instance image build reach apt and GitHub through
@@ -31,10 +38,10 @@ Install on a host: `rsync -a dev/fanout/ <host>:omega-fanout/` (omega-host-copy.
 
 | Script | Weekend source | What it does |
 | --- | --- | --- |
-| `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = main's head, runtime build, health, fleet join, inner `base` snapshots, snapshot |
-| `fanout-fleet.py join\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): keep the inner fleet joined (node:add only for a node the inner Gateway does not know or one that stays offline, the Gateway's agent on each node, node:role:add for every role not active); `check` prints one line per node |
+| `omega-base.sh seed\|refresh\|snapshot\|status\|prune` | `migration-base.sh` | Beast: seed `omega-base` from 4401 once; refresh = sizes and `gateway.env`, main's head, runtime build, health, fleet join, full converge, inner `base` snapshots, snapshot |
+| `fanout-fleet.py join\|agents\|converge\|check` | (new) | In a base or clone, as root (`/usr/local/sbin/fanout-fleet`): `join` keeps the inner fleet joined (node:add only for a node the inner Gateway does not know or one that stays offline, the Gateway's agent on each node, node:role:add for every role not active); `agents` puts the Gateway's agent on each node and waits for it online; `converge` runs one full node.converge of both nodes and fails when it fails; `check` prints one line per node |
 | `omega-runtime-refresh` | (was only in 4401) | In a base or clone (`/usr/local/sbin`): publish the release build to `/srv/omega-runtime` and `/srv/omega-agent`, switch `current`, restart NATS and the Gateway |
-| `inner-setup.sh` | (was only in 4401) | In a base (`/root/inner-setup.sh`): create the inner guests that are missing, as fresh 26.04 servers (dev/dev-instance.md, "Inner fleet") |
+| `inner-setup.sh [limits]` | (was only in 4401) | In a base (`/root/inner-setup.sh`): create the inner guests that are missing, as fresh 26.04 servers (dev/dev-instance.md, "Inner fleet"); `limits` sets the existing guests' CPU, memory and swap to its table |
 | `omega-host-copy.sh <shark\|sabre>` | `migration-host-copy.sh` | From the Mac: copy or refresh the base on Shark or Sabre with `zfs send` to the LAN address, incremental |
 | `omega-host-copy.sh --runtime <host>:<clone> <host>:<clone>` | (new mode, same LAN rules) | Relay a built runtime to a clone on a host that never builds (Sabre) |
 | `omega-clone.sh create\|refresh\|runtime\|reset\|check\|destroy\|list\|capacity` | `migration-clone.sh` | Clones of the newest base snapshot, on the host |
@@ -55,7 +62,8 @@ served Orbit's PHP fleet and proof jobs.
 - **Guard:** nothing new starts when available memory is below the floor (Beast 30 GB, Shark 12 GB, Sabre 4 GB), swap grew more
   than 2 GB since the round's baseline, or load5 is above 2x the cores. A new round records a new baseline:
   `fanout-guard.sh --baseline <host>`.
-- **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal.
+- **Tests:** `bash dev/fanout/tests/hosts.test.sh` checks the host table and the WireGuard refusal; `bash
+  dev/fanout/tests/inner.test.sh` checks the inner guests' limits and the inner `gateway.env`.
 - **Builds:** at most 2 cargo slots per host, shared with the weekend tooling. Sabre never builds: build on Beast or Shark, then
   `omega-host-copy.sh --runtime`.
 - **LAN only:** every script reaches a host by its LAN address from one table in `fanout-common.sh` (Beast 192.168.6.20, Shark
@@ -117,7 +125,8 @@ Never run cargo on Shark directly: it skips the slots and the guard.
 Inside a clone: `/srv/workspace` is the checkout (push needs credentials the clone does not have: commit there, then push from a
 machine with GitHub access, or use `git format-patch`). The inner fleet's SSH key is `/home/agent/.ssh/omega-fleet`; the inner
 Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, never print it). After new commits that touch
-`crates/` or `Cargo.*`, run `omega-clone.sh runtime <clone>` (Sabre: `omega-host-copy.sh --runtime`) before a proof.
+`crates/` or `Cargo.*`, run `omega-clone.sh runtime <clone>` (Sabre: `omega-host-copy.sh --runtime`) before a proof. It
+restarts the inner Gateway and NATS, and gives every inner node the new agent and restarts it.
 
 ## What changed from the weekend
 
@@ -129,7 +138,11 @@ Gateway token is in `gateway:/etc/orbit/gateway.env` (read it into a variable, n
 - **Fleet join (new):** after the runtime step, `fanout-fleet.py join` keeps `app-dev` and `app-prod` joined and their roles
   active, so the inner `base` snapshots and every clone hold a joined fleet. A refresh whose fleet is joined changes nothing
   there; a new agent goes to each node as a new version in its `/opt/orbit-agent` with `current` flipped and the unit
-  restarted (dev plumbing; a real node gets it through the agent Tool). `omega-clone.sh check` adds the `fleet-check` lines.
+  restarted (dev plumbing; a real node gets it through the agent Tool). `omega-clone.sh runtime`, `refresh` and `create
+  --ref` do the same for a clone (`fanout-fleet.py agents`). `omega-clone.sh check` adds the `fleet-check` lines.
+- **Full converge (new):** after the join, the base refresh runs one full node.converge of `app-dev` and `app-prod`, so every
+  role runs with the new agent's steps and no role keeps settings an older agent wrote. A failed converge fails the refresh,
+  and no snapshot is taken.
 - **Refresh:** main at origin/main replaces the Orbit and omega branch sync. The runtime build (`cargo build --release -p
   orbit-gateway -p orbit-agent` as agent, under a cargo slot) and `omega-runtime-refresh` replace the PHP migrate, converge,
   firewall repair, fixture probe, Rust install and Doctor. Health is the inner Gateway's `/health` and authenticated status.

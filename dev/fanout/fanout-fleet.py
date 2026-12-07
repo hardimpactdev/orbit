@@ -7,6 +7,13 @@ gateway.env and never printed.
                           it stays offline: node:remove, then node:add again), the Gateway's agent on the node, and each of
                           its roles active (node:role:add for every role that is not). Idempotent: a joined fleet changes
                           nothing.
+  fanout-fleet.py agents  puts the Gateway's agent on every joined node (a new version in its agent folder, `current`
+                          flipped, the unit restarted) and waits until each is online. omega-clone.sh runtime and refresh
+                          run it after a new runtime.
+  fanout-fleet.py converge
+                          one full node.converge of every app node (POST /nodes/converge with `full`), so every role runs
+                          with the current agent's steps and settings. Exits 1 when the Operation fails. omega-base.sh
+                          refresh runs it after join.
   fanout-fleet.py check   one line per node: online, agent, roles. Exits 1 when a node is offline or a role is not active.
 
 The nodes, addresses and roles are the inner fleet's (dev/fanout/README.md): app-dev with app-dev, database and websocket;
@@ -154,6 +161,29 @@ def agent_current(name):
     return True
 
 
+def agents():
+    """The Gateway's agent on every node, and every node online with it."""
+    for name in NODES:
+        if node(name) is None:
+            sys.exit(f"{name}: unknown to the inner Gateway; join the fleet first (fanout-fleet.py join)")
+        if agent_current(name):
+            time.sleep(3)
+        n = wait_online(name, ONLINE_WAIT)
+        if not n or not n.get("online"):
+            sys.exit(f"{name}: not online with the new agent after {ONLINE_WAIT}s")
+    return check()
+
+
+def converge():
+    """Every role on every app node run again with the current agent, so no role keeps settings an older agent wrote."""
+    status, res = api("POST", "/nodes/converge", {"nodes": list(NODES), "full": True})
+    if status != 202:
+        sys.exit(f"node:converge answered {status}: {res}")
+    say(f"node:converge (full) of {', '.join(NODES)}")
+    follow(res["data"]["id"], ROLE_WAIT, "converge")
+    return check()
+
+
 def join():
     for name, spec in NODES.items():
         n = node(name)
@@ -203,6 +233,10 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "join":
         sys.exit(join())
+    if mode == "agents":
+        sys.exit(agents())
+    if mode == "converge":
+        sys.exit(converge())
     if mode == "check":
         sys.exit(check())
-    sys.exit("usage: fanout-fleet.py join|check")
+    sys.exit("usage: fanout-fleet.py join|agents|converge|check")

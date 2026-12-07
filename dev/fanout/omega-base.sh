@@ -12,12 +12,15 @@
 #              rules), inner volume `inner-omega-base`, and the T3 and GitHub token fence. Then a refresh (or, with
 #              --no-refresh, a plain snapshot).
 #   refresh    skip it all when idle: stopped, and the newest snapshot's record names main's head, these scripts, the inner base
-#              snapshots, a runtime and a healthy Gateway. Otherwise: start the base (capacity rule and guard), wait for the
-#              inner Gateway (lifting the inner orbit-gateway unit's start limit), bring /srv/workspace to main at origin/main, build the runtime (gateway and agent, release, under
-#              the host's cargo slots) when it does not fit HEAD and switch the inner fleet to it (omega-runtime-refresh), check
-#              the inner Gateway, keep the inner fleet joined (fanout-fleet.py join: app-dev and app-prod online through
-#              node:add, re-joined only when needed, with the Gateway's agent and every role active), retake the inner guests' `base` snapshots, stop cleanly, snapshot the container and its inner
-#              volume as base-<YYYYMMDD-HHMM>-<omega sha12>, record it and prune.
+#              snapshots, a runtime and a healthy Gateway. Otherwise: set the base's memory limit, start it (capacity rule and
+#              guard), wait for the inner Gateway (lifting the inner orbit-gateway unit's start limit), keep the inner
+#              gateway.env (APP_KEY, ORBIT_DOMAIN_SUFFIX=omega) and the inner guests' limits, bring /srv/workspace to main at
+#              origin/main, build the runtime (gateway and agent, release, under the host's cargo slots) when it does not fit
+#              HEAD and switch the inner fleet to it (omega-runtime-refresh), check the inner Gateway, keep the inner fleet
+#              joined (fanout-fleet.py join: app-dev and app-prod online through node:add, re-joined only when needed, with the
+#              Gateway's agent and every role active), converge both nodes in full (a failed converge fails the refresh),
+#              retake the inner guests' `base` snapshots, stop cleanly, snapshot the container and its inner volume as
+#              base-<YYYYMMDD-HHMM>-<omega sha12>, record it and prune.
 #   snapshot   stop the base cleanly and snapshot it as it is (no update).
 #   status     the manifest, the base's snapshots and whether the newest is behind main.
 #   prune      delete base snapshots beyond the newest --keep, never one a clone was made from.
@@ -172,6 +175,8 @@ bring_current() {
   local t timings=()
   t=$SECONDS; wait_fleet "$BASE" 300; timings+=("boot $((SECONDS - t))s")
   gateway_unit_fix "$BASE"
+  gateway_env_ensure "$BASE"
+  inner_limits "$BASE"
   guard_phase
   t=$SECONDS; sync_workspace "$BASE"; timings+=("sources $((SECONDS - t))s")
   guard_phase
@@ -179,7 +184,9 @@ bring_current() {
   RUNTIME_ID=$(runtime_id "$BASE") RUNTIME_COMMIT=$(runtime_commit "$BASE")
   wait_fleet "$BASE" 120
   HEALTH=ok
+  wait_fleet "$BASE" 120
   t=$SECONDS; fleet_join "$BASE"; timings+=("fleet $((SECONDS - t))s")
+  t=$SECONDS; fleet_converge "$BASE"; timings+=("converge $((SECONDS - t))s")
   t=$SECONDS; inner_retake_base "$BASE"; timings+=("inner base $((SECONDS - t))s")
   TIMINGS="${timings[*]}"
 }
@@ -202,10 +209,12 @@ cmd_refresh() {
   say "refresh needed: $idle"
   if [ "$DRY_RUN" = 1 ]; then
     cat <<EOF
-  1. start $BASE (capacity rule and guard); wait for the inner Gateway's health
+  1. limits.memory $BASE_MEMORY on $BASE; start it (capacity rule and guard); wait for the inner Gateway's health;
+     ORBIT_DOMAIN_SUFFIX=$INNER_DOMAIN_SUFFIX in the inner gateway.env; the inner guests' limits (inner-setup.sh limits)
   2. /srv/workspace: main at origin/main ${head:0:12} (refuse local changes to tracked files)
   3. cargo build --locked --release -p orbit-gateway -p orbit-agent as agent, when the runtime does not fit HEAD; omega-runtime-refresh
-  4. the inner Gateway's health; the inner fleet joined (fanout-fleet.py join: node:add only when needed, the agent, every role active)
+  4. the inner Gateway's health; the inner fleet joined (fanout-fleet.py join: node:add only when needed, the agent, every role active);
+     one full node.converge of app-dev and app-prod (fanout-fleet.py converge), which must succeed
      stop ${INNER_GUESTS[*]} and retake their base snapshots
   5. stop $BASE; snapshot it and its inner volume as base-<YYYYMMDD-HHMM>-${head:0:12}; record; prune to $KEEP
 EOF
@@ -213,6 +222,7 @@ EOF
   fi
   arm_failure_stop
   guard_phase
+  base_limits "$BASE"
   start_admitted "$BASE"
   bring_current
   snap=$(snapshot_name "$WS_NEW")
@@ -232,6 +242,7 @@ cmd_snapshot() {
   exists_container "$BASE" || die "no base container $BASE in project $PROJECT"
   with_base_lock
   arm_failure_stop
+  base_limits "$BASE"
   start_admitted "$BASE"
   [ "$DRY_RUN" = 1 ] || wait_fleet "$BASE" 300
   WS_NEW=$(as_agent "$BASE" "$WORKSPACE" git rev-parse HEAD 2>/dev/null || echo unknown)

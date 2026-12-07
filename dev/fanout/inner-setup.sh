@@ -3,7 +3,34 @@
 # "Inner fleet"). Runs as root in the base (omega-base.sh installs it as /root/inner-setup.sh). Idempotent: it skips a
 # container that exists, so to recreate app-dev or app-prod delete it (and its pool volume) first. The app nodes are
 # fresh servers with root login by key: node:add (fanout-fleet.py join) does the rest.
+#
+#   inner-setup.sh          create the missing guests
+#   inner-setup.sh limits   set every existing guest's CPU, memory and swap limits to the table below (omega-base.sh refresh)
 set -euo pipefail
+
+# The guests: name, address, CPUs, memory, swap, kind. app-prod holds a production Instance's release containers, each
+# limited to 8 GiB. Orbit's capacity check admits a deploy beside a running live release only with 2 x 8 GiB (preparation
+# and candidate) + 8 GiB (what live may still grow to) + 1 GiB available, so app-prod gets 28 GiB: 25 GiB for the check
+# and room for its own services. Limits are ceilings, not reservations: an idle clone holds a few GiB.
+GUESTS="gateway 10.232.2.11 2 4GiB 4GiB gw
+app-dev 10.232.2.12 2 5GiB 5GiB app
+app-prod 10.232.2.13 2 28GiB 5GiB app"
+# A for loop, not `while read`: incus reads standard input.
+mapfile -t ROWS <<<"$GUESTS"
+
+if [ "${1:-}" = limits ]; then
+  for row in "${ROWS[@]}"; do
+    read -r n _ cpu mem swap _ <<<"$row"
+    incus info "$n" >/dev/null 2>&1 || { echo "inner-setup: no guest $n" >&2; exit 1; }
+    for kv in limits.cpu=$cpu limits.memory=$mem limits.memory.swap=$swap; do
+      [ "$(incus config get "$n" "${kv%%=*}")" = "${kv#*=}" ] && continue
+      incus config set "$n" "$kv" </dev/null
+      echo "$n: $kv"
+    done
+  done
+  exit 0
+fi
+[ $# -eq 0 ] || { echo "usage: inner-setup.sh [limits]" >&2; exit 2; }
 KEY=/home/agent/.ssh/omega-fleet
 if [ ! -f $KEY ]; then
   install -d -m 700 -o agent -g agent /home/agent/.ssh
@@ -14,7 +41,7 @@ incus network show oe-nested >/dev/null 2>&1 || incus network create oe-nested i
 install -d -m 755 /srv/omega-runtime /srv/omega-agent
 PROXY=http://10.253.0.1:3128
 NOPROXY=localhost,127.0.0.1,::1,10.232.2.0/24
-mk() { # name ip cpu mem app
+mk() { # name ip cpu mem swap kind
   n=$1
   incus info $n >/dev/null 2>&1 && { echo "$n exists"; return; }
   cat > /tmp/ci-$n.yaml <<CI
@@ -63,13 +90,13 @@ write_files:
 CI
   incus init images:ubuntu/26.04/cloud $n -s inner --no-profiles \
     -c boot.autostart=true -c security.nesting=true \
-    -c limits.cpu=$3 -c limits.memory=$4 -c limits.memory.swap=$4 \
+    -c limits.cpu=$3 -c limits.memory=$4 -c limits.memory.swap=$5 \
     -c environment.HTTP_PROXY=$PROXY -c environment.HTTPS_PROXY=$PROXY -c environment.NO_PROXY=$NOPROXY \
     -c environment.http_proxy=$PROXY -c environment.https_proxy=$PROXY -c environment.no_proxy=$NOPROXY \
     -c user.omega.role=$n
   incus config set $n cloud-init.user-data - < /tmp/ci-$n.yaml
   incus config device add $n eth0 nic network=oe-nested name=eth0 ipv4.address=$2
-  if [ "$5" = app ]; then
+  if [ "$6" = app ]; then
     incus config set $n security.syscalls.intercept.mknod=true security.syscalls.intercept.setxattr=true
     incus config device add $n apparmor-off disk source=/etc/orbit/apparmor-off path=/sys/module/apparmor/parameters/enabled readonly=true
     # A nested node's Instance host needs a btrfs mount for its Incus pool (crates/agent roles/instances.rs).
@@ -79,13 +106,14 @@ CI
   fi
   # Only the gateway runs from the base's folders: the runtime (Gateway and NATS) and the agent folder node:add copies
   # the agent from. App nodes fill their own /opt/orbit-agent and /opt/orbit-runtime, as real nodes do.
-  if [ "$5" != app ]; then
+  if [ "$6" != app ]; then
     incus config device add $n runtime disk source=/srv/omega-runtime path=/opt/orbit-runtime readonly=true shift=false
     incus config device add $n agent disk source=/srv/omega-agent path=/opt/orbit-agent readonly=true shift=false
   fi
   incus start $n
 }
-mk gateway 10.232.2.11 2 4GiB gw
-mk app-dev 10.232.2.12 2 5GiB app
-mk app-prod 10.232.2.13 2 5GiB app
+for row in "${ROWS[@]}"; do
+  # shellcheck disable=SC2086 # the table's fields
+  mk $row </dev/null
+done
 incus list -c ns4 -f csv
