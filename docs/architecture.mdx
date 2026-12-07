@@ -11,7 +11,7 @@ Each part of Orbit has one clear responsibility and lives in its own directory i
 
 | Component | Path | Responsibility |
 | --- | --- | --- |
-| Gateway | `crates/gateway` | Control plane running on the `gateway` node. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state in SQLite (WAL mode), and drives Operations over NATS. |
+| Gateway | `crates/gateway` | Control plane running on the `gateway` node. Serves the HTTP API (`/api/v1`) and MCP server, checks bearer authentication, stores fleet state in SQLite, and drives Operations over NATS. |
 | Node agent | `crates/agent` | Single Rust binary running as a systemd unit on every managed Linux node. Its `observer` reports heartbeats and node state; its `executor` carries out whole actions from the Gateway. |
 | Protocol | `crates/proto` | Shared Rust message types and NATS subject builders used by both the Gateway and the agent. |
 | Bootstrap | `swamp/` | Swamp workflows that prepare a new Linux node over SSH, harden SSH access, and install the agent unit. |
@@ -26,7 +26,7 @@ Every state change runs asynchronously as an [Operation](/concepts#operations). 
 sequenceDiagram
     participant Caller as Caller (HTTP / MCP)
     participant Gateway as Rust Gateway
-    participant DB as SQLite (WAL)
+    participant DB as SQLite
     participant NATS as NATS
     participant Agent as Node Agent
 
@@ -53,7 +53,7 @@ Two NATS message patterns connect the Gateway and every agent:
 The Gateway (`orbit-gateway`) runs on the `gateway` node and is the single source of truth for fleet state.
 
 - **HTTP API and MCP.** Serves the versioned HTTP API under `/api/v1`, an unauthenticated `GET /health` endpoint, and an MCP server backed by the same handlers. Every `/api/v1` request requires a bearer token checked in constant time. See [Using the API](/api/overview).
-- **SQLite in WAL mode.** Stores nodes, role assignments, and Operations in SQLite with `journal_mode = WAL`, `synchronous = NORMAL`, and foreign keys enabled.
+- **SQLite.** Stores nodes, role assignments, and Operations in an embedded SQLite database.
 - **Durable Operations.** Admits async requests with HTTP `202 Accepted` and a `poll_after_seconds` hint, then updates the Operation to `succeeded` or `failed` when the agent finishes. If the Gateway recovers after downtime, it resumes pending `node.add` waits and marks interrupted in-flight Operations as failed.
 
 ## Node agent

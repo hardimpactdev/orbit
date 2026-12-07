@@ -22,7 +22,7 @@ The workspace relies on a focused set of crates defined in the root `Cargo.toml`
 - **Async runtime:** `tokio` (multi-threaded runtime, timers, networking, and signals) and `futures`.
 - **HTTP server:** `axum` for routing, extractors, and bearer authentication middleware (with `tower` for router tests).
 - **Messaging:** `async-nats` for NATS publish/subscribe heartbeats and request/reply actions.
-- **Storage:** `rusqlite` with the `bundled` SQLite library, running in WAL mode with foreign keys enabled.
+- **Storage:** `rusqlite` with the `bundled` SQLite library.
 - **Serialization and types:** `serde`, `serde_json`, `chrono`, and `uuid`.
 - **Observability and errors:** `tracing`, `tracing-subscriber`, and `anyhow` (plus `libc` in the agent for Linux host inspection).
 
@@ -33,7 +33,7 @@ Orbit combines the Rust binaries with standard Linux services on managed nodes.
 | Tool | Role in Orbit |
 | --- | --- |
 | **NATS** | Message bus carrying heartbeats and request/reply actions between the Gateway and every node agent. |
-| **SQLite (WAL)** | Embedded Gateway database for nodes, roles, and Operations. No external database server is required for fleet state. |
+| **SQLite** | Embedded Gateway database for nodes, roles, and Operations. No external database server is required for fleet state. |
 | **Incus** | Runs isolated Linux containers for development instances on `app-dev` nodes. |
 | **Caddy** | Serves HTTP and HTTPS traffic for hosted applications and routes. |
 | **systemd** | Supervises `orbit-gateway`, NATS, and `orbit-agent` on Linux nodes. |
