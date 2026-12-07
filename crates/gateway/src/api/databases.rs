@@ -10,6 +10,7 @@
 //! `import`.
 
 pub(crate) mod import;
+mod pool;
 mod sql;
 
 use axum::{
@@ -34,9 +35,10 @@ use crate::{
     db::{
         self,
         databases::{
-            self as ddb, Database, DatabaseTaken, NewDatabase, Server, ServerRemovalRefused,
-            ServerTaken, User,
+            self as ddb, Database, DatabaseTaken, NewDatabase, PoolSpec, Server,
+            ServerRemovalRefused, ServerTaken, User,
         },
+        instances as idb, projects as pdb,
     },
     operations::{self, Job, JobResult},
     secret,
@@ -47,6 +49,7 @@ pub mod kind {
     pub const SERVER_CREATE: &str = "database_server.create";
     pub const SERVER_CLOSE: &str = "database_server.close";
     pub const CREATE: &str = "database.create";
+    pub const REGISTER: &str = "database.register";
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
     pub const UPDATE: &str = "database.update";
@@ -54,6 +57,8 @@ pub mod kind {
     pub const READ: &str = "database.read";
     pub const WRITE: &str = "database.write";
     pub const IMPORT: &str = "database.import";
+    pub const TEST_POOL_RELEASE: &str = "database.test_pool_release";
+    pub const TEST_POOL_CLEANUP: &str = "database.test_pool_cleanup";
 }
 
 /// Pinned image tags and default ports per database engine.
@@ -94,9 +99,23 @@ pub fn routes(route: &mut Router) {
     route.delete("/database-servers/{server}", server_destroy);
     route.get("/database-connections", list);
     route.post("/database-connections", create);
+    route.post("/database-connections/register", register);
     route.get("/database-connections/{database}", show);
     route.patch("/database-connections/{database}", update);
     route.delete("/database-connections/{database}", destroy);
+    route.get("/database-connections/{database}/test-pool", pool::show);
+    route.post(
+        "/database-connections/{database}/test-pool/lease",
+        pool::lease,
+    );
+    route.delete(
+        "/database-connections/{database}/test-pool/leases/{lease}",
+        pool::release,
+    );
+    route.post(
+        "/database-connections/{database}/test-pool/cleanup",
+        pool::cleanup,
+    );
     route.get("/database-connections/{database}/users", user_list);
     route.post("/database-connections/{database}/users", user_create);
     route.get("/database-connections/{database}/tables", sql::tables);
@@ -506,7 +525,50 @@ pub(crate) fn resume(state: &AppState, op: &Operation) -> Option<Job> {
             text("slug")?,
             text("previous")?,
         )),
-        kind::CREATE => Box::pin(create_job(s, node, text("slug")?)),
+        kind::CREATE => Box::pin(create_job(
+            s,
+            node,
+            text("slug")?,
+            op.input["adopt_owner"].as_bool().unwrap_or(false),
+        )),
+        kind::REGISTER => Box::pin(register_job(
+            s,
+            op.id,
+            node,
+            RegisterSpec {
+                slug: text("slug")?,
+                server: text("server")?,
+                database: text("database")?,
+                username: text("username")?,
+                attempt: text("attempt")?,
+            },
+        )),
+        kind::TEST_POOL_RELEASE => Box::pin(pool::release_job(
+            s,
+            node,
+            text("slug")?,
+            op.input["lease_id"].as_i64()?,
+            text("database")?,
+        )),
+        kind::TEST_POOL_CLEANUP => {
+            let lease_ids = op.input["lease_ids"]
+                .as_array()?
+                .iter()
+                .map(Value::as_i64)
+                .collect::<Option<Vec<_>>>()?;
+            let databases = op.input["databases"]
+                .as_array()?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            Box::pin(pool::cleanup_job(
+                s,
+                node,
+                text("slug")?,
+                lease_ids,
+                databases,
+            ))
+        }
         kind::DESTROY => Box::pin(destroy_job(s, node, text("slug")?, text("previous")?)),
         kind::USER_CREATE => Box::pin(user_create_job(
             s,
@@ -799,6 +861,21 @@ struct CreateBody {
     allow: Option<Vec<String>>,
 }
 
+fn test_database_system_conflict(name: &str) -> bool {
+    let prefix = name.to_ascii_lowercase();
+    prefix.starts_with("template")
+        || [
+            "mysql",
+            "sys",
+            "performance_schema",
+            "information_schema",
+            "postgres",
+            "template",
+        ]
+        .iter()
+        .any(|system| system.starts_with(&prefix))
+}
+
 async fn create(
     state: Inject<AppState>,
     body: Result<Json<CreateBody>, JsonRejection>,
@@ -826,10 +903,31 @@ async fn create(
             "test_processes requires instance_id",
         ));
     }
-    if let Some(id) = body.instance_id {
-        // An Instance's database and its test pool come with the instance family.
-        return Err(ApiError::not_found(format!("instance {id} not found")));
+    if let Some(n) = body.test_processes
+        && !(1..=pool::MAX_PROCESSES).contains(&n)
+    {
+        return Err(ApiError::validation(
+            "test_processes",
+            format!(
+                "test_processes must be an integer between 1 and {}",
+                pool::MAX_PROCESSES
+            ),
+        ));
     }
+    let owner_instance = match body.instance_id {
+        Some(id) => {
+            let inst = idb::get(id)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("instance {id} not found")))?;
+            let proj = pdb::get_project_by_id(inst.project_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("project {} not found", inst.project_id))
+                })?;
+            Some((inst, proj))
+        }
+        None => None,
+    };
     let server = ddb::get_server(&body.server).await?.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
@@ -845,7 +943,11 @@ async fn create(
     }
     database_node(&state, &server.node).await?;
 
-    let (database, username, acl_rules): (String, String, Option<String>) =
+    let mut test_database: Option<String> = None;
+    let mut test_processes: Option<i64> = None;
+    let mut shared_owner = false;
+
+    let (database, username, password, acl_rules): (String, String, String, Option<String>) =
         match server.driver.as_str() {
             "pgsql" => {
                 if body.patterns.is_some() || body.allow.is_some() || body.database.is_some() {
@@ -854,8 +956,23 @@ async fn create(
                         "patterns, allow and database are only supported for redis servers",
                     ));
                 }
-                let database = limited_name(&body.slug, PG_DATABASE_MAX_LENGTH);
-                let username = limited_name(&body.slug, USER_MAX_LENGTH);
+                let database = if owner_instance.is_some() {
+                    limited_name(&body.slug, PG_DATABASE_MAX_LENGTH - "_test_test_32".len())
+                } else {
+                    limited_name(&body.slug, PG_DATABASE_MAX_LENGTH)
+                };
+                if owner_instance.is_some() {
+                    let test = format!("{database}_test");
+                    if test_database_system_conflict(&test) {
+                        return Err(ApiError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "database.system_database",
+                            format!("{test} conflicts with a system database"),
+                        ));
+                    }
+                    test_database = Some(test);
+                    test_processes = Some(body.test_processes.unwrap_or(pool::DEFAULT_PROCESSES));
+                }
                 if system_database_for("pgsql", &database) {
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -863,10 +980,58 @@ async fn create(
                         format!("{database} is a system database"),
                     ));
                 }
-                if reserved_for("pgsql", &username) {
-                    return Err(reserved_error(&username));
+                // Identical PostgreSQL Instance-owned retry repairs any missing test pool databases.
+                if let Some((inst, _)) = &owner_instance
+                    && let Some(existing) = ddb::get_database(&body.slug).await?
+                    && existing.status == "active"
+                    && existing.server_id == server.id
+                    && existing.owner_instance_id == Some(inst.id)
+                    && existing.database == database
+                    && existing.test_database == test_database
+                    && existing.test_processes == test_processes
+                    && existing.locale == body.locale
+                {
+                    let input = json!({
+                        "slug": existing.slug,
+                        "server": server.slug,
+                        "driver": server.driver,
+                        "database": existing.database,
+                        "username": existing.username,
+                        "locale": existing.locale,
+                        "owner_instance_id": existing.owner_instance_id,
+                        "test_database": existing.test_database,
+                        "test_processes": existing.test_processes,
+                        "adopt_owner": true,
+                        "repair": true,
+                    });
+                    let slug = existing.slug.clone();
+                    let op = operations::start(&state, &server.node, kind::CREATE, input, {
+                        let node = server.node.clone();
+                        move |s| create_job(s, node, slug, true)
+                    })
+                    .await?;
+                    return Ok(accepted(op));
                 }
-                (database, username, None)
+                let (username, password) = if let Some((inst, proj)) = &owner_instance {
+                    if let Some((u, pw)) = ddb::owner_for_instance(server.id, inst.id).await? {
+                        shared_owner = true;
+                        (u, pw.as_str().to_owned())
+                    } else {
+                        let u =
+                            limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
+                        if reserved_for("pgsql", &u) {
+                            return Err(reserved_error(&u));
+                        }
+                        (u, generated_password()?)
+                    }
+                } else {
+                    let u = limited_name(&body.slug, USER_MAX_LENGTH);
+                    if reserved_for("pgsql", &u) {
+                        return Err(reserved_error(&u));
+                    }
+                    (u, generated_password()?)
+                };
+                (database, username, password, None)
             }
             "mysql" => {
                 if body.patterns.is_some() || body.allow.is_some() || body.database.is_some() {
@@ -883,7 +1048,22 @@ async fn create(
                     ));
                 }
                 let database = managed_name(&body.slug, MYSQL_DATABASE_MAX_LENGTH, true);
-                let username = limited_name(&body.slug, USER_MAX_LENGTH);
+                if owner_instance.is_some() {
+                    let test = managed_name(
+                        &format!("{database}_test"),
+                        MYSQL_DATABASE_MAX_LENGTH - "_test_32".len() - 1,
+                        true,
+                    );
+                    if test_database_system_conflict(&test) {
+                        return Err(ApiError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "database.system_database",
+                            format!("{test} conflicts with a system database"),
+                        ));
+                    }
+                    test_database = Some(test);
+                    test_processes = Some(body.test_processes.unwrap_or(pool::DEFAULT_PROCESSES));
+                }
                 if system_database_for("mysql", &database) {
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -891,12 +1071,38 @@ async fn create(
                         format!("{database} is a system database"),
                     ));
                 }
-                if reserved_for("mysql", &username) {
-                    return Err(reserved_error(&username));
-                }
-                (database, username, None)
+                let (username, password) = if let Some((inst, proj)) = &owner_instance {
+                    if let Some((u, pw)) = ddb::owner_for_instance(server.id, inst.id).await? {
+                        shared_owner = true;
+                        (u, pw.as_str().to_owned())
+                    } else {
+                        let u =
+                            limited_name(&format!("{}_{}", proj.slug, inst.name), USER_MAX_LENGTH);
+                        if reserved_for("mysql", &u) {
+                            return Err(reserved_error(&u));
+                        }
+                        (u, generated_password()?)
+                    }
+                } else {
+                    let u = limited_name(&body.slug, USER_MAX_LENGTH);
+                    if reserved_for("mysql", &u) {
+                        return Err(reserved_error(&u));
+                    }
+                    (u, generated_password()?)
+                };
+                (database, username, password, None)
             }
             "redis" => {
+                if owner_instance.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "database.driver_unsupported",
+                        format!(
+                            "Database server [{}] is a Valkey server, which holds no Instance databases.",
+                            server.slug
+                        ),
+                    ));
+                }
                 if body.locale.is_some() {
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -917,7 +1123,12 @@ async fn create(
                 validate_valkey_allow(allow)?;
                 let db_index = valkey_database_index(body.database.as_ref())?;
                 let rules = build_valkey_acl_rules(patterns, allow);
-                (db_index, body.slug.clone(), Some(rules))
+                (
+                    db_index,
+                    body.slug.clone(),
+                    generated_password()?,
+                    Some(rules),
+                )
             }
             other => {
                 return Err(ApiError::new(
@@ -928,8 +1139,18 @@ async fn create(
             }
         };
 
-    let password = generated_password()?;
-    ddb::insert_database(
+    let pool_spec = owner_instance.as_ref().and_then(|(inst, _)| {
+        test_database
+            .as_deref()
+            .zip(test_processes)
+            .map(|(td, tp)| PoolSpec {
+                owner_instance_id: inst.id,
+                test_database: td,
+                test_processes: tp,
+                shared_owner,
+            })
+    });
+    ddb::insert_database_with_pool(
         &NewDatabase {
             slug: &body.slug,
             driver: &server.driver,
@@ -940,6 +1161,7 @@ async fn create(
             password: &password,
             acl_rules: acl_rules.as_deref(),
         },
+        pool_spec.as_ref(),
         Utc::now(),
     )
     .await?
@@ -963,19 +1185,23 @@ async fn create(
         "database": database,
         "username": username,
         "locale": body.locale,
+        "owner_instance_id": owner_instance.as_ref().map(|(i, _)| i.id),
+        "test_database": test_database,
+        "test_processes": test_processes,
+        "adopt_owner": shared_owner,
     });
     let op = operations::start(&state, &server.node, kind::CREATE, input, {
         let node = server.node.clone();
-        move |s| create_job(s, node, body.slug)
+        move |s| create_job(s, node, body.slug, shared_owner)
     })
     .await?;
     Ok(accepted(op))
 }
 
 /// The owner's password comes from the database's encrypted column and the server's admin password from the server's.
-/// SQL creates tag the owner login with the record's create attempt; Valkey creates reconcile the
-/// server's ACL file and live users.
-async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
+/// SQL creates tag the owner login with the record's create attempt (or adopt a shared Instance owner) and create any
+/// recorded test database pool; Valkey creates reconcile the server's ACL file and live users.
+async fn create_job(state: AppState, node: String, slug: String, adopt_owner: bool) -> JobResult {
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
     let params = if d.driver == "redis" {
@@ -997,16 +1223,23 @@ async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
             .create_attempt
             .as_deref()
             .ok_or("the database has no create attempt")?;
+        let databases = ddb::all_database_names(&d);
+        let test_prefix = (d.driver == "mysql")
+            .then_some(d.test_database.as_deref())
+            .flatten();
         json!({
             "driver": d.driver,
             "address": address,
             "port": server.port,
             "root_password": root_password.as_str(),
             "database": d.database,
+            "databases": databases,
             "username": d.username,
             "password": d.password.as_str(),
             "locale": d.locale,
             "attempt": attempt,
+            "adopt_owner": adopt_owner,
+            "test_prefix": test_prefix,
         })
     };
     let res = operations::send_action(&state, &node, action::DATABASE_CREATE, params).await;
@@ -1015,6 +1248,214 @@ async fn create_job(state: AppState, node: String, slug: String) -> JobResult {
         .await
         .map_err(db_err)?;
     res
+}
+
+// ---- register existing database ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterBody {
+    slug: String,
+    server: String,
+    database: String,
+    username: String,
+    password: String,
+}
+
+struct RegisterSpec {
+    slug: String,
+    server: String,
+    database: String,
+    username: String,
+    attempt: String,
+}
+
+fn valid_database_name_for(driver: &str, name: &str) -> bool {
+    let max = match driver {
+        "pgsql" => PG_DATABASE_MAX_LENGTH,
+        "mysql" => MYSQL_DATABASE_MAX_LENGTH,
+        _ => return false,
+    };
+    (1..=max).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `POST /api/v1/database-connections/register`: records a database that already exists on an
+/// active PostgreSQL or MySQL database server after proving ownership over TCP and refusing
+/// foreign or elevated roles, without re-creating the database or changing its password.
+async fn register(
+    state: Inject<AppState>,
+    body: Result<Json<RegisterBody>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(body) = body?;
+    if !valid_slug(&body.slug) {
+        return Err(ApiError::validation(
+            "slug",
+            "slug must be 1 to 63 lowercase letters or digits, words joined by single hyphens",
+        ));
+    }
+    if !valid_username(&body.username) {
+        return Err(ApiError::validation(
+            "username",
+            "username must be 1 to 32 letters, digits or _, not starting with a digit",
+        ));
+    }
+    if body.password.is_empty()
+        || body.password.len() > 1024
+        || body.password.contains(['\0', '\r', '\n'])
+    {
+        return Err(ApiError::validation(
+            "password",
+            "password must be 1 to 1024 characters without NUL or line breaks",
+        ));
+    }
+    let server = ddb::get_server(&body.server).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "database.server_missing",
+            format!("database server {} not found", body.server),
+        )
+    })?;
+    if !matches!(server.driver.as_str(), "pgsql" | "mysql") {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.driver_unsupported",
+            "Registering an existing database requires a PostgreSQL or MySQL Database server.",
+        ));
+    }
+    if !valid_database_name_for(&server.driver, &body.database) {
+        return Err(ApiError::validation(
+            "database",
+            "database must be a plain identifier of letters, digits or _",
+        ));
+    }
+    if system_database_for(&server.driver, &body.database) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "database.system_database",
+            format!("{} is a system database", body.database),
+        ));
+    }
+    if reserved_for(&server.driver, &body.username) {
+        return Err(reserved_error(&body.username));
+    }
+    if server.driver == "pgsql" && !body.password.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        return Err(ApiError::validation(
+            "password",
+            "A PostgreSQL password must contain printable ASCII characters.",
+        ));
+    }
+    if server.status != "active" {
+        return Err(ApiError::conflict(
+            "database.server_inactive",
+            format!("database server {} is {}", server.slug, server.status),
+        ));
+    }
+    database_node(&state, &server.node).await?;
+    ddb::check_registration_free(
+        server.id,
+        &server.driver,
+        &body.slug,
+        &body.database,
+        &body.username,
+    )
+    .await?
+    .map_err(|taken| match taken {
+        DatabaseTaken::Slug => ApiError::conflict(
+            "database.slug_conflict",
+            format!("database {} already exists", body.slug),
+        ),
+        DatabaseTaken::Name => ApiError::conflict(
+            "database.name_conflict",
+            format!(
+                "server {} already records a database or login named {} or {}",
+                server.slug, body.database, body.username
+            ),
+        ),
+    })?;
+    let attempt = uuid::Uuid::new_v4().simple().to_string();
+    let input = json!({
+        "slug": body.slug,
+        "server": server.slug,
+        "driver": server.driver,
+        "database": body.database,
+        "username": body.username,
+        "attempt": attempt,
+    });
+    let secret_payload = json!({"password": body.password});
+    let spec = RegisterSpec {
+        slug: body.slug,
+        server: server.slug,
+        database: body.database,
+        username: body.username,
+        attempt,
+    };
+    let node = server.node.clone();
+    let op = operations::start_with_secret(
+        &state,
+        &server.node,
+        kind::REGISTER,
+        input,
+        &secret_payload,
+        move |s, op| register_job(s, op, node, spec),
+    )
+    .await?;
+    Ok(accepted(op))
+}
+
+async fn register_job(
+    state: AppState,
+    op: uuid::Uuid,
+    node: String,
+    spec: RegisterSpec,
+) -> JobResult {
+    let password = operations::secret(op).await?["password"]
+        .as_str()
+        .ok_or("the operation's secret holds no password")?
+        .to_owned();
+    let server = ddb::get_server(&spec.server)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("database server {} was removed", spec.server))?;
+    let (server, address, root_password) = server_admin(server.id).await?;
+    let params = json!({
+        "driver": server.driver,
+        "address": address,
+        "port": server.port,
+        "root_password": root_password.as_str(),
+        "database": spec.database,
+        "username": spec.username,
+        "password": password,
+        "attempt": spec.attempt,
+    });
+    let out = operations::send_action(&state, &node, action::DATABASE_REGISTER, params).await?;
+    let locale = out["locale"].as_str();
+    ddb::insert_registered_database(
+        &NewDatabase {
+            slug: &spec.slug,
+            driver: &server.driver,
+            server_id: server.id,
+            database: &spec.database,
+            locale,
+            username: &spec.username,
+            password: &password,
+            acl_rules: None,
+        },
+        &spec.attempt,
+        Utc::now(),
+    )
+    .await
+    .map_err(db_err)?
+    .map_err(|taken| match taken {
+        DatabaseTaken::Slug => format!(
+            "database.slug_conflict: database {} already exists",
+            spec.slug
+        ),
+        DatabaseTaken::Name => format!(
+            "database.name_conflict: server {} already records {} or {}",
+            server.slug, spec.database, spec.username
+        ),
+    })?;
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -1168,17 +1609,31 @@ async fn settled(state: &AppState, d: &Database) -> ApiResult<Server> {
 async fn destroy(state: Inject<AppState>, Path(slug): Path<String>) -> ApiResult<Response> {
     let d = find(&slug).await?;
     let attached = ddb::instance_attachments(d.id).await?;
-    if attached > 0 || d.owner_instance_id.is_some() {
+    if attached > 0 {
         return Err(ApiError::conflict(
             "database.connection_attached",
             format!("database {slug} is attached to an Instance; detach it first"),
         ));
     }
+    if ddb::active_test_lease_count(d.id, Utc::now()).await? > 0 {
+        return Err(ApiError::conflict(
+            "database.test_pool_leased",
+            format!(
+                "database {slug} has active test database leases; release or clean them up first"
+            ),
+        ));
+    }
     let server = settled(&state, &d).await?;
     let logins = logins(&d).await?;
     ddb::set_database_status(d.id, "removing", Utc::now()).await?;
-    let input = json!({"slug": d.slug, "server": server.slug, "database": d.database,
-        "users": logins, "previous": d.status});
+    let input = json!({
+        "slug": d.slug,
+        "server": server.slug,
+        "database": d.database,
+        "databases": ddb::all_database_names(&d),
+        "users": logins,
+        "previous": d.status,
+    });
     let op = operations::start(&state, &server.node, kind::DESTROY, input, {
         let node = server.node.clone();
         move |s| destroy_job(s, node, d.slug, d.status)
@@ -1199,9 +1654,9 @@ async fn logins(d: &Database) -> crate::db::Result<Vec<String>> {
 }
 
 /// On failure the database gets back the status it had before. The node drops only what it proves Orbit made: the owner
-/// carrying the record's create tag, the database that owner holds, and the recorded users. A database whose create
-/// succeeded is strict: any other holder of its names refuses the removal (`database.ownership_unproven`). One whose
-/// create failed (a name another holder had, say) keeps those names on the server, and its record goes.
+/// carrying the record's create tag (kept if another connection on the server shares it), the database and any recorded
+/// test pool that owner holds, and the recorded users. A database whose create succeeded is strict: any other holder of
+/// its names refuses the removal (`database.ownership_unproven`). One whose create failed keeps foreign names and goes.
 async fn destroy_job(state: AppState, node: String, slug: String, previous: String) -> JobResult {
     let d = load(&slug).await?;
     let (server, address, root_password) = server_admin(d.server_id).await?;
@@ -1224,13 +1679,24 @@ async fn destroy_job(state: AppState, node: String, slug: String, previous: Stri
             .into_iter()
             .map(|u| json!({"name": u.username, "replication": u.replication}))
             .collect();
+        let owner_shared = ddb::owner_shared_elsewhere(server.id, d.id, &d.username)
+            .await
+            .map_err(db_err)?;
+        let databases = ddb::all_database_names(&d);
+        let test_prefix = (d.driver == "mysql")
+            .then_some(d.test_database.as_deref())
+            .flatten();
         json!({
             "driver": d.driver,
             "address": address,
             "port": server.port,
             "root_password": root_password.as_str(),
             "database": d.database,
+            "databases": databases,
             "owner": d.username,
+            "drop_owner": !owner_shared,
+            "adopt_owner": owner_shared || d.owner_instance_id.is_some(),
+            "test_prefix": test_prefix,
             "users": users,
             "attempt": d.create_attempt,
             "strict": previous != "failed",
@@ -2158,5 +2624,495 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{res}");
         assert_eq!(res["error"]["code"], "database.server_in_use");
+    }
+
+    fn ok_db_agent_app() -> Application {
+        crate::app::testing_with(|s| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| {
+                Ok(match kind {
+                    action::DATABASE_REGISTER => {
+                        if params["username"] == "bad_owner" {
+                            return Err(
+                                "database.role_elevated: role bad_owner holds elevated privileges"
+                                    .into(),
+                            );
+                        }
+                        json!({
+                            "database": params["database"],
+                            "username": params["username"],
+                            "registered": true
+                        })
+                    }
+                    action::DATABASE_TEST_CLEAN => json!({"cleaned": params["databases"]}),
+                    _ => json!({}),
+                })
+            });
+            s.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    async fn active_agent_pg_server(agent: &crate::bus::fake::Agent) -> i64 {
+        let now = Utc::now();
+        db::insert_node("db", "10.0.0.5", &["database".into()], now)
+            .await
+            .unwrap();
+        db::set_role("db", "database", "active", now).await.unwrap();
+        db::record_seal_key("db", &agent.seal_key("db"))
+            .await
+            .unwrap();
+        db::record_heartbeat("db", "0.1.0", now).await.unwrap();
+        let pg_server = ddb::upsert_server("pg", "pgsql", "db", "18", 5432, now)
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::root_password(pg_server, "pg-admin-secret")
+            .await
+            .unwrap();
+        ddb::set_server_active(pg_server, "10.0.0.5", Some("10.253.0.1"), now)
+            .await
+            .unwrap();
+        pg_server
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn register_existing_database_validates_and_records_active_connection(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg_server = active_agent_pg_server(&agent).await;
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+
+        // Missing server -> 404 database.server_missing.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "existing-app",
+                "server": "no-such-srv",
+                "database": "existing_app",
+                "username": "existing_user",
+                "password": "owner-password-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{res}");
+        assert_eq!(res["error"]["code"], "database.server_missing");
+
+        // Valkey server -> 422 database.driver_unsupported.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "existing-vk",
+                "server": "vk",
+                "database": "0",
+                "username": "existing_user",
+                "password": "owner-password-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        // System database & reserved login refused.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "sys-db",
+                "server": "pg",
+                "database": "postgres",
+                "username": "app_owner",
+                "password": "owner-password-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "database.system_database");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "res-user",
+                "server": "pg",
+                "database": "existing_app",
+                "username": "postgres",
+                "password": "owner-password-1"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "database.user_reserved");
+
+        // Register succeeds when agent verifies ownership; password stays out of op.input.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "existing-app",
+                "server": "pg",
+                "database": "existing_app",
+                "username": "existing_user",
+                "password": "existing-owner-secret"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        assert_eq!(res["data"]["kind"], "database.register");
+        assert!(res["data"]["input"].get("password").is_none());
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].kind, action::DATABASE_REGISTER);
+        assert_eq!(runs[0].params["database"], "existing_app");
+        assert_eq!(runs[0].params["username"], "existing_user");
+        assert_eq!(runs[0].params["password"], "existing-owner-secret");
+        assert_eq!(runs[0].params["root_password"], "pg-admin-secret");
+
+        let rec = ddb::get_database("existing-app").await.unwrap().unwrap();
+        assert_eq!(rec.status, "active");
+        assert_eq!(rec.database, "existing_app");
+        assert_eq!(rec.username, "existing_user");
+        assert_eq!(rec.password.as_str(), "existing-owner-secret");
+        assert_eq!(rec.create_attempt.as_deref().map(str::len), Some(32));
+        crate::api::tests::assert_operations_hold_none_of(&[
+            "existing-owner-secret",
+            "pg-admin-secret",
+        ])
+        .await;
+
+        // Re-registering same slug or database name is refused with 409.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "existing-app",
+                "server": "pg",
+                "database": "other_db",
+                "username": "other_user",
+                "password": "pw"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.slug_conflict");
+
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "existing-app-2",
+                "server": "pg",
+                "database": "existing_app",
+                "username": "other_user",
+                "password": "pw"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{res}");
+        assert_eq!(res["error"]["code"], "database.name_conflict");
+
+        // Failed agent verification leaves no database_connections row behind.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/register",
+            Some(json!({
+                "slug": "elevated-app",
+                "server": "pg",
+                "database": "elevated_db",
+                "username": "bad_owner",
+                "password": "elevated-secret"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert!(ddb::get_database("elevated-app").await.unwrap().is_none());
+    }
+
+    #[laravel::test(app = ok_db_agent_app)]
+    async fn instance_owned_database_test_pool_lifecycle_and_shared_owner(app: Application) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap().clone();
+        let _pg_server = active_agent_pg_server(&agent).await;
+
+        let vk_server = ddb::upsert_server("vk", "redis", "db", "8.1", 6379, Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        ddb::set_server_active(vk_server, "10.0.0.5", None, Utc::now())
+            .await
+            .unwrap();
+
+        // Create an active Instance on node `db` so bridge address resolves.
+        let inst_id =
+            crate::api::instances::tests::instance_on("db", "shop", "laravel-app", "active").await;
+
+        // Valkey refuses instance_id.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "vk-inst",
+                "server": "vk",
+                "instance_id": inst_id,
+                "patterns": ["app:*"],
+                "allow": ["@read"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+        assert_eq!(res["error"]["code"], "database.driver_unsupported");
+
+        // Create Instance-owned PG DB #1 with 2 test pool slots.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "shop-main",
+                "server": "pg",
+                "instance_id": inst_id,
+                "test_processes": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        let db1 = ddb::get_database("shop-main").await.unwrap().unwrap();
+        assert_eq!(db1.owner_instance_id, Some(inst_id));
+        assert_eq!(db1.test_database.as_deref(), Some("shop_main_test"));
+        assert_eq!(db1.test_processes, Some(2));
+        assert_eq!(db1.username, "shop_default");
+        let create1 = agent
+            .runs()
+            .into_iter()
+            .find(|r| r.kind == action::DATABASE_CREATE)
+            .unwrap();
+        assert_eq!(
+            create1.params["databases"],
+            json!([
+                "shop_main",
+                "shop_main_test",
+                "shop_main_test_test_1",
+                "shop_main_test_test_2"
+            ])
+        );
+        assert_eq!(create1.params["adopt_owner"], false);
+
+        // PG pool repair retry on active Instance-owned DB succeeds instead of 409 slug_conflict.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "shop-main",
+                "server": "pg",
+                "instance_id": inst_id,
+                "test_processes": 2
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Second Instance-owned PG DB for the SAME Instance reuses the shared owner & password.
+        let (status, res) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections",
+            Some(json!({
+                "slug": "shop-billing",
+                "server": "pg",
+                "instance_id": inst_id,
+                "test_processes": 1
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let done = crate::api::tests::finished(&s, res["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let db2 = ddb::get_database("shop-billing").await.unwrap().unwrap();
+        assert_eq!(db2.username, db1.username);
+        assert_eq!(db2.password.as_str(), db1.password.as_str());
+        let create2 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_CREATE)
+            .unwrap();
+        assert_eq!(create2.params["adopt_owner"], true);
+
+        // Inspect pool, lease slots 1 & 2, verify bridge DB_HOST, no password, and 3rd lease -> 409 exhausted.
+        let (status, pool_view) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop-main/test-pool",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pool_view}");
+        assert_eq!(pool_view["data"]["total_slots"], 2);
+        assert_eq!(pool_view["data"]["free_slots"], 2);
+
+        let (status, lease1) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop-main/test-pool/lease",
+            Some(json!({"holder": "pest-worker-1", "ttl_seconds": 300})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{lease1}");
+        assert_eq!(lease1["data"]["slot"], 1);
+        assert_eq!(lease1["data"]["database"], "shop_main_test_test_1");
+        assert_eq!(lease1["data"]["env"]["DB_HOST"], "10.253.0.1");
+        assert!(lease1["data"]["env"].get("DB_PASSWORD").is_none());
+        let lease1_id = lease1["data"]["id"].as_i64().unwrap();
+
+        let (status, lease2) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop-main/test-pool/lease",
+            Some(json!({"holder": "pest-worker-2", "ttl_seconds": 300})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{lease2}");
+        assert_eq!(lease2["data"]["slot"], 2);
+        let lease2_id = lease2["data"]["id"].as_i64().unwrap();
+
+        let (status, exhausted) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop-main/test-pool/lease",
+            Some(json!({"holder": "pest-worker-3"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{exhausted}");
+        assert_eq!(exhausted["error"]["code"], "database.test_pool_exhausted");
+
+        // Destroying while leased is refused with 409 database.test_pool_leased.
+        let (status, refused) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/database-connections/shop-main",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "database.test_pool_leased");
+
+        // Release lease 1 -> cleans slot 1 and returns it to pool.
+        let (status, rel) = call(
+            &s,
+            Method::DELETE,
+            &format!("/api/v1/database-connections/shop-main/test-pool/leases/{lease1_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{rel}");
+        assert_eq!(rel["data"]["kind"], "database.test_pool_release");
+        let done = crate::api::tests::finished(&s, rel["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Expire lease 2 in SQLite: slot 2 stays reserved (not silently reused) until cleanup runs!
+        db::sql("UPDATE database_test_leases SET expires_at = ?1 WHERE id = ?2")
+            .unwrap()
+            .bind("2020-01-01T00:00:00+00:00")
+            .bind(lease2_id)
+            .update()
+            .await
+            .unwrap();
+        let (status, pool_after_exp) = call(
+            &s,
+            Method::GET,
+            "/api/v1/database-connections/shop-main/test-pool",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pool_after_exp}");
+        assert_eq!(pool_after_exp["data"]["free_slots"], 1);
+        assert_eq!(pool_after_exp["data"]["expired_leases"], 1);
+
+        // Cleanup reclaims expired slot 2 via database.test_clean.
+        let (status, cln) = call(
+            &s,
+            Method::POST,
+            "/api/v1/database-connections/shop-main/test-pool/cleanup",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{cln}");
+        assert_eq!(cln["data"]["kind"], "database.test_pool_cleanup");
+        let done = crate::api::tests::finished(&s, cln["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["reclaimed"], 1);
+        assert_eq!(done["result"]["cleaned"], json!(["shop_main_test_test_2"]));
+
+        // Destroy shop-main: shared owner stays (drop_owner=false) because shop-billing still uses it.
+        let (status, del1) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/database-connections/shop-main",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{del1}");
+        let done = crate::api::tests::finished(&s, del1["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let destroy1 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_DESTROY)
+            .unwrap();
+        assert_eq!(destroy1.params["drop_owner"], false);
+        assert_eq!(
+            destroy1.params["databases"],
+            json!([
+                "shop_main",
+                "shop_main_test",
+                "shop_main_test_test_1",
+                "shop_main_test_test_2"
+            ])
+        );
+
+        // Destroy shop-billing: last DB for that shared owner -> drop_owner=true.
+        let (status, del2) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/database-connections/shop-billing",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{del2}");
+        let done = crate::api::tests::finished(&s, del2["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let destroy2 = agent
+            .runs()
+            .into_iter()
+            .rfind(|r| r.kind == action::DATABASE_DESTROY)
+            .unwrap();
+        assert_eq!(destroy2.params["drop_owner"], true);
     }
 }

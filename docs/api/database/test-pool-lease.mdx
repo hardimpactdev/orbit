@@ -1,0 +1,28 @@
+---
+title: "database:test-pool:lease"
+sidebarTitle: "database:test-pool:lease"
+openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/test-pool/lease"
+description: "Lease one clean parallel test database slot from an Instance-owned SQL database's test pool."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Request body** (optional; unknown fields are rejected with `422`):
+  - `instance_id`: optional numeric Instance ID using the lease (defaults to the connection's `owner_instance_id`). When provided, `env.DB_HOST` resolves to the container-reachable host (the Instance bridge address on the same node, else the server's private IPv4 address).
+  - `holder`: optional label (`1` to `128` printable characters) identifying the test run; defaults to a generated UUID.
+  - `ttl_seconds`: optional lease duration in seconds (`10` to `3600`, default `600`).
+- **Slot allocation**: Atomically claims the lowest unused worker slot (`1..=test_processes`) in SQLite and returns `201 Created` with the lease metadata and non-secret `env` keys (`DB_CONNECTION`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`). Expired leases remain reserved until [`database:test-pool:cleanup`](/api/database/test-pool-cleanup) resets their databases on the server so a new run never inherits stale tables.
+- **Redaction**: The owner password is never returned; attached Instances already have `DB_PASSWORD` in `.env`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug, or the named Instance or server does not exist. |
+| `409` | `database.connection_inactive` | The database connection is not `active`. |
+| `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |
+| `409` | `database.test_pool_exhausted` | All test pool slots are currently leased or awaiting cleanup. |
+| `422` | `validation.failed` | `"The request data is invalid."` — `holder` or `ttl_seconds` is invalid, or an unknown field was sent. |
+| `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |

@@ -1932,6 +1932,42 @@
                       }
                     },
                     "description": "Only for a Project's default: create its container from this uploaded seed archive (`POST /api/v1/seed-archives`) in place of the Instance image. The adopted `.env` keeps its `APP_KEY`, so the default records none."
+                  },
+                  "databases": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "description": "Optional list of active database connections to attach during `instance.create`, writing `.env` keys and opening the container's network ACL inside the same resumable Operation. Each entry is a database slug string (using prefix `DB`) or `{ \"slug\": \"...\", \"prefix\": \"...\" }`.",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 63
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "slug"
+                          ],
+                          "properties": {
+                            "slug": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 63,
+                              "description": "Slug of an active database connection to attach."
+                            },
+                            "prefix": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 32,
+                              "pattern": "^[A-Z][A-Z0-9_]*$",
+                              "description": "Optional `.env` variable prefix (defaults to `DB` for SQL or `REDIS` for Valkey)."
+                            }
+                          }
+                        }
+                      ]
+                    }
                   }
                 }
               }
@@ -1952,8 +1988,11 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
           "409": {
-            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
+            "description": "Conflict (`project.repository_required`, `instance.host_unavailable`, `instance.exists`, `instance.default_missing`, `instance.default_seed_in_flight`, `instance.default_elsewhere`, `process.target_unsupported`, `route.domain_conflict`, `conn.port_unavailable`, `operation.target_busy`, or `operation.idempotency_conflict`); or another Route publication or withdrawal is running on the node when the Instance gets a Route (`route.publication_held`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1963,7 +2002,14 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/ValidationFailed"
+            "description": "Validation failed (`validation.failed`) or a requested database server has no reachable private address (`database.network_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4735,11 +4781,13 @@
                   "instance_id": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional numeric Instance ID (Instance-owned databases are being built; currently returns `404 not_found`)."
+                    "description": "Optional numeric Instance ID for an Instance-owned SQL database with a parallel test database pool (`<database>_test` and `<database>_test_test_1..N`). Reuses the Instance's shared owner login on the same server."
                   },
                   "test_processes": {
                     "type": "integer",
-                    "description": "Optional test pool count (requires `instance_id`)."
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "Optional parallel test worker count (`1` to `32`, default `8`); requires `instance_id`."
                   }
                 }
               }
@@ -4792,6 +4840,454 @@
           },
           "503": {
             "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/register": {
+      "post": {
+        "operationId": "database-register",
+        "summary": "Register an existing database",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.register` Operation (`202`) that verifies an existing PostgreSQL or MySQL database and its non-elevated owner login on an active database server, tags the owner role for future Orbit ownership checks, and records the connection without re-creating the database or changing its password.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "slug",
+                  "server",
+                  "database",
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                    "description": "Unique database connection slug.",
+                    "example": "acme-existing"
+                  },
+                  "server": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "description": "Slug of an active PostgreSQL or MySQL database server.",
+                    "example": "app-postgres"
+                  },
+                  "database": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Existing database name on the server.",
+                    "example": "acme_existing"
+                  },
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "Existing plain (non-elevated) owner login on the server.",
+                    "example": "acme_owner"
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true,
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "description": "Existing owner password, verified over TCP and stored encrypted in SQLite."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database.register` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The database server (`database.server_missing`) or its node (`not_found`) does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.slug_conflict`, `database.name_conflict`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`, `database.driver_unsupported`, `database.system_database`, or `database.user_reserved`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current, so the database node's liveness cannot be judged (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/test-pool": {
+      "get": {
+        "operationId": "database-test-pool-show",
+        "summary": "Show a database's test pool",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Returns the parallel test database pool configuration, free slot count, active leases, and expired leases awaiting cleanup. Passwords are never returned.",
+        "parameters": [
+          {
+            "name": "database_connection",
+            "in": "path",
+            "required": true,
+            "description": "Database connection slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Test database pool status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseTestPool"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The connection is inactive (`database.connection_inactive`) or has no test database pool (`database.test_pool_missing`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The connection's server engine does not support test database pools (`database.driver_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/test-pool/lease": {
+      "post": {
+        "operationId": "database-test-pool-lease",
+        "summary": "Lease a test database slot",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Atomically leases one clean parallel test database slot (`<test_database>_test_<slot>`) from the connection's test pool for an Instance's test run. Expired slots are not reused until cleaned. Never returns the password.",
+        "parameters": [
+          {
+            "name": "database_connection",
+            "in": "path",
+            "required": true,
+            "description": "Database connection slug.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "instance_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional Instance ID borrowing the test slot (defaults to the connection's `owner_instance_id`)."
+                  },
+                  "holder": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Optional caller-supplied label for the test run (defaults to a generated UUID)."
+                  },
+                  "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 3600,
+                    "description": "Optional lease duration in seconds (`10` to `3600`, default `600`)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created. Returns the leased test database slot and non-secret `env` variables.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DatabaseTestLease"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The connection is inactive (`database.connection_inactive`), has no test pool (`database.test_pool_missing`), or every slot is leased or awaiting cleanup (`database.test_pool_exhausted`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`) or unsupported engine (`database.driver_unsupported`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/test-pool/leases/{lease}": {
+      "delete": {
+        "operationId": "database-test-pool-release",
+        "summary": "Release a leased test database",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.test_pool_release` Operation (`202`) that resets the leased test database on the database server and returns the slot to the pool.",
+        "parameters": [
+          {
+            "name": "database_connection",
+            "in": "path",
+            "required": true,
+            "description": "Database connection slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "lease",
+            "in": "path",
+            "required": true,
+            "description": "Numeric test lease ID.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database.test_pool_release` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.connection_inactive`, `database.test_pool_missing`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current (`node.liveness_unknown`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/database-connections/{database_connection}/test-pool/cleanup": {
+      "post": {
+        "operationId": "database-test-pool-cleanup",
+        "summary": "Clean and reclaim test pool slots",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database.test_pool_cleanup` Operation (`202`) that resets expired leased test databases (or all leased test databases when `force: true`) on the database server and reclaims their slots.",
+        "parameters": [
+          {
+            "name": "database_connection",
+            "in": "path",
+            "required": true,
+            "description": "Database connection slug.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "force": {
+                    "type": "boolean",
+                    "description": "When `true`, clean and reclaim active leases in addition to expired leases. Defaults to `false`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database.test_pool_cleanup` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.connection_inactive`, `database.test_pool_missing`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The Gateway's heartbeat subscriber is not current (`node.liveness_unknown`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14554,6 +15050,20 @@
             "type": "string",
             "description": "Rendered Valkey ACL rule string (present only on `redis` connections)."
           },
+          "test_database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base test database name (`<database>_test`) when a parallel test database pool is provisioned."
+          },
+          "test_processes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of parallel test worker databases (`1` to `32`) when a test database pool is provisioned."
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -14681,6 +15191,173 @@
             }
           }
         ]
+      },
+      "DatabaseTestLease": {
+        "type": "object",
+        "required": [
+          "id",
+          "connection",
+          "slot",
+          "database",
+          "instance_id",
+          "holder",
+          "status",
+          "leased_at",
+          "expires_at",
+          "env"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Numeric test lease ID."
+          },
+          "connection": {
+            "type": "string",
+            "description": "Parent database connection slug."
+          },
+          "slot": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32,
+            "description": "1-based parallel test worker slot number."
+          },
+          "database": {
+            "type": "string",
+            "description": "Leased worker database name (`<test_database>_test_<slot>`)."
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Instance ID using the lease, or null."
+          },
+          "holder": {
+            "type": "string",
+            "description": "Caller-supplied or generated lease holder identifier."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "expired"
+            ],
+            "description": "Whether the lease is still within its TTL or expired and awaiting cleanup."
+          },
+          "leased_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC lease acquisition timestamp."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 UTC lease expiry timestamp."
+          },
+          "env": {
+            "type": "object",
+            "required": [
+              "DB_CONNECTION",
+              "DB_HOST",
+              "DB_PORT",
+              "DB_DATABASE",
+              "DB_USERNAME"
+            ],
+            "properties": {
+              "DB_CONNECTION": {
+                "type": "string"
+              },
+              "DB_HOST": {
+                "type": "string"
+              },
+              "DB_PORT": {
+                "type": "string"
+              },
+              "DB_DATABASE": {
+                "type": "string"
+              },
+              "DB_USERNAME": {
+                "type": "string"
+              }
+            },
+            "description": "Non-secret environment variables for pointing a test runner at the leased slot."
+          }
+        }
+      },
+      "DatabaseTestPool": {
+        "type": "object",
+        "required": [
+          "connection",
+          "driver",
+          "owner_instance_id",
+          "test_database",
+          "test_processes",
+          "databases",
+          "total_slots",
+          "free_slots",
+          "active_leases",
+          "expired_leases",
+          "leases"
+        ],
+        "properties": {
+          "connection": {
+            "type": "string",
+            "description": "Parent database connection slug."
+          },
+          "driver": {
+            "type": "string",
+            "enum": [
+              "pgsql",
+              "mysql"
+            ],
+            "description": "Database engine driver."
+          },
+          "owner_instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Owning Instance ID, or null."
+          },
+          "test_database": {
+            "type": "string",
+            "description": "Base test database name (`<database>_test`)."
+          },
+          "test_processes": {
+            "type": "integer",
+            "description": "Configured number of parallel test worker databases."
+          },
+          "databases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "All test database names in the pool (`<test_database>` followed by `<test_database>_test_1..N`)."
+          },
+          "total_slots": {
+            "type": "integer",
+            "description": "Total parallel worker slots in the pool."
+          },
+          "free_slots": {
+            "type": "integer",
+            "description": "Clean slots currently available to lease."
+          },
+          "active_leases": {
+            "type": "integer",
+            "description": "Leases currently within their TTL."
+          },
+          "expired_leases": {
+            "type": "integer",
+            "description": "Expired leases awaiting cleanup before reuse."
+          },
+          "leases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DatabaseTestLease"
+            },
+            "description": "All currently recorded leases (active and expired) ordered by slot."
+          }
+        }
       },
       "WebSocketApp": {
         "type": "object",

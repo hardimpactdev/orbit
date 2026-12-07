@@ -295,7 +295,7 @@ pub struct Database {
     pub slug: String,
     pub driver: String,
     pub server_id: i64,
-    /// The Instance that owns the database. The instance family sets it.
+    /// The Instance that owns the database.
     pub owner_instance_id: Option<i64>,
     pub database: String,
     pub locale: Option<String>,
@@ -307,13 +307,17 @@ pub struct Database {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// The tag (32 lower-case hex digits) the create puts on the owner login it makes; destroy drops only an owner
-    /// with this tag. A connection recorded before tags existed has none, so its owner is never proven.
+    /// The tag (32 lower-case hex digits) the create or register puts on the owner login; destroy
+    /// drops only an owner with this tag (or a shared adopted owner).
     #[serde(skip)]
     pub create_attempt: Option<String>,
     /// The rendered Valkey ACL rule string (`on ~... resetchannels -@all +...`) for `driver = "redis"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acl_rules: Option<String>,
+    /// The serial test database name (`<name>_test`) for an Instance-owned SQL connection.
+    pub test_database: Option<String>,
+    /// Number of parallel worker test databases (`<test_database>_test_1..N`) in the pool.
+    pub test_processes: Option<i64>,
 }
 
 fn database_row(r: &AnyRow) -> Result<Database> {
@@ -332,7 +336,44 @@ fn database_row(r: &AnyRow) -> Result<Database> {
         updated_at: time(r, 11)?,
         create_attempt: r.try_get(12)?,
         acl_rules: r.try_get(13)?,
+        test_database: r.try_get(14)?,
+        test_processes: r.try_get(15)?,
     })
+}
+
+/// Serial test database followed by its worker pool `<test_database>_test_1..N`
+/// (Orbit's `PostgresTestDatabases::names` and `public_create::pool`).
+pub fn pool_database_names(
+    test_database: Option<&str>,
+    test_processes: Option<i64>,
+) -> Vec<String> {
+    let Some(test) = test_database else {
+        return Vec::new();
+    };
+    let mut names = vec![test.to_owned()];
+    if let Some(count) = test_processes.filter(|c| (1..=32).contains(c)) {
+        names.extend((1..=count).map(|slot| format!("{test}_test_{slot}")));
+    }
+    names
+}
+
+/// Every database on the server belonging to this connection: primary plus its test pool.
+pub fn all_database_names(d: &Database) -> Vec<String> {
+    if d.driver == "redis" {
+        return Vec::new();
+    }
+    let mut names = vec![d.database.clone()];
+    for extra in pool_database_names(d.test_database.as_deref(), d.test_processes) {
+        if !names.contains(&extra) {
+            names.push(extra);
+        }
+    }
+    names
+}
+
+/// Worker database name for slot `1..=test_processes`.
+pub fn slot_database_name(test_database: &str, slot: i64) -> String {
+    format!("{test_database}_test_{slot}")
 }
 
 pub struct NewDatabase<'a> {
@@ -346,6 +387,15 @@ pub struct NewDatabase<'a> {
     pub acl_rules: Option<&'a str>,
 }
 
+/// Options for Instance-owned databases with a test database pool.
+pub struct PoolSpec<'a> {
+    pub owner_instance_id: i64,
+    pub test_database: &'a str,
+    pub test_processes: i64,
+    /// True when reusing an existing owner login already recorded for this Instance on the server.
+    pub shared_owner: bool,
+}
+
 /// Why a database could not be recorded.
 #[derive(Debug, PartialEq)]
 pub enum DatabaseTaken {
@@ -354,15 +404,71 @@ pub enum DatabaseTaken {
     Name,
 }
 
+async fn sql_name_conflicts(
+    server_id: i64,
+    driver: &str,
+    database: &str,
+    test_database: Option<&str>,
+    test_processes: Option<i64>,
+    username: &str,
+    check_username: bool,
+) -> Result<bool> {
+    let existing = list_databases(Some(server_id), None, 10_000).await?;
+    let mut planned = vec![database.to_owned()];
+    planned.extend(pool_database_names(test_database, test_processes));
+    for row in &existing {
+        let recorded = all_database_names(row);
+        if driver == "mysql" {
+            let prefix_clash = row
+                .test_database
+                .as_deref()
+                .is_some_and(|p| database.starts_with(p))
+                || test_database.is_some_and(|p| row.database.starts_with(p));
+            if prefix_clash || recorded.iter().any(|n| planned.contains(n)) {
+                return Ok(true);
+            }
+        } else if recorded.iter().any(|n| planned.contains(n)) {
+            return Ok(true);
+        }
+        if check_username && row.username == username {
+            return Ok(true);
+        }
+    }
+    if check_username {
+        let user_taken: bool = sql(
+            "SELECT EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
+             WHERE c.server_id = ?1 AND u.username = ?2)",
+        )?
+        .bind(server_id)
+        .bind(username)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("query returned no row"))?;
+        if user_taken {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
 pub async fn insert_database(
     d: &NewDatabase<'_>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<i64, DatabaseTaken>> {
+    insert_database_with_pool(d, None, now).await
+}
+
+pub async fn insert_database_with_pool(
+    d: &NewDatabase<'_>,
+    pool: Option<&PoolSpec<'_>>,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<i64, DatabaseTaken>> {
     laravel::db::transaction(async |_| {
         if get_database(d.slug).await?.is_some() {
             return Ok(Err(DatabaseTaken::Slug));
         }
-        let name_taken: bool = if d.driver == "redis" {
+        let name_taken = if d.driver == "redis" {
             sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND username = ?2)")?
                 .bind(d.server_id)
                 .bind(d.username)
@@ -370,41 +476,163 @@ pub async fn insert_database(
                 .await?
                 .ok_or_else(|| laravel::Error::msg("query returned no row"))?
         } else {
-            sql("SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND (database = ?2 OR username = ?3))
-                 OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
-                            WHERE c.server_id = ?1 AND u.username = ?3)")?
-                .bind(d.server_id)
-                .bind(d.database)
-                .bind(d.username)
-                .scalar()
-                .await?
-                .ok_or_else(|| laravel::Error::msg("query returned no row"))?
+            let check_username = !pool.is_some_and(|p| p.shared_owner);
+            sql_name_conflicts(
+                d.server_id,
+                d.driver,
+                d.database,
+                pool.map(|p| p.test_database),
+                pool.map(|p| p.test_processes),
+                d.username,
+                check_username,
+            )
+            .await?
         };
         if name_taken {
             return Ok(Err(DatabaseTaken::Name));
         }
-        let id = sql("INSERT INTO database_connections (slug, driver, server_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10) RETURNING id")?
-            .bind(d.slug)
-            .bind(d.driver)
-            .bind(d.server_id)
-            .bind(d.database)
-            .bind(d.locale)
-            .bind(d.username)
-            .bind(&encrypt(d.password.to_owned()).await?)
-            .bind(ts(now))
-            .bind(uuid::Uuid::new_v4().simple().to_string())
-            .bind(d.acl_rules)
-            .insert_returning_id()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        let id = sql(
+            "INSERT INTO database_connections
+                (slug, driver, server_id, owner_instance_id, database, locale, username, password,
+                 status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13)
+             RETURNING id",
+        )?
+        .bind(d.slug)
+        .bind(d.driver)
+        .bind(d.server_id)
+        .bind(pool.map(|p| p.owner_instance_id))
+        .bind(d.database)
+        .bind(d.locale)
+        .bind(d.username)
+        .bind(&encrypt(d.password.to_owned()).await?)
+        .bind(ts(now))
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .bind(d.acl_rules)
+        .bind(pool.map(|p| p.test_database))
+        .bind(pool.map(|p| p.test_processes))
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
         Ok(Ok(id))
     })
     .await
 }
 
+/// Checks at admission that `slug`, `database` and `username` are free on `server_id` for a
+/// `database.register` Operation.
+pub async fn check_registration_free(
+    server_id: i64,
+    driver: &str,
+    slug: &str,
+    database: &str,
+    username: &str,
+) -> Result<std::result::Result<(), DatabaseTaken>> {
+    if get_database(slug).await?.is_some() {
+        return Ok(Err(DatabaseTaken::Slug));
+    }
+    if sql_name_conflicts(server_id, driver, database, None, None, username, true).await? {
+        return Ok(Err(DatabaseTaken::Name));
+    }
+    Ok(Ok(()))
+}
+
+/// Records a verified existing database on a managed server as `active` with `attempt` as its
+/// ownership tag. Idempotent on resume when the row with the same `slug` and `attempt` already
+/// exists.
+pub async fn insert_registered_database(
+    d: &NewDatabase<'_>,
+    attempt: &str,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<i64, DatabaseTaken>> {
+    laravel::db::transaction(async |_| {
+        if let Some(existing) = get_database(d.slug).await? {
+            if existing.server_id == d.server_id
+                && existing.database == d.database
+                && existing.username == d.username
+                && existing.create_attempt.as_deref() == Some(attempt)
+            {
+                return Ok(Ok(existing.id));
+            }
+            return Ok(Err(DatabaseTaken::Slug));
+        }
+        if sql_name_conflicts(d.server_id, d.driver, d.database, None, None, d.username, true)
+            .await?
+        {
+            return Ok(Err(DatabaseTaken::Name));
+        }
+        let id = sql(
+            "INSERT INTO database_connections
+                (slug, driver, server_id, owner_instance_id, database, locale, username, password,
+                 status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, 'active', ?8, ?8, ?9, NULL, NULL, NULL)
+             RETURNING id",
+        )?
+        .bind(d.slug)
+        .bind(d.driver)
+        .bind(d.server_id)
+        .bind(d.database)
+        .bind(d.locale)
+        .bind(d.username)
+        .bind(&encrypt(d.password.to_owned()).await?)
+        .bind(ts(now))
+        .bind(attempt)
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("insert returned no id"))?;
+        Ok(Ok(id))
+    })
+    .await
+}
+
+/// The existing owner credentials for `instance_id` on `server_id`, if it already owns a database
+/// there (Orbit's `credentials`: one shared owner per Instance per server).
+pub async fn owner_for_instance(
+    server_id: i64,
+    instance_id: i64,
+) -> Result<Option<(String, Encrypted<String>)>> {
+    sql("SELECT username, password FROM database_connections
+         WHERE server_id = ?1 AND owner_instance_id = ?2 AND driver <> 'redis'
+         ORDER BY id LIMIT 1")?
+    .bind(server_id)
+    .bind(instance_id)
+    .select_one()
+    .await?
+    .map(|r| Ok((r.try_get::<String>(0)?, r.try_get::<Encrypted<String>>(1)?)))
+    .transpose()
+}
+
+/// Whether another connection on `server_id` (excluding `connection_id`) uses `username` as its
+/// owner or extra user, so destroying `connection_id` keeps the shared owner role on the server.
+pub async fn owner_shared_elsewhere(
+    server_id: i64,
+    connection_id: i64,
+    username: &str,
+) -> Result<bool> {
+    sql(
+        "SELECT EXISTS (SELECT 1 FROM database_connections WHERE server_id = ?1 AND id <> ?2 AND username = ?3)
+         OR EXISTS (SELECT 1 FROM database_users u JOIN database_connections c ON c.id = u.connection_id
+                    WHERE c.server_id = ?1 AND c.id <> ?2 AND u.username = ?3)",
+    )?
+    .bind(server_id)
+    .bind(connection_id)
+    .bind(username)
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("query returned no row"))
+}
+
 pub async fn get_database(slug: &str) -> Result<Option<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules FROM database_connections WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(database_row).transpose()
+    sql(
+        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes
+         FROM database_connections WHERE slug = ?1",
+    )?
+    .bind(slug)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(database_row)
+    .transpose()
 }
 
 pub async fn list_databases(
@@ -412,8 +640,19 @@ pub async fn list_databases(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Database>> {
-    sql("SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules FROM database_connections
-         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3")?.bind(server_id).bind(after).bind(limit as i64).select().await?.iter().map(database_row).collect()
+    sql(
+        "SELECT id, slug, driver, server_id, owner_instance_id, database, locale, username, password, status, created_at, updated_at, create_attempt, acl_rules, test_database, test_processes
+         FROM database_connections
+         WHERE (?1 IS NULL OR server_id = ?1) AND (?2 IS NULL OR slug > ?2) ORDER BY slug LIMIT ?3",
+    )?
+    .bind(server_id)
+    .bind(after)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(database_row)
+    .collect()
 }
 
 /// Recorded Valkey ACL users on `server_id` (pending or active, excluding `exclude_id`), ordered by
@@ -490,7 +729,8 @@ pub struct Target {
 pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     // The prefix comes last, so the database's columns keep the indices `database_row` reads.
     sql("SELECT c.id, c.slug, c.driver, c.server_id, c.owner_instance_id, c.database, c.locale, c.username,
-                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, c.acl_rules, t.prefix
+                c.password, c.status, c.created_at, c.updated_at, c.create_attempt, c.acl_rules,
+                c.test_database, c.test_processes, t.prefix
          FROM database_connection_targets t
          JOIN database_connections c ON c.id = t.database_connection_id
          WHERE t.instance_id = ?1 ORDER BY t.prefix")?
@@ -500,7 +740,7 @@ pub async fn targets(instance_id: i64) -> Result<Vec<Target>> {
     .iter()
     .map(|r| {
         Ok(Target {
-            prefix: r.try_get(14)?,
+            prefix: r.try_get(16)?,
             database: database_row(r)?,
         })
     })
@@ -600,6 +840,174 @@ pub async fn upsert_user(connection_id: i64, user: &User) -> Result<()> {
          ON CONFLICT (connection_id, username) DO UPDATE SET password = excluded.password,
              read_only = excluded.read_only, replication = excluded.replication")?.bind(connection_id).bind(&user.username).bind(&user.password).bind(user.read_only).bind(user.replication).bind(ts(user.created_at)).update().await?;
     Ok(())
+}
+
+// ---- test database pool leases ----
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TestLease {
+    pub id: i64,
+    pub connection_id: i64,
+    pub slot: i64,
+    pub database_name: String,
+    pub instance_id: Option<i64>,
+    pub holder: String,
+    pub leased_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+fn test_lease_row(r: &AnyRow) -> Result<TestLease> {
+    Ok(TestLease {
+        id: r.try_get(0)?,
+        connection_id: r.try_get(1)?,
+        slot: r.try_get(2)?,
+        database_name: r.try_get(3)?,
+        instance_id: r.try_get(4)?,
+        holder: r.try_get(5)?,
+        leased_at: time(r, 6)?,
+        expires_at: time(r, 7)?,
+    })
+}
+
+pub async fn list_test_leases(connection_id: i64) -> Result<Vec<TestLease>> {
+    sql(
+        "SELECT id, connection_id, slot, database_name, instance_id, holder, leased_at, expires_at
+         FROM database_test_leases
+         WHERE connection_id = ?1 ORDER BY slot",
+    )?
+    .bind(connection_id)
+    .select()
+    .await?
+    .iter()
+    .map(test_lease_row)
+    .collect()
+}
+
+pub async fn get_test_lease(connection_id: i64, lease_id: i64) -> Result<Option<TestLease>> {
+    sql(
+        "SELECT id, connection_id, slot, database_name, instance_id, holder, leased_at, expires_at
+         FROM database_test_leases
+         WHERE connection_id = ?1 AND id = ?2",
+    )?
+    .bind(connection_id)
+    .bind(lease_id)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(test_lease_row)
+    .transpose()
+}
+
+/// Count of non-expired leases currently held on `connection_id`.
+pub async fn active_test_lease_count(connection_id: i64, now: DateTime<Utc>) -> Result<i64> {
+    sql("SELECT COUNT(*) FROM database_test_leases
+         WHERE connection_id = ?1 AND expires_at > ?2")?
+    .bind(connection_id)
+    .bind(ts(now))
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("COUNT returned no row"))
+}
+
+/// Leases on `connection_id` whose TTL has elapsed (waiting for cleanup before slot reuse).
+pub async fn list_expired_test_leases(
+    connection_id: i64,
+    now: DateTime<Utc>,
+) -> Result<Vec<TestLease>> {
+    sql(
+        "SELECT id, connection_id, slot, database_name, instance_id, holder, leased_at, expires_at
+         FROM database_test_leases
+         WHERE connection_id = ?1 AND expires_at <= ?2 ORDER BY slot",
+    )?
+    .bind(connection_id)
+    .bind(ts(now))
+    .select()
+    .await?
+    .iter()
+    .map(test_lease_row)
+    .collect()
+}
+
+/// Atomically leases the lowest free worker slot (`1..=test_processes`) for `connection_id`.
+/// Slots with expired leases stay held until cleanup wipes their database, so a caller never
+/// inherits dirty tables from a crashed run.
+pub async fn acquire_test_lease(
+    connection_id: i64,
+    test_database: &str,
+    test_processes: i64,
+    instance_id: Option<i64>,
+    holder: &str,
+    ttl_seconds: i64,
+    now: DateTime<Utc>,
+) -> Result<Option<TestLease>> {
+    laravel::db::transaction(async |_| {
+        let taken: Vec<i64> =
+            sql("SELECT slot FROM database_test_leases WHERE connection_id = ?1 ORDER BY slot")?
+                .bind(connection_id)
+                .select()
+                .await?
+                .iter()
+                .map(|r| r.try_get::<i64>(0))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        let Some(slot) = (1..=test_processes).find(|s| !taken.contains(s)) else {
+            return Ok(None);
+        };
+        let database_name = slot_database_name(test_database, slot);
+        let expires_at = now + chrono::TimeDelta::seconds(ttl_seconds);
+        let id = sql("INSERT INTO database_test_leases
+                (connection_id, slot, database_name, instance_id, holder, leased_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING id")?
+        .bind(connection_id)
+        .bind(slot)
+        .bind(&database_name)
+        .bind(instance_id)
+        .bind(holder)
+        .bind(ts(now))
+        .bind(ts(expires_at))
+        .insert_returning_id()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("insert lease returned no id"))?;
+        Ok(Some(TestLease {
+            id,
+            connection_id,
+            slot,
+            database_name,
+            instance_id,
+            holder: holder.to_owned(),
+            leased_at: now,
+            expires_at,
+        }))
+    })
+    .await
+}
+
+pub async fn delete_test_lease(connection_id: i64, lease_id: i64) -> Result<bool> {
+    let n = sql("DELETE FROM database_test_leases WHERE connection_id = ?1 AND id = ?2")?
+        .bind(connection_id)
+        .bind(lease_id)
+        .delete()
+        .await?;
+    Ok(n > 0)
+}
+
+pub async fn delete_test_leases(connection_id: i64, lease_ids: &[i64]) -> Result<u64> {
+    let mut removed = 0u64;
+    for &id in lease_ids {
+        if delete_test_lease(connection_id, id).await? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Marks any active leases held by `instance_id` as expired so pool cleanup reclaims and wipes them.
+pub async fn expire_instance_leases(instance_id: i64, now: DateTime<Utc>) -> Result<u64> {
+    sql("UPDATE database_test_leases SET expires_at = ?2
+         WHERE instance_id = ?1 AND expires_at > ?2")?
+    .bind(instance_id)
+    .bind(ts(now))
+    .update()
+    .await
 }
 
 #[cfg(test)]

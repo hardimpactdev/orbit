@@ -231,6 +231,12 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     ),
     endpoint("POST", "/api/v1/database-connections", "database.create"),
     secret_endpoint(
+        "POST",
+        "/api/v1/database-connections/register",
+        "database.register",
+        &["password"],
+    ),
+    secret_endpoint(
         "PATCH",
         "/api/v1/database-connections/{}",
         "database.update",
@@ -240,6 +246,16 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "DELETE",
         "/api/v1/database-connections/{}",
         "database.destroy",
+    ),
+    endpoint(
+        "DELETE",
+        "/api/v1/database-connections/{}/test-pool/leases/{}",
+        "database.test_pool_release",
+    ),
+    endpoint(
+        "POST",
+        "/api/v1/database-connections/{}/test-pool/cleanup",
+        "database.test_pool_cleanup",
     ),
     secret_endpoint(
         "POST",

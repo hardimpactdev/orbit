@@ -1,0 +1,22 @@
+---
+title: "database:test-pool:show"
+sidebarTitle: "database:test-pool:show"
+openapi: "/openapi.json GET /api/v1/database-connections/{database_connection}/test-pool"
+description: "Inspect a managed SQL database's parallel test database pool, free slots, and active or expired leases."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Response**: Returns the base test database (`<database>_test`), configured `test_processes` count, all provisioned pool database names (`<test_database>` and `<test_database>_test_1..N`), slot counts (`total_slots`, `free_slots`, `active_leases`, `expired_leases`), and all current leases ordered by `slot`.
+- **Redaction**: Database passwords are never returned.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | No database connection has this slug, or its server is missing. |
+| `409` | `database.connection_inactive` | The database connection is not `active`. |
+| `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |
+| `422` | `database.driver_unsupported` | The database server engine does not support test database pools. |

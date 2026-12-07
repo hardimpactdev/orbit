@@ -1,0 +1,34 @@
+---
+title: "database:test-pool:cleanup"
+sidebarTitle: "database:test-pool:cleanup"
+openapi: "/openapi.json POST /api/v1/database-connections/{database_connection}/test-pool/cleanup"
+description: "Reset expired (or forced) leased test databases on the server and reclaim their slots."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). See [Safe retries](/concepts/operations#safe-retries).
+- **Request body** (optional; unknown fields are rejected with `422`):
+  - `force`: optional boolean (default `false`). When `false`, cleans only expired leases (including leases expired when an Instance was destroyed). When `true`, cleans all currently leased slots.
+- **Execution**:
+  1. Verifies the connection is active with a test pool and its hosting node is online with an active `database` role.
+  2. Snapshots the matching lease IDs and worker database names, starts a resumable `database.test_pool_cleanup` Operation (`202 Accepted`), and sends a sealed `database.test_clean` order to the server node (skipping the node call when no leases match).
+  3. On the node, `orbit-agent` resets every named worker database after verifying ownership and confirming no active sessions (`database.in_use`).
+  4. Deletes the cleaned lease rows in SQLite so those slots can be leased again.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The database connection, server, or node does not exist. |
+| `409` | `database.connection_inactive` | The database connection is not `active`. |
+| `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `operation.target_busy` | The database connection is busy (`pending`, `removing`, or importing). |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another cleanup request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — unknown body field or invalid `Idempotency-Key`. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current. |

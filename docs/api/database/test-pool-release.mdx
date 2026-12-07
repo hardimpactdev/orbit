@@ -1,0 +1,32 @@
+---
+title: "database:test-pool:release"
+sidebarTitle: "database:test-pool:release"
+openapi: "/openapi.json DELETE /api/v1/database-connections/{database_connection}/test-pool/leases/{lease}"
+description: "Reset a leased test database on the database server and return its slot to the pool."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). See [Safe retries](/concepts/operations#safe-retries).
+- **Execution**:
+  1. Verifies the connection is active with a test pool, its hosting node is online with an active `database` role, and the lease belongs to this connection.
+  2. Starts a resumable `database.test_pool_release` Operation (`202 Accepted`) and sends a sealed `database.test_clean` order to the server node.
+  3. On the node, `orbit-agent` refuses the primary database and system databases, verifies plain ownership and no active sessions (`database.in_use`), and resets the leased worker database (recreating `public` and owner-owned schemas on PostgreSQL, or recreating the worker database on MySQL).
+  4. Once clean, deletes the lease row in SQLite so the slot is available for the next [`database:test-pool:lease`](/api/database/test-pool-lease).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `not_found` | The database connection, server, node, or lease does not exist. |
+| `409` | `database.connection_inactive` | The database connection is not `active`. |
+| `409` | `database.test_pool_missing` | The database connection has no provisioned test database pool. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `operation.target_busy` | The database connection is busy (`pending`, `removing`, or importing). |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another release request. |
+| `422` | `validation.failed` | `Idempotency-Key` is invalid. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current. |

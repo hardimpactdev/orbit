@@ -1,0 +1,55 @@
+---
+title: "database:register"
+sidebarTitle: "database:register"
+openapi: "/openapi.json POST /api/v1/database-connections/register"
+description: "Register an existing PostgreSQL or MySQL database and its non-elevated owner login on an active database server without recreating it."
+---
+
+## Behavior
+
+- **Authentication**: Requires a bearer token in the `Authorization` header.
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database.register` with the same input (including the secret password hash) replays the stored Operation (`202 Accepted`); reusing it with a different input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
+- **Request body** (unknown fields are rejected with `422`):
+  - `slug`: required unique database connection slug (`1` to `63` lowercase letters or digits joined by single hyphens).
+  - `server`: required slug of an active PostgreSQL (`pgsql`) or MySQL (`mysql`) database server. Valkey (`redis`) returns `422 database.driver_unsupported`.
+  - `database`: required name of an existing database on the server (plain identifier of letters, digits, or `_`). System databases are refused with `422 database.system_database`.
+  - `username`: required name of an existing plain owner login on the server (`1` to `32` letters, digits, or `_`, not starting with a digit). Reserved logins are refused with `422 database.user_reserved`.
+  - `password`: required existing owner password (`1` to `1024` characters without NUL or line breaks). Stored encrypted in the Operation secret until verification completes, then encrypted on the connection record; never written to Operation inputs, logs, or responses.
+- **Execution**:
+  1. Validates the request, checks that the server exists and is `active` on an online node with an active `database` role (`503 node.liveness_unknown` when liveness cannot be judged), and verifies `slug`, `database`, and `username` are not already recorded on that server.
+  2. Starts a `database.register` Operation with `slug`, `server`, `driver`, `database`, and `username` in `input` (never `password`) and returns HTTP `202 Accepted`.
+  3. Publishes a sealed `database.register` order (order ID `<operation>.database.register.0`) to NATS JetStream (`orbit.agent.<node>.orders`) and waits for the journaled receipt (`orbit.agent.<node>.receipts`):
+     - **PostgreSQL (`pgsql`)**: verifies the role and database exist, refuses elevated role attributes (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`), refuses inherited elevated role memberships, refuses locked (`NOLOGIN`) or passwordless logins, refuses roles already tagged by another managed connection, verifies the database is owned by `username`, proves wrong-password refusal and real TCP login as `username` through `sqlx`, and writes Orbit's ownership tag onto the role comment without altering the database, its data, or its password.
+     - **MySQL (`mysql`)**: connects over TLS through `sqlx`, verifies `'<username>'@'%'` exists without other-host accounts, refuses locked accounts, passwordless logins, global or elevated privileges, and roles tagged by another managed connection, verifies `database` exists and `'<username>'@'%'` holds grants on it, proves wrong-password refusal and real TCP login over TLS, and records Orbit's attempt tag in `USER_ATTRIBUTES` without altering the database, its data, or its password.
+  4. On success, inserts the `active` row in `database_connections` with its encrypted password and ownership tag, making it immediately eligible for [`instance:database:add`](/api/instance/database-add), [`database:query`](/api/database/query), [`database:tables`](/api/database/tables), and [`database:destroy`](/api/database/destroy). On failure, no connection row is left behind.
+- **Redaction**: The supplied `password` is encrypted while the Operation runs, scrubbed when it finishes, and never returned by any endpoint.
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` until `status` is `succeeded` or `failed`.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `401` | `unauthorized` | Missing or invalid bearer token. |
+| `404` | `database.server_missing` | No database server has the requested `server` slug. |
+| `404` | `not_found` | The hosting node does not exist. |
+| `409` | `database.server_inactive` | The target database server is not `active`. |
+| `409` | `database.node_role_missing` | The server's node does not have an active `database` role. |
+| `409` | `database.node_offline` | The server's node is offline. |
+| `409` | `database.slug_conflict` | Another database connection already uses this slug. |
+| `409` | `database.name_conflict` | The server already has a recorded connection for this database or username. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database.register` request. |
+| `422` | `validation.failed` | `"The request data is invalid."` — one or more body fields are missing, invalid, or unknown, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `422` | `database.driver_unsupported` | The target database server is not PostgreSQL or MySQL. |
+| `422` | `database.system_database` | The named database is a system database. |
+| `422` | `database.user_reserved` | The named login is a reserved engine account. |
+| `500` | `internal` | Internal database error. |
+| `503` | `node.liveness_unknown` | The Gateway's heartbeat subscriber is not current, so the server node's liveness cannot be judged. |
+
+The Operation fails with these codes in its error:
+
+| Code | Meaning |
+| --- | --- |
+| `database.not_found` | The named database or login does not exist on the server. |
+| `database.role_elevated` | The login holds or inherits elevated privileges (`SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`, or MySQL global/elevated grants) or has accounts on other hosts. |
+| `database.ownership_unproven` | The login cannot log in with a password, already carries another connection's ownership tag, or does not own the named database. |
+| `database.owner_login_failed` | The supplied password failed TCP authentication or the server accepted a wrong password. |
