@@ -1,6 +1,6 @@
 ---
 title: "Operations"
-description: "How Orbit records every asynchronous fleet change as a durable Operation, delivers whole-action orders with receipts, and lets callers follow work to completion."
+description: "How Orbit records every asynchronous fleet change as a durable Operation, delivers whole-action orders with receipts, resumes in-flight work after Gateway downtime, and lets callers follow work to completion."
 ---
 
 Changing real hardware takes time: enrolling a machine, converging roles, cloning an Instance container, reloading a web proxy, or provisioning a database all happen on remote nodes. Orbit models every asynchronous fleet change as a durable **Operation** stored in the Gateway.
@@ -9,42 +9,50 @@ Operations start **only** through the HTTP API, the MCP server, or the Gateway i
 
 ## Synchronous vs. asynchronous calls
 
-Not every API call starts an Operation:
+Not every API call starts a background job:
 
-- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`), Gateway-only record mutations (`project:create`, `project:update`, `project:destroy`, `project:process:*`, `instance:setup-step:*`), and unchanged attachment repeats finish immediately in the HTTP request.
-- **Asynchronous (`202 Accepted`).** Any request that contacts a node agent or changes running infrastructure starts an Operation and returns immediately with the Operation record.
+- **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`), Gateway-only record mutations (`project:create`, `project:update`, `project:destroy`, `project:process:*`, `instance:setup-step:*`, `instance:teardown-step:*`), and unchanged attachment repeats finish immediately in the HTTP request.
+- **Recorded synchronously (`202 Accepted`).** [`database:update`](/api/database/update) validates every field against the stored managed database record and records an already-succeeded `database.update` Operation without contacting any node.
+- **Asynchronous (`202 Accepted`).** Any request that contacts a node agent or changes running infrastructure records a `running` Operation, spawns its background job, and returns immediately with the Operation record.
 
 ## Admission with `202 Accepted`
 
 When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or [`instance:create`](/api/instance/create)—the Gateway follows one admission sequence:
 
 1. Validates authentication, request inputs, and resource guards (returning `401`, `404`, `409`, or `422` before recording anything if a check fails).
-2. Writes a new Operation record with `status: "running"` and a unique UUID.
+2. Writes a new Operation record with `status: "running"` and a unique UUID (and, for the three kinds whose job needs a secret no resource row holds yet, stores that secret encrypted alongside the running Operation in the same transaction).
 3. Spawns the background job, which sends one durable whole-action order per step to the target node agent and waits for its receipt.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
 
 Closing your HTTP connection never cancels an Operation. The Gateway finishes the work in the background and persists the final outcome.
 
-## Whole-action orders, receipts, and the results journal
+## Orders, receipts, and the results journal
 
-For each step of an Operation, the Gateway sends one durable whole-action order (`<operation>.<n>`) to the target node agent and waits for a receipt. While running a long step, the agent sends periodic progress acknowledgements so the step is not redelivered. Once the step completes, the agent writes the result to its local results journal before returning the receipt.
+For each step of an Operation, the Gateway sends one whole-action order to the target node agent and waits for a receipt. Orders and receipts travel over NATS JetStream so neither a brief network drop nor Gateway downtime loses a step:
 
-Because every order carries a deterministic ID and the agent journals completed results, a resent order returns the stored answer without running twice. See [Architecture](/architecture#main-flow) for the JetStream transport details.
+- **Deterministic order IDs.** Every order sent by an Operation job receives ID `<operation>.<n>`, where `<n>` counts steps from `0`. Multi-node sends (such as websocket registry apply and rotate) assign order IDs in the Operation's recorded node order before dispatching in parallel, so every node receives the exact same order ID if the job runs again.
+- **Deduplication and sealing.** Each order is published with its ID as its JetStream message ID so retries land once, and its parameters are sealed to the target node's X25519 seal key so database passwords, app secrets, and environment values are never plain text on the bus.
+- **Per-action timeouts.** Every order carries an expiry matching its action timeout: 30 seconds by default, 90 seconds for websocket registry apply, 5 minutes for Process, Schedule, and attachment changes, 15 minutes for database server creation, 30 minutes for roles, converges, Tools, and Instance lifecycle actions, 90 minutes for `instance.deploy`, and 2 hours for Instance transfers. The agent refuses expired orders.
+- **Long steps.** While a step runs, `orbit-agent` sends progress acknowledgements every 5 seconds so JetStream does not redeliver work that is still running.
+- **Results journal and receipts.** When a step finishes, the agent writes the result atomically to its root-only local results journal (kept for 7 days), publishes the receipt, waits until JetStream stores the receipt, and only then acknowledges the order. A resent order with the same ID returns the journaled answer without running twice.
+- **Receipt routing.** One Gateway consumer routes every receipt to its waiting job. A receipt claiming another node's order is refused. A receipt arriving while its Operation is still `running` with no waiting job yet is returned to the stream so a resumed job picks it up.
+
+See [Architecture](/architecture#main-flow) for the JetStream stream layout.
 
 ## The Operation record
 
-Every Operation exposes the same fields:
+Every Operation exposes the same structure:
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `id` | UUID string | Unique identifier of the Operation. |
 | `node` | string | Target node name, or `*` for a `node.converge` over several nodes. |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
-| `input` | object | Recorded request parameters for this Operation (secrets are never stored here). |
+| `input` | object | Recorded request parameters for this Operation. Secrets are never stored here. |
 | `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
 | `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`. |
-| `progress` | array | Included by [`operation:show`](/api/operation/show): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. |
+| `progress` | array | Included by [`operation:show`](/api/operation/show) (omitted on [`operation:list`](/api/operation/list)): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. |
 | `created_at` | timestamp | ISO 8601 UTC timestamp when the Operation was admitted. |
 | `finished_at` | timestamp or `null` | ISO 8601 UTC timestamp when the Operation ended, or `null` while `running`. |
 | `poll_after_seconds` | integer or `null` | Suggested seconds to wait before calling [`operation:show`](/api/operation/show) again (`2` while `running`, `null` once finished). |
@@ -56,11 +64,9 @@ Example of a newly admitted `running` Operation:
   "data": {
     "id": "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
     "node": "app-dev",
-    "kind": "node.add",
+    "kind": "node.role_add",
     "input": {
-      "name": "app-dev",
-      "host": "10.0.0.2",
-      "roles": ["app-dev"]
+      "role": "database"
     },
     "status": "running",
     "result": null,
@@ -72,42 +78,81 @@ Example of a newly admitted `running` Operation:
 }
 ```
 
-## Lifecycle and recovery
+## Lifecycle and resume rules
 
 An Operation moves through three states:
 
 | Status | `finished_at` | `poll_after_seconds` | Meaning |
 | --- | --- | --- | --- |
-| `running` | `null` | `2` | Admitted and currently executing. |
+| `running` | `null` | `2` | Admitted and currently executing (including across Gateway downtime when resumed). |
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
-| `failed` | timestamp | `null` | Ended with an error; inspect `error` for why it stopped. |
+| `failed` | timestamp | `null` | Ended with an error or interruption; inspect `error` for why it stopped. |
 
-If the Gateway recovers after downtime while Operations are in flight, startup recovery handles every `running` record automatically:
+Stopping `orbit-gateway` does not wait for long-running Operation jobs to drain. When the Gateway starts again, startup recovery inspects every `running` Operation record in its database before serving new work:
 
-- **Most kinds resume.** The Operation runs its job again and sends the same order IDs (`<operation>.<n>`). The agent answers already-finished orders from its results journal and waits for any in-flight order to complete rather than running it twice. `node.add` keeps its original enrollment deadline.
-- **Params come from the database.** A resumed job builds its order params from the records, as its first run did. Secrets come from their encrypted columns: database and server passwords, websocket app secrets and Instance `.env` values. A secret that no record holds yet stays with the running Operation, encrypted with `APP_KEY`, and is deleted when the Operation ends. Three kinds use this: the new user's password in `database_user.create`, the removed app's key and secret in `websocket.app_destroy`, and the previous secret in `websocket.app_rotate`. The Gateway seals the params again for the node.
-- **Some kinds are marked `failed`.** Run them again:
-  - `node.converge` and `fleet.converge` plan their work from the node state reports the Gateway keeps in memory, which a restart loses.
-  - `database.read`, `database.write` and `database.import` do not resume, as in Orbit. The Gateway never stores the SQL.
-  - The `tool.*` kinds do not resume yet.
+### Resuming Operations
 
-## Operation kinds
+For every resumable kind whose recorded `input` holds the fields its job needs, the Gateway spawns the job again automatically:
 
-Operation kinds use a `<family>.<verb>` naming pattern.
+1. **Parameters come from the database.** Each job assembles its action parameters from the Operation's `input` and the Gateway's current database records—the exact same path as its first run.
+2. **Sealed and resent with the same order IDs.** The Gateway seals the parameters again to the target node's seal key and publishes orders with the same deterministic IDs (`<operation>.<n>`). Any step the agent already finished answers immediately from the agent's results journal without running twice; any order still running on the node is waited for until its receipt arrives.
+3. **Kind-specific resume rules.**
+   - `node.add` keeps its original enrollment deadline (`created_at` plus the wait timeout) and issues a new NATS key for its idempotent SSH bootstrap step.
+   - Multi-node websocket Operations (`websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate`) take their order IDs in the recorded `nodes` order before dispatching in parallel, so every node receives its original order ID.
+   - Attachment Operations (`instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove`) compute their `.env` and access changes again from current records without repeating admission guards, because the Operation was already admitted and its link record may already exist.
 
-### Built today
+### Secrets for in-flight Operations
 
-| Family | Operation kinds |
+`Operation.input` never stores passwords, keys, or tokens. When a resumed job builds its order parameters:
+
+- Persisted secrets—database server admin passwords, database owner passwords, websocket app secrets, and Instance `.env` values—are read from their encrypted columns in the Gateway database.
+- A secret that no resource record holds yet (or no longer holds) is stored encrypted with `APP_KEY` alongside the running Operation while it is in flight, and deleted in the same transaction when the Operation ends (`succeeded` or `failed`). Three kinds rely on this:
+  - `database_user.create` — keeps the new user's password until the user record is saved.
+  - `websocket.app_destroy` — keeps the removed app's key and secret needed to verify withdrawal on each websocket node.
+  - `websocket.app_rotate` — keeps the app's previous secret needed to verify the rotated credentials.
+
+### Interrupted Operations
+
+Any `running` Operation whose kind does not resume—or whose recorded `input` lacks fields required to run its job again—is marked `failed` immediately on startup recovery, with `finished_at` set, `poll_after_seconds` set to `null`, its `error` set to an interruption message starting with `interrupted:`, and any in-flight Operation secret deleted.
+
+When an interrupted Operation leaves a resource mid-transition, startup recovery also settles that resource:
+
+- An interrupted `instance.create`, `instance.destroy`, or `instance.clone` marks its Instance `failed`.
+- Any Process still in `creating` status without a resumed `process.create` Operation is marked `failed`.
+
+## Operation kinds and resume matrix
+
+Operation kinds use a `<family>.<verb>` naming pattern. The tables below list every built Operation kind and its exact resume behavior.
+
+### Kinds that resume after Gateway downtime
+
+All 40 built Operation kinds below resume automatically when the Gateway starts again:
+
+| Family | Resumable Operation kinds |
 | --- | --- |
-| Nodes | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`, `node.action` (allowlisted diagnostic actions without secrets) |
-| Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
+| Nodes and roles | `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.action` |
+| Instances | `instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback` |
+| Instance attachments | `instance.database_add`, `instance.database_remove`, `instance.websocket_add`, `instance.websocket_remove` |
 | Processes | `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy` |
+| Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
+| Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
+| Databases | `database_server.create`, `database_server.destroy`, `database.create`, `database.destroy`, `database_user.create` |
+| Websockets | `websocket.app_create`, `websocket.app_destroy`, `websocket.app_rotate` |
 | Routes | `route.create`, `route.destroy`, `route.target_set`, `route.caddy_converge` |
-| Databases | `database_server.create`, `database.create`, `database.destroy`, `database_user.create` |
-| Websockets | `websocket.app_create`, `websocket.app_destroy` |
-| Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` |
 
-### Being built
+### Kinds that fail as interrupted
+
+These 10 built Operation kinds do not resume after Gateway downtime and are marked `failed` (`interrupted:`):
+
+| Family | Operation kinds | Why it does not resume |
+| --- | --- | --- |
+| Databases | `database.read`, `database.write`, `database.import` | **By design.** The Gateway never stores caller SQL or dump input; the caller runs the query or import again. |
+| Nodes | `node.converge` (single-node and multi-node with `node: "*"`) | **Being built.** Converge currently plans its work from node state reports kept in Gateway memory, which downtime loses; run [`node:converge`](/api/node/converge) again. |
+| Tools | `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove` | **Being built.** Resume for `tool.*` Operations is not wired yet; run the Tool request again. |
+
+`database.update` completes synchronously during admission and is recorded already `succeeded`, so it is never in `running` state.
+
+### Operation kinds being built
 
 <Note>
   **Being built:** The Operation kinds below are under active development alongside their Gateway API endpoints.
@@ -115,9 +160,7 @@ Operation kinds use a `<family>.<verb>` naming pattern.
 
 | Family | Operation kinds |
 | --- | --- |
-| Instances | `instance.rollback`, `instance.sleep`, `instance.wake`, `instance.transfer` |
-| Schedules | `schedule.create`, `schedule.enable`, `schedule.disable`, `schedule.run`, `schedule.destroy` |
-| Firewall | `firewall.allow`, `firewall.deny`, `firewall.remove` |
+| Instances | `instance.sleep`, `instance.wake`, `instance.transfer` |
 | VPN and Clusters | `vpn.converge`, `cluster.activate`, `cluster.deactivate`, `cluster.router_set`, `cluster.router_unset` |
 
 ## Following an Operation to the end
@@ -128,21 +171,22 @@ Whether you are scripting against the HTTP API or calling Orbit from a coding ag
 2. **Wait.** Sleep for `poll_after_seconds` seconds (2 seconds while running).
 3. **Poll [`operation:show`](/api/operation/show).** Call `GET /api/v1/operations/{id}` with the Operation UUID.
 4. **Check `status`.**
-   - While `status` is `running`, wait `poll_after_seconds` and poll again.
+   - While `status` is `running`, wait `poll_after_seconds` and poll again. If the Gateway is briefly unreachable and comes back up, keep polling the same UUID: a resumable Operation stays `running` (or finishes directly once its journaled receipt is read).
    - When `status` is `succeeded`, stop polling (`poll_after_seconds` is `null`) and read `data.result`.
-   - When `status` is `failed`, stop polling and report `data.error`.
+   - When `status` is `failed`, stop polling and read `data.error`. If `data.error` begins with `interrupted:`, start the request again.
 
 ### Listing and filtering history
 
 Use [`operation:list`](/api/operation/list) (`GET /api/v1/operations`) to inspect fleet history newest first. You can filter by:
 
-- `node` — show Operations targeting a specific node.
+- `node` — show Operations targeting a specific node (or `*` for a multi-node `node.converge`).
 - `kind` — filter to one Operation kind (for example `node.add`).
 - `status` — filter to `running`, `succeeded`, or `failed`.
 - `limit` (1 to 200, default 50) and `cursor` — walk through pages using `meta.next_cursor`.
 
 ## Next steps
 
-- Review the HTTP response envelopes and error codes in [Using the API](/api/overview).
+- Follow the complete polling walkthrough in [Follow an Operation](/guides/follow-an-operation).
 - Inspect the endpoint contracts for [`operation:list`](/api/operation/list) and [`operation:show`](/api/operation/show).
+- Review the HTTP response envelopes and error codes in [Using the API](/api/overview).
 - Read [Nodes and roles](/concepts/nodes-and-roles) to see how the Gateway dispatches Operations to `orbit-agent`.
