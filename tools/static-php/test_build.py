@@ -264,7 +264,7 @@ class StaticPhpProofWorkflowTest(unittest.TestCase):
 
     def test_fresh_laravel_11_and_12_apps_answer_200_from_frankenphp(self):
         self.assertIn('for laravel in 11 12; do', self.prove)
-        self.assertIn('create-project --no-interaction --prefer-dist --no-install "laravel/laravel:^${laravel}.0"', self.prove)
+        self.assertIn('create-project --no-interaction --prefer-dist --no-install --no-scripts "laravel/laravel:^${laravel}.0"', self.prove)
         self.assertIn('config audit.block-insecure false', self.prove)
         self.assertIn('"$STATIC/frankenphp" php-server --root "$app/public"', self.prove)
         self.assertIn('[ "$status" = 200 ]', self.prove)
