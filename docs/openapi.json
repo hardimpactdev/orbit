@@ -734,7 +734,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The node already has this role (`role.exists`), the role is changing (`role.busy`), another converge or role change holds this node (`node.busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
+            "description": "The node already has this role (`role.exists`), the role is `pending` or `removing` (`node_role.claim_busy`), another role or converge Operation holds this node (`operation.target_busy`), or `Idempotency-Key` belongs to another `node.role_add` request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -744,7 +744,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, role conflict with an assigned role (`details.role` contains `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
+            "description": "Invalid request body, unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`).",
             "content": {
               "application/json": {
                 "schema": {
