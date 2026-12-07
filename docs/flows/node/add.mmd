@@ -46,9 +46,10 @@ sequenceDiagram
         %%> What it does:
         %%> - sends `ActionRequest` (`role.add`, 30-minute timeout per role) over NATS
         B->>N: Deliver role.add
-        Note over N: Apply role steps<br/>idempotent steps · role marker
+        Note over N: Install role software<br/>idempotent steps · record role
         %%> What it does:
-        %%> - runs the role's idempotent host steps (no host steps for `gateway`) and writes the role marker under `/var/lib/orbit/agent/roles/`
+        %%> - runs idempotent steps to install what the role needs (`app-dev` and `app-prod`: Caddy and shared runtime; `database`: PostgreSQL; `websocket`: Caddy, shared runtime, and Reverb; `gateway`: no extra node software)
+        %%> - records the installed role on the node once every step succeeds
         N-->>B: ActionResult reply<br/>installed · error
         B-->>GW: Deliver ActionResult
         Note over GW: Record role status<br/>active or failed

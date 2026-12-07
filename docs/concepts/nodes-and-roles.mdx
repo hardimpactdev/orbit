@@ -50,7 +50,7 @@ A node counts as `online` while its last heartbeat is less than 15 seconds old. 
 Every managed Linux node runs one daemon, `orbit-agent`, from `/opt/orbit-runtime/current/bin/orbit-agent`. It connects the machine to the Gateway over `orbit.>` messaging subjects and splits its responsibilities into two modules:
 
 - **Observer.** Watches node liveness and publishes a heartbeat every 5 seconds containing the node name, agent version, agent start time, and send timestamp. The Gateway checks that the payload node name matches the subject before updating `last_seen`.
-- **Executor.** Listens for action requests from the Gateway and runs whole, self-contained actions locally on the machine, replying with a structured result (`ok`, `output`, `error`). Actions time out after 30 seconds if the node does not reply.
+- **Executor.** Listens for action requests from the Gateway and runs whole, self-contained actions locally on the machine, replying with a structured result (`ok`, `output`, `error`). Most actions time out after 30 seconds if the node does not reply; role installation and removal wait up to 30 minutes.
 
 This boundary keeps control clean: the Gateway decides **what** should happen across the fleet, and each node agent owns **how** to carry out that work on its own machine.
 
@@ -58,19 +58,21 @@ This boundary keeps control clean: the Gateway decides **what** should happen ac
 
 A **role** is a named responsibility assigned to a node. A single machine can hold one role or combine several roles depending on your hardware layout. Orbit defines five roles:
 
-| Role | Responsibility |
+| Role | What it provides |
 | --- | --- |
-| `gateway` | Runs the Orbit Gateway control plane and stores fleet state. |
-| `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances) and their web proxy. |
-| `app-prod` | Hosts production [Instances](/concepts/projects-and-instances) and serves production traffic. |
-| `database` | Runs managed [database servers](/concepts/databases). |
-| `websocket` | Runs the realtime [websocket](/concepts/websockets) server. |
+| `gateway` | Marks the node running the Orbit Gateway control plane. Installs no extra node software; the Gateway runs from its own bootstrap. |
+| `app-dev` | Hosts isolated development [Instances](/concepts/projects-and-instances). Installs Caddy (the web proxy) and the shared development runtime (PHP with FrankenPHP and Composer). |
+| `app-prod` | Hosts production [Instances](/concepts/projects-and-instances) and serves production traffic. Installs Caddy (the web proxy) and the shared production runtime (PHP with FrankenPHP and Composer). |
+| `database` | Runs managed [database servers](/concepts/databases). Installs PostgreSQL in Docker with a node-generated root password. |
+| `websocket` | Runs the realtime [websocket](/concepts/websockets) server. Installs Caddy, the shared development runtime, and Reverb. |
 
 Manage roles on an existing node with:
 
 - [`node:role:list`](/api/node/role-list) (`GET /api/v1/nodes/{node}/roles`) — list every role assigned to the node and its status.
-- [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — add a role (`node.role_add` Operation).
-- [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — remove a role (`node.role_remove` Operation).
+- [`node:role:add`](/api/node/role-add) (`POST /api/v1/nodes/{node}/roles`) — install a role's software on the node (`node.role_add` Operation).
+- [`node:role:remove`](/api/node/role-remove) (`DELETE /api/v1/nodes/{node}/roles/{role}`) — stop and remove a role's software (`node.role_remove` Operation).
+
+Role installation and removal run as idempotent steps on the node and wait up to 30 minutes. If a step fails, the run stops at that error with no automatic rollback, and you can safely repeat the Operation to skip completed steps. Removing a role keeps shared software (such as Caddy or a shared runtime) while another installed role still uses it, and keeps database data and credentials by default.
 
 ### Role status
 
@@ -93,16 +95,16 @@ Guard rules keep role state consistent:
 ## Node converge
 
 <Note>
-  **Being built:** Role software installation and `node:converge` are under active development. Today `node:role:add` and `node:role:remove` record and acknowledge roles through the node agent; full per-role provisioning is being built.
+  **Being built:** `node:converge` is under active development. Role software is already installed and removed by [`node:role:add`](/api/node/role-add) and [`node:role:remove`](/api/node/role-remove).
 </Note>
 
 **Node converge** re-applies a node's base setup and assigned roles so the machine matches what Orbit expects. Start it with [`node:converge`](/api/node/converge) (`POST /api/v1/nodes/{node}/converge`), which returns HTTP `202` with a `node.converge` Operation.
 
-During convergence, the node agent checks and installs what each active role requires (`node.role_converge`):
+During convergence, the node agent checks and re-applies what each active role requires (`node.role_converge`):
 
-- `app-dev` and `app-prod` — container runtime, stock Instance image, and web proxy for `.orbit` domains.
-- `database` — container runtime for managed database servers.
-- `websocket` — realtime websocket server runtime.
+- `app-dev` and `app-prod` — Caddy and the shared runtime.
+- `database` — PostgreSQL in Docker.
+- `websocket` — Caddy, the shared runtime, and Reverb.
 
 Convergence is **idempotent**: running [`node:converge`](/api/node/converge) a second time on a node that already matches expected state changes nothing. In the target contract, you can converge the whole node, limit convergence to base files (`base: true`) or specific active roles (`roles: [...]`), or pass `full: true` to run every phase even when inputs have not changed.
 

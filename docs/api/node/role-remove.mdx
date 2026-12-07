@@ -11,7 +11,13 @@ description: "Remove a role from a node."
 - **Execution**:
   1. Checks that the node exists, holds the role, and that the role is not currently `pending` or `removing`. Both `active` and `failed` roles can be removed.
   2. Sets the role to `removing`, starts a `node.role_remove` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
-  3. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.remove` over NATS (`orbit.agent.<node>.action`, 30-minute timeout). On success the role assignment is deleted. On failure (including when the node is offline) the role keeps its previous status.
+  3. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.remove` to the node agent over NATS. The Gateway waits up to 30 minutes for the agent to finish.
+  4. On success, the Gateway deletes the role assignment and marks the Operation `succeeded`.
+- **What removal removes and keeps**:
+  - Stops and removes the services and software installed for the role (`app-dev` and `app-prod`: Caddy and the shared runtime; `database`: PostgreSQL container; `websocket`: Reverb, Caddy, and the shared runtime; `gateway`: removes no node software).
+  - Keeps shared software (Caddy and shared runtimes) when another installed role on the node still uses it.
+  - Keeps database data and credentials by default so re-adding `database` finds its existing data. Installed system packages and the agent user stay on the node.
+- **Safe to repeat and failure handling**: Every removal step is idempotent. If a step fails, the run stops at that step and finished removals stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role keeps its previous status (`active` or `failed`) and the Operation fails. Call `node:role:remove` again to retry; completed steps are skipped.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -20,7 +26,7 @@ description: "Remove a role from a node."
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed `--force` / `--offline` CLI flags.
-- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), an online check, and a `role.remove` action over NATS (`orbit.agent.<node>.action`) executed by `orbit-agent`.
+- Replaced WireGuard access grants, fleet withdrawal (Caddy/PHP pools/DNS/Metrics/Router), CI seed listener retirement, and the never-touched shortcut with bearer token authentication (`401 unauthorized`), an online check, and a `role.remove` action over NATS (`orbit.agent.<node>.action`) where `orbit-agent` removes the role's software while keeping shared parts and database data.
 - Updated error codes and failure recovery to match the current endpoint (`404 not_found`, `409 role.busy`, `500 internal`; restoring the previous role status on failure).
 </Accordion>
 

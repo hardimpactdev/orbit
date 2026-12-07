@@ -39,12 +39,12 @@ sequenceDiagram
       %%> What it does:
       %%> - sends `ActionRequest` (`role.remove`, 30-minute timeout) over NATS
       B->>N: Deliver role.remove
-      Note over N: Remove the role<br/>keep shared parts · clear marker
+      Note over N: Remove the role<br/>keep shared parts · clear record
       %%> What it does:
-      %%> - reads remaining role markers under `/var/lib/orbit/agent/roles/` and keeps shared parts used by another installed role
-      %%> - stops and removes the role's units and files, and deletes the role marker
+      %%> - checks which other roles remain on the node and keeps shared software (Caddy and shared runtimes) still used by another role
+      %%> - stops and removes the role's services and software in idempotent steps, then clears the node's record of the role
       %%> Retained:
-      %%> - role data (such as database volumes and credentials) is kept unless purged
+      %%> - database data and credentials stay by default; system packages and the agent user stay on the node
       alt every step passes
         N-->>B: ActionResult reply<br/>removed: true · kept_for
         B-->>GW: Deliver ActionResult

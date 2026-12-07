@@ -12,7 +12,15 @@ description: "Assign a role to a node."
   1. Validates `role` (`gateway`, `app-dev`, `app-prod`, `database`, or `websocket`) and checks that the node exists.
   2. Checks current role state: `active` returns `409` (`role.exists`); `pending` or `removing` returns `409` (`role.busy`). A `failed` role can be retried.
   3. Sets the role to `pending`, starts a `node.role_add` Operation with `input: {"role": "<role>"}`, and returns HTTP `202 Accepted`.
-  4. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-minute timeout). On success the role becomes `active`. On failure (including when the node is offline) it becomes `failed`.
+  4. Checks that the node is online (`last_seen` within 15 seconds) and sends `role.add` to the node agent over NATS. The Gateway waits up to 30 minutes for the agent to finish.
+  5. On success, the role becomes `active` and the Operation succeeds.
+- **What each role installs**:
+  - `app-dev` — Caddy (the web proxy) and the shared development runtime (PHP with FrankenPHP and Composer).
+  - `app-prod` — Caddy (the web proxy) and the shared production runtime (PHP with FrankenPHP and Composer).
+  - `database` — PostgreSQL in Docker with a node-generated root password.
+  - `websocket` — Caddy (the web proxy), the shared development runtime, and Reverb (the realtime websocket server).
+  - `gateway` — no extra node software; the Gateway runs from its own bootstrap.
+- **Safe to repeat and failure handling**: Every installation step is idempotent. If a step fails, the run stops at that step and finished changes stay on the node with no rollback. On failure (including when the node is offline or times out after 30 minutes), the role becomes `failed` and the Operation fails. Fix the cause and call `node:role:add` again to retry; completed steps are skipped.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -22,7 +30,7 @@ description: "Assign a role to a node."
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed local CLI validation and `--converge` / Analytics / Swamp / PHP pool / Metrics / DNS / certificate phases.
 - Replaced WireGuard peer identity and node access checks with bearer token authentication (`401 unauthorized`).
-- Replaced Swamp workflow and Ansible phases with an online heartbeat check and a `role.add` action over NATS (`orbit.agent.<node>.action`) executed by `orbit-agent`.
+- Replaced Swamp workflow and Ansible phases with an online heartbeat check and a `role.add` action over NATS (`orbit.agent.<node>.action`) where `orbit-agent` installs the role's software directly on the node.
 - Updated role guard codes to match the current endpoint (`404 not_found`, `409 role.exists`, `409 role.busy`, `422 validation_failed`, `500 internal`).
 </Accordion>
 

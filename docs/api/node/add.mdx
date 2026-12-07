@@ -16,8 +16,9 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
   1. Inserts the node in SQLite (`version` and `last_seen` start as `null`) with each requested role set to `pending`.
   2. Starts a `node.add` Operation with `input` containing `name`, trimmed `host`, and sorted deduplicated `roles`, and returns HTTP `202 Accepted`.
   3. Polls every second for the node's first heartbeat on `orbit.agent.<node>.heartbeat` until the configured wait timeout (default 600 seconds). If the node is removed while waiting or no heartbeat arrives in time, the Operation fails.
-  4. Once the first heartbeat arrives, sends `role.add` over NATS (`orbit.agent.<node>.action`, 30-minute timeout per role) for each non-active role. Each applied role becomes `active`; a failure marks the role `failed` and fails the Operation.
-  5. On success, the Operation `result` contains `version` and `roles_added`.
+  4. Once the first heartbeat arrives, applies each non-active role in order by sending `role.add` to the node agent over NATS, waiting up to 30 minutes per role. The agent installs each role's software in idempotent steps (see [`node:role:add`](/api/node/role-add) for what each role provides). Each applied role becomes `active`.
+  5. If a role fails or times out, Orbit marks that role `failed`, stops applying later roles, and fails the Operation. Finished changes stay on the node with no rollback; fix the cause and retry the failed role with [`node:role:add`](/api/node/role-add).
+  6. On success, the Operation `result` contains `version` and `roles_added`.
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (2 seconds) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -26,7 +27,7 @@ description: "Register a node, wait for its agent heartbeat, and apply its initi
 
 <Accordion title="Changes from Orbit">
 - Replaced the CLI caller lane with `HTTP / MCP` and removed CLI flags, SSH host key fingerprint checks, and macOS steps.
-- Replaced Swamp, Ansible phases, SSH bootstrap steps, WireGuard hub peering, and private DNS publication with waiting for the node's `orbit-agent` heartbeat on `orbit.agent.<node>.heartbeat` and applying pending roles via `role.add` over NATS (`orbit.agent.<node>.action`).
+- Replaced Swamp, Ansible phases, SSH bootstrap steps, WireGuard hub peering, and private DNS publication with waiting for the node's `orbit-agent` heartbeat on `orbit.agent.<node>.heartbeat` and installing pending roles via `role.add` over NATS (`orbit.agent.<node>.action`).
 - Updated validation and error codes to match the current endpoint (`401 unauthorized`, `409 node.exists`, `422 validation_failed`, `500 internal`).
 </Accordion>
 
